@@ -1,0 +1,900 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Search,
+  Plus,
+  Star,
+  Layers,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  ExternalLink,
+  RotateCw,
+} from 'lucide-react';
+import {
+  extractScryfallBackImage,
+  extractScryfallImage,
+  extractScryfallPriceEur,
+  fetchScryfallSets,
+  scryfallToCardBase,
+  scryfallToDeckCard,
+  scryfallToWishlistBase,
+  searchScryfall,
+  type ScryfallCard,
+  type ScryfallSetInfo,
+} from '../lib/scryfall';
+import {
+  RARITY_LABELS,
+  buildCardmarketSearchUrl,
+  buildEdhrecUrl,
+  formatEur,
+  getFallbackCardSvg,
+  handleCardImgError,
+  normalizeCardName,
+} from '../lib/mtgUtils';
+import { useVaultStore } from '../store/useVaultStore';
+import { ManaCost, ManaPip } from '../components/ManaSymbol';
+import { CardAddModal } from '../components/CardAddModal';
+
+const FORMAT_OPTIONS = [
+  { value: '', label: 'Tutti i Formati' },
+  { value: 'commander', label: 'Commander' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'modern', label: 'Modern' },
+  { value: 'pioneer', label: 'Pioneer' },
+  { value: 'pauper', label: 'Pauper' },
+  { value: 'legacy', label: 'Legacy' },
+  { value: 'vintage', label: 'Vintage' },
+  { value: 'brawl', label: 'Brawl' },
+  { value: 'historic', label: 'Historic' },
+  { value: 'timeless', label: 'Timeless' },
+  { value: 'alchemy', label: 'Alchemy' },
+  { value: 'oathbreaker', label: 'Oathbreaker' },
+  { value: 'paupercommander', label: 'Pauper Commander' },
+  { value: 'duel', label: 'Duel Commander' },
+];
+
+const TYPE_BUTTONS = [
+  { value: 'creature', label: 'Creatura' },
+  { value: 'instant', label: 'Istantaneo' },
+  { value: 'sorcery', label: 'Stregoneria' },
+  { value: 'artifact', label: 'Artefatto' },
+  { value: 'enchantment', label: 'Incantesimo' },
+  { value: 'planeswalker', label: 'Planeswalker' },
+  { value: 'land', label: 'Terra' },
+  { value: 'battle', label: 'Battaglia' },
+  { value: 'legendary', label: '★ Leggendaria' },
+];
+
+const KEYWORD_CHIPS = [
+  { kw: 'flying', label: 'Volare (Flying)' },
+  { kw: 'deathtouch', label: 'Tocco Letale' },
+  { kw: 'lifelink', label: 'Legame Vitale' },
+  { kw: 'haste', label: 'Rapidità' },
+  { kw: 'trample', label: 'Travolgere' },
+  { kw: 'vigilance', label: 'Cautela' },
+  { kw: 'first strike', label: 'Attacco Improvviso' },
+  { kw: 'double strike', label: 'Doppio Attacco' },
+  { kw: 'hexproof', label: 'Anti-Malocchio' },
+  { kw: 'indestructible', label: 'Indistruttibile' },
+  { kw: 'flash', label: 'Lampo' },
+  { kw: 'ward', label: 'Egida (Ward)' },
+  { kw: 'menace', label: 'Minacciare' },
+  { kw: 'reach', label: 'Raggiungere' },
+  { kw: 'scry', label: 'Profetizzare' },
+  { kw: 'proliferate', label: 'Proliferare' },
+  { kw: 'cascade', label: 'Cascata' },
+  { kw: 'landfall', label: 'Terraferma' },
+  { kw: 'flashback', label: 'Flashback' },
+  { kw: 'convoke', label: 'Convocazione' },
+];
+
+const SORT_MAP: Record<string, { order: string; dir: string; label: string }> = {
+  edhrec: { order: 'edhrec', dir: 'asc', label: 'Popolarità EDHREC' },
+  nameAsc: { order: 'name', dir: 'asc', label: 'Nome A–Z' },
+  eurAsc: { order: 'eur', dir: 'asc', label: 'Prezzo EUR ↑' },
+  eurDesc: { order: 'eur', dir: 'desc', label: 'Prezzo EUR ↓' },
+  cmcAsc: { order: 'cmc', dir: 'asc', label: 'Mana Value ↑' },
+  releasedDesc: { order: 'released', dir: 'desc', label: 'Più recenti' },
+  rarityDesc: { order: 'rarity', dir: 'desc', label: 'Rarità ↓' },
+};
+
+export const SearchPage: React.FC = () => {
+  const collection = useVaultStore((s) => s.collection);
+  const albums = useVaultStore((s) => s.meta.albums);
+  const wishlists = useVaultStore((s) => s.meta.wishlists);
+  const decks = useVaultStore((s) => s.decks);
+  const priceSettings = useVaultStore((s) => s.meta.priceSettings);
+  const addCard = useVaultStore((s) => s.addCard);
+  const addWishlistItem = useVaultStore((s) => s.addWishlistItem);
+  const addCardToDeck = useVaultStore((s) => s.addCardToDeck);
+  const addToast = useVaultStore((s) => s.addToast);
+
+  const [sets, setSets] = useState<ScryfallSetInfo[]>([]);
+  const [loadingSets, setLoadingSets] = useState(true);
+
+  // All v1 search criteria
+  const [name, setName] = useState('');
+  const [oracle, setOracle] = useState('');
+  const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
+  const [subtypes, setSubtypes] = useState('');
+  const [selectedSet, setSelectedSet] = useState('');
+  const [manualSetCode, setManualSetCode] = useState('');
+  const [format, setFormat] = useState('');
+  const [legalityStatus, setLegalityStatus] = useState<'f' | 'banned' | 'restricted'>('f');
+  const [colors, setColors] = useState<string[]>([]);
+  const [colorMode, setColorMode] = useState<'atLeast' | 'exact' | 'commanderId' | 'atMost' | 'multicolor'>('commanderId');
+  const [rarities, setRarities] = useState<string[]>([]);
+  const [cmcMin, setCmcMin] = useState('');
+  const [cmcMax, setCmcMax] = useState('');
+  const [manaSymbols, setManaSymbols] = useState('');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
+  const [powerMin, setPowerMin] = useState('');
+  const [toughnessMin, setToughnessMin] = useState('');
+  const [artist, setArtist] = useState('');
+  const [selectedKws, setSelectedKws] = useState<string[]>([]);
+
+  // 5 Special Flags
+  const [flagCommander, setFlagCommander] = useState(false);
+  const [flagFoil, setFlagFoil] = useState(false);
+  const [flagFullArt, setFlagFullArt] = useState(false);
+  const [flagDfc, setFlagDfc] = useState(false);
+  const [flagItalianOnly, setFlagItalianOnly] = useState(false);
+
+  // Ownership, Sort & 3 Quick-Add Targets
+  const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'owned' | 'missing'>('all');
+  const [sortKey, setSortKey] = useState<keyof typeof SORT_MAP>('edhrec');
+  const [targetAlbumId, setTargetAlbumId] = useState(albums[0]?.id || 'album_main');
+  const [targetWishlistId, setTargetWishlistId] = useState(wishlists[0]?.id || 'wish_main');
+  const [targetDeckId, setTargetDeckId] = useState(decks[0]?.id || '');
+
+  // Results & UI state
+  const [results, setResults] = useState<ScryfallCard[]>([]);
+  const [totalCards, setTotalCards] = useState(0);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [flippedIds, setFlippedIds] = useState<Set<string>>(new Set());
+  const [modalCard, setModalCard] = useState<ScryfallCard | null>(null);
+
+  useEffect(() => {
+    fetchScryfallSets()
+      .then(setSets)
+      .finally(() => setLoadingSets(false));
+  }, []);
+
+  const ownedQtyByName = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of collection) {
+      const k = normalizeCardName(c.name);
+      m.set(k, (m.get(k) || 0) + (c.qty || 1));
+    }
+    return m;
+  }, [collection]);
+
+  // Live Query Preview (updates BEFORE submitting!)
+  const liveQuery = useMemo(() => {
+    const parts: string[] = ['game:paper'];
+    if (name.trim()) parts.push(name.trim());
+    if (oracle.trim()) parts.push(`o:"${oracle.trim()}"`);
+    for (const t of selectedTypes) parts.push(`t:${t}`);
+    for (const st of subtypes.split(/[\s,]+/).filter(Boolean)) parts.push(`t:${st}`);
+
+    const setCode = (manualSetCode.trim() || selectedSet.trim()).toLowerCase();
+    if (setCode) parts.push(`e:${setCode}`);
+    if (format) parts.push(`${legalityStatus}:${format}`);
+
+    if (colorMode === 'multicolor') {
+      parts.push('c:m');
+      const wubrg = colors.filter((c) => c !== 'C');
+      if (wubrg.length) parts.push(`c>=${wubrg.join('').toLowerCase()}`);
+    } else if (colors.length) {
+      const isColorless = colors.includes('C');
+      const colStr = isColorless ? 'c' : colors.join('').toLowerCase();
+      if (colorMode === 'atLeast') parts.push(isColorless ? 'c=c' : `c>=${colStr}`);
+      else if (colorMode === 'exact') parts.push(`c=${colStr}`);
+      else if (colorMode === 'commanderId') parts.push(isColorless ? 'id=c' : `id<=${colStr}`);
+      else if (colorMode === 'atMost') parts.push(isColorless ? 'c=c' : `c<=${colStr}`);
+    }
+
+    if (rarities.length === 1) parts.push(`r:${rarities[0]}`);
+    else if (rarities.length > 1) parts.push(`(${rarities.map((r) => `r:${r}`).join(' or ')})`);
+
+    if (cmcMin.trim() && cmcMax.trim() && cmcMin.trim() === cmcMax.trim()) {
+      parts.push(`mv=${cmcMin.trim()}`);
+    } else {
+      if (cmcMin.trim()) parts.push(`mv>=${cmcMin.trim()}`);
+      if (cmcMax.trim()) parts.push(`mv<=${cmcMax.trim()}`);
+    }
+
+    if (manaSymbols.trim()) parts.push(`m:${manaSymbols.trim()}`);
+    if (priceMin.trim()) parts.push(`eur>=${priceMin.trim()}`);
+    if (priceMax.trim()) parts.push(`eur<=${priceMax.trim()}`);
+    if (powerMin.trim()) parts.push(`pow>=${powerMin.trim()}`);
+    if (toughnessMin.trim()) parts.push(`tou>=${toughnessMin.trim()}`);
+    if (artist.trim()) parts.push(`a:"${artist.trim()}"`);
+
+    for (const kw of selectedKws) {
+      parts.push(kw.includes(' ') ? `kw:"${kw}"` : `kw:${kw}`);
+    }
+
+    if (flagCommander) parts.push('is:commander');
+    if (flagFoil) parts.push('is:foil');
+    if (flagFullArt) parts.push('is:fullart');
+    if (flagDfc) parts.push('is:dfc');
+    if (flagItalianOnly) parts.push('lang:it');
+
+    return parts.join(' ');
+  }, [
+    name, oracle, selectedTypes, subtypes, manualSetCode, selectedSet, format, legalityStatus,
+    colors, colorMode, rarities, cmcMin, cmcMax, manaSymbols, priceMin, priceMax,
+    powerMin, toughnessMin, artist, selectedKws, flagCommander, flagFoil, flagFullArt, flagDfc, flagItalianOnly,
+  ]);
+
+  const runSearch = async (nextPage = 1, append = false, overrideSort?: keyof typeof SORT_MAP) => {
+    const sDef = SORT_MAP[overrideSort || sortKey] || SORT_MAP.edhrec;
+    setLoading(true);
+    setError(null);
+    setHasSearched(true);
+    try {
+      const res = await searchScryfall(liveQuery, {
+        page: nextPage,
+        order: sDef.order,
+        dir: sDef.dir,
+        unique: 'cards',
+        includeMultilingual: !flagItalianOnly,
+      });
+      setResults((prev) => (append ? [...prev, ...res.data] : res.data));
+      setTotalCards(res.total_cards);
+      setHasMore(res.has_more);
+      setPage(nextPage);
+    } catch (err) {
+      setError((err as Error).message || 'Errore ricerca Scryfall');
+      if (!append) setResults([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleColor = (col: string) => {
+    setColors((prev) => {
+      if (col === 'C') return prev.includes('C') ? [] : ['C'];
+      const withoutC = prev.filter((x) => x !== 'C');
+      return withoutC.includes(col) ? withoutC.filter((x) => x !== col) : [...withoutC, col];
+    });
+  };
+
+  const handleReset = () => {
+    setName('');
+    setOracle('');
+    setSelectedTypes([]);
+    setSubtypes('');
+    setSelectedSet('');
+    setManualSetCode('');
+    setFormat('');
+    setLegalityStatus('f');
+    setColors([]);
+    setColorMode('commanderId');
+    setRarities([]);
+    setCmcMin('');
+    setCmcMax('');
+    setManaSymbols('');
+    setPriceMin('');
+    setPriceMax('');
+    setPowerMin('');
+    setToughnessMin('');
+    setArtist('');
+    setSelectedKws([]);
+    setFlagCommander(false);
+    setFlagFoil(false);
+    setFlagFullArt(false);
+    setFlagDfc(false);
+    setFlagItalianOnly(false);
+    setOwnershipFilter('all');
+    setSortKey('edhrec');
+    setResults([]);
+    setTotalCards(0);
+    setHasSearched(false);
+    setError(null);
+  };
+
+  const visibleResults = useMemo(() => {
+    if (ownershipFilter === 'all') return results;
+    return results.filter((c) => {
+      const owned = (ownedQtyByName.get(normalizeCardName(c.name)) || 0) > 0;
+      return ownershipFilter === 'owned' ? owned : !owned;
+    });
+  }, [results, ownershipFilter, ownedQtyByName]);
+
+  return (
+    <div className="space-y-5">
+      <div className="vault-panel rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="font-display text-xl sm:text-2xl font-bold text-white flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-indigo-400" /> Ricerca Avanzata Scryfall
+            </h1>
+            <p className="text-xs text-slate-400">
+              14 formati, tutti i set, 5 modalità colore, 20 abilità bilingue, filtri P/T/artista e aggiunta 1-clic.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 flex items-center gap-1 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Reset Tutto
+          </button>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            runSearch(1, false);
+          }}
+          className="space-y-3.5 text-xs"
+        >
+          {/* Row 1: Name, Oracle, Set Dropdown + Code */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Nome carta (IT o EN)..."
+              className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={oracle}
+              onChange={(e) => setOracle(e.target.value)}
+              placeholder="Testo Oracle (es. create a treasure)..."
+              className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <select
+              value={selectedSet}
+              onChange={(e) => setSelectedSet(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            >
+              <option value="">
+                {loadingSets ? 'Caricamento Set Scryfall...' : `Tutti i Set (${sets.length})`}
+              </option>
+              {sets.map((s) => (
+                <option key={s.code} value={s.code}>
+                  {s.code} — {s.name} ({s.released_at?.slice(0, 4) || ''})
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={manualSetCode}
+              onChange={(e) => setManualSetCode(e.target.value)}
+              placeholder="Oppure codice set (es. MH3, CMM)"
+              className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white uppercase"
+            />
+          </div>
+
+          {/* Row 2: Format + Legality, Colors + 5 Color Modes, Multi-Select Rarities */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={format}
+              onChange={(e) => setFormat(e.target.value)}
+              className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            >
+              {FORMAT_OPTIONS.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+
+            {format && (
+              <select
+                value={legalityStatus}
+                onChange={(e) => setLegalityStatus(e.target.value as typeof legalityStatus)}
+                className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+              >
+                <option value="f">Legale</option>
+                <option value="banned">Bandita</option>
+                <option value="restricted">Limitata</option>
+              </select>
+            )}
+
+            {/* Colors with 5 modes */}
+            <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800">
+              <select
+                value={colorMode}
+                onChange={(e) => setColorMode(e.target.value as typeof colorMode)}
+                className="bg-transparent text-slate-200 text-[11px] focus:outline-none"
+              >
+                <option value="commanderId">Identità Commander (≤)</option>
+                <option value="atLeast">Almeno questi colori (≥)</option>
+                <option value="exact">Esattamente (=)</option>
+                <option value="atMost">Al massimo (≤)</option>
+                <option value="multicolor">Multicolore</option>
+              </select>
+              {(['W', 'U', 'B', 'R', 'G', 'C'] as const).map((col) => {
+                const on = colors.includes(col);
+                return (
+                  <button
+                    key={col}
+                    type="button"
+                    onClick={() => toggleColor(col)}
+                    className={`p-0.5 rounded-lg border cursor-pointer ${
+                      on ? 'bg-indigo-600/35 border-indigo-400' : 'border-transparent opacity-65 hover:opacity-100'
+                    }`}
+                  >
+                    <ManaPip symbol={col} size="md" />
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Multi-select Rarity buttons */}
+            <div className="flex items-center gap-1 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800">
+              {(
+                [
+                  ['common', 'C'],
+                  ['uncommon', 'U'],
+                  ['rare', 'R'],
+                  ['mythic', 'M'],
+                ] as const
+              ).map(([val, short]) => {
+                const on = rarities.includes(val);
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() =>
+                      setRarities((p) => (p.includes(val) ? p.filter((x) => x !== val) : [...p, val]))
+                    }
+                    className={`px-2 py-1 rounded-lg font-bold border cursor-pointer ${
+                      on ? 'bg-amber-500/25 border-amber-400 text-amber-200' : 'border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {short}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Row 3: 9 Type Toggle Buttons + Subtypes */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {TYPE_BUTTONS.map((tb) => {
+              const on = selectedTypes.includes(tb.value);
+              return (
+                <button
+                  key={tb.value}
+                  type="button"
+                  onClick={() =>
+                    setSelectedTypes((p) =>
+                      p.includes(tb.value) ? p.filter((x) => x !== tb.value) : [...p, tb.value]
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg border font-medium cursor-pointer ${
+                    on
+                      ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {tb.label}
+                </button>
+              );
+            })}
+            <input
+              type="text"
+              value={subtypes}
+              onChange={(e) => setSubtypes(e.target.value)}
+              placeholder="Sottotipi / Tribù (es. elf, dragon, equipment)"
+              className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white flex-1 min-w-[200px]"
+            />
+          </div>
+
+          {/* Row 4: CMC Min/Max, Exact Mana, Price Min/Max, P/T, Artist */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+            <input
+              type="number"
+              min="0"
+              value={cmcMin}
+              onChange={(e) => setCmcMin(e.target.value)}
+              placeholder="CMC min"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="number"
+              min="0"
+              value={cmcMax}
+              onChange={(e) => setCmcMax(e.target.value)}
+              placeholder="CMC max"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={manaSymbols}
+              onChange={(e) => setManaSymbols(e.target.value)}
+              placeholder="Mana esatto {U}{U}"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              value={priceMin}
+              onChange={(e) => setPriceMin(e.target.value)}
+              placeholder="€ min"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              value={priceMax}
+              onChange={(e) => setPriceMax(e.target.value)}
+              placeholder="€ max"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="number"
+              min="0"
+              value={powerMin}
+              onChange={(e) => setPowerMin(e.target.value)}
+              placeholder="Forza ≥"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="number"
+              min="0"
+              value={toughnessMin}
+              onChange={(e) => setToughnessMin(e.target.value)}
+              placeholder="Costit. ≥"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={artist}
+              onChange={(e) => setArtist(e.target.value)}
+              placeholder="Artista..."
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+            />
+          </div>
+
+          {/* Row 5: 5 Special Flag Checkboxes */}
+          <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={flagCommander} onChange={(e) => setFlagCommander(e.target.checked)} className="accent-indigo-500" />
+              ★ Può essere Comandante
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={flagFoil} onChange={(e) => setFlagFoil(e.target.checked)} className="accent-indigo-500" />
+              ✨ Disponibile Foil
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={flagFullArt} onChange={(e) => setFlagFullArt(e.target.checked)} className="accent-indigo-500" />
+              🖼️ Full Art / Borderless
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={flagDfc} onChange={(e) => setFlagDfc(e.target.checked)} className="accent-indigo-500" />
+              🔄 Doppia Faccia (DFC)
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={flagItalianOnly} onChange={(e) => setFlagItalianOnly(e.target.checked)} className="accent-indigo-500" />
+              🇮🇹 Solo stampa Italiana
+            </label>
+          </div>
+
+          {/* Row 6: 20 Bilingual Keyword Chips */}
+          <div className="flex flex-wrap gap-1.5">
+            {KEYWORD_CHIPS.map((ab) => {
+              const active = selectedKws.includes(ab.kw);
+              return (
+                <button
+                  key={ab.kw}
+                  type="button"
+                  onClick={() =>
+                    setSelectedKws((prev) =>
+                      prev.includes(ab.kw) ? prev.filter((x) => x !== ab.kw) : [...prev, ab.kw]
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-full text-[11px] border transition cursor-pointer ${
+                    active
+                      ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
+                      : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {ab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Row 7: Live Query Preview + Sort + Ownership + 3 Quick-Add Targets + Submit */}
+          <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-400 truncate max-w-full">
+                Query live: <code className="text-indigo-300">{liveQuery}</code>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={sortKey}
+                  onChange={(e) => {
+                    const next = e.target.value as keyof typeof SORT_MAP;
+                    setSortKey(next);
+                    if (hasSearched) runSearch(1, false, next);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
+                >
+                  {Object.entries(SORT_MAP).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      Ordina: {v.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={ownershipFilter}
+                  onChange={(e) => setOwnershipFilter(e.target.value as typeof ownershipFilter)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
+                >
+                  <option value="all">Possesso: Tutte</option>
+                  <option value="owned">✓ Solo nel Vault</option>
+                  <option value="missing">Solo mancanti</option>
+                </select>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
+                >
+                  {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  Avvia Ricerca
+                </button>
+              </div>
+            </div>
+
+            {/* 3 Quick-Add Destinations */}
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800 text-[11px]">
+              <span className="text-slate-400 font-semibold">Destinazioni 1-clic:</span>
+              <select
+                value={targetAlbumId}
+                onChange={(e) => setTargetAlbumId(e.target.value)}
+                className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-indigo-200"
+              >
+                {albums.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    📚 Album: {a.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={targetWishlistId}
+                onChange={(e) => setTargetWishlistId(e.target.value)}
+                className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-amber-200"
+              >
+                {wishlists.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    ⭐ Wishlist: {w.name}
+                  </option>
+                ))}
+              </select>
+              {decks.length > 0 && (
+                <select
+                  value={targetDeckId}
+                  onChange={(e) => setTargetDeckId(e.target.value)}
+                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-purple-200"
+                >
+                  {decks.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      🃏 Mazzo: {d.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {hasSearched && (
+                <span className="ml-auto text-slate-400">
+                  {totalCards.toLocaleString('it-IT')} totali • <strong>{visibleResults.length}</strong> visualizzate
+                </span>
+              )}
+            </div>
+          </div>
+        </form>
+      </div>
+
+      {error && (
+        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {!hasSearched && (
+        <div className="vault-panel rounded-2xl p-12 text-center space-y-2">
+          <Sparkles className="w-8 h-8 text-indigo-400 mx-auto" />
+          <p className="text-sm font-semibold text-slate-200">Configura i filtri sopra e premi Avvia Ricerca</p>
+          <p className="text-xs text-slate-500">
+            Clicca qualsiasi carta trovata per scegliere edizione, foil, condizione e lingua prima di aggiungerla.
+          </p>
+        </div>
+      )}
+
+      {/* Results grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+        {visibleResults.map((c) => {
+          const ownedQty = ownedQtyByName.get(normalizeCardName(c.name)) || 0;
+          const price = extractScryfallPriceEur(c, false, priceSettings);
+          const backImg = extractScryfallBackImage(c);
+          const isFlipped = flippedIds.has(c.id);
+          const rar = RARITY_LABELS[(c.rarity || '').toLowerCase()];
+
+          return (
+            <div
+              key={c.id}
+              className="vault-panel rounded-2xl p-2.5 flex flex-col gap-2 hover:border-indigo-500/50 transition"
+            >
+              <div className="relative rounded-xl overflow-hidden group">
+                <button
+                  type="button"
+                  onClick={() => setModalCard(c)}
+                  className="w-full block cursor-pointer"
+                >
+                  <img
+                    src={
+                      isFlipped && backImg
+                        ? backImg
+                        : extractScryfallImage(c, 'normal') || getFallbackCardSvg(c.name)
+                    }
+                    alt={c.name}
+                    onError={(e) => handleCardImgError(e, c.name, c.id)}
+                    loading="lazy"
+                    className="w-full aspect-[5/7] object-cover group-hover:scale-[1.02] transition"
+                  />
+                </button>
+
+                {ownedQty > 0 && (
+                  <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-emerald-600/90 text-[10px] font-bold text-white shadow">
+                    ✓ Vault ({ownedQty}x)
+                  </span>
+                )}
+                {backImg && (
+                  <button
+                    type="button"
+                    title="Gira Carta (DFC)"
+                    onClick={() =>
+                      setFlippedIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(c.id)) next.delete(c.id);
+                        else next.add(c.id);
+                        return next;
+                      })
+                    }
+                    className="absolute top-1.5 left-1.5 p-1.5 rounded-lg bg-black/80 hover:bg-indigo-600 text-white cursor-pointer"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1 flex-1">
+                <button
+                  type="button"
+                  onClick={() => setModalCard(c)}
+                  className="text-left text-xs font-semibold text-white hover:text-indigo-300 truncate w-full cursor-pointer"
+                  title={c.name}
+                >
+                  {c.printed_name || c.name}
+                </button>
+                <div className="text-[10px] text-slate-400 truncate">{c.type_line}</div>
+                <div className="flex items-center justify-between text-[11px]">
+                  <ManaCost cost={c.mana_cost || c.card_faces?.[0]?.mana_cost} size="xs" />
+                  <span className="text-emerald-300 font-bold">
+                    {price > 0 ? formatEur(price) : 'N/D'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="flex items-center gap-1">
+                    <span className="font-mono uppercase text-slate-400">{c.set}</span>
+                    {rar && <span className={`font-bold ${rar.color}`}>{rar.label}</span>}
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <a
+                      href={c.purchase_uris?.cardmarket || buildCardmarketSearchUrl(c.name)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-blue-300 hover:underline inline-flex items-center"
+                    >
+                      CM<ExternalLink className="w-2.5 h-2.5" />
+                    </a>
+                    <a
+                      href={c.related_uris?.edhrec || buildEdhrecUrl(c.name)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-purple-300 hover:underline inline-flex items-center"
+                    >
+                      EDH<ExternalLink className="w-2.5 h-2.5" />
+                    </a>
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await addCard({
+                      ...scryfallToCardBase(c, false, priceSettings),
+                      albumId: targetAlbumId || albums[0]?.id || 'album_main',
+                      condition: 'NM',
+                      language: flagItalianOnly ? 'IT' : 'EN',
+                      qty: 1,
+                    });
+                    addToast(`"${c.name}" aggiunta in Collezione!`, 'success');
+                  }}
+                  className="py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/45 text-indigo-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Vault
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await addWishlistItem(
+                      scryfallToWishlistBase(c, targetWishlistId || wishlists[0]?.id || 'wish_main', 1, priceSettings)
+                    );
+                    addToast(`"${c.name}" aggiunta alla Wishlist!`, 'success');
+                  }}
+                  className="py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                >
+                  <Star className="w-3 h-3" /> Wish
+                </button>
+                {decks.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await addCardToDeck(
+                        targetDeckId || decks[0].id,
+                        scryfallToDeckCard(c, 1, priceSettings),
+                        'mainboard'
+                      );
+                      addToast(`"${c.name}" aggiunta al mazzo!`, 'success');
+                    }}
+                    className="py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                  >
+                    <Layers className="w-3 h-3" /> Mazzo
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setModalCard(c)}
+                    className="py-1.5 rounded-lg bg-slate-800 text-slate-300 text-[10px] cursor-pointer"
+                  >
+                    ⚙ Opz.
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {hasMore && (
+        <div className="flex justify-center pt-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => runSearch(page + 1, true)}
+            className="px-6 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold cursor-pointer"
+          >
+            {loading ? 'Caricamento...' : 'Carica altre carte'}
+          </button>
+        </div>
+      )}
+
+      <CardAddModal
+        open={Boolean(modalCard)}
+        onClose={() => setModalCard(null)}
+        prefillCard={modalCard}
+        defaultAlbumId={targetAlbumId}
+        defaultWishlistId={targetWishlistId}
+      />
+    </div>
+  );
+};

@@ -1,0 +1,1455 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Swords,
+  Dices,
+  BookOpen,
+  Trophy,
+  RotateCcw,
+  Maximize2,
+  Minimize2,
+  FlipVertical2,
+  Play,
+  Pause,
+  SkipForward,
+  Crown,
+  Compass,
+  Skull,
+  Zap,
+  Sparkles,
+  Wind,
+  Coins,
+  Settings2,
+  Trash2,
+  Plus,
+  Minus,
+  Landmark,
+  Clock,
+  Layers,
+} from 'lucide-react';
+import { useVaultStore } from '../store/useVaultStore';
+import { formatShortDate, getCardImageUrl } from '../lib/mtgUtils';
+import {
+  QuickCardLookupModal,
+  SaveMatchModal,
+  TabletopToolsModal,
+  type SimpleTablePlayer,
+} from '../components/CompanionToolsModals';
+import { ConfirmModal } from '../components/ConfirmModal';
+
+type FormatPresetKey = 'commander' | 'standard' | 'brawl' | 'thg';
+
+interface FormatPreset {
+  key: FormatPresetKey;
+  label: string;
+  startingLife: number;
+  defaultPlayers: number;
+  isCommander: boolean;
+}
+
+const FORMAT_PRESETS: FormatPreset[] = [
+  { key: 'commander', label: 'Commander', startingLife: 40, defaultPlayers: 4, isCommander: true },
+  { key: 'standard', label: 'Standard / Modern', startingLife: 20, defaultPlayers: 2, isCommander: false },
+  { key: 'brawl', label: 'Brawl', startingLife: 25, defaultPlayers: 2, isCommander: true },
+  { key: 'thg', label: 'Two-Headed Giant', startingLife: 30, defaultPlayers: 2, isCommander: false },
+];
+
+const PLAYER_ACCENTS = [
+  '#818cf8', // Indigo
+  '#34d399', // Emerald
+  '#f472b6', // Pink
+  '#fbbf24', // Amber
+  '#38bdf8', // Sky
+  '#f87171', // Rose
+  '#a78bfa', // Violet
+];
+
+interface CompanionTokens {
+  treasure: number;
+  clue: number;
+  food: number;
+  blood: number;
+  creature: number;
+}
+
+interface CompanionPlayer {
+  id: string;
+  name: string;
+  color: string;
+  deckId?: string;
+  deckName?: string;
+  commanderImage?: string;
+  life: number;
+  poison: number;
+  commanderTax: number;
+  energy: number;
+  experience: number;
+  storm: number;
+  ascend: boolean;
+  commanderDamage: Record<string, number>;
+  tokens: CompanionTokens;
+}
+
+interface CompanionSavedState {
+  presetKey: FormatPresetKey;
+  startingLife: number;
+  tabletopRotate: boolean;
+  cmdDamageReducesLife: boolean;
+  turnCount: number;
+  activePlayerIdx: number;
+  monarchId: string | null;
+  initiativeId: string | null;
+  timerMode: 'stopwatch' | 'round50';
+  timerSeconds: number;
+  players: CompanionPlayer[];
+}
+
+const STORAGE_KEY = 'arcane_vault_companion_v2';
+
+function createEmptyTokens(): CompanionTokens {
+  return { treasure: 0, clue: 0, food: 0, blood: 0, creature: 0 };
+}
+
+function buildPlayers(
+  count: number,
+  startingLife: number,
+  ownerName: string,
+  prevPlayers?: CompanionPlayer[]
+): CompanionPlayer[] {
+  return Array.from({ length: count }, (_, idx) => {
+    const prev = prevPlayers?.[idx];
+    return {
+      id: prev?.id || `p_${idx + 1}`,
+      name: prev?.name || (idx === 0 ? ownerName || 'Giocatore 1' : `Giocatore ${idx + 1}`),
+      color: prev?.color || PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+      deckId: prev?.deckId,
+      deckName: prev?.deckName,
+      commanderImage: prev?.commanderImage,
+      life: startingLife,
+      poison: 0,
+      commanderTax: 0,
+      energy: 0,
+      experience: 0,
+      storm: 0,
+      ascend: false,
+      commanderDamage: {},
+      tokens: createEmptyTokens(),
+    };
+  });
+}
+
+function loadInitialState(ownerName: string): CompanionSavedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as CompanionSavedState;
+      if (parsed && Array.isArray(parsed.players) && parsed.players.length >= 2) {
+        return {
+          ...parsed,
+          players: parsed.players.map((p, idx) => ({
+            ...p,
+            id: p.id || `p_${idx + 1}`,
+            color: p.color || PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+            commanderDamage: p.commanderDamage || {},
+            tokens: { ...createEmptyTokens(), ...(p.tokens || {}) },
+          })),
+        };
+      }
+    }
+  } catch {
+    // Fallback to clean state
+  }
+  return {
+    presetKey: 'commander',
+    startingLife: 40,
+    tabletopRotate: false,
+    cmdDamageReducesLife: true,
+    turnCount: 1,
+    activePlayerIdx: 0,
+    monarchId: null,
+    initiativeId: null,
+    timerMode: 'stopwatch',
+    timerSeconds: 0,
+    players: buildPlayers(4, 40, ownerName),
+  };
+}
+
+function isPlayerEliminated(p: CompanionPlayer, isCommander: boolean): { eliminated: boolean; reason?: string } {
+  if (p.life <= 0) return { eliminated: true, reason: '0 Vite' };
+  if (p.poison >= 10) return { eliminated: true, reason: '10 Veleno' };
+  if (isCommander) {
+    const maxCmd = Math.max(0, ...Object.values(p.commanderDamage || {}));
+    if (maxCmd >= 21) return { eliminated: true, reason: '21 Danni Cmd' };
+  }
+  return { eliminated: false };
+}
+
+function formatTimer(totalSec: number, mode: 'stopwatch' | 'round50'): string {
+  const display = mode === 'round50' ? Math.max(0, 50 * 60 - totalSec) : totalSec;
+  const mins = Math.floor(display / 60);
+  const secs = display % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export const CompanionPage: React.FC = () => {
+  const decks = useVaultStore((s) => s.decks);
+  const meta = useVaultStore((s) => s.meta);
+  const recordMatchHistory = useVaultStore((s) => s.recordMatchHistory);
+  const deleteMatchHistory = useVaultStore((s) => s.deleteMatchHistory);
+  const addToast = useVaultStore((s) => s.addToast);
+
+  const ownerName = meta.displayName || 'Giocatore 1';
+  const matchHistory = useMemo(
+    () => (Array.isArray(meta.matchHistory) ? meta.matchHistory : []),
+    [meta.matchHistory]
+  );
+
+  const [sectionTab, setSectionTab] = useState<'table' | 'history'>('table');
+  const [state, setState] = useState<CompanionSavedState>(() => loadInitialState(ownerName));
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  // Per-player expandable drawers
+  const [openCmdPanelId, setOpenCmdPanelId] = useState<string | null>(null);
+  const [openTokensId, setOpenTokensId] = useState<string | null>(null);
+  const [openSettingsId, setOpenSettingsId] = useState<string | null>(null);
+  const [openExtrasId, setOpenExtrasId] = useState<string | null>(null);
+
+  // Recent life delta pills (e.g. "-4", "+5") auto-clearing after 2.4s
+  const [recentDeltas, setRecentDeltas] = useState<Record<string, number>>({});
+  const deltaTimersRef = useRef<Record<string, number>>({});
+
+  // Tool modals
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [lookupOpen, setLookupOpen] = useState(false);
+  const [saveMatchOpen, setSaveMatchOpen] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [deleteMatchId, setDeleteMatchId] = useState<string | null>(null);
+
+  const preset = FORMAT_PRESETS.find((f) => f.key === state.presetKey) || FORMAT_PRESETS[0];
+
+  // Persist live tabletop state automatically
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [state]);
+
+  // Match timer tick
+  useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setState((prev) => ({ ...prev, timerSeconds: prev.timerSeconds + 1 }));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
+
+  // Cleanup delta timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const t of Object.values(deltaTimersRef.current)) {
+        window.clearTimeout(t);
+      }
+    };
+  }, []);
+
+  const bumpRecentDelta = (playerId: string, delta: number) => {
+    setRecentDeltas((prev) => ({ ...prev, [playerId]: (prev[playerId] || 0) + delta }));
+    if (deltaTimersRef.current[playerId]) {
+      window.clearTimeout(deltaTimersRef.current[playerId]);
+    }
+    deltaTimersRef.current[playerId] = window.setTimeout(() => {
+      setRecentDeltas((prev) => {
+        const next = { ...prev };
+        delete next[playerId];
+        return next;
+      });
+    }, 2400);
+  };
+
+  const updatePlayer = (playerId: string, updater: (p: CompanionPlayer) => CompanionPlayer) => {
+    setState((prev) => ({
+      ...prev,
+      players: prev.players.map((p) => (p.id === playerId ? updater(p) : p)),
+    }));
+  };
+
+  const adjustLife = (playerId: string, delta: number) => {
+    updatePlayer(playerId, (p) => ({ ...p, life: p.life + delta }));
+    bumpRecentDelta(playerId, delta);
+  };
+
+  const adjustCommanderDamage = (targetPlayerId: string, sourcePlayerId: string, delta: number) => {
+    setState((prev) => {
+      const nextPlayers = prev.players.map((p) => {
+        if (p.id !== targetPlayerId) return p;
+        const cur = p.commanderDamage[sourcePlayerId] || 0;
+        const nextVal = Math.max(0, cur + delta);
+        const appliedDiff = nextVal - cur;
+        if (appliedDiff === 0) return p;
+        const lifeDelta = prev.cmdDamageReducesLife ? -appliedDiff : 0;
+        if (lifeDelta !== 0) bumpRecentDelta(targetPlayerId, lifeDelta);
+        return {
+          ...p,
+          life: p.life + lifeDelta,
+          commanderDamage: { ...p.commanderDamage, [sourcePlayerId]: nextVal },
+        };
+      });
+      return { ...prev, players: nextPlayers };
+    });
+  };
+
+  const applyFormatPreset = (key: FormatPresetKey) => {
+    const target = FORMAT_PRESETS.find((f) => f.key === key) || FORMAT_PRESETS[0];
+    setTimerRunning(false);
+    setState((prev) => ({
+      ...prev,
+      presetKey: target.key,
+      startingLife: target.startingLife,
+      turnCount: 1,
+      activePlayerIdx: 0,
+      monarchId: null,
+      initiativeId: null,
+      timerSeconds: 0,
+      players: buildPlayers(target.defaultPlayers, target.startingLife, ownerName, prev.players),
+    }));
+    setOpenCmdPanelId(null);
+    setOpenTokensId(null);
+    setOpenExtrasId(null);
+    setOpenSettingsId(null);
+    addToast(`Tavolo impostato su ${target.label} (${target.startingLife} vite)`, 'info');
+  };
+
+  const setPlayerCount = (count: number) => {
+    setState((prev) => ({
+      ...prev,
+      activePlayerIdx: Math.min(prev.activePlayerIdx, count - 1),
+      players: buildPlayers(count, prev.startingLife, ownerName, prev.players),
+    }));
+  };
+
+  const resetGameConfirmed = () => {
+    setTimerRunning(false);
+    setState((prev) => ({
+      ...prev,
+      turnCount: 1,
+      activePlayerIdx: 0,
+      monarchId: null,
+      initiativeId: null,
+      timerSeconds: 0,
+      players: prev.players.map((p) => ({
+        ...p,
+        life: prev.startingLife,
+        poison: 0,
+        commanderTax: 0,
+        energy: 0,
+        experience: 0,
+        storm: 0,
+        ascend: false,
+        commanderDamage: {},
+        tokens: createEmptyTokens(),
+      })),
+    }));
+    setRecentDeltas({});
+    setOpenCmdPanelId(null);
+    setOpenTokensId(null);
+    setOpenExtrasId(null);
+    setConfirmResetOpen(false);
+    addToast('Nuova partita iniziata!', 'success');
+  };
+
+  const passTurn = () => {
+    setState((prev) => {
+      const total = prev.players.length;
+      const nextIdx = (prev.activePlayerIdx + 1) % total;
+      const wrapped = nextIdx === 0;
+      return {
+        ...prev,
+        activePlayerIdx: nextIdx,
+        turnCount: wrapped ? prev.turnCount + 1 : prev.turnCount,
+        // Reset storm count for new turn
+        players: prev.players.map((p) => (p.storm > 0 ? { ...p, storm: 0 } : p)),
+      };
+    });
+  };
+
+  const linkDeckToPlayer = (playerId: string, deckId: string) => {
+    if (!deckId) {
+      updatePlayer(playerId, (p) => ({
+        ...p,
+        deckId: undefined,
+        deckName: undefined,
+        commanderImage: undefined,
+      }));
+      return;
+    }
+    const deck = decks.find((d) => d.id === deckId);
+    if (!deck) return;
+    const coverImg = deck.commander
+      ? getCardImageUrl(deck.commander)
+      : deck.coverImage || (deck.mainboard[0] ? getCardImageUrl(deck.mainboard[0]) : undefined);
+    updatePlayer(playerId, (p) => ({
+      ...p,
+      deckId: deck.id,
+      deckName: deck.name,
+      commanderImage: coverImg,
+    }));
+  };
+
+  const simplePlayers: SimpleTablePlayer[] = state.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    color: p.color,
+    deckId: p.deckId,
+    deckName: p.deckName,
+    life: p.life,
+    eliminated: isPlayerEliminated(p, preset.isCommander).eliminated,
+  }));
+
+  // Match History Analytics
+  const historyStats = useMemo(() => {
+    const total = matchHistory.length;
+    const normOwner = ownerName.trim().toLowerCase();
+    const myWins = matchHistory.filter(
+      (m) => m.winnerName.trim().toLowerCase() === normOwner
+    ).length;
+    const avgDuration = total
+      ? Math.round(matchHistory.reduce((s, m) => s + (m.durationSeconds || 0), 0) / total)
+      : 0;
+
+    const deckMap = new Map<string, { id: string; name: string; played: number; wins: number }>();
+    for (const m of matchHistory) {
+      for (const pl of m.players) {
+        if (!pl.deckId && !pl.deckName) continue;
+        const key = pl.deckId || pl.deckName || '';
+        const cur = deckMap.get(key) || {
+          id: key,
+          name: pl.deckName || 'Mazzo',
+          played: 0,
+          wins: 0,
+        };
+        cur.played += 1;
+        if (
+          (pl.deckId && m.winnerDeckId === pl.deckId) ||
+          (!pl.deckId && m.winnerName === pl.name)
+        ) {
+          cur.wins += 1;
+        }
+        deckMap.set(key, cur);
+      }
+    }
+    const deckStats = Array.from(deckMap.values()).sort(
+      (a, b) => b.wins - a.wins || b.played - a.played
+    );
+
+    return {
+      total,
+      myWins,
+      winrate: total > 0 ? Math.round((myWins / total) * 100) : 0,
+      avgDuration,
+      topDeck: deckStats[0] || null,
+      deckStats,
+    };
+  }, [matchHistory, ownerName]);
+
+  const topRowCount = state.players.length === 2 ? 1 : 2;
+  const gridColsClass =
+    state.players.length === 2
+      ? state.tabletopRotate
+        ? 'grid-cols-1 max-w-2xl mx-auto'
+        : 'grid-cols-1 md:grid-cols-2'
+      : 'grid-cols-1 md:grid-cols-2';
+
+  const containerClasses = fullscreen
+    ? 'fixed inset-0 z-50 bg-[#080a10] p-3 sm:p-4 overflow-y-auto flex flex-col gap-3'
+    : 'space-y-4';
+
+  return (
+    <div className={containerClasses}>
+      {/* Top Bar: Title & Mode Tabs (hidden title in fullscreen for max tabletop room) */}
+      {!fullscreen && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-2xl font-bold text-white flex items-center gap-2">
+              <Swords className="w-6 h-6 text-indigo-400" /> Companion da Tavolo
+            </h1>
+            <p className="text-xs text-slate-400">
+              Segnapunti Commander &amp; MTG, Danni da Comandante, Dadi, Ruling al volo e Storico Partite collegato ai tuoi Mazzi.
+            </p>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-slate-900/90 p-1 border border-slate-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setSectionTab('table')}
+              className={`px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+                sectionTab === 'table'
+                  ? 'bg-indigo-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Swords className="w-3.5 h-3.5" /> Plancia Tavolo
+            </button>
+            <button
+              type="button"
+              onClick={() => setSectionTab('history')}
+              className={`px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+                sectionTab === 'history'
+                  ? 'bg-amber-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Trophy className="w-3.5 h-3.5" /> Storico Partite
+              {matchHistory.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-black/25 text-[10px] font-mono">
+                  {matchHistory.length}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {sectionTab === 'table' || fullscreen ? (
+        <>
+          {/* Compact Tabletop Control Strip */}
+          <div className="vault-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            {/* Left: Format & Players */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                value={state.presetKey}
+                onChange={(e) => applyFormatPreset(e.target.value as FormatPresetKey)}
+                aria-label="Formato partita"
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-100 font-semibold cursor-pointer"
+              >
+                {FORMAT_PRESETS.map((f) => (
+                  <option key={f.key} value={f.key}>
+                    {f.label} ({f.startingLife})
+                  </option>
+                ))}
+              </select>
+
+              <div className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-0.5">
+                {[2, 3, 4].map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => setPlayerCount(cnt)}
+                    className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                      state.players.length === cnt
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {cnt}P
+                  </button>
+                ))}
+              </div>
+
+              {/* Turn Counter + Pass Turn */}
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-800">
+                <span className="text-slate-400">Turno</span>
+                <strong className="font-mono text-white text-sm">{state.turnCount}</strong>
+                <button
+                  type="button"
+                  onClick={passTurn}
+                  title="Passa al turno del giocatore successivo"
+                  className="ml-1 px-2 py-0.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  Passa <SkipForward className="w-3 h-3" />
+                </button>
+              </div>
+
+              {/* Match Timer */}
+              <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-800">
+                <Clock className="w-3.5 h-3.5 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setState((p) => ({
+                      ...p,
+                      timerMode: p.timerMode === 'stopwatch' ? 'round50' : 'stopwatch',
+                    }))
+                  }
+                  title="Clicca per alternare Cronometro / Round 50 min"
+                  className="font-mono font-bold text-slate-200 hover:text-white cursor-pointer"
+                >
+                  {formatTimer(state.timerSeconds, state.timerMode)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimerRunning((r) => !r)}
+                  title={timerRunning ? 'Pausa timer' : 'Avvia timer'}
+                  className="p-1 rounded-lg hover:bg-white/10 text-indigo-300 cursor-pointer"
+                >
+                  {timerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Right: Tools, Quick Lookup, Rotation, Fullscreen, Save & Reset */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setToolsOpen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Dices className="w-3.5 h-3.5" /> Dadi &amp; Moneta
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLookupOpen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-400/35 text-purple-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <BookOpen className="w-3.5 h-3.5" /> Carte &amp; Ruling
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }))}
+                title="Ruota di 180° la fila superiore per giocare su tablet/telefono al centro del tavolo"
+                className={`px-2.5 py-1.5 rounded-xl border font-semibold flex items-center gap-1 cursor-pointer transition ${
+                  state.tabletopRotate
+                    ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+              >
+                <FlipVertical2 className="w-3.5 h-3.5" /> 180°
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFullscreen((f) => !f)}
+                title={fullscreen ? 'Esci da Schermo Intero' : 'Modalità Schermo Intero'}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
+              >
+                {fullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{fullscreen ? 'Esci' : 'Full'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSaveMatchOpen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trophy className="w-3.5 h-3.5" /> Salva Partita
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(true)}
+                title="Azzera vite e inizia nuova partita"
+                className="p-1.5 rounded-xl bg-slate-900 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Player Tabletop Grid */}
+          <div className={`grid ${gridColsClass} gap-4 flex-1`}>
+            {state.players.map((p, idx) => {
+              const elim = isPlayerEliminated(p, preset.isCommander);
+              const isActiveTurn = idx === state.activePlayerIdx;
+              const isMonarch = state.monarchId === p.id;
+              const isInitiative = state.initiativeId === p.id;
+              const rotated = state.tabletopRotate && idx < topRowCount;
+              const delta = recentDeltas[p.id];
+              const opponents = state.players.filter((o) => o.id !== p.id);
+              const totalCmdTaken = Object.values(p.commanderDamage || {}).reduce((s, v) => s + v, 0);
+              const maxCmdTaken = Math.max(0, ...Object.values(p.commanderDamage || {}));
+              const totalTokens =
+                p.tokens.treasure + p.tokens.clue + p.tokens.food + p.tokens.blood + p.tokens.creature;
+
+              return (
+                <div
+                  key={p.id}
+                  style={{
+                    borderColor: isActiveTurn ? p.color : undefined,
+                  }}
+                  className={`relative rounded-2xl overflow-hidden border transition-all flex flex-col justify-between min-h-[275px] select-none ${
+                    rotated ? 'rotate-180' : ''
+                  } ${
+                    elim.eliminated
+                      ? 'border-rose-500/50 bg-rose-950/20 opacity-80'
+                      : isActiveTurn
+                      ? 'ring-2 ring-white/15 bg-slate-900/95 shadow-2xl'
+                      : 'border-slate-800 bg-slate-900/85'
+                  }`}
+                >
+                  {/* Optional Commander Art Backdrop */}
+                  {p.commanderImage && (
+                    <div
+                      className="absolute inset-0 bg-cover bg-center opacity-20 pointer-events-none"
+                      style={{ backgroundImage: `url(${p.commanderImage})` }}
+                    />
+                  )}
+                  <div
+                    className="absolute inset-0 pointer-events-none"
+                    style={{
+                      background: `linear-gradient(180deg, ${p.color}22 0%, rgba(10,12,20,0.82) 55%, rgba(10,12,20,0.96) 100%)`,
+                    }}
+                  />
+
+                  {/* Top Accent Strip */}
+                  <div className="relative z-10 h-1.5 w-full" style={{ backgroundColor: p.color }} />
+
+                  {/* Card Header */}
+                  <div className="relative z-10 px-4 pt-3 pb-1 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setState((prev) => ({ ...prev, activePlayerIdx: idx }))}
+                        title="Imposta come giocatore attivo"
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 cursor-pointer transition ${
+                          isActiveTurn ? 'scale-125 ring-4 ring-white/20' : 'opacity-45 hover:opacity-100'
+                        }`}
+                        style={{ backgroundColor: p.color }}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-display text-base font-bold text-white truncate">
+                            {p.name}
+                          </span>
+                          {isActiveTurn && !elim.eliminated && (
+                            <span className="px-1.5 py-0.2 rounded bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 text-[9px] font-bold uppercase">
+                              Turno
+                            </span>
+                          )}
+                          {isMonarch && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[9px] font-bold">
+                              👑 Monarca
+                            </span>
+                          )}
+                          {isInitiative && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[9px] font-bold">
+                              🗺️ Iniziativa
+                            </span>
+                          )}
+                          {p.ascend && (
+                            <span className="px-1.5 py-0.2 rounded bg-yellow-500/20 border border-yellow-400/40 text-yellow-200 text-[9px] font-bold">
+                              🏛️ Ascend
+                            </span>
+                          )}
+                          {elim.eliminated && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-600/80 text-white text-[10px] font-bold uppercase">
+                              ☠️ Eliminato ({elim.reason})
+                            </span>
+                          )}
+                        </div>
+                        {p.deckName && (
+                          <div className="text-[11px] text-slate-300/80 truncate flex items-center gap-1">
+                            <Layers className="w-3 h-3 text-indigo-300 shrink-0" />
+                            <span className="truncate">{p.deckName}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setOpenSettingsId((cur) => (cur === p.id ? null : p.id))}
+                      title="Nome giocatore, colore e collegamento mazzo"
+                      className={`p-1.5 rounded-xl border transition cursor-pointer shrink-0 ${
+                        openSettingsId === p.id
+                          ? 'bg-indigo-600 border-indigo-400 text-white'
+                          : 'bg-black/35 border-slate-700/80 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Settings2 className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Expandable Player Settings (Name, Vault Deck Link, Accent Color) */}
+                  {openSettingsId === p.id && (
+                    <div className="relative z-10 mx-4 my-1.5 p-3 rounded-xl bg-slate-950/90 border border-slate-700 space-y-2.5 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] text-slate-400 mb-1">Nome Giocatore</label>
+                          <input
+                            type="text"
+                            value={p.name}
+                            onChange={(e) => updatePlayer(p.id, (cur) => ({ ...cur, name: e.target.value }))}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-slate-400 mb-1">
+                            Collega Mazzo dal Vault ({decks.length})
+                          </label>
+                          <select
+                            value={p.deckId || ''}
+                            onChange={(e) => linkDeckToPlayer(p.id, e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                          >
+                            <option value="">— Nessun mazzo collegato —</option>
+                            {decks.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.name} ({d.format})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] text-slate-400">Colore:</span>
+                          {PLAYER_ACCENTS.map((hex) => (
+                            <button
+                              key={hex}
+                              type="button"
+                              onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, color: hex }))}
+                              className={`w-5 h-5 rounded-full cursor-pointer transition ${
+                                p.color === hex ? 'ring-2 ring-white scale-110' : 'opacity-70 hover:opacity-100'
+                              }`}
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setOpenSettingsId(null)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Fatto
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Center Life Total + Big Tactile Controls */}
+                  <div className="relative z-10 px-4 py-3 flex items-center justify-between gap-2 sm:gap-4">
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => adjustLife(p.id, -5)}
+                        className="w-12 h-11 sm:w-13 sm:h-14 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 active:scale-95 border border-rose-500/35 text-rose-200 font-mono font-bold text-sm transition cursor-pointer"
+                      >
+                        -5
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => adjustLife(p.id, -1)}
+                        aria-label={`Togli 1 vita a ${p.name}`}
+                        className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-slate-800/90 hover:bg-rose-500/25 active:scale-95 border border-slate-700 hover:border-rose-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer"
+                      >
+                        <Minus className="w-5 h-5" />
+                      </button>
+                    </div>
+
+                    <div className="text-center relative px-2">
+                      {delta !== undefined && delta !== 0 && (
+                        <span
+                          className={`absolute -top-5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full text-xs font-mono font-bold shadow ${
+                            delta > 0
+                              ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                              : 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                          }`}
+                        >
+                          {delta > 0 ? `+${delta}` : delta}
+                        </span>
+                      )}
+                      <div
+                        className={`font-display text-6xl sm:text-7xl font-black tracking-tight leading-none ${
+                          p.life <= 0
+                            ? 'text-rose-400'
+                            : p.life <= 5
+                            ? 'text-amber-300'
+                            : 'text-white'
+                        }`}
+                      >
+                        {p.life}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => adjustLife(p.id, 1)}
+                        aria-label={`Aggiungi 1 vita a ${p.name}`}
+                        className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-slate-800/90 hover:bg-emerald-500/25 active:scale-95 border border-slate-700 hover:border-emerald-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer"
+                      >
+                        <Plus className="w-5 h-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => adjustLife(p.id, 5)}
+                        className="w-12 h-11 sm:w-13 sm:h-14 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/30 active:scale-95 border border-emerald-500/35 text-emerald-200 font-mono font-bold text-sm transition cursor-pointer"
+                      >
+                        +5
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Expandable Commander Damage Matrix */}
+                  {openCmdPanelId === p.id && (
+                    <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-indigo-500/35 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-indigo-200 text-[11px] flex items-center gap-1">
+                          <Swords className="w-3.5 h-3.5" /> Danni da Comandante subiti (letale: 21)
+                        </span>
+                        <label className="inline-flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={state.cmdDamageReducesLife}
+                            onChange={(e) =>
+                              setState((prev) => ({
+                                ...prev,
+                                cmdDamageReducesLife: e.target.checked,
+                              }))
+                            }
+                            className="accent-indigo-500"
+                          />
+                          Scala vita
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {opponents.map((opp) => {
+                          const dmg = p.commanderDamage[opp.id] || 0;
+                          const lethal = dmg >= 21;
+                          return (
+                            <div
+                              key={opp.id}
+                              className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                                lethal
+                                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-100'
+                                  : 'bg-slate-900 border-slate-800 text-slate-200'
+                              }`}
+                            >
+                              <span className="truncate text-[11px] font-medium flex items-center gap-1.5">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: opp.color }}
+                                />
+                                {opp.name}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => adjustCommanderDamage(p.id, opp.id, -1)}
+                                  className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                                >
+                                  -
+                                </button>
+                                <span
+                                  className={`w-8 text-center font-mono font-bold ${
+                                    lethal ? 'text-rose-300' : dmg >= 15 ? 'text-amber-300' : 'text-white'
+                                  }`}
+                                >
+                                  {dmg}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => adjustCommanderDamage(p.id, opp.id, 1)}
+                                  className="w-6 h-6 rounded bg-slate-800 hover:bg-rose-500/40 font-bold cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Expandable Quick Tokens Strip */}
+                  {openTokensId === p.id && (
+                    <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-amber-500/35 space-y-1.5 text-xs">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                        🪙 Pedine Rapide
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                        {(
+                          [
+                            ['treasure', '🪙 Tesori'],
+                            ['clue', '🔎 Indizi'],
+                            ['food', '🍎 Cibo'],
+                            ['blood', '🩸 Sangue'],
+                            ['creature', '⚔️ 1/1'],
+                          ] as const
+                        ).map(([tk, label]) => (
+                          <div
+                            key={tk}
+                            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex flex-col items-center gap-1"
+                          >
+                            <span className="text-[10px] text-slate-300 whitespace-nowrap">{label}</span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updatePlayer(p.id, (cur) => ({
+                                    ...cur,
+                                    tokens: { ...cur.tokens, [tk]: Math.max(0, cur.tokens[tk] - 1) },
+                                  }))
+                                }
+                                className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <span className="w-5 text-center font-mono font-bold text-white">
+                                {p.tokens[tk]}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updatePlayer(p.id, (cur) => ({
+                                    ...cur,
+                                    tokens: { ...cur.tokens, [tk]: cur.tokens[tk] + 1 },
+                                  }))
+                                }
+                                className="w-5 h-5 rounded bg-slate-800 hover:bg-amber-600/40 font-bold cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Expandable Extra Counters (Energy, Experience, Storm, Monarch, Initiative, Ascend) */}
+                  {openExtrasId === p.id && (
+                    <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-purple-500/35 space-y-2 text-xs">
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['energy', '⚡ Energia', p.energy],
+                            ['experience', '✨ Esp.', p.experience],
+                            ['storm', '🌪️ Storm', p.storm],
+                          ] as const
+                        ).map(([field, label, val]) => (
+                          <div
+                            key={field}
+                            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex flex-col items-center gap-1"
+                          >
+                            <span className="text-[10px] text-slate-300">{label}</span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updatePlayer(p.id, (cur) => ({
+                                    ...cur,
+                                    [field]: Math.max(0, cur[field] - 1),
+                                  }))
+                                }
+                                className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <span className="w-5 text-center font-mono font-bold text-white">{val}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updatePlayer(p.id, (cur) => ({
+                                    ...cur,
+                                    [field]: cur[field] + 1,
+                                  }))
+                                }
+                                className="w-5 h-5 rounded bg-slate-800 hover:bg-purple-600/40 font-bold cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setState((prev) => ({
+                              ...prev,
+                              monarchId: prev.monarchId === p.id ? null : p.id,
+                            }))
+                          }
+                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                            isMonarch
+                              ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          <Crown className="w-3.5 h-3.5" /> Monarca
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setState((prev) => ({
+                              ...prev,
+                              initiativeId: prev.initiativeId === p.id ? null : p.id,
+                            }))
+                          }
+                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                            isInitiative
+                              ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          <Compass className="w-3.5 h-3.5" /> Iniziativa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, ascend: !cur.ascend }))}
+                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                            p.ascend
+                              ? 'bg-yellow-500/25 border-yellow-400/50 text-yellow-200'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          <Landmark className="w-3.5 h-3.5" /> Ascend
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Bottom Quick Counter Bar */}
+                  <div className="relative z-10 px-3 pb-3 pt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {/* Commander Damage Toggle */}
+                    {preset.isCommander && (
+                      <button
+                        type="button"
+                        onClick={() => setOpenCmdPanelId((cur) => (cur === p.id ? null : p.id))}
+                        className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                          openCmdPanelId === p.id || maxCmdTaken >= 21
+                            ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
+                            : totalCmdTaken > 0
+                            ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
+                            : 'bg-black/40 border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        <Swords className="w-3 h-3" /> Cmd {maxCmdTaken > 0 ? `${maxCmdTaken}/21` : '0'}
+                      </button>
+                    )}
+
+                    {/* Poison Inline Stepper */}
+                    <div
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+                        p.poison >= 10
+                          ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
+                          : p.poison > 0
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                          : 'bg-black/40 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <Skull className="w-3 h-3" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updatePlayer(p.id, (cur) => ({ ...cur, poison: Math.max(0, cur.poison - 1) }))
+                        }
+                        className="px-1 hover:text-white font-bold cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="font-mono font-bold">{p.poison}</span>
+                      <button
+                        type="button"
+                        onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, poison: cur.poison + 1 }))}
+                        className="px-1 hover:text-white font-bold cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+
+                    {/* Commander Tax Inline Stepper */}
+                    {preset.isCommander && (
+                      <div
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
+                          p.commanderTax > 0
+                            ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                            : 'bg-black/40 border-slate-800 text-slate-300'
+                        }`}
+                        title="Tassa del Comandante (+2 per lancio)"
+                      >
+                        <Crown className="w-3 h-3" />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePlayer(p.id, (cur) => ({
+                              ...cur,
+                              commanderTax: Math.max(0, cur.commanderTax - 2),
+                            }))
+                          }
+                          className="px-1 hover:text-white font-bold cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="font-mono font-bold">+{p.commanderTax}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updatePlayer(p.id, (cur) => ({
+                              ...cur,
+                              commanderTax: cur.commanderTax + 2,
+                            }))
+                          }
+                          className="px-1 hover:text-white font-bold cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Quick Tokens Toggle */}
+                    <button
+                      type="button"
+                      onClick={() => setOpenTokensId((cur) => (cur === p.id ? null : p.id))}
+                      className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                        openTokensId === p.id || totalTokens > 0
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-black/40 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <Coins className="w-3 h-3" /> Pedine{totalTokens > 0 ? ` (${totalTokens})` : ''}
+                    </button>
+
+                    {/* Extras Toggle (Energy, Exp, Storm, Monarch, Initiative, Ascend) */}
+                    <button
+                      type="button"
+                      onClick={() => setOpenExtrasId((cur) => (cur === p.id ? null : p.id))}
+                      className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                        openExtrasId === p.id ||
+                        p.energy > 0 ||
+                        p.experience > 0 ||
+                        p.storm > 0 ||
+                        isMonarch ||
+                        isInitiative ||
+                        p.ascend
+                          ? 'bg-purple-500/20 border-purple-400/40 text-purple-200'
+                          : 'bg-black/40 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <Zap className="w-3 h-3" />
+                      {p.energy > 0 && <span className="font-mono">{p.energy}E</span>}
+                      {p.experience > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono">
+                          <Sparkles className="w-2.5 h-2.5" />
+                          {p.experience}
+                        </span>
+                      )}
+                      {p.storm > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono">
+                          <Wind className="w-2.5 h-2.5" />
+                          {p.storm}
+                        </span>
+                      )}
+                      {p.energy === 0 && p.experience === 0 && p.storm === 0 && <span>Stati</span>}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        /* ============================================================
+         * Match History & Per-Deck Winrate Sub-Tab
+         * ============================================================ */
+        <div className="space-y-5">
+          {/* KPI Summary */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="vault-panel rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400">Partite Registrate</div>
+              <div className="font-display text-2xl font-bold text-white mt-0.5">
+                {historyStats.total}
+              </div>
+            </div>
+            <div className="vault-panel rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400">Winrate ({ownerName})</div>
+              <div className="font-display text-2xl font-bold text-emerald-300 mt-0.5">
+                {historyStats.winrate}%{' '}
+                <span className="text-xs font-normal text-slate-400">
+                  ({historyStats.myWins}W)
+                </span>
+              </div>
+            </div>
+            <div className="vault-panel rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400">Mazzo più Vincente</div>
+              <div className="font-display text-base font-bold text-amber-300 mt-1 truncate">
+                {historyStats.topDeck
+                  ? `${historyStats.topDeck.name} (${historyStats.topDeck.wins}W/${historyStats.topDeck.played})`
+                  : '—'}
+              </div>
+            </div>
+            <div className="vault-panel rounded-2xl p-4">
+              <div className="text-[11px] text-slate-400">Durata Media</div>
+              <div className="font-display text-2xl font-bold text-indigo-300 mt-0.5">
+                {historyStats.avgDuration > 0 ? `${Math.floor(historyStats.avgDuration / 60)} min` : '—'}
+              </div>
+            </div>
+          </div>
+
+          {/* Per-Deck Winrate Table */}
+          {historyStats.deckStats.length > 0 && (
+            <section className="vault-panel rounded-2xl p-5 space-y-3">
+              <h2 className="font-display text-base font-bold text-white">
+                📊 Winrate per Mazzo
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2 pr-3">Mazzo</th>
+                      <th className="py-2 px-3 text-center">Giocate</th>
+                      <th className="py-2 px-3 text-center">Vittorie</th>
+                      <th className="py-2 pl-3 text-right">Winrate</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {historyStats.deckStats.map((d) => {
+                      const wr = d.played > 0 ? Math.round((d.wins / d.played) * 100) : 0;
+                      return (
+                        <tr key={d.id} className="hover:bg-white/5">
+                          <td className="py-2.5 pr-3 font-semibold text-white">{d.name}</td>
+                          <td className="py-2.5 px-3 text-center font-mono text-slate-300">{d.played}</td>
+                          <td className="py-2.5 px-3 text-center font-mono text-emerald-300 font-bold">
+                            {d.wins}
+                          </td>
+                          <td className="py-2.5 pl-3 text-right font-mono font-bold text-indigo-300">
+                            {wr}%
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* Chronological Match Log */}
+          <section className="vault-panel rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-white">
+                🏆 Registro Serate ({matchHistory.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setSectionTab('table');
+                  setSaveMatchOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> Registra Partita Attuale
+              </button>
+            </div>
+
+            {matchHistory.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-500 space-y-1">
+                <p className="text-slate-300 font-medium">Nessuna partita registrata ancora</p>
+                <p className="text-xs">
+                  Gioca una partita dalla <strong>Plancia Tavolo</strong> e clicca <strong>Salva Partita</strong> al termine per tracciare vittorie e winrate dei tuoi mazzi!
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {matchHistory.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-3.5 rounded-xl bg-slate-900/85 border border-slate-800 space-y-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold">
+                          🏆 {m.winnerName}
+                          {m.winnerDeckName ? ` (${m.winnerDeckName})` : ''}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-medium">
+                          {m.format}
+                        </span>
+                        <span className="text-slate-400 font-mono">
+                          {m.turns} turni • {Math.floor((m.durationSeconds || 0) / 60)}m
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-slate-500 font-mono">
+                          {formatShortDate(m.date)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteMatchId(m.id)}
+                          title="Elimina partita"
+                          className="p-1 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {m.players.map((pl, pIdx) => (
+                        <span
+                          key={pIdx}
+                          className={`px-2 py-0.5 rounded-lg border text-[11px] ${
+                            pl.name === m.winnerName
+                              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {pl.name}
+                          {pl.deckName ? ` · ${pl.deckName}` : ''} (❤️ {pl.finalLife})
+                        </span>
+                      ))}
+                    </div>
+
+                    {m.notes && (
+                      <p className="text-[11px] text-slate-300 italic bg-slate-950/50 rounded-lg px-2.5 py-1.5 border border-slate-800/80">
+                        «{m.notes}»
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Modals */}
+      <TabletopToolsModal
+        open={toolsOpen}
+        players={simplePlayers}
+        onClose={() => setToolsOpen(false)}
+        onSelectFirstPlayer={(idx) => setState((prev) => ({ ...prev, activePlayerIdx: idx }))}
+      />
+
+      <QuickCardLookupModal open={lookupOpen} onClose={() => setLookupOpen(false)} />
+
+      <SaveMatchModal
+        open={saveMatchOpen}
+        formatLabel={preset.label}
+        players={simplePlayers}
+        turns={state.turnCount}
+        durationSeconds={state.timerSeconds}
+        onClose={() => setSaveMatchOpen(false)}
+        onSave={recordMatchHistory}
+      />
+
+      <ConfirmModal
+        open={confirmResetOpen}
+        title="Nuova Partita"
+        message={`Vuoi azzerare tutte le vite a ${state.startingLife}, rimuovere veleno, danni da comandante e pedine mantenendo i giocatori e i mazzi collegati?`}
+        confirmLabel="Inizia Nuova Partita"
+        onConfirm={resetGameConfirmed}
+        onCancel={() => setConfirmResetOpen(false)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteMatchId)}
+        title="Elimina Partita"
+        message="Sei sicuro di voler rimuovere questa partita dallo storico?"
+        confirmLabel="Elimina"
+        onConfirm={async () => {
+          if (deleteMatchId) await deleteMatchHistory(deleteMatchId);
+          setDeleteMatchId(null);
+        }}
+        onCancel={() => setDeleteMatchId(null)}
+      />
+    </div>
+  );
+};

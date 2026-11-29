@@ -1,0 +1,100 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Cinzel', Georgia, serif;
+  --color-vault-950: #0a0b10;
+  --color-vault-900: #11131c;
+  --color-vault-850: #171a26;
+  --color-vault-800: #1d2130;
+  --color-vault-700: #292f45;
+  --color-vault-600: #3a4260;
+}
+
+@layer base {
+  html, body {
+    background-color: #0a0b10;
+    color: #e2e8f0;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0d0f17;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2a3046;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #434d70;
+  }
+}
+
+/* Subtle glass panels */
+.vault-panel {
+  background: linear-gradient(180deg, rgba(23, 26, 38, 0.92) 0%, rgba(15, 17, 26, 0.96) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.65);
+}
+
+/* Foil rainbow sheen */
+.foil-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+.foil-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    125deg,
+    rgba(255, 255, 255, 0) 15%,
+    rgba(255, 120, 220, 0.16) 35%,
+    rgba(96, 239, 255, 0.22) 50%,
+    rgba(255, 230, 110, 0.18) 65%,
+    rgba(255, 255, 255, 0) 85%
+  );
+  mix-blend-mode: screen;
+}
+
+/* Digital Binder 3x3 page */
+.binder-sheet {
+  background: radial-gradient(circle at top center, #1c2033 0%, #10121c 100%);
+  border: 2px solid #2b324b;
+  box-shadow: inset 0 0 36px rgba(0, 0, 0, 0.7), 0 22px 45px -16px rgba(0, 0, 0, 0.85);
+}
+.binder-pocket {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.01) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Print Proxy A4 rules */
+@media print {
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .proxy-grid-print {
+    display: grid !important;
+    grid-template-columns: repeat(3, 63mm) !important;
+    gap: 2mm !important;
+    justify-content: center;
+  }
+  .proxy-card-print {
+    width: 63mm !important;
+    height: 88mm !important;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+}

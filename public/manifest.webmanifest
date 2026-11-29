@@ -1,0 +1,10 @@
+{
+  "name": "Arcane Vault — MTG Collection & Deckbuilder",
+  "short_name": "Arcane Vault",
+  "description": "Gestione Collezione, Raccoglitore 3x3, Wishlist, Ricerca Scryfall, Deckbuilder & Commander Brackets MTG.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
+  "icons": []
+}

@@ -1,0 +1,259 @@
+import React, { useEffect, useState } from 'react';
+import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
+import type { Album, CardRecord } from '../types/mtg';
+import { useVaultStore } from '../store/useVaultStore';
+import { ACCENT_COLORS, generateId, resolveColorHex } from '../lib/mtgUtils';
+import { parseImportContentAuto } from '../lib/parsers';
+import { findResolvedCard, resolveScryfallEntriesBatch, scryfallToCardBase } from '../lib/scryfall';
+
+interface AlbumModalProps {
+  open: boolean;
+  editAlbum?: Album | null;
+  onClose: () => void;
+  onSaved?: (albumId: string) => void;
+}
+
+export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, onClose, onSaved }) => {
+  const priceSettings = useVaultStore((s) => s.meta.priceSettings);
+  const addAlbum = useVaultStore((s) => s.addAlbum);
+  const updateAlbum = useVaultStore((s) => s.updateAlbum);
+  const addCardsBulk = useVaultStore((s) => s.addCardsBulk);
+  const addToast = useVaultStore((s) => s.addToast);
+
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [color, setColor] = useState('#6366f1');
+  const [importMode, setImportMode] = useState<'none' | 'text'>('none');
+  const [importText, setImportText] = useState('');
+  const [importFileName, setImportFileName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [progress, setProgress] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setName(editAlbum?.name || '');
+    setDescription(editAlbum?.description || '');
+    setColor(resolveColorHex(editAlbum?.color || '#6366f1'));
+    setImportMode('none');
+    setImportText('');
+    setImportFileName('');
+    setProgress('');
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, editAlbum, onClose]);
+
+  if (!open) return null;
+
+  const parsedPreview = importText.trim() ? parseImportContentAuto(importText, importFileName) : null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    try {
+      let targetId: string;
+      if (editAlbum) {
+        await updateAlbum({
+          ...editAlbum,
+          name: name.trim(),
+          description: description.trim(),
+          color,
+        });
+        targetId = editAlbum.id;
+      } else {
+        const created = await addAlbum({
+          name: name.trim(),
+          description: description.trim(),
+          color,
+          icon: '📚',
+        });
+        targetId = created.id;
+      }
+
+      if (importMode === 'text' && parsedPreview && parsedPreview.entries.length > 0) {
+        setProgress(`Risoluzione Scryfall (${parsedPreview.entries.length} carte)...`);
+        const lookup = await resolveScryfallEntriesBatch(parsedPreview.entries, (done, total) =>
+          setProgress(`Scryfall ${done}/${total}...`)
+        );
+        const records: CardRecord[] = parsedPreview.entries.map((p) => {
+          const sc = findResolvedCard(p, lookup);
+          if (sc) {
+            const base = scryfallToCardBase(sc, Boolean(p.foil), priceSettings);
+            const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
+            return {
+              ...base,
+              id: generateId('card'),
+              condition: p.condition || 'NM',
+              language: p.language || 'IT',
+              qty: p.qty,
+              priceEur: finalPrice,
+              initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+              albumId: targetId,
+              addedAt: Date.now(),
+            };
+          }
+          return {
+            id: generateId('card'),
+            name: p.name,
+            setCode: p.setCode || '???',
+            collectorNumber: p.collectorNumber,
+            foil: Boolean(p.foil),
+            condition: p.condition || 'NM',
+            language: p.language || 'IT',
+            qty: p.qty,
+            priceEur: p.priceEur || 0,
+            initialPrice: p.priceEur || 0,
+            albumId: targetId,
+            addedAt: Date.now(),
+          };
+        });
+        setProgress('Salvataggio carte...');
+        await addCardsBulk(records);
+        addToast(
+          `Album "${name.trim()}" salvato con ${records.length} carte importate!`,
+          'success'
+        );
+      } else {
+        addToast(`Album "${name.trim()}" ${editAlbum ? 'aggiornato' : 'creato'}!`, 'success');
+      }
+
+      onSaved?.(targetId);
+      onClose();
+    } finally {
+      setSaving(false);
+      setProgress('');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <form onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <BookOpen className="w-5 h-5 text-indigo-400" />
+            {editAlbum ? 'Modifica Album' : 'Nuovo Album'}
+          </h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="block text-slate-400 mb-1">Nome Album *</label>
+            <input
+              type="text"
+              required
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Es. Raccoglitore Commander Foil"
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Descrizione (opzionale)</label>
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Es. Staple blu/nero, terre fetch e shock..."
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1.5">Colore Copertina</label>
+            <div className="flex flex-wrap gap-2">
+              {ACCENT_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setColor(c.hex)}
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    color === c.hex ? 'border-white text-white bg-white/10' : 'border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <span className="w-3 h-3 rounded-full" style={{ backgroundColor: c.hex }} />
+                  {c.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Optional inline import into album */}
+          <div className="pt-2 border-t border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-300 font-semibold flex items-center gap-1.5">
+                <Upload className="w-3.5 h-3.5 text-emerald-400" /> Importa carte subito in questo album
+              </span>
+              <button
+                type="button"
+                onClick={() => setImportMode((m) => (m === 'none' ? 'text' : 'none'))}
+                className="text-indigo-300 hover:underline cursor-pointer"
+              >
+                {importMode === 'none' ? '+ Carica CSV / TXT' : 'Nascondi import'}
+              </button>
+            </div>
+
+            {importMode === 'text' && (
+              <div className="space-y-2">
+                <input
+                  type="file"
+                  accept=".csv,.txt"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setImportFileName(file.name);
+                    if (!name) setName(file.name.replace(/\.(csv|txt)$/i, ''));
+                    const r = new FileReader();
+                    r.onload = () => setImportText(String(r.result || ''));
+                    r.readAsText(file);
+                  }}
+                  className="block w-full text-xs text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200"
+                />
+                <textarea
+                  rows={5}
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  placeholder="Incolla CSV ManaBox/Moxfield o lista TXT..."
+                  className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                />
+                {parsedPreview && (
+                  <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200">
+                    ✓ Riconosciute <strong>{parsedPreview.entries.length}</strong> carte
+                    {parsedPreview.recognizedCols.length > 0 && (
+                      <span> (colonne: {parsedPreview.recognizedCols.join(', ')})</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+          >
+            Annulla
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {saving ? progress || 'Salvataggio...' : editAlbum ? 'Salva Album' : 'Crea Album'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

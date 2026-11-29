@@ -1,0 +1,865 @@
+import React, { useEffect, useState } from 'react';
+import {
+  X,
+  RotateCw,
+  ExternalLink,
+  Trash2,
+  Save,
+  Layers,
+  PlusCircle,
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  Scale,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type { CardCondition, CardRecord, WishlistRecord } from '../types/mtg';
+import { useVaultStore } from '../store/useVaultStore';
+import {
+  CONDITION_OPTIONS,
+  LANGUAGE_OPTIONS,
+  PRESET_CARD_TAGS,
+  RARITY_LABELS,
+  buildCardmarketSearchUrl,
+  buildEdhrecUrl,
+  computePriceDelta,
+  formatEur,
+  getCardImageUrl,
+  handleCardImgError,
+  normalizeCardName,
+} from '../lib/mtgUtils';
+import {
+  computePriceFromSnapshot,
+  extractPricesSnapshot,
+  extractScryfallBackImage,
+  extractScryfallImage,
+  extractScryfallPriceEur,
+  fetchCardPrintings,
+  sanitizePricesSnapshot,
+  type ScryfallCard,
+} from '../lib/scryfall';
+import { ManaCost, OracleText } from './ManaSymbol';
+import { CardRulingsPanel } from './CardRulingsPanel';
+import { ConfirmModal } from './ConfirmModal';
+
+interface CardDetailModalProps {
+  card: CardRecord | null;
+  wishlistItem?: WishlistRecord | null;
+  onClose: () => void;
+  onAddAnotherEdition?: (cardName: string) => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  hasPrev?: boolean;
+  hasNext?: boolean;
+  positionLabel?: string;
+}
+
+export const CardDetailModal: React.FC<CardDetailModalProps> = ({
+  card,
+  wishlistItem = null,
+  onClose,
+  onAddAnotherEdition,
+  onPrev,
+  onNext,
+  hasPrev = false,
+  hasNext = false,
+  positionLabel,
+}) => {
+  const albums = useVaultStore((s) => s.meta.albums);
+  const wishlists = useVaultStore((s) => s.meta.wishlists);
+  const decks = useVaultStore((s) => s.decks);
+  const priceSettings = useVaultStore((s) => s.meta.priceSettings);
+  const updateCard = useVaultStore((s) => s.updateCard);
+  const deleteCards = useVaultStore((s) => s.deleteCards);
+  const updateWishlistItem = useVaultStore((s) => s.updateWishlistItem);
+  const deleteWishlistItem = useVaultStore((s) => s.deleteWishlistItem);
+  const moveWishlistToCollection = useVaultStore((s) => s.moveWishlistToCollection);
+  const moveCollectionCardToWishlist = useVaultStore((s) => s.moveCollectionCardToWishlist);
+  const addCardToDeck = useVaultStore((s) => s.addCardToDeck);
+  const addToast = useVaultStore((s) => s.addToast);
+
+  const isWishlist = !card && Boolean(wishlistItem);
+  const active = card || wishlistItem;
+
+  const [flipped, setFlipped] = useState(false);
+  const [qty, setQty] = useState(1);
+  const [foil, setFoil] = useState(false);
+  const [condition, setCondition] = useState<CardCondition>('NM');
+  const [language, setLanguage] = useState('IT');
+  const [containerId, setContainerId] = useState('');
+  const [priceEur, setPriceEur] = useState('0');
+  const [initialPrice, setInitialPrice] = useState('0');
+  const [targetPriceEur, setTargetPriceEur] = useState('');
+  const [tagsRaw, setTagsRaw] = useState('');
+  const [notes, setNotes] = useState('');
+  const [quickDeckId, setQuickDeckId] = useState('');
+
+  const [printings, setPrintings] = useState<ScryfallCard[]>([]);
+  const [loadingPrints, setLoadingPrints] = useState(false);
+  const [activeImage, setActiveImage] = useState<string | undefined>(undefined);
+  const [activeImageBack, setActiveImageBack] = useState<string | undefined>(undefined);
+  const [activeSet, setActiveSet] = useState('');
+  const [activeSetName, setActiveSetName] = useState('');
+  const [activeCollector, setActiveCollector] = useState('');
+  const [activeRarity, setActiveRarity] = useState('');
+  const [activeScryfallId, setActiveScryfallId] = useState<string | undefined>(undefined);
+  const [activeSnap, setActiveSnap] = useState(active?.pricesSnapshot);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [modalTab, setModalTab] = useState<'edit' | 'rulings'>('edit');
+  const [rulingsCount, setRulingsCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    setRulingsCount(null);
+    setFlipped(false);
+    setQty(active.qty || 1);
+    setFoil(Boolean(active.foil));
+    setCondition((active.condition as CardCondition) || 'NM');
+    setLanguage(active.language || 'IT');
+    setContainerId(card ? card.albumId : wishlistItem?.wishlistId || wishlists[0]?.id || 'wish_main');
+    const safePrice = Number(active.priceEur) || 0;
+    const safeInit = Number(active.initialPrice ?? safePrice) || 0;
+    const safeTarget = Number(wishlistItem?.targetPriceEur) || 0;
+    setPriceEur(safePrice.toFixed(2));
+    setInitialPrice(safeInit.toFixed(2));
+    setTargetPriceEur(safeTarget > 0 ? safeTarget.toFixed(2) : '');
+    setTagsRaw((active.tags || []).join(', '));
+    setNotes(active.notes || '');
+    setActiveImage(active.image);
+    setActiveImageBack(active.imageBack);
+    setActiveSet(active.setCode || '???');
+    setActiveSetName(active.setName || '');
+    setActiveCollector(active.collectorNumber || '');
+    setActiveRarity(active.rarity || '');
+    setActiveScryfallId(active.scryfallId);
+    setActiveSnap(sanitizePricesSnapshot(active.pricesSnapshot));
+    setQuickDeckId(decks[0]?.id || '');
+
+    // Auto-load all Scryfall printings on modal open (matching v1!)
+    let alive = true;
+    setPrintings([]);
+    setLoadingPrints(true);
+    fetchCardPrintings(active.name)
+      .then((list) => {
+        if (alive) setPrintings(list);
+      })
+      .finally(() => {
+        if (alive) setLoadingPrints(false);
+      });
+
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [card?.id, wishlistItem?.id]);
+
+  // Keyboard shortcuts: Escape to close, ArrowLeft / ArrowRight to browse cards
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (confirmDel) return;
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft' && hasPrev && onPrev) {
+        e.preventDefault();
+        onPrev();
+      } else if (e.key === 'ArrowRight' && hasNext && onNext) {
+        e.preventDefault();
+        onNext();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, confirmDel, hasPrev, hasNext, onPrev, onNext, onClose]);
+
+  if (!active) return null;
+
+  // Deck usage across ALL 4 zones with exact copy counts
+  const usedInDecks = decks
+    .map((d) => {
+      const target = normalizeCardName(active.name);
+      let count = 0;
+      if (d.commander && normalizeCardName(d.commander.name) === target) count += 1;
+      if (d.partnerCommander && normalizeCardName(d.partnerCommander.name) === target) count += 1;
+      for (const z of [d.mainboard, d.sideboard, d.maybeboard]) {
+        for (const dc of z) {
+          if (normalizeCardName(dc.name) === target) count += dc.qty || 1;
+        }
+      }
+      return { id: d.id, name: d.name, count };
+    })
+    .filter((x) => x.count > 0);
+
+  const handleToggleFoil = (nextFoil: boolean) => {
+    setFoil(nextFoil);
+    if (activeSnap) {
+      const recalculated = computePriceFromSnapshot(activeSnap, nextFoil, priceSettings);
+      if (recalculated > 0) setPriceEur(recalculated.toFixed(2));
+    } else if (activeScryfallId && printings.length) {
+      const match = printings.find((p) => p.id === activeScryfallId);
+      if (match) {
+        setPriceEur(extractScryfallPriceEur(match, nextFoil, priceSettings).toFixed(2));
+      }
+    }
+  };
+
+  const togglePresetTag = (tag: string) => {
+    const list = tagsRaw
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const exists = list.some((t) => t.toLowerCase() === tag.toLowerCase());
+    const next = exists ? list.filter((t) => t.toLowerCase() !== tag.toLowerCase()) : [...list, tag];
+    setTagsRaw(next.join(', '));
+  };
+
+  const handleSave = async () => {
+    const tags = tagsRaw
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const priceNum = parseFloat(priceEur.replace(',', '.')) || 0;
+    const initNum = parseFloat(initialPrice.replace(',', '.')) || priceNum;
+
+    if (card) {
+      await updateCard({
+        ...card,
+        qty: Math.max(1, qty),
+        foil,
+        condition,
+        language,
+        albumId: containerId,
+        priceEur: priceNum,
+        initialPrice: initNum,
+        pricesSnapshot: activeSnap,
+        tags,
+        notes,
+        image: activeImage,
+        imageBack: activeImageBack,
+        setCode: activeSet,
+        setName: activeSetName,
+        collectorNumber: activeCollector,
+        rarity: activeRarity,
+        scryfallId: activeScryfallId,
+      });
+    } else if (wishlistItem) {
+      await updateWishlistItem({
+        ...wishlistItem,
+        qty: Math.max(1, qty),
+        foil,
+        condition,
+        language,
+        wishlistId: containerId,
+        priceEur: priceNum,
+        initialPrice: initNum,
+        targetPriceEur: parseFloat(targetPriceEur.replace(',', '.')) || undefined,
+        pricesSnapshot: activeSnap,
+        tags,
+        notes,
+        image: activeImage,
+        imageBack: activeImageBack,
+        setCode: activeSet,
+        setName: activeSetName,
+        collectorNumber: activeCollector,
+        rarity: activeRarity,
+        scryfallId: activeScryfallId,
+      });
+    }
+    addToast(`"${active.name}" aggiornata!`, 'success');
+    onClose();
+  };
+
+  const handleDeleteConfirmed = async () => {
+    setConfirmDel(false);
+    if (card) {
+      await deleteCards([card.id]);
+      addToast(`"${card.name}" rimossa dalla collezione`, 'info');
+    } else if (wishlistItem) {
+      await deleteWishlistItem(wishlistItem.id);
+      addToast(`"${wishlistItem.name}" rimossa dalla wishlist`, 'info');
+    }
+    onClose();
+  };
+
+  const handleQuickAddToDeck = async () => {
+    if (!quickDeckId) return;
+    await addCardToDeck(
+      quickDeckId,
+      {
+        scryfallId: activeScryfallId,
+        name: active.name,
+        printedName: active.printedName,
+        setCode: activeSet,
+        setName: activeSetName,
+        collectorNumber: activeCollector,
+        rarity: activeRarity,
+        typeLine: active.typeLine,
+        manaCost: active.manaCost,
+        cmc: active.cmc,
+        colors: active.colors,
+        colorIdentity: active.colorIdentity,
+        oracleText: active.oracleText,
+        image: activeImage,
+        imageBack: activeImageBack,
+        priceEur: parseFloat(priceEur) || 0,
+        qty: 1,
+        foil,
+        legalities: active.legalities,
+      },
+      'mainboard'
+    );
+    const dName = decks.find((d) => d.id === quickDeckId)?.name || 'mazzo';
+    addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
+  };
+
+  const delta = computePriceDelta(parseFloat(priceEur) || 0, parseFloat(initialPrice) || 0, qty);
+  const rarInfo = RARITY_LABELS[(activeRarity || '').toLowerCase()];
+  const shownImg =
+    flipped && activeImageBack
+      ? activeImageBack
+      : getCardImageUrl({
+          name: active.name,
+          image: activeImage,
+          scryfallId: activeScryfallId,
+          setCode: activeSet,
+          collectorNumber: activeCollector,
+        });
+
+  return (
+    <>
+      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 gap-3">
+        {/* Desktop Floating Left Arrow */}
+        {(onPrev || onNext) && (
+          <button
+            type="button"
+            disabled={!hasPrev}
+            onClick={onPrev}
+            title="Carta precedente (←)"
+            className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
+          >
+            <ChevronLeft className="w-6 h-6" />
+          </button>
+        )}
+
+        <div className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col">
+          <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="font-display text-lg font-bold text-white truncate">
+                  {active.printedName || active.name}
+                </h2>
+                <ManaCost cost={active.manaCost} />
+                {rarInfo && (
+                  <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${rarInfo.bg} ${rarInfo.color}`}>
+                    {rarInfo.label}
+                  </span>
+                )}
+                {isWishlist && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[10px] font-bold">
+                    ⭐ Wishlist
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 truncate">
+                {active.typeLine || 'Magic: The Gathering'} • {activeSet}{' '}
+                {activeCollector ? `#${activeCollector}` : ''}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(onPrev || onNext) && (
+                <div className="flex items-center gap-1 mr-1 px-1.5 py-1 rounded-xl bg-slate-900/90 border border-slate-800">
+                  <button
+                    type="button"
+                    disabled={!hasPrev}
+                    onClick={onPrev}
+                    title="Carta precedente (←)"
+                    className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  {positionLabel && (
+                    <span className="text-[11px] font-mono text-slate-400 px-1 select-none">
+                      {positionLabel}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!hasNext}
+                    onClick={onNext}
+                    title="Carta successiva (→)"
+                    className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[235px_1fr] gap-6">
+            {/* Left Image Column */}
+            <div className="flex flex-col items-center gap-2.5">
+              <div className={`w-full max-w-[235px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
+                <img
+                  key={shownImg}
+                  src={shownImg}
+                  alt={active.name}
+                  onError={(e) => handleCardImgError(e, active.name, activeScryfallId)}
+                  className="w-full aspect-[5/7] object-cover rounded-xl shadow-2xl"
+                />
+              </div>
+
+              {activeImageBack && (
+                <button
+                  type="button"
+                  onClick={() => setFlipped((f) => !f)}
+                  className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" /> Gira Carta (MDFC)
+                </button>
+              )}
+
+              {/* Price & Delta summary box */}
+              <div className="w-full p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Quotazione:</span>
+                  <span className="font-bold text-emerald-300">
+                    {formatEur(parseFloat(priceEur) || 0)}
+                  </span>
+                </div>
+                {delta.hasDelta && (
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-500">Var. ({qty}x):</span>
+                    <span className={delta.diff >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                      {delta.diff >= 0 ? '+' : ''}
+                      {formatEur(delta.diff)} ({delta.pct >= 0 ? '+' : ''}
+                      {delta.pct.toFixed(1)}%)
+                    </span>
+                  </div>
+                )}
+                {(() => {
+                  const snap = sanitizePricesSnapshot(activeSnap);
+                  if (!snap) return null;
+                  return (
+                    <div className="text-[10px] text-slate-500 pt-1 border-t border-slate-800 flex flex-wrap gap-x-2">
+                      {snap.eur && <span>CM: €{snap.eur.toFixed(2)}</span>}
+                      {snap.eurFoil && <span>CM Foil: €{snap.eurFoil.toFixed(2)}</span>}
+                      {snap.usd && <span>TCG: ${snap.usd.toFixed(2)}</span>}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="flex gap-2 w-full">
+                <a
+                  href={active.cardmarketUrl || buildCardmarketSearchUrl(active.name, activeSetName)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex-1 py-1.5 px-2 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-xs font-medium text-center hover:bg-blue-500/25 flex items-center justify-center gap-1"
+                >
+                  Cardmarket <ExternalLink className="w-3 h-3" />
+                </a>
+                <a
+                  href={active.edhrecUrl || buildEdhrecUrl(active.name)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex-1 py-1.5 px-2 rounded-lg bg-purple-500/15 border border-purple-400/30 text-purple-200 text-xs font-medium text-center hover:bg-purple-500/25 flex items-center justify-center gap-1"
+                >
+                  EDHREC <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+
+              {/* Move between Collection & Wishlist + Add Another Edition */}
+              <div className="w-full space-y-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (card) await moveCollectionCardToWishlist(card.id);
+                    else if (wishlistItem) await moveWishlistToCollection(wishlistItem.id);
+                    onClose();
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  {card ? 'Sposta in Wishlist' : 'Sposta in Collezione'}
+                </button>
+                {onAddAnotherEdition && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = active.name;
+                      onClose();
+                      onAddAnotherEdition(n);
+                    }}
+                    className="w-full py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5 text-indigo-300" /> + Altra copia / Edizione
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Right Edit Form / Rulings Tab */}
+            <div className="space-y-3.5">
+              {/* Sub-Tab Bar: Dettagli & Modifica | Regole & Ruling */}
+              <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-900/90 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setModalTab('edit')}
+                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    modalTab === 'edit'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" /> Dettagli &amp; Modifica
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModalTab('rulings')}
+                  className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    modalTab === 'rulings'
+                      ? 'bg-amber-500/25 border border-amber-400/40 text-amber-200 shadow'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                  }`}
+                >
+                  <Scale className="w-3.5 h-3.5" /> Regole &amp; Ruling
+                  {rulingsCount !== null && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono">
+                      {rulingsCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {modalTab === 'rulings' ? (
+                <div className="space-y-3.5">
+                  <CardRulingsPanel
+                    scryfallId={activeScryfallId}
+                    cardName={active.name}
+                    oracleText={active.oracleText}
+                    active={modalTab === 'rulings'}
+                    onCountLoaded={setRulingsCount}
+                  />
+                  <div className="flex justify-end pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                    >
+                      Chiudi
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {active.oracleText && (
+                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-300 max-h-28 overflow-y-auto">
+                      <OracleText text={active.oracleText} size="xs" />
+                    </div>
+                  )}
+
+              {/* Deck Usage & Quick Add to Deck */}
+              <div className="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-400/25 text-xs space-y-2">
+                {usedInDecks.length > 0 && (
+                  <div>
+                    <div className="text-indigo-300 font-semibold flex items-center gap-1.5 mb-1">
+                      <Layers className="w-3.5 h-3.5" /> Usata in {usedInDecks.length} mazz
+                      {usedInDecks.length === 1 ? 'o' : 'i'}:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {usedInDecks.map((d) => (
+                        <span
+                          key={d.id}
+                          className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-100 text-[11px]"
+                        >
+                          {d.name} ({d.count}x)
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {decks.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={quickDeckId}
+                      onChange={(e) => setQuickDeckId(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                    >
+                      {decks.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleQuickAddToDeck}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                    >
+                      + Mazzo
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Edition Switcher (Auto-loaded!) */}
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Edizione / Stampa {loadingPrints ? '(caricamento stampe Scryfall...)' : `(${printings.length})`}
+                </label>
+                <select
+                  value={activeScryfallId || '__keep__'}
+                  onChange={(e) => {
+                    const chosen = printings.find((p) => p.id === e.target.value);
+                    if (chosen) {
+                      const snap = extractPricesSnapshot(chosen);
+                      setActiveScryfallId(chosen.id);
+                      setActiveSet(chosen.set.toUpperCase());
+                      setActiveSetName(chosen.set_name);
+                      setActiveCollector(chosen.collector_number);
+                      setActiveRarity(chosen.rarity);
+                      setActiveImage(extractScryfallImage(chosen, 'normal'));
+                      setActiveImageBack(extractScryfallBackImage(chosen));
+                      setActiveSnap(snap);
+                      setPriceEur(computePriceFromSnapshot(snap, foil, priceSettings).toFixed(2));
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                >
+                  <option value="__keep__">
+                    Mantieni attuale ([{activeSet} {activeCollector ? `#${activeCollector}` : ''}] {activeSetName})
+                  </option>
+                  {printings.map((p) => {
+                    const yr = p.released_at ? p.released_at.slice(0, 4) : '';
+                    return (
+                      <option key={p.id} value={p.id}>
+                        [{p.set.toUpperCase()} #{p.collector_number}{yr ? `, ${yr}` : ''}] {p.set_name} —{' '}
+                        {formatEur(extractScryfallPriceEur(p, foil, priceSettings))}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Quantità</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={qty}
+                    onChange={(e) => setQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Condizione</label>
+                  <select
+                    value={condition}
+                    onChange={(e) => setCondition(e.target.value as CardCondition)}
+                    className="w-full px-2 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  >
+                    {CONDITION_OPTIONS.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.value}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Lingua</label>
+                  <select
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
+                    className="w-full px-2 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  >
+                    {LANGUAGE_OPTIONS.map((l) => (
+                      <option key={l.value} value={l.value}>
+                        {l.value}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 pt-5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={foil}
+                    onChange={(e) => handleToggleFoil(e.target.checked)}
+                    className="w-4 h-4 accent-fuchsia-500"
+                  />
+                  <span className="text-xs text-slate-200 font-semibold">✨ Foil</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Prezzo Attuale (€)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={priceEur}
+                    onChange={(e) => setPriceEur(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Prezzo all&apos;aggiunta (€)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={initialPrice}
+                    onChange={(e) => setInitialPrice(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                {isWishlist ? (
+                  <div>
+                    <label className="block text-xs text-amber-300 mb-1">Target Offerta (€)</label>
+                    <input
+                      type="number"
+                      step="0.50"
+                      value={targetPriceEur}
+                      onChange={(e) => setTargetPriceEur(e.target.value)}
+                      placeholder="Avvisa sotto..."
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-xs text-white"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Album</label>
+                    <select
+                      value={containerId}
+                      onChange={(e) => setContainerId(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                    >
+                      {albums.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.icon || '📚'} {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {isWishlist && (
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Wishlist</label>
+                  <select
+                    value={containerId}
+                    onChange={(e) => setContainerId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                  >
+                    {wishlists.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.icon || '⭐'} {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs text-slate-400">Tag personalizzati</label>
+                  <div className="flex flex-wrap gap-1">
+                    {PRESET_CARD_TAGS.map((pt) => (
+                      <button
+                        key={pt}
+                        type="button"
+                        onClick={() => togglePresetTag(pt)}
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/30 text-[10px] text-slate-300 cursor-pointer"
+                      >
+                        + {pt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={tagsRaw}
+                  onChange={(e) => setTagsRaw(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Note</label>
+                <textarea
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDel(true)}
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Elimina
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+                  >
+                    Chiudi
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSave}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" /> Salva Modifiche
+                  </button>
+                </div>
+              </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Desktop Floating Right Arrow */}
+        {(onPrev || onNext) && (
+          <button
+            type="button"
+            disabled={!hasNext}
+            onClick={onNext}
+            title="Carta successiva (→)"
+            className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
+          >
+            <ChevronRight className="w-6 h-6" />
+          </button>
+        )}
+      </div>
+
+      <ConfirmModal
+        open={confirmDel}
+        title="Conferma Eliminazione"
+        message={`Sei sicuro di voler eliminare "${active.name}"?`}
+        confirmLabel="Elimina definitivamente"
+        onConfirm={handleDeleteConfirmed}
+        onCancel={() => setConfirmDel(false)}
+      />
+    </>
+  );
+};
