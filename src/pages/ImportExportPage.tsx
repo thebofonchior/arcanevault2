@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   CloudDownload,
@@ -54,6 +54,18 @@ export const ImportExportPage: React.FC = () => {
   const [importDest, setImportDest] = useState<'collection' | 'wishlist'>('collection');
   const [targetAlbum, setTargetAlbum] = useState(meta.albums[0]?.id || 'album_main');
   const [targetWishlist, setTargetWishlist] = useState(meta.wishlists[0]?.id || 'wish_main');
+
+  useEffect(() => {
+    if (!meta.albums.some((a) => a.id === targetAlbum) && meta.albums[0]) {
+      setTargetAlbum(meta.albums[0].id);
+    }
+  }, [meta.albums, targetAlbum]);
+
+  useEffect(() => {
+    if (!meta.wishlists.some((w) => w.id === targetWishlist) && meta.wishlists[0]) {
+      setTargetWishlist(meta.wishlists[0].id);
+    }
+  }, [meta.wishlists, targetWishlist]);
   const [bulkText, setBulkText] = useState('');
   const [fileName, setFileName] = useState('');
   const [dragOver, setDragOver] = useState(false);
@@ -197,6 +209,8 @@ export const ImportExportPage: React.FC = () => {
       setProgressPct(100);
       setBulkText('');
       setFileName('');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante l\'importazione massiva.', 'error');
     } finally {
       setImporting(false);
       setProgressPct(0);

@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X, Info, Search } from 'lucide-react';
+import { X, Info, Search, Loader2, Sparkles } from 'lucide-react';
 import type { DeckRecord } from '../types/mtg';
 import {
   computeDeckPlayabilityReport,
   computeInteractiveFloodScrew,
 } from '../lib/analytics';
+import { getDeckComboSignature } from '../lib/spellbookCombos';
+import {
+  applyAnalyticsMetadataToDeck,
+  fetchMissingAnalyticsMetadata,
+  type AnalyticsCardMetadata,
+} from '../lib/scryfall';
 import { MANA_COLOR_NAMES, ManaCost, ManaPip } from './ManaSymbol';
 import {
   GroupedPercentageBars,
@@ -20,14 +26,59 @@ interface DeckPlayabilityTabProps {
 type MetricKey = 'power' | 'tipping' | 'efficiency' | 'impact' | 'score' | 'playability';
 
 export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) => {
-  const [onTheDraw, setOnTheDraw] = useState(false);
+  // In Commander multiplayer every player draws on Turn 1 (7 + T cards seen, matching edhpowerlevel.com)
+  const [onTheDraw, setOnTheDraw] = useState(() => deck.format === 'Commander');
   const [includeNonLandRamp, setIncludeNonLandRamp] = useState(true);
 
-  // Interactive Flood & Screw simulator controls
-  const [missCount, setMissCount] = useState(1);
-  const [targetLands, setTargetLands] = useState(4);
-  const [excessCount, setExcessCount] = useState(2);
-  const [excessTurn, setExcessTurn] = useState(5);
+  useEffect(() => {
+    setOnTheDraw(deck.format === 'Commander');
+  }, [deck.id, deck.format]);
+
+  // Auto-hydrate missing Scryfall EDHREC rank / USD price / produced_mana / reserved metadata
+  const [metaMap, setMetaMap] = useState<Map<string, AnalyticsCardMetadata>>(() => new Map());
+  const [hydratingMeta, setHydratingMeta] = useState(false);
+
+  const deckSig = useMemo(() => getDeckComboSignature(deck), [deck]);
+
+  useEffect(() => {
+    let active = true;
+    setHydratingMeta(true);
+    fetchMissingAnalyticsMetadata(deck)
+      .then((map) => {
+        if (active) setMetaMap(map);
+      })
+      .catch(() => {
+        // Fallback estimates remain active if offline
+      })
+      .finally(() => {
+        if (active) setHydratingMeta(false);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckSig]);
+
+  const enrichedDeck = useMemo(
+    () => applyAnalyticsMetadataToDeck(deck, metaMap),
+    [deck, metaMap]
+  );
+
+  const report = useMemo(
+    () => computeDeckPlayabilityReport(enrichedDeck, { onTheDraw, includeNonLandRamp }),
+    [enrichedDeck, onTheDraw, includeNonLandRamp]
+  );
+
+  // Interactive Flood & Screw simulator controls (aligned with edhpowerlevel.com)
+  const defaultTarget = Math.max(2, Math.min(7, Math.ceil(report.avgCmc || 3)));
+  const [screwTolerance, setScrewTolerance] = useState(2);
+  const [targetLands, setTargetLands] = useState<number>(defaultTarget);
+  const [floodTolerance, setFloodTolerance] = useState(2);
+
+  useEffect(() => {
+    setTargetLands(Math.max(2, Math.min(7, Math.ceil(report.avgCmc || 3))));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deck.id]);
 
   // Per-card table filters
   const [cardSearch, setCardSearch] = useState('');
@@ -46,23 +97,18 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
     return () => window.removeEventListener('keydown', onKey);
   }, [metricModal]);
 
-  const report = useMemo(
-    () => computeDeckPlayabilityReport(deck, { onTheDraw, includeNonLandRamp }),
-    [deck, onTheDraw, includeNonLandRamp]
-  );
-
   const floodScrew = useMemo(
     () =>
       computeInteractiveFloodScrew(
         report.totalDeckCards,
-        report.effectiveManaSources,
-        missCount,
+        report.totalLandsInLibrary,
+        screwTolerance,
         targetLands,
-        excessCount,
-        excessTurn,
+        floodTolerance,
+        targetLands,
         onTheDraw
       ),
-    [report.totalDeckCards, report.effectiveManaSources, missCount, targetLands, excessCount, excessTurn, onTheDraw]
+    [report.totalDeckCards, report.totalLandsInLibrary, screwTolerance, targetLands, floodTolerance, onTheDraw]
   );
 
   const filteredRows = useMemo(() => {
@@ -89,7 +135,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       key: 'power',
       icon: '⚡',
       label: 'Power Level',
-      value: `${report.powerScore}/10`,
+      value: report.edhScore >= 1000 ? '10+/10' : `${report.powerScore.toFixed(2)}/10`,
       sub: report.powerLabel,
       color: 'text-indigo-300',
     },
@@ -98,14 +144,14 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       icon: '⚖️',
       label: 'Tipping Point',
       value: `CMC ${report.tippingPointCmc}`,
-      sub: '≥65% Impact cumulato',
+      sub: '>65% Impact non-terre',
       color: 'text-amber-300',
     },
     {
       key: 'efficiency',
       icon: '⏱️',
       label: 'Efficiency',
-      value: `${report.efficiencyScore}/10`,
+      value: `${report.efficiencyScore.toFixed(2)}/10`,
       sub: `CMC medio ${report.avgCmc.toFixed(2)}`,
       color: 'text-sky-300',
     },
@@ -113,8 +159,8 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       key: 'impact',
       icon: '💥',
       label: 'Impact Totale',
-      value: String(report.totalImpact),
-      sub: `${report.totalNonLands} magie`,
+      value: report.totalImpact.toFixed(1),
+      sub: `Magie ${report.nonLandImpact.toFixed(0)} • Terre ${(report.totalImpact - report.nonLandImpact).toFixed(0)}`,
       color: 'text-purple-300',
     },
     {
@@ -122,7 +168,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       icon: '🎯',
       label: 'EDH Score',
       value: `${report.edhScore}/1000`,
-      sub: 'Indice combinato',
+      sub: `Impact × ${report.efficiencyMultiplier.toFixed(2)}`,
       color: 'text-emerald-300',
     },
     {
@@ -130,7 +176,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       icon: '🕹️',
       label: 'Avg Playability',
       value: `${report.avgOnCurveProb}%`,
-      sub: `${report.effectiveManaSources} fonti effettive`,
+      sub: `${report.totalLands} terre • ${report.nonLandManaProducers} prod.`,
       color: 'text-white',
     },
   ];
@@ -141,6 +187,14 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
     B: '#a78bfa',
     R: '#f87171',
     G: '#4ade80',
+  };
+
+  const targetOptionLabel = (v: number) => {
+    const tags: string[] = [];
+    if (v === report.tippingPointCmc) tags.push('Tipping Pt');
+    if (v === Math.ceil(report.avgCmc)) tags.push('CMC Medio');
+    if (report.commanderCmc > 0 && v === report.commanderCmc) tags.push('Comandante');
+    return tags.length ? `${v} (${tags.join(', ')})` : String(v);
   };
 
   return (
@@ -156,7 +210,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                 !onTheDraw ? 'bg-indigo-600 text-white' : 'text-slate-400'
               }`}
             >
-              On the Play
+              On the Play (1v1)
             </button>
             <button
               type="button"
@@ -165,7 +219,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                 onTheDraw ? 'bg-indigo-600 text-white' : 'text-slate-400'
               }`}
             >
-              On the Draw (+1 carta)
+              Multiplayer / Draw (pesca T1)
             </button>
           </div>
 
@@ -177,15 +231,26 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
               className="accent-emerald-500"
             />
             <span>
-              Includi Produttori Mana Non-Terra ({report.nonLandManaProducers} rilevati × 0.65)
+              Includi Produttori Mana Non-Terra nei colori ({report.nonLandManaProducers} rilevati)
             </span>
           </label>
         </div>
 
-        <span className="text-[11px] text-slate-400">
-          Terre: <strong className="text-white">{report.totalLands}</strong> • Fonti effettive:{' '}
-          <strong className="text-emerald-300">{report.effectiveManaSources}</strong>
-        </span>
+        <div className="flex items-center gap-3 text-[11px] text-slate-400">
+          {hydratingMeta ? (
+            <span className="inline-flex items-center gap-1 text-indigo-300">
+              <Loader2 className="w-3 h-3 animate-spin" /> Sync EDHREC Rank &amp; prezzi USD...
+            </span>
+          ) : report.hasFullScryfallMeta ? (
+            <span className="inline-flex items-center gap-1 text-emerald-300">
+              <Sparkles className="w-3 h-3" /> Dati Scryfall/EDHREC Live
+            </span>
+          ) : null}
+          <span>
+            Terre/MDFC: <strong className="text-white">{report.totalLands}</strong> • Produttori colore:{' '}
+            <strong className="text-emerald-300">{report.effectiveManaSources}</strong>
+          </span>
+        </div>
       </div>
 
       {/* 6 Clickable EDHPowerLevel Metric Cards */}
@@ -212,9 +277,15 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       {/* Interactive Flood & Screw Simulator */}
       <section className="vault-panel rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-base font-bold text-white">
-            🌊 Simulatore Interattivo Mana Screw vs Flood
-          </h2>
+          <div>
+            <h2 className="font-display text-base font-bold text-white">
+              🌊 Simulatore Interattivo Mana Screw vs Flood
+            </h2>
+            <p className="text-[11px] text-slate-400">
+              Calcolato su <strong>{report.totalLands} terre (incl. MDFC)</strong> e{' '}
+              <strong>{Math.max(0, report.totalDeckCards - report.totalLands)} magie</strong> nel grimorio (formula EDHPowerLevel).
+            </p>
+          </div>
           <div className="text-xs text-slate-400">
             Mano 7 tenibile (2–4 terre):{' '}
             <strong className="text-emerald-300">{report.probKeepableOpening}%</strong> • 3 terre T3:{' '}
@@ -224,57 +295,58 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 flex flex-wrap items-center gap-2">
-            <span className="text-rose-200 font-semibold">Mana Screw:</span>
+            <span className="text-rose-200 font-semibold">🔩 Mana Screw:</span>
             <span className="text-slate-300">mancare</span>
             <select
-              value={missCount}
-              onChange={(e) => setMissCount(Number(e.target.value))}
+              value={screwTolerance}
+              onChange={(e) => setScrewTolerance(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
             >
-              {[1, 2, 3, 4].map((v) => (
+              {[1, 2, 3, 4, 5].map((v) => (
                 <option key={v} value={v}>
                   {v}+
                 </option>
               ))}
             </select>
-            <span className="text-slate-300">land drop entro terra</span>
+            <span className="text-slate-300">land drop prima di giocare</span>
             <select
               value={targetLands}
               onChange={(e) => setTargetLands(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
             >
-              {[3, 4, 5, 6, 7].map((v) => (
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((v) => (
                 <option key={v} value={v}>
-                  {v}ª
+                  {targetOptionLabel(v)}
                 </option>
               ))}
             </select>
+            <span className="text-slate-300">terre</span>
             <strong className="ml-auto text-rose-300 font-mono">{floodScrew.screwPct}%</strong>
           </div>
 
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex flex-wrap items-center gap-2">
-            <span className="text-amber-200 font-semibold">Mana Flood:</span>
-            <span className="text-slate-300">pescare</span>
+            <span className="text-amber-200 font-semibold">🌊 Mana Flood:</span>
+            <span className="text-slate-300">avere</span>
             <select
-              value={excessCount}
-              onChange={(e) => setExcessCount(Number(e.target.value))}
+              value={floodTolerance}
+              onChange={(e) => setFloodTolerance(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
             >
-              {[1, 2, 3, 4].map((v) => (
+              {[1, 2, 3, 4, 5].map((v) => (
                 <option key={v} value={v}>
                   +{v}
                 </option>
               ))}
             </select>
-            <span className="text-slate-300">terre extra entro Turno</span>
+            <span className="text-slate-300">terre extra in mano al Turno</span>
             <select
-              value={excessTurn}
-              onChange={(e) => setExcessTurn(Number(e.target.value))}
+              value={targetLands}
+              onChange={(e) => setTargetLands(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
             >
-              {[3, 4, 5, 6, 7, 8].map((v) => (
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((v) => (
                 <option key={v} value={v}>
-                  T{v}
+                  T{targetOptionLabel(v)}
                 </option>
               ))}
             </select>
@@ -302,14 +374,20 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             />
           </div>
           <div className="flex justify-between text-[11px] font-semibold">
-            <span className="text-rose-300">Screw: {floodScrew.screwPct}%</span>
-            <span className="text-emerald-300">Sweet Spot: {floodScrew.sweetSpotPct}%</span>
-            <span className="text-amber-300">Flood: {floodScrew.floodPct}%</span>
+            <span className="text-rose-300">🔩 Screw: {floodScrew.screwPct}%</span>
+            <span className="text-emerald-300">🍬 Sweet Spot: {floodScrew.sweetSpotPct}%</span>
+            <span className="text-amber-300">🌊 Flood: {floodScrew.floodPct}%</span>
           </div>
+          <p className="text-[11px] text-slate-400">
+            Sweet Spot ({floodScrew.sweetSpotPct}%): pescare almeno <strong>{targetLands}</strong> terre nei primi{' '}
+            <strong>{floodScrew.screwTurns}</strong> turni, senza superare{' '}
+            <strong>{targetLands + floodTolerance - 1}</strong> terre entro il Turno{' '}
+            <strong>{targetLands}</strong>.
+          </p>
         </div>
       </section>
 
-      {/* 4 Analytics Charts Grid (v1 parity!) */}
+      {/* 4 Analytics Charts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section className="vault-panel rounded-2xl p-5 space-y-3">
           <h3 className="font-display text-sm font-bold text-white">
@@ -339,13 +417,18 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
           </h3>
           <GroupedPercentageBars
             items={report.pipVsSourcePct.map((p) => ({
-              label: MANA_COLOR_NAMES[p.colorKey] || p.colorKey,
+              label: `${MANA_COLOR_NAMES[p.colorKey] || p.colorKey}${p.lowProducers ? ' ⚠️' : ''}`,
               icon: <ManaPip symbol={p.colorKey} size="sm" />,
               color: colorHex[p.colorKey],
               pipPct: p.pipPct,
               sourcePct: p.sourcePct,
             }))}
           />
+          {report.pipVsSourcePct.some((p) => p.lowProducers) && (
+            <p className="text-[11px] text-amber-300/90">
+              ⚠️ I colori contrassegnati hanno una % di produttori inferiore alla % di simboli richiesti.
+            </p>
+          )}
         </section>
 
         <section className="vault-panel rounded-2xl p-5 space-y-3">
@@ -428,27 +511,33 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {filteredRows.map((r) => (
-                <tr key={r.name} className="hover:bg-white/5">
-                  <td className="py-2 pr-2 font-mono text-slate-400">{r.qty}x</td>
+                <tr key={r.id} className="hover:bg-white/5">
+                  <td className="py-2 pr-2 font-mono text-slate-400">
+                    {r.isCommander ? '👑' : `${r.qty}x`}
+                  </td>
                   <td className="py-2 px-2 font-medium text-slate-100">{r.name}</td>
                   <td className="py-2 px-2">
                     <ManaCost cost={r.manaCost} size="xs" />
                   </td>
                   <td className="py-2 px-2 text-center font-mono text-purple-300 font-semibold">
-                    {r.impact.toFixed(1)}
+                    {r.impact.toFixed(2)}
                   </td>
                   <td className="py-2 px-2 text-right font-mono font-bold">
-                    <span
-                      className={
-                        r.status === 'ottima'
-                          ? 'text-emerald-300'
-                          : r.status === 'buona'
-                          ? 'text-amber-300'
-                          : 'text-rose-300'
-                      }
-                    >
-                      {r.probOnCurve}%
-                    </span>
+                    {r.isLand ? (
+                      <span className="text-slate-500">—</span>
+                    ) : (
+                      <span
+                        className={
+                          r.status === 'ottima'
+                            ? 'text-emerald-300'
+                            : r.status === 'buona'
+                            ? 'text-amber-300'
+                            : 'text-rose-300'
+                        }
+                      >
+                        {r.probOnCurve}%
+                      </span>
+                    )}
                   </td>
                   <td className="py-2 px-2">
                     <div className="flex flex-wrap gap-1.5">
@@ -473,7 +562,13 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                     </div>
                   </td>
                   <td className="py-2 pl-2 text-right font-mono text-slate-300">
-                    {r.probDrawByTurn}% <span className="text-slate-500">(T{r.turnToCast})</span>
+                    {r.isCommander ? (
+                      <span className="text-amber-300">Zona Cmd</span>
+                    ) : (
+                      <>
+                        {r.probDrawByTurn}% <span className="text-slate-500">(T{r.turnToCast})</span>
+                      </>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -511,31 +606,43 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3 leading-relaxed text-slate-300">
               {metricModal === 'power' && (
                 <>
-                  <div className="text-lg font-bold text-indigo-300">⚡ Power Level: {report.powerScore}/10 ({report.powerLabel})</div>
-                  <p>Combina Efficiency ({report.efficiencyScore}), densità di Ramp ({report.rampCount}), Pescaggio ({report.drawCount}), Interazione ({report.removalCount + report.counterCount}) e Impact medio per carta.</p>
+                  <div className="text-lg font-bold text-indigo-300">
+                    ⚡ Power Level: {report.edhScore >= 1000 ? '10+' : report.powerScore.toFixed(2)}/10 ({report.powerLabel})
+                  </div>
+                  <p>
+                    Calcolato applicando la curva di scoring ufficiale di <strong>EDHPowerLevel.com</strong> sull&apos;EDH Score ({report.edhScore}/1000):{' '}
+                    <code className="text-indigo-200">[0, 250, 320, 350, 380, 420, 470, 560, 760, 890, 1000]</code>.
+                  </p>
                 </>
               )}
               {metricModal === 'tipping' && (
                 <>
                   <div className="text-lg font-bold text-amber-300">⚖️ Tipping Point: CMC {report.tippingPointCmc}</div>
-                  <p>È il costo di mana entro il quale il mazzo concentra almeno il <strong>65%</strong> del suo Impact totale non-terra. Più è basso (CMC 3–4), più il mazzo entra a regime velocemente.</p>
+                  <p>
+                    È la soglia di mana entro cui puoi lanciare carte che compongono oltre il <strong>65%</strong> dell&apos;Impact totale delle magie non-terra ({report.nonLandImpact.toFixed(1)}). Più è basso (CMC 2–3), più il mazzo entra a regime velocemente.
+                  </p>
                 </>
               )}
               {metricModal === 'efficiency' && (
                 <>
-                  <div className="text-lg font-bold text-sky-300">⏱️ Efficiency: {report.efficiencyScore}/10</div>
-                  <p>Misura quanto snella è la curva (CMC medio {report.avgCmc.toFixed(2)}) rispetto alla giocabilità media in curva ({report.avgOnCurveProb}%).</p>
+                  <div className="text-lg font-bold text-sky-300">⏱️ Efficiency: {report.efficiencyScore.toFixed(2)}/10</div>
+                  <p>
+                    Formula EDHPowerLevel basata sulla media tra CMC medio ({report.avgCmc.toFixed(2)}) e Tipping Point ({report.tippingPointCmc}) rispetto all&apos;intervallo 1.75–6.0. Genera un moltiplicatore di efficienza pari a <strong>×{report.efficiencyMultiplier.toFixed(3)}</strong> (range 0.65–1.10).
+                  </p>
                 </>
               )}
               {metricModal === 'impact' && (
                 <>
-                  <div className="text-lg font-bold text-purple-300">💥 Impact Totale: {report.totalImpact}</div>
+                  <div className="text-lg font-bold text-purple-300">💥 Impact Totale: {report.totalImpact.toFixed(1)}</div>
+                  <p>
+                    Ogni carta è valutata tramite curva di <strong>prezzo USD</strong> (peso 1.25, -80% per Reserved List) e <strong>EDHREC Rank</strong> (peso 0.75). Terre non-base ×0.6, terre base = 2.0, più gli override per free spells e staple.
+                  </p>
                   <div className="font-semibold text-white pt-1">Top 5 Carte per Impact:</div>
                   <div className="space-y-1">
                     {report.topImpactCards.map((c) => (
                       <div key={c.name} className="flex justify-between px-2 py-1 rounded bg-slate-950">
                         <span>{c.name} (CMC {c.cmc})</span>
-                        <strong className="text-purple-300">{c.impact}</strong>
+                        <strong className="text-purple-300">{c.impact.toFixed(2)}</strong>
                       </div>
                     ))}
                   </div>
@@ -544,12 +651,17 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
               {metricModal === 'score' && (
                 <>
                   <div className="text-lg font-bold text-emerald-300">🎯 EDH Score: {report.edhScore} / 1000</div>
-                  <p>Punteggio normalizzato su base 1000 per confrontare rapidamente mazzi di archetipi diversi.</p>
+                  <p>
+                    Risultato lineare combinato di <strong>Impact Totale ({report.totalImpact.toFixed(1)}) × Moltiplicatore Efficiency ({report.efficiencyMultiplier.toFixed(3)})</strong>. Un punteggio di 1000 corrisponde a un Power Level 10 (cEDH).
+                  </p>
                 </>
               )}
               {metricModal === 'playability' && (
                 <>
                   <div className="text-lg font-bold text-white">🕹️ Avg Playability: {report.avgOnCurveProb}%</div>
+                  <p>
+                    Probabilità ipergeometrica composta di pescare abbastanza terre in curva ({report.totalLands} terre/MDFC nel mazzo) e i produttori di colore richiesti entro il turno pari al CMC. Non influenza il Power Level: serve a diagnosticare la manabase.
+                  </p>
                   <div className="font-semibold text-rose-300 pt-1">4 Carte più Critiche in Curva:</div>
                   <div className="space-y-1">
                     {report.worstPlayabilityCards.map((c) => (

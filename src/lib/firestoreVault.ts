@@ -172,7 +172,18 @@ export function subscribeUserVault(
       decksRef,
       (snap) => {
         const list: DeckRecord[] = [];
-        snap.forEach((d) => list.push({ ...(d.data() as DeckRecord), id: d.id }));
+        snap.forEach((d) => {
+          const raw = d.data() as DeckRecord;
+          list.push({
+            ...raw,
+            id: d.id,
+            mainboard: Array.isArray(raw.mainboard) ? raw.mainboard : [],
+            sideboard: Array.isArray(raw.sideboard) ? raw.sideboard : [],
+            maybeboard: Array.isArray(raw.maybeboard) ? raw.maybeboard : [],
+            customGroups: Array.isArray(raw.customGroups) ? raw.customGroups : [],
+            versions: Array.isArray(raw.versions) ? raw.versions : [],
+          });
+        });
         cb.onDecks(list);
       },
       (err) => cb.onError(err)
@@ -475,7 +486,12 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       qty: Math.max(1, Number(c.qty || c.quantity || 1)),
       priceEur,
       initialPrice: initPrice,
-      previousPriceEur: c.previousPriceEur !== undefined ? Number(c.previousPriceEur) : initPrice,
+      previousPriceEur:
+        c.previousPriceEur !== undefined &&
+        c.previousPriceEur !== null &&
+        Number.isFinite(Number(c.previousPriceEur))
+          ? Number(c.previousPriceEur)
+          : initPrice,
       pricesSnapshot: sanitizePricesSnapshot(c.pricesSnapshot ?? c.prices),
       cardmarketUrl: c.cardmarketUrl || undefined,
       edhrecUrl: c.edhrecUrl || undefined,
@@ -590,6 +606,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       wishlists,
       deckFolders,
       valueHistory,
+      matchHistory: Array.isArray(rawMeta.matchHistory) ? rawMeta.matchHistory : fallbackMeta.matchHistory,
       priceSettings: {
         ...DEFAULT_PRICE_SETTINGS,
         ...(rawMeta.priceSettings || {}),

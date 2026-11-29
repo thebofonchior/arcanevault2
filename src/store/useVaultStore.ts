@@ -657,6 +657,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         return;
       }
 
+      const startUid = s.user?.uid ?? null;
+      const startDemo = s.isDemo;
+
       set({ priceSyncRunning: true, priceSyncProgress: 'Connessione a Scryfall...' });
       try {
         const res = await syncAllVaultPrices(
@@ -667,29 +670,51 @@ export const useVaultStore = create<VaultState>((set, get) => {
           (done, total) => set({ priceSyncProgress: `Scryfall ${done}/${total}...` })
         );
 
+        // Abort commit if user logged out or switched demo/account mode mid-sync
+        const latest = get();
+        if ((latest.user?.uid ?? null) !== startUid || latest.isDemo !== startDemo) {
+          return;
+        }
+
+        // Merge updated records by ID so concurrent edits/additions/deletions during sync are preserved
+        const colById = new Map(res.collection.map((c) => [c.id, c]));
+        const mergedCollection = latest.collection.map((cur) => {
+          const upd = colById.get(cur.id);
+          return upd ? { ...upd, qty: cur.qty, albumId: cur.albumId, tags: cur.tags, notes: cur.notes } : cur;
+        });
+
+        const wishById = new Map(res.wishlist.map((w) => [w.id, w]));
+        const mergedWishlist = latest.wishlist.map((cur) => {
+          const upd = wishById.get(cur.id);
+          return upd ? { ...upd, qty: cur.qty, wishlistId: cur.wishlistId, priority: cur.priority, targetPriceEur: cur.targetPriceEur } : cur;
+        });
+
+        const deckById = new Map(res.decks.map((d) => [d.id, d]));
+        const mergedDecks = latest.decks.map((cur) => deckById.get(cur.id) || cur);
+
         set({
-          collection: res.collection,
-          wishlist: res.wishlist,
-          decks: res.decks,
+          collection: mergedCollection,
+          wishlist: mergedWishlist,
+          decks: mergedDecks,
           priceSyncProgress: 'Salvataggio su Cloud...',
         });
 
         const nextSettings: PriceSettings = {
-          ...s.meta.priceSettings,
+          ...latest.meta.priceSettings,
           lastSyncedAt: Date.now(),
         };
 
-        if (s.user) {
-          if (res.collection.length) await upsertCardsBatch(s.user.uid, res.collection);
-          if (res.wishlist.length) await upsertWishlistBatch(s.user.uid, res.wishlist);
-          if (res.decks.length) await upsertDecksBatch(s.user.uid, res.decks);
+        if (latest.user) {
+          if (mergedCollection.length) await upsertCardsBatch(latest.user.uid, mergedCollection);
+          if (mergedWishlist.length) await upsertWishlistBatch(latest.user.uid, mergedWishlist);
+          if (mergedDecks.length) await upsertDecksBatch(latest.user.uid, mergedDecks);
         }
 
         await get().saveMeta({ priceSettings: nextSettings });
         await bumpTodaySnapshot();
         syncDemoIfNeeded();
 
-        const alertCount = res.wishlist.filter((w) => {
+        const alertCount = mergedWishlist.filter((w) => {
           const underTarget = Boolean(w.targetPriceEur && w.targetPriceEur > 0 && w.priceEur <= w.targetPriceEur);
           const base = w.initialPrice && w.initialPrice > 0 ? w.initialPrice : w.priceEur;
           const bigDrop = base > 0 && w.priceEur <= base * 0.9;
@@ -772,7 +797,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       for (const c of s.collection) {
         byKey.set(getCardDedupKey(c), c);
       }
-      const changed: CardRecord[] = [];
+      const changedById = new Map<string, CardRecord>();
       for (const incoming of cards) {
         const normalized: CardRecord = {
           ...incoming,
@@ -793,7 +818,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             updatedAt: Date.now(),
           };
           byKey.set(key, merged);
-          changed.push(merged);
+          changedById.set(merged.id, merged);
         } else {
           const fresh: CardRecord = {
             ...normalized,
@@ -802,13 +827,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
             updatedAt: Date.now(),
           };
           byKey.set(key, fresh);
-          changed.push(fresh);
+          changedById.set(fresh.id, fresh);
         }
       }
 
       set({ collection: Array.from(byKey.values()) });
       if (s.user) {
-        await upsertCardsBatch(s.user.uid, changed);
+        await upsertCardsBatch(s.user.uid, Array.from(changedById.values()));
       } else {
         syncDemoIfNeeded();
       }
@@ -906,13 +931,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     applyTradeToCollection: async (given, received) => {
       const s = get();
+      const givenByCardId = new Map<string, number>();
+      for (const g of given) {
+        givenByCardId.set(g.cardId, (givenByCardId.get(g.cardId) || 0) + Math.max(0, g.qty || 0));
+      }
+
       const toUpdate: CardRecord[] = [];
       const toDelete: string[] = [];
 
-      for (const g of given) {
-        const found = s.collection.find((c) => c.id === g.cardId);
+      for (const [cardId, qtyToGive] of givenByCardId) {
+        if (qtyToGive <= 0) continue;
+        const found = s.collection.find((c) => c.id === cardId);
         if (!found) continue;
-        const remaining = (found.qty || 1) - g.qty;
+        const remaining = (found.qty || 1) - qtyToGive;
         if (remaining <= 0) toDelete.push(found.id);
         else toUpdate.push({ ...found, qty: remaining, updatedAt: Date.now() });
       }
@@ -935,6 +966,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }));
         await get().addCardsBulk(fresh);
       }
+      await bumpTodaySnapshot();
       syncDemoIfNeeded();
     },
 
@@ -996,7 +1028,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (affectedIds.length) {
         await s.moveCardsToAlbum(affectedIds, fallback.id);
       }
-      await s.saveMeta({ albums: s.meta.albums.filter((a) => a.id !== albumId) });
+      await get().saveMeta({ albums: get().meta.albums.filter((a) => a.id !== albumId) });
     },
 
     addWishlistMeta: async (wl) => {
@@ -1031,7 +1063,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (s.user && affected.length) {
         await upsertWishlistBatch(s.user.uid, affected);
       }
-      await s.saveMeta({ wishlists: s.meta.wishlists.filter((w) => w.id !== wishlistId) });
+      await get().saveMeta({ wishlists: get().meta.wishlists.filter((w) => w.id !== wishlistId) });
     },
 
     addDeckFolder: async (folder) => {
@@ -1085,7 +1117,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         set({ decks: nextDecks });
         if (s.user) await upsertDecksBatch(s.user.uid, changed);
       }
-      await s.saveMeta({ deckFolders: s.meta.deckFolders.filter((f) => f.id !== folderId) });
+      await get().saveMeta({ deckFolders: get().meta.deckFolders.filter((f) => f.id !== folderId) });
       syncDemoIfNeeded();
     },
 
@@ -1160,22 +1192,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const makeKey = (w: WishlistRecord) =>
         `${w.wishlistId}|${normalizeCardName(w.name)}|${(w.setCode || '').toUpperCase()}|${w.foil ? 1 : 0}`;
       for (const w of s.wishlist) byKey.set(makeKey(w), w);
-      const changed: WishlistRecord[] = [];
+      const changedById = new Map<string, WishlistRecord>();
       for (const inc of items) {
         const k = makeKey(inc);
         const prev = byKey.get(k);
         if (prev) {
           const merged = { ...prev, qty: (prev.qty || 1) + (inc.qty || 1) };
           byKey.set(k, merged);
-          changed.push(merged);
+          changedById.set(merged.id, merged);
         } else {
           const fresh = { ...inc, id: inc.id || generateId('wish'), addedAt: inc.addedAt || Date.now() };
           byKey.set(k, fresh);
-          changed.push(fresh);
+          changedById.set(fresh.id, fresh);
         }
       }
       set({ wishlist: Array.from(byKey.values()) });
-      if (s.user) await upsertWishlistBatch(s.user.uid, changed);
+      if (s.user) await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()));
       else syncDemoIfNeeded();
     },
 

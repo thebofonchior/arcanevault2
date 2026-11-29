@@ -110,6 +110,7 @@ export const DecksPage: React.FC = () => {
       setCmdResults([]);
       return;
     }
+    let alive = true;
     const t = setTimeout(async () => {
       setCmdLoading(true);
       try {
@@ -117,14 +118,17 @@ export const DecksPage: React.FC = () => {
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setCmdResults(res.data.slice(0, 8));
+        if (alive) setCmdResults(res.data.slice(0, 8));
       } catch {
-        setCmdResults([]);
+        if (alive) setCmdResults([]);
       } finally {
-        setCmdLoading(false);
+        if (alive) setCmdLoading(false);
       }
     }, 300);
-    return () => clearTimeout(t);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
   }, [cmdQuery, newModal]);
 
   const ownedCommanderMatches = useMemo(() => {
@@ -283,6 +287,8 @@ export const DecksPage: React.FC = () => {
       setNewModal(false);
       addToast(`Mazzo "${created.name}" creato e salvato!`, 'success');
       navigate(`/decks/${created.id}`);
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la creazione del mazzo.', 'error');
     } finally {
       setCreating(false);
     }

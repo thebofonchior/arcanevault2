@@ -147,6 +147,11 @@ export interface DeckCard {
   image?: string;
   imageBack?: string;
   priceEur?: number;
+  priceUsd?: number;
+  edhrecRank?: number;
+  reserved?: boolean;
+  producedMana?: string[];
+  layout?: string;
   qty: number;
   foil?: boolean;
   isCommander?: boolean;

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
   BarChart3,
   TrendingUp,
@@ -42,6 +43,7 @@ interface TradeReceivedRow {
 }
 
 export const StatsPage: React.FC = () => {
+  const location = useLocation();
   const collection = useVaultStore((s) => s.collection);
   const albums = useVaultStore((s) => s.meta.albums);
   const valueHistory = useVaultStore((s) => s.meta.valueHistory);
@@ -62,6 +64,20 @@ export const StatsPage: React.FC = () => {
   const [recvTargetAlbum, setRecvTargetAlbum] = useState(albums[0]?.id || 'album_main');
   const [applyingTrade, setApplyingTrade] = useState(false);
 
+  // Smooth-scroll to #trade when navigated from Home / Collection links
+  useEffect(() => {
+    if (location.hash === '#trade') {
+      const el = document.getElementById('trade');
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [location.hash]);
+
+  useEffect(() => {
+    if (!albums.some((a) => a.id === recvTargetAlbum) && albums[0]) {
+      setRecvTargetAlbum(albums[0].id);
+    }
+  }, [albums, recvTargetAlbum]);
+
   // Auto-record today's snapshot on first visit to Stats if collection has cards
   useEffect(() => {
     if (collection.length > 0) {
@@ -76,6 +92,7 @@ export const StatsPage: React.FC = () => {
       setRecvResults([]);
       return;
     }
+    let alive = true;
     const t = setTimeout(async () => {
       setRecvLoading(true);
       try {
@@ -83,14 +100,17 @@ export const StatsPage: React.FC = () => {
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setRecvResults(res.data.slice(0, 8));
+        if (alive) setRecvResults(res.data.slice(0, 8));
       } catch {
-        setRecvResults([]);
+        if (alive) setRecvResults([]);
       } finally {
-        setRecvLoading(false);
+        if (alive) setRecvLoading(false);
       }
     }, 300);
-    return () => clearTimeout(t);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
   }, [recvSearch]);
 
   const giveMatches = useMemo(() => {
@@ -208,6 +228,8 @@ export const StatsPage: React.FC = () => {
       setGivenRows([]);
       setReceivedRows([]);
       addToast('Scambio applicato alla Collezione con successo!', 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante l\'applicazione dello scambio.', 'error');
     } finally {
       setApplyingTrade(false);
     }

@@ -200,7 +200,7 @@ export const ScatterPlotChart: React.FC<{
             </g>
           );
         })}
-        {Array.from({ length: Math.min(8, Math.ceil(maxX) + 1) }).map((_, i) => {
+        {Array.from({ length: Math.min(12, Math.ceil(maxX) + 1) }).map((_, i) => {
           const x = padL + (i / maxX) * (w - padL - padR);
           return (
             <text key={i} x={x} y={h - 8} textAnchor="middle" fontSize="9" fill="#64748b">

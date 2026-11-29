@@ -36,6 +36,7 @@ import {
   type DailyCardItem,
   type DailyComboItem,
 } from '../lib/dailySuggestions';
+import { scryfallToCardBase, scryfallToWishlistBase } from '../lib/scryfall';
 import { ColorIdentityPips, ManaCost, OracleText } from '../components/ManaSymbol';
 import { CardDetailModal } from '../components/CardDetailModal';
 import { CardAddModal } from '../components/CardAddModal';
@@ -47,6 +48,7 @@ export const HomePage: React.FC = () => {
   const decks = useVaultStore((s) => s.decks);
   const albums = useVaultStore((s) => s.meta.albums);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
+  const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const addCard = useVaultStore((s) => s.addCard);
   const addWishlistItem = useVaultStore((s) => s.addWishlistItem);
   const addToast = useVaultStore((s) => s.addToast);
@@ -163,45 +165,64 @@ export const HomePage: React.FC = () => {
   }, [activeCombo, ownedQtyByName]);
 
   const handleQuickAddDaily = async (dest: 'collection' | 'wishlist') => {
+    const validUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dailyCard.id)
+      ? dailyCard.id
+      : undefined;
     if (dest === 'collection') {
-      await addCard({
-        scryfallId: dailyCard.id,
-        name: dailyCard.name,
-        printedName: dailyCard.printedName,
-        setCode: dailyCard.setCode,
-        setName: dailyCard.setName,
-        typeLine: dailyCard.typeLine,
-        manaCost: dailyCard.manaCost,
-        oracleText: dailyCard.oracleText,
-        image: dailyCard.image,
-        imageBack: dailyCard.imageBack,
-        foil: false,
-        condition: 'NM',
-        language: 'IT',
-        qty: 1,
-        priceEur: dailyCard.priceEur,
-        initialPrice: dailyCard.priceEur,
-        albumId: albums[0]?.id || 'album_main',
-      });
+      if (dailyCard.rawScryfall) {
+        const base = scryfallToCardBase(dailyCard.rawScryfall, false, priceSettings);
+        await addCard({
+          ...base,
+          condition: 'NM',
+          language: 'IT',
+          qty: 1,
+          albumId: albums[0]?.id || 'album_main',
+        });
+      } else {
+        await addCard({
+          scryfallId: validUuid,
+          name: dailyCard.name,
+          printedName: dailyCard.printedName,
+          setCode: dailyCard.setCode,
+          setName: dailyCard.setName,
+          typeLine: dailyCard.typeLine,
+          manaCost: dailyCard.manaCost,
+          oracleText: dailyCard.oracleText,
+          image: dailyCard.image,
+          imageBack: dailyCard.imageBack,
+          foil: false,
+          condition: 'NM',
+          language: 'IT',
+          qty: 1,
+          priceEur: dailyCard.priceEur,
+          initialPrice: dailyCard.priceEur,
+          albumId: albums[0]?.id || 'album_main',
+        });
+      }
       addToast(`"${dailyCard.name}" aggiunta alla Collezione!`, 'success');
     } else {
-      await addWishlistItem({
-        scryfallId: dailyCard.id,
-        name: dailyCard.name,
-        printedName: dailyCard.printedName,
-        setCode: dailyCard.setCode,
-        setName: dailyCard.setName,
-        typeLine: dailyCard.typeLine,
-        manaCost: dailyCard.manaCost,
-        image: dailyCard.image,
-        imageBack: dailyCard.imageBack,
-        foil: false,
-        qty: 1,
-        priceEur: dailyCard.priceEur,
-        initialPrice: dailyCard.priceEur,
-        wishlistId: wishlists[0]?.id || 'wish_main',
-        priority: 'media',
-      });
+      const wlId = wishlists[0]?.id || 'wish_main';
+      if (dailyCard.rawScryfall) {
+        await addWishlistItem(scryfallToWishlistBase(dailyCard.rawScryfall, wlId, 1, priceSettings));
+      } else {
+        await addWishlistItem({
+          scryfallId: validUuid,
+          name: dailyCard.name,
+          printedName: dailyCard.printedName,
+          setCode: dailyCard.setCode,
+          setName: dailyCard.setName,
+          typeLine: dailyCard.typeLine,
+          manaCost: dailyCard.manaCost,
+          image: dailyCard.image,
+          imageBack: dailyCard.imageBack,
+          foil: false,
+          qty: 1,
+          priceEur: dailyCard.priceEur,
+          initialPrice: dailyCard.priceEur,
+          wishlistId: wlId,
+          priority: 'media',
+        });
+      }
       addToast(`"${dailyCard.name}" aggiunta alla Wishlist!`, 'success');
     }
   };

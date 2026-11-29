@@ -165,6 +165,24 @@ export const SearchPage: React.FC = () => {
       .finally(() => setLoadingSets(false));
   }, []);
 
+  useEffect(() => {
+    if (!albums.some((a) => a.id === targetAlbumId) && albums[0]) {
+      setTargetAlbumId(albums[0].id);
+    }
+  }, [albums, targetAlbumId]);
+
+  useEffect(() => {
+    if (!wishlists.some((w) => w.id === targetWishlistId) && wishlists[0]) {
+      setTargetWishlistId(wishlists[0].id);
+    }
+  }, [wishlists, targetWishlistId]);
+
+  useEffect(() => {
+    if ((!targetDeckId || !decks.some((d) => d.id === targetDeckId)) && decks[0]) {
+      setTargetDeckId(decks[0].id);
+    }
+  }, [decks, targetDeckId]);
+
   const ownedQtyByName = useMemo(() => {
     const m = new Map<string, number>();
     for (const c of collection) {

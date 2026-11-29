@@ -281,23 +281,32 @@ export const CompanionPage: React.FC = () => {
   };
 
   const adjustCommanderDamage = (targetPlayerId: string, sourcePlayerId: string, delta: number) => {
-    setState((prev) => {
-      const nextPlayers = prev.players.map((p) => {
+    const targetPlayer = state.players.find((p) => p.id === targetPlayerId);
+    if (!targetPlayer) return;
+    const cur = targetPlayer.commanderDamage[sourcePlayerId] || 0;
+    const nextVal = Math.max(0, cur + delta);
+    const appliedDiff = nextVal - cur;
+    if (appliedDiff === 0) return;
+
+    const lifeDelta = state.cmdDamageReducesLife ? -appliedDiff : 0;
+    setState((prev) => ({
+      ...prev,
+      players: prev.players.map((p) => {
         if (p.id !== targetPlayerId) return p;
-        const cur = p.commanderDamage[sourcePlayerId] || 0;
-        const nextVal = Math.max(0, cur + delta);
-        const appliedDiff = nextVal - cur;
-        if (appliedDiff === 0) return p;
-        const lifeDelta = prev.cmdDamageReducesLife ? -appliedDiff : 0;
-        if (lifeDelta !== 0) bumpRecentDelta(targetPlayerId, lifeDelta);
+        const c = p.commanderDamage[sourcePlayerId] || 0;
+        const nv = Math.max(0, c + delta);
+        const diff = nv - c;
+        if (diff === 0) return p;
         return {
           ...p,
-          life: p.life + lifeDelta,
-          commanderDamage: { ...p.commanderDamage, [sourcePlayerId]: nextVal },
+          life: p.life + (prev.cmdDamageReducesLife ? -diff : 0),
+          commanderDamage: { ...p.commanderDamage, [sourcePlayerId]: nv },
         };
-      });
-      return { ...prev, players: nextPlayers };
-    });
+      }),
+    }));
+    if (lifeDelta !== 0) {
+      bumpRecentDelta(targetPlayerId, lifeDelta);
+    }
   };
 
   const applyFormatPreset = (key: FormatPresetKey) => {
@@ -322,11 +331,17 @@ export const CompanionPage: React.FC = () => {
   };
 
   const setPlayerCount = (count: number) => {
-    setState((prev) => ({
-      ...prev,
-      activePlayerIdx: Math.min(prev.activePlayerIdx, count - 1),
-      players: buildPlayers(count, prev.startingLife, ownerName, prev.players),
-    }));
+    setState((prev) => {
+      const nextPlayers = buildPlayers(count, prev.startingLife, ownerName, prev.players);
+      const validIds = new Set(nextPlayers.map((p) => p.id));
+      return {
+        ...prev,
+        activePlayerIdx: Math.min(prev.activePlayerIdx, count - 1),
+        monarchId: prev.monarchId && validIds.has(prev.monarchId) ? prev.monarchId : null,
+        initiativeId: prev.initiativeId && validIds.has(prev.initiativeId) ? prev.initiativeId : null,
+        players: nextPlayers,
+      };
+    });
   };
 
   const resetGameConfirmed = () => {
@@ -362,8 +377,20 @@ export const CompanionPage: React.FC = () => {
   const passTurn = () => {
     setState((prev) => {
       const total = prev.players.length;
-      const nextIdx = (prev.activePlayerIdx + 1) % total;
-      const wrapped = nextIdx === 0;
+      if (total === 0) return prev;
+      const curPreset = FORMAT_PRESETS.find((f) => f.key === prev.presetKey) || FORMAT_PRESETS[0];
+      let nextIdx = (prev.activePlayerIdx + 1) % total;
+      let wrapped = nextIdx <= prev.activePlayerIdx;
+
+      for (let step = 0; step < total; step++) {
+        if (!isPlayerEliminated(prev.players[nextIdx], curPreset.isCommander).eliminated) {
+          break;
+        }
+        const candidate = (nextIdx + 1) % total;
+        if (candidate <= nextIdx) wrapped = true;
+        nextIdx = candidate;
+      }
+
       return {
         ...prev,
         activePlayerIdx: nextIdx,
@@ -430,10 +457,9 @@ export const CompanionPage: React.FC = () => {
           wins: 0,
         };
         cur.played += 1;
-        if (
-          (pl.deckId && m.winnerDeckId === pl.deckId) ||
-          (!pl.deckId && m.winnerName === pl.name)
-        ) {
+        const isWinnerPlayer =
+          pl.name.trim().toLowerCase() === m.winnerName.trim().toLowerCase();
+        if (isWinnerPlayer && (!pl.deckId || !m.winnerDeckId || m.winnerDeckId === pl.deckId)) {
           cur.wins += 1;
         }
         deckMap.set(key, cur);

@@ -67,6 +67,9 @@ export interface ScryfallCard {
   prints_search_uri?: string;
   scryfall_uri?: string;
   edhrec_rank?: number;
+  reserved?: boolean;
+  produced_mana?: string[];
+  layout?: string;
 }
 
 export interface ScryfallSearchResponse {
@@ -219,6 +222,12 @@ export function scryfallToCardBase(
   };
 }
 
+export function extractScryfallPriceUsd(card: ScryfallCard, foil = false): number | undefined {
+  const snap = extractPricesSnapshot(card);
+  const val = foil ? snap.usdFoil ?? snap.usd : snap.usd ?? snap.usdFoil;
+  return val && val > 0 ? Number(val.toFixed(2)) : undefined;
+}
+
 export function scryfallToDeckCard(
   card: ScryfallCard,
   qty = 1,
@@ -241,6 +250,11 @@ export function scryfallToDeckCard(
     image: extractScryfallImage(card, 'normal'),
     imageBack: extractScryfallBackImage(card),
     priceEur: extractScryfallPriceEur(card, false, settings),
+    priceUsd: extractScryfallPriceUsd(card, false),
+    edhrecRank: typeof card.edhrec_rank === 'number' ? card.edhrec_rank : undefined,
+    reserved: Boolean(card.reserved),
+    producedMana: Array.isArray(card.produced_mana) ? card.produced_mana : undefined,
+    layout: card.layout,
     qty,
     legalities: card.legalities,
     cardmarketUrl: card.purchase_uris?.cardmarket,
@@ -523,11 +537,12 @@ export async function resolveScryfallEntriesBatch(
   for (const e of entries) {
     const cleanName = e.name.split('//')[0].trim();
     const setLow = e.setCode && e.setCode !== '???' ? e.setCode.toLowerCase() : '';
-    if (e.scryfallId) {
-      const k = `id:${e.scryfallId}`;
+    const validUuid = e.scryfallId && UUID_REGEX.test(e.scryfallId) ? e.scryfallId : undefined;
+    if (validUuid) {
+      const k = `id:${validUuid}`;
       if (!seen.has(k)) {
         seen.add(k);
-        identifiers.push({ id: e.scryfallId });
+        identifiers.push({ id: validUuid });
       }
     } else if (setLow && e.collectorNumber) {
       const k = `sc:${setLow}|${e.collectorNumber.toLowerCase()}`;
@@ -681,6 +696,7 @@ export async function syncAllVaultPrices(
     const match = findResolvedCard(dc, lookup);
     if (!match) return dc;
     const newPrice = extractScryfallPriceEur(match, Boolean(dc.foil), priceSettings);
+    const newUsd = extractScryfallPriceUsd(match, Boolean(dc.foil));
     return {
       ...dc,
       scryfallId: match.id,
@@ -697,6 +713,11 @@ export async function syncAllVaultPrices(
       cardmarketUrl: match.purchase_uris?.cardmarket || dc.cardmarketUrl,
       edhrecUrl: match.related_uris?.edhrec || dc.edhrecUrl,
       priceEur: newPrice > 0 ? newPrice : dc.priceEur,
+      priceUsd: newUsd ?? dc.priceUsd,
+      edhrecRank: typeof match.edhrec_rank === 'number' ? match.edhrec_rank : dc.edhrecRank,
+      reserved: typeof match.reserved === 'boolean' ? match.reserved : dc.reserved,
+      producedMana: Array.isArray(match.produced_mana) ? match.produced_mana : dc.producedMana,
+      layout: match.layout || dc.layout,
     };
   };
 
@@ -726,9 +747,15 @@ let cachedSetsPromise: Promise<ScryfallSetInfo[]> | null = null;
 export async function fetchScryfallSets(): Promise<ScryfallSetInfo[]> {
   if (!cachedSetsPromise) {
     cachedSetsPromise = fetch('https://api.scryfall.com/sets')
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((json) => {
-        if (!Array.isArray(json.data)) return [];
+        if (!Array.isArray(json.data)) {
+          cachedSetsPromise = null;
+          return [];
+        }
         return (json.data as ScryfallSetInfo[])
           .filter(
             (s) =>
@@ -743,7 +770,10 @@ export async function fetchScryfallSets(): Promise<ScryfallSetInfo[]> {
             set_type: s.set_type,
           }));
       })
-      .catch(() => []);
+      .catch(() => {
+        cachedSetsPromise = null;
+        return [];
+      });
   }
   return cachedSetsPromise;
 }
@@ -760,4 +790,106 @@ export async function fetchSingleSetCardCount(setCode: string): Promise<{ name: 
   } catch {
     return null;
   }
+}
+
+export interface AnalyticsCardMetadata {
+  edhrecRank?: number;
+  priceUsd?: number;
+  reserved?: boolean;
+  producedMana?: string[];
+  layout?: string;
+  manaCost?: string;
+  cmc?: number;
+  typeLine?: string;
+  colors?: string[];
+  colorIdentity?: string[];
+  oracleText?: string;
+}
+
+const analyticsMetaCache = new Map<string, AnalyticsCardMetadata>();
+
+/**
+ * Fetches & caches Scryfall analytics metadata (edhrec_rank, prices.usd, reserved,
+ * produced_mana, layout, mana_cost, type_line) for any cards in a deck that are missing them.
+ * Used by DeckPlayabilityTab so existing decks immediately compute exact EDHPowerLevel scores.
+ */
+export async function fetchMissingAnalyticsMetadata(
+  deck: DeckRecord
+): Promise<Map<string, AnalyticsCardMetadata>> {
+  const cards: DeckCard[] = [
+    ...(deck.commander ? [deck.commander] : []),
+    ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+    ...(deck.mainboard || []),
+  ];
+
+  const missing: DeckCard[] = [];
+  for (const c of cards) {
+    const key = normalizeCardName(c.name);
+    const hasAll =
+      (typeof c.edhrecRank === 'number' || c.typeLine?.toLowerCase().includes('basic land')) &&
+      typeof c.priceUsd === 'number' &&
+      Array.isArray(c.producedMana) &&
+      typeof c.reserved === 'boolean';
+    if (!hasAll && !analyticsMetaCache.has(key)) {
+      missing.push(c);
+    }
+  }
+
+  if (missing.length > 0) {
+    const lookup = await resolveScryfallEntriesBatch(missing);
+    for (const c of missing) {
+      const sc = findResolvedCard(c, lookup);
+      if (!sc) continue;
+      const key = normalizeCardName(c.name);
+      const meta: AnalyticsCardMetadata = {
+        edhrecRank: typeof sc.edhrec_rank === 'number' ? sc.edhrec_rank : undefined,
+        priceUsd: extractScryfallPriceUsd(sc, false),
+        reserved: Boolean(sc.reserved),
+        producedMana: Array.isArray(sc.produced_mana) ? sc.produced_mana : [],
+        layout: sc.layout,
+        manaCost: extractScryfallManaCost(sc),
+        cmc: typeof sc.cmc === 'number' ? sc.cmc : undefined,
+        typeLine: sc.type_line,
+        colors: sc.colors || sc.card_faces?.[0]?.colors || [],
+        colorIdentity: sc.color_identity || [],
+        oracleText: extractScryfallOracleText(sc),
+      };
+      analyticsMetaCache.set(key, meta);
+      const fullKey = normalizeCardName(sc.name);
+      if (fullKey !== key) analyticsMetaCache.set(fullKey, meta);
+    }
+  }
+
+  return new Map(analyticsMetaCache);
+}
+
+export function applyAnalyticsMetadataToDeck(
+  deck: DeckRecord,
+  metaMap: Map<string, AnalyticsCardMetadata>
+): DeckRecord {
+  if (!metaMap.size) return deck;
+  const enrich = (c: DeckCard): DeckCard => {
+    const m = metaMap.get(normalizeCardName(c.name));
+    if (!m) return c;
+    return {
+      ...c,
+      edhrecRank: c.edhrecRank ?? m.edhrecRank,
+      priceUsd: c.priceUsd ?? m.priceUsd,
+      reserved: c.reserved ?? m.reserved,
+      producedMana: c.producedMana ?? m.producedMana,
+      layout: c.layout || m.layout,
+      manaCost: c.manaCost || m.manaCost,
+      cmc: c.cmc ?? m.cmc,
+      typeLine: c.typeLine || m.typeLine,
+      colors: c.colors?.length ? c.colors : m.colors,
+      colorIdentity: c.colorIdentity?.length ? c.colorIdentity : m.colorIdentity,
+      oracleText: c.oracleText || m.oracleText,
+    };
+  };
+  return {
+    ...deck,
+    commander: deck.commander ? enrich(deck.commander) : null,
+    partnerCommander: deck.partnerCommander ? enrich(deck.partnerCommander) : null,
+    mainboard: deck.mainboard.map(enrich),
+  };
 }

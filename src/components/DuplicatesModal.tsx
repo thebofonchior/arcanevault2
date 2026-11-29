@@ -35,6 +35,7 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
       const exactKey = [
         normalizeCardName(c.name),
         (c.setCode || '').toUpperCase(),
+        (c.collectorNumber || '').trim().toLowerCase(),
         c.foil ? '1' : '0',
         c.condition || 'NM',
         (c.language || 'IT').toUpperCase(),

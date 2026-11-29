@@ -7,6 +7,7 @@ import {
   getCardCustomGroups,
   getCardImageUrl,
   handleCardImgError,
+  normalizeCardName,
 } from '../lib/mtgUtils';
 import {
   extractScryfallBackImage,
@@ -140,6 +141,17 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
 
     let nextDeck: DeckRecord = { ...deck, customGroups: nextCustomGroups };
 
+    const mergeIntoZone = (zoneList: DeckCard[], entry: DeckCard): DeckCard[] => {
+      const targetNorm = normalizeCardName(entry.name);
+      const idx = zoneList.findIndex((c) => normalizeCardName(c.name) === targetNorm);
+      if (idx >= 0) {
+        return zoneList.map((c, i) =>
+          i === idx ? { ...c, qty: (c.qty || 1) + (entry.qty || 1) } : c
+        );
+      }
+      return [...zoneList, entry];
+    };
+
     if (destZone === sourceZone) {
       nextDeck = {
         ...nextDeck,
@@ -153,9 +165,15 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
             )
           : nextDeck[sourceZone].filter((c) => c.id !== card.id);
       const cmdObj: DeckCard = { ...updatedCard, qty: 1, isCommander: true };
+      const displaced = destZone === 'commander' ? nextDeck.commander : nextDeck.partnerCommander;
+      let nextMain = sourceZone === 'mainboard' ? remaining : [...nextDeck.mainboard];
+      if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(cmdObj.name)) {
+        nextMain = mergeIntoZone(nextMain, { ...displaced, id: generateId('dc'), qty: 1, isCommander: false });
+      }
       nextDeck = {
         ...nextDeck,
         [sourceZone]: remaining,
+        mainboard: nextMain,
         ...(destZone === 'commander'
           ? { commander: cmdObj, coverImage: cmdObj.image || nextDeck.coverImage }
           : { partnerCommander: cmdObj }),
@@ -172,7 +190,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       nextDeck = {
         ...nextDeck,
         [sourceZone]: remaining,
-        [destZone]: [...nextDeck[destZone], movedEntry],
+        [destZone]: mergeIntoZone(nextDeck[destZone], movedEntry),
       };
     }
 
@@ -380,7 +398,11 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 Cambia Edizione / Artwork {loadingPrints ? '(caricamento Scryfall...)' : `(${printings.length})`}
               </label>
               <select
-                value={activeCard.scryfallId || '__keep__'}
+                value={
+                  activeCard.scryfallId && printings.some((p) => p.id === activeCard.scryfallId)
+                    ? activeCard.scryfallId
+                    : '__keep__'
+                }
                 onChange={(e) => {
                   const chosen = printings.find((p) => p.id === e.target.value);
                   if (chosen) {

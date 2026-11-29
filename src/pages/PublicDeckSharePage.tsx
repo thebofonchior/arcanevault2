@@ -21,17 +21,29 @@ export const PublicDeckSharePage: React.FC = () => {
   const [share, setShare] = useState<PublicDeckShare | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
+  const [copiedTxt, setCopiedTxt] = useState(false);
 
   useEffect(() => {
     if (!shareId) return;
+    let alive = true;
     setLoading(true);
+    setNotFound(false);
+    setShare(null);
     fetchPublicDeck(shareId)
       .then((res) => {
+        if (!alive) return;
         if (!res) setNotFound(true);
         else setShare(res);
       })
-      .catch(() => setNotFound(true))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (alive) setNotFound(true);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [shareId]);
 
   const report = useMemo(() => (share ? computeDeckPlayabilityReport(share.deck) : null), [share]);
@@ -67,7 +79,11 @@ export const PublicDeckSharePage: React.FC = () => {
 
   const totalPrice =
     (deck.commander?.priceEur || 0) +
-    deck.mainboard.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
+    (deck.partnerCommander?.priceEur || 0) +
+    [...(deck.mainboard || []), ...(deck.sideboard || [])].reduce(
+      (s, c) => s + (c.priceEur || 0) * (c.qty || 1),
+      0
+    );
 
   const handleClone = async () => {
     const cloned = await createDeck({
@@ -100,11 +116,13 @@ export const PublicDeckSharePage: React.FC = () => {
               type="button"
               onClick={async () => {
                 await navigator.clipboard.writeText(exportDeckToTxt(deck)).catch(() => {});
+                setCopiedTxt(true);
+                setTimeout(() => setCopiedTxt(false), 2200);
                 addToast('Lista copiata!', 'success');
               }}
               className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
             >
-              <Copy className="w-3.5 h-3.5" /> Copia TXT
+              <Copy className="w-3.5 h-3.5" /> {copiedTxt ? 'Copiato ✓' : 'Copia TXT'}
             </button>
             {(user || isDemo) && (
               <button

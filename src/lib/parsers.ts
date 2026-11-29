@@ -105,7 +105,21 @@ function normalizeLanguage(raw?: string): string {
 
 function parsePrice(raw?: string): number | undefined {
   if (!raw) return undefined;
-  const cleaned = raw.replace(/[€$£\s]/g, '').replace(',', '.');
+  let cleaned = raw.replace(/[€$£\s]/g, '');
+  if (!cleaned) return undefined;
+  const lastComma = cleaned.lastIndexOf(',');
+  const lastDot = cleaned.lastIndexOf('.');
+  if (lastComma >= 0 && lastDot >= 0) {
+    if (lastComma > lastDot) {
+      // European format e.g. 1.250,50
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      // US format e.g. 1,250.50
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (lastComma >= 0) {
+    cleaned = cleaned.replace(',', '.');
+  }
   const num = parseFloat(cleaned);
   return Number.isFinite(num) && num > 0 ? num : undefined;
 }

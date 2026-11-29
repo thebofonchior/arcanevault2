@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, Search, Sparkles, Plus, Loader2, RotateCw, Edit3 } from 'lucide-react';
 import {
   extractScryfallBackImage,
@@ -68,6 +68,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [targetPrice, setTargetPrice] = useState('');
   const [tagsRaw, setTagsRaw] = useState('');
   const [saving, setSaving] = useState(false);
+  const printReqIdRef = useRef(0);
 
   // Manual entry fields
   const [mName, setMName] = useState('');
@@ -81,7 +82,9 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     if (!open) return;
     setTarget(defaultTarget);
     if (defaultAlbumId) setAlbumId(defaultAlbumId);
+    else if (!albums.some((a) => a.id === albumId) && albums[0]) setAlbumId(albums[0].id);
     if (defaultWishlistId) setWishlistId(defaultWishlistId);
+    else if (!wishlists.some((w) => w.id === wishlistId) && wishlists[0]) setWishlistId(wishlists[0].id);
     setFlipped(false);
     if (prefillCard) {
       setEntryMode('scryfall');
@@ -90,6 +93,10 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       setEntryMode('scryfall');
       setSelected(null);
       setQuery(prefillQuery);
+    } else {
+      setSelected(null);
+      setQuery('');
+      setResults([]);
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -104,6 +111,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       setResults([]);
       return;
     }
+    let alive = true;
     const timer = setTimeout(async () => {
       setSearching(true);
       try {
@@ -111,28 +119,38 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setResults(res.data.slice(0, 12));
+        if (alive) setResults(res.data.slice(0, 12));
       } catch {
-        setResults([]);
+        if (alive) setResults([]);
       } finally {
-        setSearching(false);
+        if (alive) setSearching(false);
       }
     }, 300);
-    return () => clearTimeout(timer);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
   }, [query, open, entryMode]);
 
   const handleSelectCard = async (card: ScryfallCard) => {
+    const reqId = ++printReqIdRef.current;
     setSelected(card);
     setFlipped(false);
     setCustomPrice(String(extractScryfallPriceEur(card, foil, priceSettings).toFixed(2)));
     setLoadingPrints(true);
     try {
       const prints = await fetchCardPrintings(card.name);
-      setPrintings(prints.length ? prints : [card]);
+      if (printReqIdRef.current === reqId) {
+        setPrintings(prints.length ? prints : [card]);
+      }
     } catch {
-      setPrintings([card]);
+      if (printReqIdRef.current === reqId) {
+        setPrintings([card]);
+      }
     } finally {
-      setLoadingPrints(false);
+      if (printReqIdRef.current === reqId) {
+        setLoadingPrints(false);
+      }
     }
   };
 
@@ -202,8 +220,11 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       }
 
       if (!selected) return;
+      const parsedCustom = parseFloat(customPrice.replace(',', '.'));
       const priceVal =
-        parseFloat(customPrice.replace(',', '.')) || extractScryfallPriceEur(selected, foil, priceSettings);
+        Number.isFinite(parsedCustom) && parsedCustom >= 0
+          ? parsedCustom
+          : extractScryfallPriceEur(selected, foil, priceSettings);
       if (target === 'collection') {
         const base = scryfallToCardBase(selected, foil, priceSettings);
         await addCard({
@@ -242,6 +263,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       setTargetPrice('');
       setQty(1);
       onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante il salvataggio della carta.', 'error');
     } finally {
       setSaving(false);
     }

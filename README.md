@@ -132,6 +132,26 @@ firebase hosting:channel:deploy preview
 
 ---
 
+## Proxy Rilevatore Combo (Commander Spellbook in produzione)
+
+L'API `https://backend.commanderspellbook.com/find-my-combos/` autorizza via CORS solo `http://localhost:*` e alcuni domini partner: quando l'app è pubblicata su Firebase Hosting (`*.web.app`), le chiamate dirette dal browser vengono bloccate per CORS (l'app passa automaticamente al motore combo locale integrato).
+
+Per riattivare la scansione live completa (35.000+ combo) in produzione **gratuitamente**:
+
+1. Vai su [Cloudflare Workers](https://dash.cloudflare.com) → **Workers & Pages** → **Create Worker**.
+2. Incolla il contenuto di `proxy/spellbook-worker.js` e clicca **Deploy**.
+3. Aggiungi l'URL del Worker in `.env.production` (già configurato di default nel progetto):
+   ```env
+   VITE_SPELLBOOK_PROXY_URL=https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/
+   ```
+4. Ricompila e pubblica su Firebase Hosting:
+   ```bash
+   npm run build
+   firebase deploy --only hosting
+   ```
+
+---
+
 ## Riepilogo comandi principali
 
 | Comando | Descrizione |

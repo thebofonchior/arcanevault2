@@ -203,15 +203,160 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
 }
 
 // ============================================================
-// Full EDHPowerLevel + Playability Engine (v1 parity!)
+// Full EDHPowerLevel + Playability Engine (aligned with edhpowerlevel.com)
 // ============================================================
 
+const EDHPL_PRICE_CURVE = [0, 0.5, 1.5, 3.5, 6, 10, 15, 25, 40, 65, 100];
+const EDHPL_POP_CURVE = [0, 8500, 13600, 17100, 19800, 21900, 23700, 25300, 26200, 26700, 27000];
+const EDHPL_POWER_CURVE = [0, 250, 320, 350, 380, 420, 470, 560, 760, 890, 1000];
+const EDHPL_LAND_FACTOR = 0.6;
+const EDHPL_RESERVED_FACTOR = 0.2;
+const EDHPL_FAVOR_PRICE = 0.25;
+const EDHPL_CMC_FLOOR = 1.75;
+const EDHPL_CMC_CEILING = 6;
+const EDHPL_EFFICIENCY_MIN = 0.65;
+const EDHPL_EFFICIENCY_MAX = 1.1;
+const DEFAULT_USD_PER_EUR = 1 / 0.92;
+
+interface EdhplCardOverride {
+  producer?: Array<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>;
+  price?: number;
+  cmc?: number;
+  impact?: number;
+  commanderImpact?: number;
+}
+
+const EDHPL_CARD_OVERRIDES: Record<string, EdhplCardOverride> = {
+  // Fetch lands & basic search lands (treated as color producers on edhpowerlevel.com)
+  'arid mesa': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'bloodstained mire': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'flooded strand': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'marsh flats': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'misty rainforest': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'polluted delta': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'scalding tarn': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'verdant catacombs': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'windswept heath': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'wooded foothills': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'terramorphic expanse': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'evolving wilds': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'prismatic vista': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'fabled passage': { producer: ['W', 'R', 'G', 'U', 'B'] },
+  'ash barrens': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
+  'krosan verge': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
+  'myriad landscape': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
+  // Commander impact multipliers
+  'vivi ornitier': { commanderImpact: 3 },
+  'korvold, fae-cursed king': { commanderImpact: 3 },
+  'chulane, teller of tales': { commanderImpact: 3 },
+  "yuriko, the tiger's shadow": { commanderImpact: 3 },
+  "shirei, shizo's caretaker": { commanderImpact: 2.5 },
+  'orvar, the all-form': { commanderImpact: 3 },
+  'magda, brazen outlaw': { commanderImpact: 3.5 },
+  'tergrid, god of fright': { commanderImpact: 2.5 },
+  'winota, joiner of forces': { commanderImpact: 3 },
+  'sisay, weatherlight captain': { commanderImpact: 4 },
+  'urza, lord high artificer': { commanderImpact: 3 },
+  'kinnan, bonder prodigy': { commanderImpact: 4 },
+  'yedora, grave gardener': { commanderImpact: 2 },
+  "kraum, ludevic's opus": { commanderImpact: 2 },
+  'thrasios, triton hero': { commanderImpact: 3.5 },
+  'tymna the weaver': { commanderImpact: 2 },
+  'vial smasher the fierce': { commanderImpact: 2 },
+  // Impact & price multipliers
+  cataclysm: { impact: 1.7 },
+  jokulhaups: { impact: 1.7 },
+  'boom // bust': { impact: 1.7 },
+  armageddon: { impact: 1.4 },
+  'mystic remora': { price: 2 },
+  'rest in peace': { price: 2.5 },
+  'the one ring': { price: 0.8 },
+  'sylvan library': { price: 0.6 },
+  'ragavan, nimble pilferer': { price: 0.4 },
+  'sol ring': { price: 8 },
+  // Free spells & cost-reduction effective CMC overrides
+  'fierce guardianship': { cmc: 0 },
+  'deflecting swat': { cmc: 0 },
+  'deadly rollick': { cmc: 0 },
+  'flawless maneuver': { cmc: 0 },
+  'obscuring haze': { cmc: 0 },
+  'flare of denial': { cmc: 0 },
+  'flare of fortitude': { cmc: 0 },
+  'flare of duplication': { cmc: 0 },
+  'flare of malice': { cmc: 0 },
+  'flare of cultivation': { cmc: 0 },
+  endurance: { cmc: 0 },
+  solitude: { cmc: 0 },
+  grief: { cmc: 0 },
+  subtlety: { cmc: 0 },
+  fury: { cmc: 0 },
+  'force of vigor': { cmc: 0 },
+  'force of negation': { cmc: 0 },
+  'force of despair': { cmc: 0 },
+  'force of virtue': { cmc: 0 },
+  'force of rage': { cmc: 0 },
+  'force of will': { cmc: 0 },
+  misdirection: { cmc: 0 },
+  submerge: { cmc: 0 },
+  'snuff out': { cmc: 0 },
+  daze: { cmc: 0 },
+  foil: { cmc: 0 },
+  gush: { cmc: 0 },
+  shriekmaw: { cmc: 2 },
+  'blasphemous act': { cmc: 3 },
+  'the great henge': { cmc: 5 },
+  vandalblast: { cmc: 3 },
+  'cyclonic rift': { cmc: 5 },
+  'everflowing chalice': { cmc: 2 },
+  'dig through time': { cmc: 4 },
+  'temporal trespass': { cmc: 7 },
+  'treasure cruise': { cmc: 3 },
+  'emrakul, the promised end': { cmc: 7 },
+};
+
+function getEdhplOverride(cardName: string): EdhplCardOverride | undefined {
+  const full = normalizeCardName(cardName);
+  if (EDHPL_CARD_OVERRIDES[full]) return EDHPL_CARD_OVERRIDES[full];
+  if (full.includes('//')) {
+    const front = normalizeCardName(full.split('//')[0]);
+    if (EDHPL_CARD_OVERRIDES[front]) return EDHPL_CARD_OVERRIDES[front];
+  }
+  return undefined;
+}
+
+/** Piecewise linear curve scoring matching edhpowerlevel.com */
+export function scoreOnCurve(value: number, curve: number[], weight = 1): number {
+  if (!Number.isFinite(value) || value <= curve[0]) return 0;
+  const lastIdx = curve.length - 1;
+  if (value >= curve[lastIdx]) return lastIdx * weight;
+  for (let i = 0; i < lastIdx; i++) {
+    if (value >= curve[i] && value < curve[i + 1]) {
+      const frac = (value - curve[i]) / (curve[i + 1] - curve[i]);
+      return (i + frac) * weight;
+    }
+  }
+  return 0;
+}
+
+function isMdfcLandCard(card: DeckCard): boolean {
+  const tl = (card.typeLine || '').toLowerCase();
+  if (!tl.includes('//')) return false;
+  const parts = tl.split('//');
+  return parts.some((p) => /\bland\b/.test(p));
+}
+
+function isLandOrMdfcLand(card: DeckCard): boolean {
+  return isLandCard(card.typeLine) || isMdfcLandCard(card);
+}
+
 export interface CardPlayabilityRow {
+  id: string;
   name: string;
   qty: number;
   cmc: number;
   manaCost: string;
   isLand: boolean;
+  isCommander?: boolean;
   pips: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
   turnToCast: number;
   impact: number;
@@ -241,17 +386,27 @@ export interface PlayabilityOptions {
 export interface DeckPlayabilityReport {
   totalDeckCards: number;
   totalLands: number;
+  totalLandsInLibrary: number;
   nonLandManaProducers: number;
   effectiveManaSources: number;
   totalNonLands: number;
   avgCmc: number;
   avgCmcWithLands: number;
+  commanderCmc: number;
+  hasFullScryfallMeta: boolean;
   curveBuckets: Array<{ label: string; creatures: number; nonCreatures: number; total: number }>;
   curveBy4Types: Array<{ label: string; creature: number; instant: number; sorcery: number; other: number }>;
   typeBreakdown: Array<{ label: string; count: number }>;
   pipCounts: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
   landSources: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
-  pipVsSourcePct: Array<{ colorKey: 'W' | 'U' | 'B' | 'R' | 'G'; pipPct: number; sourcePct: number }>;
+  pipVsSourcePct: Array<{
+    colorKey: 'W' | 'U' | 'B' | 'R' | 'G';
+    pipPct: number;
+    sourcePct: number;
+    pipCount: number;
+    sourceCount: number;
+    lowProducers: boolean;
+  }>;
 
   // Opening & land drops
   prob3LandsByT3: number;
@@ -261,12 +416,14 @@ export interface DeckPlayabilityReport {
   probKeepableOpening: number;
 
   // EDHPowerLevel 6-metric suite
-  powerScore: number; // 1..10
+  powerScore: number; // 0..10
   powerLabel: string;
   tippingPointCmc: number;
-  efficiencyScore: number; // 1..10
-  totalImpact: number;
-  edhScore: number; // 0..1000
+  efficiencyScore: number; // 0..10
+  efficiencyMultiplier: number;
+  totalImpact: number; // includes lands (matches edhpowerlevel.com)
+  nonLandImpact: number;
+  edhScore: number; // linear score (1000 = Power 10)
   avgOnCurveProb: number;
   impactByCmc: Array<{ label: string; impact: number; isTipping: boolean }>;
   scatterPoints: Array<{ x: number; y: number; label: string; color: string }>;
@@ -285,120 +442,244 @@ export interface DeckPlayabilityReport {
   unassignedCustomCount: number;
 }
 
+/**
+ * Interactive Mana Screw vs Sweet Spot vs Mana Flood probability (aligned with edhpowerlevel.com).
+ * Uses ONLY actual lands (incl. MDFC lands) in the library, with a shared target land/turn
+ * so Screw and Flood are strictly disjoint events and Sweet Spot = 100 - Screw - Flood is exact.
+ */
 export function computeInteractiveFloodScrew(
   N: number,
-  effectiveMana: number,
-  missCount: number,
+  totalLands: number,
+  screwTolerance: number,
   targetLands: number,
-  excessCount: number,
-  excessTurn: number,
-  onTheDraw = false
-): { screwPct: number; sweetSpotPct: number; floodPct: number } {
+  floodTolerance: number,
+  _unusedExcessTurn?: number,
+  onTheDraw = true
+): { screwPct: number; sweetSpotPct: number; floodPct: number; screwTurns: number } {
   const safeN = Math.max(1, N);
-  const K = Math.min(safeN, Math.round(effectiveMana));
-  const extraDraw = onTheDraw ? 1 : 0;
+  const K = Math.min(safeN, Math.max(0, Math.round(totalLands)));
+  const baseHand = onTheDraw ? 7 : 6;
+  const target = Math.max(1, Math.round(targetLands));
+  const sTol = Math.max(1, Math.round(screwTolerance));
+  const fTol = Math.max(1, Math.round(floodTolerance));
 
-  // Screw: drawing <= (targetLands - missCount) lands by turn targetLands
-  const nScrew = Math.min(safeN, 6 + targetLands + extraDraw);
-  const screwProb = hypergeomAtMost(safeN, K, nScrew, Math.max(0, targetLands - missCount));
+  // Screw: failing to draw `target` lands within `target + sTol - 1` turns (missing sTol+ land drops)
+  const screwTurns = target + sTol - 1;
+  const nScrew = Math.min(safeN, baseHand + screwTurns);
+  const screwProb = hypergeomAtMost(safeN, K, nScrew, Math.max(0, target - 1));
 
-  // Flood: drawing >= (excessTurn + excessCount) lands by excessTurn
-  const nFlood = Math.min(safeN, 6 + excessTurn + extraDraw);
-  const floodProb = hypergeomAtLeast(safeN, K, nFlood, excessTurn + excessCount);
+  // Flood: drawing `target + fTol` or more lands by turn `target` (having fTol+ excess lands in hand)
+  const nFlood = Math.min(safeN, baseHand + target);
+  const floodProb = hypergeomAtLeast(safeN, K, nFlood, target + fTol);
 
   const screwPct = Math.round(screwProb * 1000) / 10;
   const floodPct = Math.round(floodProb * 1000) / 10;
   const sweetSpotPct = Math.max(0, Math.round((100 - screwPct - floodPct) * 10) / 10);
-  return { screwPct, sweetSpotPct, floodPct };
+  return { screwPct, sweetSpotPct, floodPct, screwTurns };
+}
+
+function getCardProducedColors(
+  c: DeckCard,
+  deckColors: Set<string>
+): Array<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> {
+  const ov = getEdhplOverride(c.name);
+  if (ov?.producer) {
+    return ov.producer;
+  }
+
+  // Prefer official Scryfall produced_mana when present
+  if (Array.isArray(c.producedMana)) {
+    const valid = c.producedMana.filter((x): x is 'W' | 'U' | 'B' | 'R' | 'G' | 'C' =>
+      ['W', 'U', 'B', 'R', 'G', 'C'].includes(x)
+    );
+    if (valid.length > 0) return valid;
+    // If Scryfall explicitly returned [], only fall through for lands with missing/special text
+    if (!isLandOrMdfcLand(c)) return [];
+  }
+
+  const text = (c.oracleText || '').toLowerCase();
+  const type = (c.typeLine || '').toLowerCase();
+  const ci = c.colorIdentity || [];
+  const land = isLandOrMdfcLand(c);
+  const norm = normalizeCardName(c.name);
+
+  const isManaProducer =
+    land ||
+    (/add \{/.test(text) || /add one mana of any/.test(text) || /add two mana of any/.test(text));
+
+  if (!isManaProducer) return [];
+
+  if (
+    text.includes('add one mana of any color') ||
+    text.includes('add two mana of any') ||
+    text.includes('any color in your commander') ||
+    text.includes('any color among') ||
+    norm === 'command tower' ||
+    norm === 'exotic orchard' ||
+    norm === 'city of brass' ||
+    norm === 'mana confluence' ||
+    norm === 'path of ancestry' ||
+    norm === 'arcane signet' ||
+    norm === 'fellwar stone' ||
+    norm === 'birds of paradise' ||
+    norm === 'chromatic lantern'
+  ) {
+    const cols = (['W', 'U', 'B', 'R', 'G'] as const).filter(
+      (col) => deckColors.size === 0 || deckColors.has(col)
+    );
+    return cols.length ? [...cols] : ['W', 'U', 'B', 'R', 'G'];
+  }
+
+  // Generic basic-land fetchers without explicit producedMana
+  if (land && /search your library for a basic land/.test(text)) {
+    const cols = (['W', 'U', 'B', 'R', 'G'] as const).filter(
+      (col) => deckColors.size === 0 || deckColors.has(col)
+    );
+    return cols.length ? [...cols] : ['W', 'U', 'B', 'R', 'G'];
+  }
+
+  const out: Array<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> = [];
+  const checks: Array<['W' | 'U' | 'B' | 'R' | 'G', RegExp, string]> = [
+    ['W', /add[^.\n]*\{w\}|\bplains\b/, 'W'],
+    ['U', /add[^.\n]*\{u\}|\bisland\b/, 'U'],
+    ['B', /add[^.\n]*\{b\}|\bswamp\b/, 'B'],
+    ['R', /add[^.\n]*\{r\}|\bmountain\b/, 'R'],
+    ['G', /add[^.\n]*\{g\}|\bforest\b/, 'G'],
+  ];
+  for (const [k, rx, ciKey] of checks) {
+    if (rx.test(text) || rx.test(type) || (land && ci.includes(ciKey))) {
+      out.push(k);
+    }
+  }
+  if ((out.length === 0 && land) || /add[^.\n]*\{c\}/.test(text)) {
+    out.push('C');
+  }
+  return out;
 }
 
 function estimateManaColorSources(
   cards: DeckCard[],
-  includeNonLandRamp: boolean
+  includeNonLandRamp: boolean,
+  deckColors: Set<string>
 ): {
   sources: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
+  producerCardTotal: number;
   nonLandProducers: number;
 } {
   const sources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+  let producerCardTotal = 0;
   let nonLandProducers = 0;
 
   for (const c of cards) {
     const qty = c.qty || 1;
-    const text = (c.oracleText || '').toLowerCase();
-    const type = (c.typeLine || '').toLowerCase();
-    const ci = c.colorIdentity || [];
-    const land = isLandCard(c.typeLine);
+    const land = isLandOrMdfcLand(c);
+    if (!land && !includeNonLandRamp) continue;
 
-    const isRampProducer =
-      !land &&
-      includeNonLandRamp &&
-      Number(c.cmc || 0) <= 3 &&
-      (/add \{/.test(text) || /add one mana of any/.test(text) || /search your library for.*land/.test(text));
+    const produced = getCardProducedColors(c, deckColors);
+    if (produced.length === 0) continue;
 
-    if (!land && !isRampProducer) continue;
-    const weight = land ? qty : qty * 0.65;
-    if (isRampProducer) nonLandProducers += qty;
+    if (!land) nonLandProducers += qty;
+    producerCardTotal += qty;
 
-    if (
-      text.includes('add one mana of any color') ||
-      text.includes('any color in your commander') ||
-      normalizeCardName(c.name) === 'command tower' ||
-      normalizeCardName(c.name) === 'exotic orchard' ||
-      normalizeCardName(c.name) === 'city of brass' ||
-      normalizeCardName(c.name) === 'mana confluence' ||
-      normalizeCardName(c.name) === 'arcane signet'
-    ) {
-      sources.W += weight;
-      sources.U += weight;
-      sources.B += weight;
-      sources.R += weight;
-      sources.G += weight;
-      continue;
-    }
-
-    let found = false;
-    const checks: Array<[keyof typeof sources, RegExp, string]> = [
-      ['W', /\{w\}|\bplains\b/, 'W'],
-      ['U', /\{u\}|\bisland\b/, 'U'],
-      ['B', /\{b\}|\bswamp\b/, 'B'],
-      ['R', /\{r\}|\bmountain\b/, 'R'],
-      ['G', /\{g\}|\bforest\b/, 'G'],
-    ];
-    for (const [k, rx, ciKey] of checks) {
-      if (rx.test(text) || rx.test(type) || (land && ci.includes(ciKey))) {
-        sources[k] += weight;
-        found = true;
-      }
-    }
-    if (!found || /\{c\}/.test(text)) {
-      sources.C += weight;
+    for (const col of produced) {
+      sources[col] += qty;
     }
   }
 
-  return { sources, nonLandProducers };
+  return { sources, producerCardTotal, nonLandProducers };
 }
 
-function estimateCardImpact(c: DeckCard): number {
-  if (isLandCard(c.typeLine)) return 1.5;
-  let score = 4.2;
+/** Fallback EDHREC rank estimate when Scryfall metadata hasn't been synced yet */
+function estimateFallbackEdhrecRank(c: DeckCard, priceUsd: number): number {
   const role = inferCardStrategicRole(c);
-  if (role === 'ramp' || role === 'draw') score += 2.2;
-  else if (role === 'removal' || role === 'counter' || role === 'wipe') score += 1.9;
-  else score += 1.2;
-
+  if (priceUsd >= 35) return 700;
+  if (priceUsd >= 15) return 1800;
+  if (priceUsd >= 6) return 4200;
+  if (priceUsd >= 2) return 8500;
+  if (role === 'ramp' || role === 'draw' || role === 'removal' || role === 'counter' || role === 'wipe') {
+    return 6500;
+  }
   const rar = (c.rarity || '').toLowerCase();
-  if (rar === 'mythic') score += 1.4;
-  else if (rar === 'rare') score += 0.9;
-  else if (rar === 'uncommon') score += 0.4;
+  if (rar === 'mythic') return 11000;
+  if (rar === 'rare') return 14500;
+  return 18500;
+}
 
-  const price = Number(c.priceEur || 0);
-  if (price > 1) score += Math.min(2.8, Math.log10(price + 1) * 1.4);
+/**
+ * Calculates single-copy Card Impact using the exact edhpowerlevel.com algorithm:
+ * - Price curve (weight 1.25) + EDHREC popularity curve (weight 0.75)
+ * - Reserved List -80% price adjustment (x0.2)
+ * - Land & MDFC land x0.6 multiplier; Basic lands fixed at 2.0
+ * - Card & commander overrides (Sol Ring, top commanders, MLD, etc.)
+ */
+function estimateCardImpact(c: DeckCard, isCommander = false): number {
+  if (isBasicLandName(c.name)) return 2.0;
 
-  const cmc = Number(c.cmc || 0);
-  if (cmc <= 2) score += 1.0;
-  else if (cmc >= 6) score -= 0.4;
+  const ov = getEdhplOverride(c.name);
+  let priceUsd =
+    typeof c.priceUsd === 'number' && c.priceUsd > 0
+      ? c.priceUsd
+      : Number(c.priceEur || 0) * DEFAULT_USD_PER_EUR;
 
-  return Math.round(Math.max(1, Math.min(12, score)) * 10) / 10;
+  if (ov?.price !== undefined) {
+    priceUsd *= ov.price;
+  }
+  if (c.reserved) {
+    priceUsd *= EDHPL_RESERVED_FACTOR;
+  }
+
+  const edhrecRank =
+    typeof c.edhrecRank === 'number' && c.edhrecRank > 0
+      ? c.edhrecRank
+      : estimateFallbackEdhrecRank(c, priceUsd);
+
+  const priceScore = scoreOnCurve(priceUsd, EDHPL_PRICE_CURVE, 1 + EDHPL_FAVOR_PRICE);
+  const popInput = Math.max(0, EDHPL_POP_CURVE[EDHPL_POP_CURVE.length - 1] - edhrecRank);
+  const popScore = scoreOnCurve(popInput, EDHPL_POP_CURVE, 1 - EDHPL_FAVOR_PRICE);
+
+  let impact = priceScore + popScore;
+
+  if (ov?.impact !== undefined) {
+    impact *= ov.impact;
+  }
+  if (isCommander && ov?.commanderImpact !== undefined) {
+    impact *= ov.commanderImpact;
+  }
+  if (isLandOrMdfcLand(c)) {
+    impact *= EDHPL_LAND_FACTOR;
+  }
+
+  return Math.round(Math.max(0.1, impact) * 100) / 100;
+}
+
+function getEffectiveCmc(c: DeckCard): number {
+  if (isLandOrMdfcLand(c)) return 0;
+  const ov = getEdhplOverride(c.name);
+  if (ov?.cmc !== undefined) return ov.cmc;
+  return Math.max(0, Math.round(Number(c.cmc || 0)));
+}
+
+function parseFrontFaceManaPips(manaCost?: string): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
+  if (!manaCost) return { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+  const front = manaCost.includes('//') ? manaCost.split('//')[0] : manaCost;
+  return parseColoredManaPips(front);
+}
+
+/** Extract distinct hybrid pairs like ['W', 'U'] from the front face mana cost for accurate playability */
+function parseHybridPairs(manaCost?: string): Array<['W' | 'U' | 'B' | 'R' | 'G', 'W' | 'U' | 'B' | 'R' | 'G']> {
+  if (!manaCost) return [];
+  const front = manaCost.includes('//') ? manaCost.split('//')[0] : manaCost;
+  const matches = front.match(/\{([^}]+)\}/g) || [];
+  const pairs: Array<['W' | 'U' | 'B' | 'R' | 'G', 'W' | 'U' | 'B' | 'R' | 'G']> = [];
+  for (const token of matches) {
+    const inner = token.slice(1, -1).toUpperCase();
+    if (!inner.includes('/')) continue;
+    const cols = inner
+      .split('/')
+      .filter((p): p is 'W' | 'U' | 'B' | 'R' | 'G' => ['W', 'U', 'B', 'R', 'G'].includes(p));
+    if (cols.length === 2) pairs.push([cols[0], cols[1]]);
+  }
+  return pairs;
 }
 
 function recommendedSourcesForPips(pips: number, turn: number, deckSize: number): number {
@@ -413,30 +694,38 @@ export function computeDeckPlayabilityReport(
   deck: DeckRecord,
   options: PlayabilityOptions = {}
 ): DeckPlayabilityReport {
-  const onTheDraw = Boolean(options.onTheDraw);
+  // In Commander multiplayer, even the starting player draws on Turn 1 (7 + T cards seen)
+  const onTheDraw = options.onTheDraw ?? deck.format === 'Commander';
   const includeNonLandRamp = options.includeNonLandRamp ?? true;
 
   const main = deck.mainboard || [];
-  const allCards: DeckCard[] = [
+  const commanders: DeckCard[] = [
     ...(deck.commander ? [deck.commander] : []),
     ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-    ...main,
   ];
+  const commanderSet = new Set(commanders.map((c) => normalizeCardName(c.name)));
+  const allCards: DeckCard[] = [...commanders, ...main];
 
   const totalDeckCards = main.reduce((s, c) => s + (c.qty || 1), 0);
   const N = Math.max(totalDeckCards, 1);
 
+  const deckColorSet = new Set(getDeckColorIdentity(deck));
+
   let totalLands = 0;
+  let totalLandsInLibrary = 0;
   let totalNonLands = 0;
   let cmcSum = 0;
+  let metaHydratedCount = 0;
+  let nonBasicCount = 0;
 
   const curveMap = new Map<number, { creatures: number; nonCreatures: number }>();
   const curve4Map = new Map<number, { creature: number; instant: number; sorcery: number; other: number }>();
-  const impactCmcMap = new Map<number, number>();
+  const impactByExactCmc = new Map<number, number>();
+  const impactCmcBucketMap = new Map<number, number>();
   for (let i = 0; i <= 7; i++) {
     curveMap.set(i, { creatures: 0, nonCreatures: 0 });
     curve4Map.set(i, { creature: 0, instant: 0, sorcery: 0, other: 0 });
-    impactCmcMap.set(i, 0);
+    impactCmcBucketMap.set(i, 0);
   }
 
   const typeMap = new Map<string, number>();
@@ -447,18 +736,39 @@ export function computeDeckPlayabilityReport(
   let removalCount = 0;
   let counterCount = 0;
   let boardWipeCount = 0;
-  let totalImpact = 0;
+  let nonLandImpact = 0;
+  let landImpact = 0;
+  let maxSpellCmc = 0;
+
+  for (const c of main) {
+    if (isLandOrMdfcLand(c)) {
+      totalLandsInLibrary += c.qty || 1;
+    }
+  }
 
   for (const c of allCards) {
     const qty = c.qty || 1;
+    const isCmd = commanderSet.has(normalizeCardName(c.name)) && Boolean(c.isCommander || commanders.includes(c));
     const typeLabel = getPrimaryCardTypeLabel(c.typeLine);
     typeMap.set(typeLabel, (typeMap.get(typeLabel) || 0) + qty);
 
-    if (isLandCard(c.typeLine)) {
+    if (!isBasicLandName(c.name)) {
+      nonBasicCount++;
+      if (typeof c.edhrecRank === 'number' && c.edhrecRank > 0) {
+        metaHydratedCount++;
+      }
+    }
+
+    const imp = estimateCardImpact(c, isCmd);
+    const land = isLandOrMdfcLand(c);
+
+    if (land) {
       totalLands += qty;
+      landImpact += imp * qty;
     } else {
       totalNonLands += qty;
-      const cmc = Math.max(0, Math.round(Number(c.cmc || 0)));
+      const cmc = getEffectiveCmc(c);
+      if (cmc > maxSpellCmc) maxSpellCmc = cmc;
       cmcSum += cmc * qty;
       const bucket = Math.min(7, cmc);
 
@@ -472,11 +782,11 @@ export function computeDeckPlayabilityReport(
       else if (typeLabel === 'Stregonerie') entry4.sorcery += qty;
       else entry4.other += qty;
 
-      const imp = estimateCardImpact(c);
-      totalImpact += imp * qty;
-      impactCmcMap.set(bucket, (impactCmcMap.get(bucket) || 0) + imp * qty);
+      nonLandImpact += imp * qty;
+      impactByExactCmc.set(cmc, (impactByExactCmc.get(cmc) || 0) + imp * qty);
+      impactCmcBucketMap.set(bucket, (impactCmcBucketMap.get(bucket) || 0) + imp * qty);
 
-      const pips = parseColoredManaPips(c.manaCost);
+      const pips = parseFrontFaceManaPips(c.manaCost);
       const hasPips = Object.values(pips).some((v) => v > 0);
       if (hasPips) {
         for (const k of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
@@ -497,51 +807,67 @@ export function computeDeckPlayabilityReport(
     }
   }
 
-  const { sources: landSources, nonLandProducers } = estimateManaColorSources(main, includeNonLandRamp);
-  const effectiveManaSources = Math.round((totalLands + (includeNonLandRamp ? nonLandProducers * 0.65 : 0)) * 10) / 10;
+  const totalImpact = nonLandImpact + landImpact;
+  const hasFullScryfallMeta = nonBasicCount === 0 || metaHydratedCount / nonBasicCount >= 0.7;
+
+  const { sources: landSources, producerCardTotal, nonLandProducers } = estimateManaColorSources(
+    main,
+    includeNonLandRamp,
+    deckColorSet
+  );
+  const effectiveManaSources = Math.round((totalLandsInLibrary + (includeNonLandRamp ? nonLandProducers : 0)) * 10) / 10;
 
   const avgCmc = totalNonLands > 0 ? cmcSum / totalNonLands : 0;
   const avgCmcWithLands = allCards.length > 0 ? cmcSum / Math.max(1, totalLands + totalNonLands) : 0;
+  const commanderCmc = commanders.reduce((m, c) => Math.max(m, getEffectiveCmc(c)), 0);
 
-  const extraDraw = onTheDraw ? 1 : 0;
-  const Kmana = Math.min(N, Math.round(effectiveManaSources));
-  const prob3LandsByT3 = hypergeomAtLeast(N, Kmana, Math.min(N, 9 + extraDraw), 3) * 100;
-  const prob4LandsByT4 = hypergeomAtLeast(N, Kmana, Math.min(N, 10 + extraDraw), 4) * 100;
-  const probFloodOpening = hypergeomAtLeast(N, totalLands, Math.min(N, 7), 5) * 100;
+  const baseHand = onTheDraw ? 7 : 6;
+  const Klands = Math.min(N, totalLandsInLibrary);
+  const prob3LandsByT3 = hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 3), 3) * 100;
+  const prob4LandsByT4 = hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 4), 4) * 100;
+  const probFloodOpening = hypergeomAtLeast(N, Klands, Math.min(N, 7), 5) * 100;
   const probScrewOpening =
-    (hypergeomExact(N, totalLands, Math.min(N, 7), 0) +
-      hypergeomExact(N, totalLands, Math.min(N, 7), 1)) *
+    (hypergeomExact(N, Klands, Math.min(N, 7), 0) +
+      hypergeomExact(N, Klands, Math.min(N, 7), 1)) *
     100;
   const probKeepableOpening =
-    (hypergeomExact(N, totalLands, Math.min(N, 7), 2) +
-      hypergeomExact(N, totalLands, Math.min(N, 7), 3) +
-      hypergeomExact(N, totalLands, Math.min(N, 7), 4)) *
+    (hypergeomExact(N, Klands, Math.min(N, 7), 2) +
+      hypergeomExact(N, Klands, Math.min(N, 7), 3) +
+      hypergeomExact(N, Klands, Math.min(N, 7), 4)) *
     100;
 
-  // Tipping Point (CMC reaching >= 65% cumulative non-land Impact)
+  // Tipping Point (exact edhpowerlevel.com: first CMC where cumulative non-land impact > 65%)
   let cumImp = 0;
-  let tippingPointCmc = 4;
-  for (let i = 0; i <= 7; i++) {
-    cumImp += impactCmcMap.get(i) || 0;
-    if (totalImpact > 0 && cumImp / totalImpact >= 0.65) {
-      tippingPointCmc = i;
-      break;
+  let tippingPointCmc = Math.max(1, Math.round(avgCmc));
+  if (nonLandImpact > 0) {
+    for (let i = 0; i <= Math.max(7, maxSpellCmc); i++) {
+      cumImp += impactByExactCmc.get(i) || 0;
+      if (cumImp > nonLandImpact * 0.65) {
+        tippingPointCmc = i;
+        break;
+      }
     }
   }
 
-  // Per-card Playability Table
+  // Per-card Playability Table (includes commanders + mainboard, matching edhpowerlevel.com)
   const cardRows: CardPlayabilityRow[] = [];
   const scatterPoints: DeckPlayabilityReport['scatterPoints'] = [];
   let probSum = 0;
   let probWeight = 0;
 
-  for (const c of main) {
-    const land = isLandCard(c.typeLine);
-    const cmc = Math.max(0, Math.round(Number(c.cmc || 0)));
+  const evalCards: Array<{ card: DeckCard; isCmd: boolean }> = [
+    ...commanders.map((card) => ({ card, isCmd: true })),
+    ...main.map((card) => ({ card, isCmd: false })),
+  ];
+
+  for (const { card: c, isCmd } of evalCards) {
+    const land = isLandOrMdfcLand(c);
+    const cmc = getEffectiveCmc(c);
     const turnTarget = Math.max(1, cmc);
-    const cardsSeen = Math.min(N, 6 + turnTarget + extraDraw);
-    const pips = parseColoredManaPips(c.manaCost);
-    const imp = estimateCardImpact(c);
+    const cardsSeen = Math.min(N, baseHand + cmc);
+    const pips = parseFrontFaceManaPips(c.manaCost);
+    const hybridPairs = parseHybridPairs(c.manaCost);
+    const imp = estimateCardImpact(c, isCmd);
 
     let combined = 100;
     const colorSourcesReal = {
@@ -560,41 +886,63 @@ export function computeDeckPlayabilityReport(
     };
 
     if (!land) {
-      const landProb = cmc === 0 ? 1 : hypergeomAtLeast(N, Kmana, cardsSeen, cmc);
-      let colorProb = 1;
-      for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
-        if (pips[col] > 0) {
-          const pCol = hypergeomAtLeast(
-            N,
-            Math.min(N, Math.round(landSources[col])),
-            cardsSeen,
-            Math.ceil(pips[col])
-          );
-          colorProb *= pCol;
+      if (cmc === 0) {
+        combined = 100;
+      } else {
+        // Compound probability matching edhpowerlevel.com:
+        // P(>= cmc lands in cardsSeen) * prod_c P(>= strictPips[c] producers in cardsSeen)
+        const landProb = hypergeomAtLeast(N, Klands, cardsSeen, cmc);
+        let colorProb = 1;
+
+        // Subtract hybrid halves before checking strict colored pips so {W/U} isn't required to have BOTH W and U
+        const strictPips = { ...pips };
+        for (const [c1, c2] of hybridPairs) {
+          strictPips[c1] = Math.max(0, strictPips[c1] - 0.5);
+          strictPips[c2] = Math.max(0, strictPips[c2] - 0.5);
+          const unionSources = Math.min(N, Math.round(landSources[c1] + landSources[c2]));
+          colorProb *= hypergeomAtLeast(N, unionSources, cardsSeen, 1);
         }
+
+        for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
+          const req = Math.round(strictPips[col]);
+          if (req > 0) {
+            const pCol = hypergeomAtLeast(
+              N,
+              Math.min(N, Math.round(landSources[col])),
+              cardsSeen,
+              req
+            );
+            colorProb *= pCol;
+          }
+        }
+        combined = Math.round(landProb * colorProb * 1000) / 10;
       }
-      combined = Math.round(landProb * colorProb * 1000) / 10;
+
       probSum += combined * (c.qty || 1);
       probWeight += c.qty || 1;
 
       scatterPoints.push({
-        x: Math.min(7, cmc),
+        x: Math.min(10, cmc),
         y: imp,
         label: c.name,
         color: combined >= 78 ? '#34d399' : combined >= 58 ? '#fbbf24' : '#f43f5e',
       });
     }
 
-    const probDrawByTurn = Math.round(hypergeomAtLeast(N, c.qty || 1, cardsSeen, 1) * 1000) / 10;
+    const probDrawByTurn = isCmd
+      ? 100
+      : Math.round(hypergeomAtLeast(N, c.qty || 1, Math.min(N, baseHand + turnTarget), 1) * 1000) / 10;
     const status: CardPlayabilityRow['status'] =
       combined >= 78 ? 'ottima' : combined >= 58 ? 'buona' : 'rischiosa';
 
     cardRows.push({
+      id: `${isCmd ? 'cmd' : 'm'}_${c.id || c.name}`,
       name: c.name,
       qty: c.qty || 1,
       cmc,
       manaCost: c.manaCost || '',
       isLand: land,
+      isCommander: isCmd,
       pips,
       turnToCast: turnTarget,
       impact: imp,
@@ -608,27 +956,29 @@ export function computeDeckPlayabilityReport(
 
   const avgOnCurveProb = probWeight > 0 ? Math.round((probSum / probWeight) * 10) / 10 : 0;
 
-  // EDHPowerLevel derived metrics
-  const efficiencyScore =
+  // Exact EDHPowerLevel derived metrics: Efficiency -> Score -> Power Level
+  const gCurve = (avgCmc + tippingPointCmc) / 2;
+  const effRatioRaw = (EDHPL_CMC_CEILING - gCurve) / (EDHPL_CMC_CEILING - EDHPL_CMC_FLOOR);
+  const effRatioClamped = Math.max(0, Math.min(1.15, effRatioRaw));
+  const efficiencyScore = Math.round(Math.max(0, Math.min(10, effRatioRaw * 10)) * 100) / 100;
+  const efficiencyMultiplier =
     Math.round(
-      Math.max(1, Math.min(10, 10 - Math.max(0, avgCmc - 1.8) * 1.9 + (avgOnCurveProb - 65) * 0.04)) *
-        10
-    ) / 10;
+      (EDHPL_EFFICIENCY_MIN + (EDHPL_EFFICIENCY_MAX - EDHPL_EFFICIENCY_MIN) * effRatioClamped) * 1000
+    ) / 1000;
 
-  let powerRaw = 3.8 + efficiencyScore * 0.28 + (totalImpact / Math.max(1, totalNonLands)) * 0.35;
-  if (rampCount >= 10) powerRaw += 0.6;
-  if (drawCount >= 10) powerRaw += 0.6;
-  if (removalCount + counterCount >= 10) powerRaw += 0.5;
-  const powerScore = Math.max(1, Math.min(10, Math.round(powerRaw * 10) / 10));
-  const edhScore = Math.round(powerScore * 100);
+  const edhScore = Math.max(0, Math.round(totalImpact * efficiencyMultiplier));
+  const powerScore =
+    Math.round(Math.max(0, Math.min(10, scoreOnCurve(edhScore, EDHPL_POWER_CURVE, 1))) * 100) / 100;
   const powerLabel =
-    powerScore >= 8.5
+    powerScore >= 9
       ? 'Competitivo / cEDH'
-      : powerScore >= 7
+      : powerScore >= 7.7
       ? 'Ottimizzato / High Power'
-      : powerScore >= 5.5
-      ? 'Focalizzato / Upgraded'
-      : 'Casual / Precon';
+      : powerScore >= 6.7
+      ? 'Upgraded / Forte'
+      : powerScore >= 4.7
+      ? 'Core / Precon Moderno'
+      : 'Casual / Tematico';
 
   // Custom Groups draw probabilities (including empty defined groups + single-draw share + unassigned count!)
   const groupCounts = new Map<string, number>();
@@ -654,24 +1004,29 @@ export function computeDeckPlayabilityReport(
       count,
       singleDrawPct: Math.round((count / N) * 1000) / 10,
       probOpening7: Math.round(hypergeomAtLeast(N, count, Math.min(N, 7), 1) * 1000) / 10,
-      probTurn3: Math.round(hypergeomAtLeast(N, count, Math.min(N, 10), 1) * 1000) / 10,
-      probTurn5: Math.round(hypergeomAtLeast(N, count, Math.min(N, 12), 1) * 1000) / 10,
-      probTurn8: Math.round(hypergeomAtLeast(N, count, Math.min(N, 15), 1) * 1000) / 10,
+      probTurn3: Math.round(hypergeomAtLeast(N, count, Math.min(N, baseHand + 3), 1) * 1000) / 10,
+      probTurn5: Math.round(hypergeomAtLeast(N, count, Math.min(N, baseHand + 5), 1) * 1000) / 10,
+      probTurn8: Math.round(hypergeomAtLeast(N, count, Math.min(N, baseHand + 8), 1) * 1000) / 10,
     }))
     .sort((a, b) => b.count - a.count);
 
+  // % of Mana Symbols vs % of Producers (matching edhpowerlevel.com: only show colors with pips > 0!)
   const totalColoredPips = Math.max(1, pipCounts.W + pipCounts.U + pipCounts.B + pipCounts.R + pipCounts.G);
-  const totalColoredSources = Math.max(
-    1,
-    landSources.W + landSources.U + landSources.B + landSources.R + landSources.G
-  );
+  const safeProducerTotal = Math.max(1, producerCardTotal);
   const pipVsSourcePct = (['W', 'U', 'B', 'R', 'G'] as const)
-    .filter((k) => pipCounts[k] > 0 || landSources[k] > 0)
-    .map((k) => ({
-      colorKey: k,
-      pipPct: (pipCounts[k] / totalColoredPips) * 100,
-      sourcePct: (landSources[k] / totalColoredSources) * 100,
-    }));
+    .filter((k) => pipCounts[k] > 0)
+    .map((k) => {
+      const pipPct = (pipCounts[k] / totalColoredPips) * 100;
+      const sourcePct = (landSources[k] / safeProducerTotal) * 100;
+      return {
+        colorKey: k,
+        pipPct,
+        sourcePct,
+        pipCount: Math.round(pipCounts[k] * 10) / 10,
+        sourceCount: Math.round(landSources[k]),
+        lowProducers: pipPct > sourcePct,
+      };
+    });
 
   const topImpactCards = cardRows
     .filter((r) => !r.isLand)
@@ -690,11 +1045,14 @@ export function computeDeckPlayabilityReport(
   return {
     totalDeckCards,
     totalLands,
+    totalLandsInLibrary,
     nonLandManaProducers: nonLandProducers,
     effectiveManaSources,
     totalNonLands,
     avgCmc: Math.round(avgCmc * 100) / 100,
     avgCmcWithLands: Math.round(avgCmcWithLands * 100) / 100,
+    commanderCmc,
+    hasFullScryfallMeta,
     curveBuckets: Array.from(curveMap.entries()).map(([cmc, v]) => ({
       label: cmc === 7 ? '7+' : String(cmc),
       creatures: v.creatures,
@@ -720,13 +1078,15 @@ export function computeDeckPlayabilityReport(
     powerLabel,
     tippingPointCmc,
     efficiencyScore,
+    efficiencyMultiplier,
     totalImpact: Math.round(totalImpact * 10) / 10,
+    nonLandImpact: Math.round(nonLandImpact * 10) / 10,
     edhScore,
     avgOnCurveProb,
-    impactByCmc: Array.from(impactCmcMap.entries()).map(([cmc, imp]) => ({
+    impactByCmc: Array.from(impactCmcBucketMap.entries()).map(([cmc, imp]) => ({
       label: cmc === 7 ? '7+' : String(cmc),
       impact: Math.round(imp * 10) / 10,
-      isTipping: cmc === tippingPointCmc,
+      isTipping: cmc === Math.min(7, tippingPointCmc),
     })),
     scatterPoints,
     topImpactCards,
@@ -783,7 +1143,7 @@ const EXTRA_TURNS = new Set(
     "karn's temporal sundering", 'part the waterveil', 'savor the moment', 'temporal trespass',
     'time sieve', 'emrakul, the promised end', 'medomai the ageless', 'ichormoon gauntlet',
     'sage of hours', 'final fortune', 'last chance', "warrior's oath", 'notorious throng',
-    'stitch in time', 'plea for power', 'timesifter', 'uggin\'s nexus', 'lighthouse chronologist',
+    'stitch in time', 'plea for power', 'timesifter', "ugin's nexus", 'lighthouse chronologist',
     'magosi, the waterveil', 'gonti\'s aether heart', 'second chance', 'seedtime',
   ].map(normalizeCardName)
 );
@@ -875,6 +1235,7 @@ export async function fetchOfficialGameChangers(forceRefresh = false): Promise<S
         liveGameChangers = names;
         return names;
       } catch {
+        gcFetchPromise = null;
         return FALLBACK_GAME_CHANGERS;
       }
     })();
@@ -911,8 +1272,10 @@ export function evaluateCommanderBracket(
   ];
 
   const nameMap = new Map<string, DeckCard>();
+  const uniqueCardsByNorm = new Map<string, DeckCard>();
   for (const c of allCards) {
     const norm = normalizeCardName(c.name);
+    if (!uniqueCardsByNorm.has(norm)) uniqueCardsByNorm.set(norm, c);
     nameMap.set(norm, c);
     if (norm.includes('//')) nameMap.set(norm.split('//')[0].trim(), c);
   }
@@ -923,32 +1286,39 @@ export function evaluateCommanderBracket(
   const tutors: string[] = [];
   const fastManaAndFree: string[] = [];
 
-  for (const [norm, card] of nameMap) {
+  for (const [norm, card] of uniqueCardsByNorm) {
+    const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
     const text = (card.oracleText || '').toLowerCase();
-    if (gcSet.has(norm)) gameChangers.push(card.name);
+    if (gcSet.has(norm) || gcSet.has(frontNorm)) gameChangers.push(card.name);
 
     // MLD: curated list + oracle regex fallback
     if (
       MASS_LAND_DENIAL.has(norm) ||
+      MASS_LAND_DENIAL.has(frontNorm) ||
       /destroy all lands|each player sacrifices .* lands|lands don't untap during/.test(text)
     ) {
       mldCards.push(card.name);
     }
 
     // Extra Turns: curated list + oracle regex fallback
-    if (EXTRA_TURNS.has(norm) || /take an extra turn after this one|take two extra turns/.test(text)) {
+    if (
+      EXTRA_TURNS.has(norm) ||
+      EXTRA_TURNS.has(frontNorm) ||
+      /take an extra turn after this one|take two extra turns/.test(text)
+    ) {
       extraTurnCards.push(card.name);
     }
 
     // Non-Land Tutors: curated list + oracle regex fallback
     if (
       FAST_TUTORS.has(norm) ||
+      FAST_TUTORS.has(frontNorm) ||
       (/search your library for (a|an|up to) /.test(text) && !/search your library for (a |up to .*)?(basic )?(forest|plains|island|swamp|mountain|land)/.test(text))
     ) {
       tutors.push(card.name);
     }
 
-    if (FAST_MANA_AND_FREE_SPELLS.has(norm)) {
+    if (FAST_MANA_AND_FREE_SPELLS.has(norm) || FAST_MANA_AND_FREE_SPELLS.has(frontNorm)) {
       fastManaAndFree.push(card.name);
     }
   }

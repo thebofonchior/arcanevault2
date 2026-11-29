@@ -122,6 +122,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
 
       onSaved?.(targetId);
       onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante il salvataggio dell\'album.', 'error');
     } finally {
       setSaving(false);
       setProgress('');

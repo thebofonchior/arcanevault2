@@ -305,7 +305,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         oracleText: active.oracleText,
         image: activeImage,
         imageBack: activeImageBack,
-        priceEur: parseFloat(priceEur) || 0,
+        priceEur: parseFloat(priceEur.replace(',', '.')) || 0,
         qty: 1,
         foil,
         legalities: active.legalities,
@@ -316,7 +316,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
   };
 
-  const delta = computePriceDelta(parseFloat(priceEur) || 0, parseFloat(initialPrice) || 0, qty);
+  const parsedPriceEur = parseFloat(priceEur.replace(',', '.')) || 0;
+  const parsedInitPrice = parseFloat(initialPrice.replace(',', '.')) || 0;
+  const delta = computePriceDelta(parsedPriceEur, parsedInitPrice, qty);
   const rarInfo = RARITY_LABELS[(activeRarity || '').toLowerCase()];
   const shownImg =
     flipped && activeImageBack
@@ -437,7 +439,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Quotazione:</span>
                   <span className="font-bold text-emerald-300">
-                    {formatEur(parseFloat(priceEur) || 0)}
+                    {formatEur(parsedPriceEur)}
                   </span>
                 </div>
                 {delta.hasDelta && (
@@ -622,7 +624,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   Edizione / Stampa {loadingPrints ? '(caricamento stampe Scryfall...)' : `(${printings.length})`}
                 </label>
                 <select
-                  value={activeScryfallId || '__keep__'}
+                  value={
+                    activeScryfallId && printings.some((p) => p.id === activeScryfallId)
+                      ? activeScryfallId
+                      : '__keep__'
+                  }
                   onChange={(e) => {
                     const chosen = printings.find((p) => p.id === e.target.value);
                     if (chosen) {

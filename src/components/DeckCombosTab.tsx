@@ -9,13 +9,16 @@ import {
   CheckCircle2,
   Sparkles,
   AlertTriangle,
+  Copy,
 } from 'lucide-react';
 import type { DeckRecord } from '../types/mtg';
 import {
   findDeckCombosSpellbook,
+  getDeckComboSignature,
   type DeckComboScanResult,
   type DetectedDeckCombo,
 } from '../lib/spellbookCombos';
+import { exportDeckToTxt } from '../lib/parsers';
 import {
   getFallbackCardSvg,
   handleCardImgError,
@@ -66,10 +69,12 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck }) => {
     }
   };
 
+  const deckSig = useMemo(() => getDeckComboSignature(deck), [deck]);
+
   useEffect(() => {
     runScan(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deck.id, deck.mainboard.length, deck.commander?.name, deck.partnerCommander?.name]);
+  }, [deckSig]);
 
   const filterList = (list: DetectedDeckCombo[], isAlmost: boolean) =>
     list.filter((c) => {
@@ -325,6 +330,34 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck }) => {
           </div>
         </div>
       </div>
+
+      {scan?.notice && (
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2 max-w-2xl leading-relaxed">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+            <div>
+              <div className="font-bold text-amber-200 mb-0.5">
+                {scan.corsBlocked
+                  ? 'Scansione Live bloccata da CORS — attivo motore locale'
+                  : 'Commander Spellbook temporaneamente non raggiungibile — attivo motore locale'}
+              </div>
+              <p className="text-amber-100/90">{scan.notice}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await navigator.clipboard.writeText(exportDeckToTxt(deck)).catch(() => {});
+              addToast('Lista copiata! Incollala su Commander Spellbook Find My Combos.', 'info');
+              window.open('https://commanderspellbook.com/find-my-combos/', '_blank', 'noopener,noreferrer');
+            }}
+            className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" /> Copia Lista &amp; Apri Spellbook
+            <ExternalLink className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">

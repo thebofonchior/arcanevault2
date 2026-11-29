@@ -21,7 +21,7 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { getFallbackCardSvg, handleCardImgError } from '../lib/mtgUtils';
-import { ManaCost, OracleText } from './ManaSymbol';
+import { ManaCost } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
 export interface SimpleTablePlayer {
@@ -335,6 +335,7 @@ export const QuickCardLookupModal: React.FC<{
       setResults([]);
       return;
     }
+    let alive = true;
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
@@ -342,14 +343,17 @@ export const QuickCardLookupModal: React.FC<{
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setResults(res.data.slice(0, 12));
+        if (alive) setResults(res.data.slice(0, 12));
       } catch {
-        setResults([]);
+        if (alive) setResults([]);
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     }, 320);
-    return () => clearTimeout(timer);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
   }, [query, open]);
 
   if (!open) return null;
@@ -501,7 +505,18 @@ export const SaveMatchModal: React.FC<{
         : [...players].sort((a, b) => b.life - a.life)[0];
     setWinnerId(best?.id || players[0].id);
     setNotes('');
-  }, [open, players]);
+    // Initialize only when modal opens so live match timer ticks never wipe user input
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 

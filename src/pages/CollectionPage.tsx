@@ -183,6 +183,7 @@ export const CollectionPage: React.FC = () => {
       setUnownedResults([]);
       return;
     }
+    let alive = true;
     const timer = setTimeout(async () => {
       setLoadingUnowned(true);
       try {
@@ -190,16 +191,21 @@ export const CollectionPage: React.FC = () => {
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setUnownedResults(
-          res.data.filter((sc) => !ownedNames.has(normalizeCardName(sc.name))).slice(0, 15)
-        );
+        if (alive) {
+          setUnownedResults(
+            res.data.filter((sc) => !ownedNames.has(normalizeCardName(sc.name))).slice(0, 15)
+          );
+        }
       } catch {
-        setUnownedResults([]);
+        if (alive) setUnownedResults([]);
       } finally {
-        setLoadingUnowned(false);
+        if (alive) setLoadingUnowned(false);
       }
     }, 450);
-    return () => clearTimeout(timer);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
   }, [search, ownedNames]);
 
   const filtered = useMemo(() => {

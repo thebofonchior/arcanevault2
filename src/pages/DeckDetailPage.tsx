@@ -20,7 +20,6 @@ import {
   Info,
   X,
   Star,
-  Crown,
   Globe,
   Tag,
   Loader2,
@@ -34,7 +33,7 @@ import {
   Infinity as InfinityIcon,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import type { DeckCard, DeckFormat, DeckRecord, DeckZone } from '../types/mtg';
+import type { DeckCard, DeckFormat, DeckZone } from '../types/mtg';
 import {
   ROLE_LABELS,
   downloadTextFile,
@@ -174,6 +173,22 @@ export const DeckDetailPage: React.FC = () => {
   const [sDesc, setSDesc] = useState('');
   const [sCi, setSCi] = useState<string[]>([]);
 
+  // Reset transient per-deck UI state when switching between decks
+  useEffect(() => {
+    setHoveredCard(null);
+    setPreviewFlipped(false);
+    setActionCard(null);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    setFilterSearch('');
+  }, [deckId]);
+
+  useEffect(() => {
+    if (!wishlists.some((w) => w.id === bulkWishlistId) && wishlists[0]) {
+      setBulkWishlistId(wishlists[0].id);
+    }
+  }, [wishlists, bulkWishlistId]);
+
   // Live Game Changers sync for Bracket
   const [gcSet, setGcSet] = useState<Set<string> | undefined>(undefined);
   useEffect(() => {
@@ -186,6 +201,7 @@ export const DeckDetailPage: React.FC = () => {
       setAddResults([]);
       return;
     }
+    let alive = true;
     const t = setTimeout(async () => {
       setSearchingAdd(true);
       try {
@@ -193,14 +209,17 @@ export const DeckDetailPage: React.FC = () => {
           order: 'edhrec',
           includeMultilingual: true,
         });
-        setAddResults(res.data.slice(0, 8));
+        if (alive) setAddResults(res.data.slice(0, 8));
       } catch {
-        setAddResults([]);
+        if (alive) setAddResults([]);
       } finally {
-        setSearchingAdd(false);
+        if (alive) setSearchingAdd(false);
       }
     }, 280);
-    return () => clearTimeout(t);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
   }, [addQuery, addSource]);
 
   const collectionAdderMatches = useMemo(() => {
@@ -503,6 +522,11 @@ export const DeckDetailPage: React.FC = () => {
           imageBack: c.imageBack || base.imageBack,
           legalities: base.legalities,
           priceEur: base.priceEur && base.priceEur > 0 ? base.priceEur : c.priceEur,
+          priceUsd: base.priceUsd ?? c.priceUsd,
+          edhrecRank: base.edhrecRank ?? c.edhrecRank,
+          reserved: base.reserved ?? c.reserved,
+          producedMana: base.producedMana ?? c.producedMana,
+          layout: base.layout || c.layout,
         };
       };
       await saveDeck({
@@ -514,6 +538,8 @@ export const DeckDetailPage: React.FC = () => {
         maybeboard: deck.maybeboard.map(hydrate),
       });
       addToast('Legalità, costi mana e identità colore aggiornati da Scryfall!', 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la verifica su Scryfall.', 'error');
     } finally {
       setVerifyingLegality(false);
     }
@@ -560,16 +586,37 @@ export const DeckDetailPage: React.FC = () => {
     addToast(`Gruppo "${groupName}" eliminato.`, 'info');
   };
 
+  const mergeCardsIntoZone = (zoneList: DeckCard[], incoming: DeckCard[]): DeckCard[] => {
+    const out = [...zoneList];
+    for (const item of incoming) {
+      const k = normalizeCardName(item.name);
+      const idx = out.findIndex((c) => normalizeCardName(c.name) === k);
+      if (idx >= 0) {
+        out[idx] = { ...out[idx], qty: (out[idx].qty || 1) + (item.qty || 1) };
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  };
+
   const handleBulkMoveZone = async (dest: DeckZone | 'commander') => {
     if (!selectedIds.size) return;
     if (dest === 'commander') {
       const first = zoneCards.find((c) => selectedIds.has(c.id));
       if (!first) return;
       const remaining = zoneCards.filter((c) => c.id !== first.id);
+      const displaced = deck.commander;
+      let nextMain = activeZone === 'mainboard' ? remaining : [...deck.mainboard];
+      if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(first.name)) {
+        nextMain = mergeCardsIntoZone(nextMain, [{ ...displaced, id: generateId('dc'), qty: 1, isCommander: false }]);
+      }
       await saveDeck({
         ...deck,
         commander: { ...first, qty: 1, isCommander: true },
+        coverImage: first.image || deck.coverImage,
         [activeZone]: remaining,
+        mainboard: nextMain,
       });
       setSelectedIds(new Set());
       addToast(`"${first.name}" spostato a Comandante!`, 'success');
@@ -581,7 +628,7 @@ export const DeckDetailPage: React.FC = () => {
     await saveDeck({
       ...deck,
       [activeZone]: remaining,
-      [dest]: [...(deck[dest] || []), ...moving],
+      [dest]: mergeCardsIntoZone(deck[dest] || [], moving),
     });
     addToast(`${moving.length} carte spostate in ${dest}`, 'success');
     setSelectedIds(new Set());
@@ -625,6 +672,24 @@ export const DeckDetailPage: React.FC = () => {
       const existingGroupNames = new Set((deck.customGroups || []).map((g) => g.name));
       const nextCustomGroups = [...(deck.customGroups || [])];
 
+      const pushOrMerge = (list: DeckCard[], item: DeckCard) => {
+        const k = normalizeCardName(item.name);
+        const idx = list.findIndex((c) => normalizeCardName(c.name) === k);
+        if (idx >= 0) {
+          const mergedGroups = Array.from(
+            new Set([...getCardCustomGroups(list[idx]), ...getCardCustomGroups(item)])
+          );
+          list[idx] = {
+            ...list[idx],
+            qty: (list[idx].qty || 1) + (item.qty || 1),
+            customGroups: mergedGroups.length ? mergedGroups : list[idx].customGroups,
+            customGroup: mergedGroups[0] || list[idx].customGroup,
+          };
+        } else {
+          list.push(item);
+        }
+      };
+
       for (const p of parsed.entries) {
         const sc = findResolvedCard(p, lookup);
         const item: DeckCard = sc
@@ -655,13 +720,13 @@ export const DeckDetailPage: React.FC = () => {
         if (p.zone === 'commander') {
           if (!nextCmd) nextCmd = { ...item, qty: 1, isCommander: true };
           else if (!nextPartner) nextPartner = { ...item, qty: 1, isCommander: true };
-          else nextMain.push(item);
+          else pushOrMerge(nextMain, item);
         } else if (p.zone === 'sideboard') {
-          nextSide.push(item);
+          pushOrMerge(nextSide, item);
         } else if (p.zone === 'maybeboard') {
-          nextMaybe.push(item);
+          pushOrMerge(nextMaybe, item);
         } else {
-          nextMain.push(item);
+          pushOrMerge(nextMain, item);
         }
       }
 
@@ -678,6 +743,8 @@ export const DeckDetailPage: React.FC = () => {
       setImportText('');
       setImportOpen(false);
       addToast(`Importate ${parsed.entries.length} righe nel mazzo e salvate!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante l\'importazione nel mazzo.', 'error');
     } finally {
       setImporting(false);
     }
@@ -685,11 +752,18 @@ export const DeckDetailPage: React.FC = () => {
 
   // Proxy A4 filtered cards & standalone HTML generator
   const proxyCards = (() => {
-    const raw: Array<{ name: string; image?: string; qty: number }> = [];
+    const raw: Array<{ name: string; image?: string; scryfallId?: string; setCode?: string; collectorNumber?: string; qty: number }> = [];
     if (proxyScope === 'missing') {
       for (const m of economy.missingList) {
         if (!proxyIncludeBasics && isBasicLandName(m.card.name)) continue;
-        raw.push({ name: m.card.name, image: m.card.image, qty: m.missingQty });
+        raw.push({
+          name: m.card.name,
+          image: m.card.image,
+          scryfallId: m.card.scryfallId,
+          setCode: m.card.setCode,
+          collectorNumber: m.card.collectorNumber,
+          qty: m.missingQty,
+        });
       }
     } else {
       const list = [
@@ -700,25 +774,34 @@ export const DeckDetailPage: React.FC = () => {
       ];
       for (const c of list) {
         if (!proxyIncludeBasics && isBasicLandName(c.name)) continue;
-        raw.push({ name: c.name, image: c.image, qty: c.qty || 1 });
+        raw.push({
+          name: c.name,
+          image: c.image,
+          scryfallId: c.scryfallId,
+          setCode: c.setCode,
+          collectorNumber: c.collectorNumber,
+          qty: c.qty || 1,
+        });
       }
     }
     return raw.flatMap((c) => Array.from({ length: c.qty }).map(() => c));
   })();
 
   const handleDownloadProxyHtml = () => {
+    const escHtml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const pages: string[] = [];
     for (let i = 0; i < proxyCards.length; i += 9) {
       const slice = proxyCards.slice(i, i + 9);
       const imgs = slice
         .map(
           (c) =>
-            `<img src="${c.image || getFallbackCardSvg(c.name)}" alt="${c.name.replace(/"/g, '&quot;')}" />`
+            `<img src="${escHtml(getCardImageUrl(c))}" alt="${escHtml(c.name)}" />`
         )
         .join('');
       pages.push(`<div class="page">${imgs}</div>`);
     }
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Proxy A4 - ${deck.name}</title><style>@page{size:A4;margin:6mm}body{margin:0;background:#fff}.page{display:grid;grid-template-columns:repeat(3,63mm);gap:1.5mm;justify-content:center;page-break-after:always;padding-top:4mm}img{width:63mm;height:88mm;object-fit:cover;border:0.25mm dashed #94a3b8;box-sizing:border-box}</style></head><body>${pages.join('')}</body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Proxy A4 - ${escHtml(deck.name)}</title><style>@page{size:A4;margin:6mm}body{margin:0;background:#fff}.page{display:grid;grid-template-columns:repeat(3,63mm);gap:1.5mm;justify-content:center;page-break-after:always;padding-top:4mm}img{width:63mm;height:88mm;object-fit:cover;border:0.25mm dashed #94a3b8;box-sizing:border-box}</style></head><body>${pages.join('')}</body></html>`;
     downloadTextFile(`proxy-${deck.name.replace(/\s+/g, '_')}.html`, html, 'text/html;charset=utf-8');
     addToast('File HTML A4 pronto per la stampa scaricato!', 'success');
   };
@@ -2442,8 +2525,9 @@ export const DeckDetailPage: React.FC = () => {
               {proxyCards.map((c, idx) => (
                 <img
                   key={`${c.name}_${idx}`}
-                  src={c.image || getFallbackCardSvg(c.name)}
+                  src={getCardImageUrl(c)}
                   alt={c.name}
+                  onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                   className="proxy-card-print w-full aspect-[63/88] object-cover rounded border border-dashed border-slate-400"
                 />
               ))}

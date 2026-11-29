@@ -49,8 +49,10 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
 
   useEffect(() => {
     if (!open) return;
-    if (!deckAId && decks[0]) setDeckAId(decks[0].id);
-    if (!deckBId && (decks[1] || decks[0])) setDeckBId((decks[1] || decks[0]).id);
+    if ((!deckAId || !decks.some((d) => d.id === deckAId)) && decks[0]) setDeckAId(decks[0].id);
+    if ((!deckBId || !decks.some((d) => d.id === deckBId)) && (decks[1] || decks[0])) {
+      setDeckBId((decks[1] || decks[0]).id);
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
