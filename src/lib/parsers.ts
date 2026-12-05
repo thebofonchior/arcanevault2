@@ -25,13 +25,28 @@ export interface UnifiedImportParseResult {
  * True RFC-4180 character-by-character CSV parser supporting embedded newlines inside quoted fields.
  */
 export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: string } {
-  const clean = rawText.replace(/^\uFEFF/, '');
-  const firstLineEnd = clean.indexOf('\n');
-  const firstLine = firstLineEnd >= 0 ? clean.slice(0, firstLineEnd) : clean;
-  const commaCount = (firstLine.match(/,/g) || []).length;
-  const semiCount = (firstLine.match(/;/g) || []).length;
-  const tabCount = (firstLine.match(/\t/g) || []).length;
-  const delimiter = tabCount > commaCount && tabCount > semiCount ? '\t' : semiCount > commaCount ? ';' : ',';
+  let clean = rawText.replace(/^\uFEFF/, '');
+  let forcedDelimiter: string | null = null;
+  // Support Excel `sep=,` / `sep=;` / `sep=\t` directive on the first non-empty line
+  const sepMatch = clean.match(/^(?:[ \t]*\r?\n)*sep=(.|\\t)[ \t]*(?:\r?\n|$)/i);
+  if (sepMatch) {
+    const rawDelim = sepMatch[1];
+    if (rawDelim === ',' || rawDelim === ';' || rawDelim === '\t') {
+      forcedDelimiter = rawDelim;
+    } else if (rawDelim.toLowerCase() === '\\t') {
+      forcedDelimiter = '\t';
+    }
+    clean = clean.slice(sepMatch[0].length);
+  }
+
+  const firstNonEmptyLine =
+    clean.split(/\r\n|\r|\n/).find((l) => l.trim().length > 0) || clean;
+  const commaCount = (firstNonEmptyLine.match(/,/g) || []).length;
+  const semiCount = (firstNonEmptyLine.match(/;/g) || []).length;
+  const tabCount = (firstNonEmptyLine.match(/\t/g) || []).length;
+  const delimiter =
+    forcedDelimiter ||
+    (tabCount > commaCount && tabCount > semiCount ? '\t' : semiCount > commaCount ? ';' : ',');
 
   const rows: string[][] = [];
   let row: string[] = [];
@@ -41,11 +56,19 @@ export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
     if (ch === '"') {
-      if (inQuotes && clean[i + 1] === '"') {
-        cur += '"';
-        i++;
+      if (inQuotes) {
+        if (clean[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else if (cur.trim().length === 0) {
+        // RFC-4180 (tolerant of leading spaces before opening quote): start quoted field; preserve mid-field quotes in card names
+        cur = '';
+        inQuotes = true;
       } else {
-        inQuotes = !inQuotes;
+        cur += '"';
       }
     } else if (ch === delimiter && !inQuotes) {
       row.push(cur.trim());
@@ -80,10 +103,13 @@ function normalizeCondition(raw?: string): CardCondition {
   if (!up) return 'NM';
   if (up === 'NM' || up === 'M' || up === 'MT' || up.includes('NEAR MINT') || up === 'MINT') return 'NM';
   if (up === 'EX' || up.includes('EXCELLENT')) return 'EX';
-  if (up === 'GD' || up === 'MP' || up.includes('GOOD') || up.includes('MODERATE')) return 'GD';
-  if (up === 'LP' || up === 'SP' || up.includes('LIGHT')) return 'LP';
-  if (up === 'PL' || up === 'HP' || up.includes('HEAV') || up.includes('PLAYED')) return 'PL';
-  if (up === 'PO' || up === 'DMG' || up.includes('POOR') || up.includes('DAMAG')) return 'PO';
+  if (up === 'LP' || up === 'SP' || up.includes('SLIGHTLY') || up.includes('LIGHT')) return 'LP';
+  if (up === 'MP' || up.includes('MODERATE')) return 'MP';
+  if (up === 'GD' || up.includes('GOOD')) return 'GD';
+  if (up === 'HP' || up.includes('HEAV')) return 'HP';
+  if (up === 'PL' || up.includes('PLAYED')) return 'PL';
+  if (up === 'DMG' || up.includes('DAMAG')) return 'DMG';
+  if (up === 'PO' || up.includes('POOR')) return 'PO';
   return 'NM';
 }
 
@@ -92,20 +118,28 @@ function normalizeLanguage(raw?: string): string {
   if (!up) return 'IT';
   if (up.startsWith('IT')) return 'IT';
   if (up.startsWith('EN') || up.startsWith('ING')) return 'EN';
-  if (up.startsWith('JA') || up.startsWith('JP')) return 'JP';
+  if (up.startsWith('JA') || up.startsWith('JP') || up.startsWith('GIAP')) return 'JP';
   if (up.startsWith('DE') || up.startsWith('GER') || up.startsWith('TED')) return 'DE';
   if (up.startsWith('FR')) return 'FR';
   if (up.startsWith('ES') || up.startsWith('SP')) return 'ES';
   if (up.startsWith('PT') || up.startsWith('POR')) return 'PT';
-  if (up.startsWith('KO')) return 'KO';
+  if (up.startsWith('KO') || up.startsWith('COR')) return 'KO';
   if (up.startsWith('RU')) return 'RU';
-  if (up.startsWith('ZH') || up.startsWith('CH') || up.startsWith('ZHS') || up.startsWith('ZHT')) return 'ZH';
+  if (
+    up.startsWith('ZH') ||
+    up.startsWith('CH') ||
+    up.startsWith('CIN') ||
+    up.includes('CHINESE') ||
+    up.includes('CINESE')
+  ) {
+    return 'ZH';
+  }
   return up.slice(0, 2);
 }
 
 function parsePrice(raw?: string): number | undefined {
   if (!raw) return undefined;
-  let cleaned = raw.replace(/[€$£\s]/g, '');
+  let cleaned = raw.replace(/\b(?:EUR|USD|GBP|CHF)\b/gi, '').replace(/[€$£\s]/g, '');
   if (!cleaned) return undefined;
   const lastComma = cleaned.lastIndexOf(',');
   const lastDot = cleaned.lastIndexOf('.');
@@ -118,10 +152,15 @@ function parsePrice(raw?: string): number | undefined {
       cleaned = cleaned.replace(/,/g, '');
     }
   } else if (lastComma >= 0) {
-    cleaned = cleaned.replace(',', '.');
+    // Distinguish US thousands like "1,200" or "12,500" from EU decimal like "12,50"
+    if (/^\d{1,3}(,\d{3})+$/.test(cleaned)) {
+      cleaned = cleaned.replace(/,/g, '');
+    } else {
+      cleaned = cleaned.replace(',', '.');
+    }
   }
   const num = parseFloat(cleaned);
-  return Number.isFinite(num) && num > 0 ? num : undefined;
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
 }
 
 const HEADER_ALIASES = {
@@ -134,8 +173,15 @@ const HEADER_ALIASES = {
   language: ['language', 'lang', 'lingua'],
   price: ['purchaseprice', 'priceeur', 'price', 'prezzo', 'pricebought', 'eur', 'value', 'avg'],
   scryfallId: ['scryfallid', 'scryfall', 'idscryfall'],
-  zone: ['board', 'section', 'zone', 'zona', 'category', 'categories'],
+  zone: ['board', 'section', 'zone', 'zona'],
+  categories: ['category', 'categories', 'tags', 'tag', 'group', 'groups'],
 };
+
+const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function unescapeFormulaPrefix(val: string): string {
+  return val.replace(/^'(?=[\s\r\n]*[=+\-@|])/, '');
+}
 
 /**
  * Exact-alias CSV parser (prevents `Set Name` from ever matching `Name` or `Set Code`!).
@@ -165,6 +211,7 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
   const priceIdx = findExact(HEADER_ALIASES.price);
   const sfIdIdx = findExact(HEADER_ALIASES.scryfallId);
   const zoneIdx = findExact(HEADER_ALIASES.zone);
+  const catIdx = findExact(HEADER_ALIASES.categories);
 
   const recognizedCols: string[] = ['Nome'];
   if (qtyIdx >= 0) recognizedCols.push('Quantità');
@@ -176,30 +223,66 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
   if (priceIdx >= 0) recognizedCols.push('Prezzo');
   if (sfIdIdx >= 0) recognizedCols.push('Scryfall ID');
   if (zoneIdx >= 0) recognizedCols.push('Zona');
+  if (catIdx >= 0) recognizedCols.push('Categorie');
 
   const entries: ParsedCardEntry[] = [];
   for (let i = 1; i < rows.length; i++) {
     const cols = rows[i];
-    const name = (cols[nameIdx] || '').replace(/^["']|["']$/g, '').trim();
+    // parseCsvMatrix already strips RFC-4180 quotes: preserve legitimate quotes/apostrophes in card names!
+    const name = unescapeFormulaPrefix((cols[nameIdx] || '').trim()).trim();
     if (!name) continue;
 
-    const qty = qtyIdx >= 0 ? Math.max(1, parseInt(cols[qtyIdx] || '1', 10) || 1) : 1;
+    let qty = 1;
+    if (qtyIdx >= 0) {
+      const rawQty = (cols[qtyIdx] || '').trim();
+      if (rawQty !== '') {
+        const parsedQty = parseInt(rawQty, 10);
+        if (Number.isFinite(parsedQty) && parsedQty <= 0) continue; // Skip 0-quantity rows
+        qty = Number.isFinite(parsedQty) ? Math.min(9999, parsedQty) : 1;
+      }
+    }
     const setRaw = setIdx >= 0 ? (cols[setIdx] || '').trim() : '';
     const setCode = /^[A-Za-z0-9]{2,6}$/.test(setRaw) ? setRaw.toUpperCase() : undefined;
-    const collectorNumber = numIdx >= 0 ? (cols[numIdx] || '').trim() || undefined : undefined;
-    const scryfallId = sfIdIdx >= 0 ? (cols[sfIdIdx] || '').trim() || undefined : undefined;
+    const collectorNumber = numIdx >= 0 ? unescapeFormulaPrefix((cols[numIdx] || '').trim()) || undefined : undefined;
+    const sfRaw = sfIdIdx >= 0 ? (cols[sfIdIdx] || '').trim() : '';
+    const scryfallId = sfRaw && SCRYFALL_UUID_RE.test(sfRaw) ? sfRaw : undefined;
 
     const foilRaw = foilIdx >= 0 ? (cols[foilIdx] || '').trim().toLowerCase() : '';
-    const foil = ['foil', 'true', 'yes', 'y', '1', 'etched', 'si', 'sì', 'f'].includes(foilRaw);
+    const foil =
+      ['foil', 'true', 'yes', 'y', '1', 'etched', 'si', 'sì', 'f'].includes(foilRaw) ||
+      (/\b(foil|etched)\b/.test(foilRaw) && !/\bnon[-\s]?foil\b/.test(foilRaw));
     const condition = condIdx >= 0 ? normalizeCondition(cols[condIdx]) : 'NM';
     const language = langIdx >= 0 ? normalizeLanguage(cols[langIdx]) : 'IT';
     const priceEur = priceIdx >= 0 ? parsePrice(cols[priceIdx]) : undefined;
 
     let zone: ParsedCardEntry['zone'] = 'mainboard';
-    const zRaw = zoneIdx >= 0 ? (cols[zoneIdx] || '').toLowerCase() : '';
+    const zRaw = zoneIdx >= 0 ? (cols[zoneIdx] || '').trim().toLowerCase() : '';
     if (zRaw.includes('commander') || zRaw.includes('comandante')) zone = 'commander';
     else if (zRaw.includes('side')) zone = 'sideboard';
     else if (zRaw.includes('maybe') || zRaw.includes('consider')) zone = 'maybeboard';
+
+    let customGroups: string[] | undefined;
+    if (catIdx >= 0 && cols[catIdx]) {
+      const cats = unescapeFormulaPrefix(cols[catIdx])
+        .split(/[,|;]/)
+        .map((s) => unescapeFormulaPrefix(s.trim()).trim())
+        .filter(Boolean);
+      const exactZoneCat = cats.find((c) => {
+        const lc = c.toLowerCase();
+        return lc === 'commander' || lc === 'comandante' || lc === 'sideboard' || lc === 'maybeboard' || lc === 'considering';
+      });
+      if (zoneIdx < 0 && exactZoneCat) {
+        const lc = exactZoneCat.toLowerCase();
+        if (lc === 'commander' || lc === 'comandante') zone = 'commander';
+        else if (lc === 'sideboard') zone = 'sideboard';
+        else zone = 'maybeboard';
+      }
+      const nonZoneCats = cats.filter((c) => {
+        const lc = c.toLowerCase();
+        return lc !== 'commander' && lc !== 'comandante' && lc !== 'sideboard' && lc !== 'maybeboard' && lc !== 'considering';
+      });
+      if (nonZoneCats.length) customGroups = nonZoneCats;
+    }
 
     entries.push({
       name,
@@ -212,6 +295,7 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
       language,
       priceEur,
       zone,
+      customGroups,
     });
   }
 
@@ -222,33 +306,159 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
  * Parses Moxfield / Arena / MTGO / Archidekt TXT decklists with sections,
  * Archidekt ^Have^ tags, etched foils, #CustomGroups, SB:, *CMDR*, and # comments.
  */
+const TXT_IGNORED_CATEGORY_HEADERS = new Set([
+  'creature',
+  'creatures',
+  'creature spells',
+  'land',
+  'lands',
+  'basic lands',
+  'nonbasic lands',
+  'instant',
+  'instants',
+  'sorcery',
+  'sorceries',
+  'instants & sorceries',
+  'instants and sorceries',
+  'artifact',
+  'artifacts',
+  'enchantment',
+  'enchantments',
+  'artifacts & enchantments',
+  'artifacts and enchantments',
+  'planeswalker',
+  'planeswalkers',
+  'battle',
+  'battles',
+  'spell',
+  'spells',
+  'noncreature spells',
+  'other spells',
+  'other',
+  'tokens',
+  'ramp',
+  'removal',
+  'draw',
+  'card draw',
+  'board wipes',
+  'wipes',
+  'protection',
+  'tutors',
+  'terre',
+  'istantanei',
+  'stregonerie',
+  'artefatti',
+  'incantesimi',
+  'battaglie',
+]);
+
+const ARCHIDEKT_CATEGORY_WORDS = new Set([
+  'commander',
+  'comandante',
+  'sideboard',
+  'maybeboard',
+  'considering',
+  'ramp',
+  'draw',
+  'removal',
+  'wipe',
+  'wipes',
+  'land',
+  'lands',
+  'creature',
+  'creatures',
+  'artifact',
+  'artifacts',
+  'enchantment',
+  'enchantments',
+  'instant',
+  'instants',
+  'sorcery',
+  'sorceries',
+  'planeswalker',
+  'planeswalkers',
+  'protection',
+  'tutor',
+  'tutors',
+  'synergy',
+  'interaction',
+  'finisher',
+  'wincon',
+  'combo',
+  'recursion',
+  'card draw',
+  'board wipe',
+  'terre',
+  'rimozioni',
+  'pescata',
+  'protezione',
+  'sinergia',
+]);
+
 export function parseTxtDecklist(text: string): ParsedCardEntry[] {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
   const entries: ParsedCardEntry[] = [];
   let currentZone: ParsedCardEntry['zone'] = 'mainboard';
+  let inMetadataSection = false;
+  let inCompanionSection = false;
+  const companionNamesSeen = new Set<string>();
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
-    if (!line || line.startsWith('//') || line.startsWith('--') || line.startsWith('#')) continue;
+    if (!line) {
+      inMetadataSection = false;
+      inCompanionSection = false;
+      continue;
+    }
 
-    const lower = line.toLowerCase().replace(/:$/, '').trim();
-    if (lower === 'commander' || lower === 'comandante' || lower === 'cmd') {
+    // Recognize section headers with optional leading "//", optional count like "Sideboard (15)" or trailing ":"
+    const headerCandidate = line
+      .replace(/^\/\/\s*/, '')
+      .replace(/\s*\(\d+\)\s*$/, '')
+      .replace(/:$/, '')
+      .trim()
+      .toLowerCase();
+
+    if (headerCandidate === 'commander' || headerCandidate === 'comandante' || headerCandidate === 'cmd') {
       currentZone = 'commander';
+      inMetadataSection = false;
+      inCompanionSection = false;
       continue;
     }
-    if (lower === 'deck' || lower === 'mainboard' || lower === 'main' || lower === 'mazzo') {
+    if (headerCandidate === 'deck' || headerCandidate === 'mainboard' || headerCandidate === 'main' || headerCandidate === 'mazzo') {
       currentZone = 'mainboard';
+      inMetadataSection = false;
+      inCompanionSection = false;
       continue;
     }
-    if (lower === 'sideboard' || lower === 'side' || lower === 'sb') {
+    if (headerCandidate === 'companion' || headerCandidate === 'compagno') {
       currentZone = 'sideboard';
+      inMetadataSection = false;
+      inCompanionSection = true;
       continue;
     }
-    if (lower === 'maybeboard' || lower === 'maybe' || lower === 'considering') {
+    if (headerCandidate === 'sideboard' || headerCandidate === 'side' || headerCandidate === 'sb') {
+      currentZone = 'sideboard';
+      inMetadataSection = false;
+      inCompanionSection = false;
+      continue;
+    }
+    if (headerCandidate === 'maybeboard' || headerCandidate === 'maybe' || headerCandidate === 'considering') {
       currentZone = 'maybeboard';
+      inMetadataSection = false;
+      inCompanionSection = false;
       continue;
     }
-    if (lower === 'companion' || lower === 'compagno' || lower === 'about') {
+    if (headerCandidate === 'about') {
+      inMetadataSection = true;
+      inCompanionSection = false;
+      continue;
+    }
+    if (!/^\d/.test(line) && TXT_IGNORED_CATEGORY_HEADERS.has(headerCandidate)) {
+      continue;
+    }
+
+    if (inMetadataSection || line.startsWith('//') || line.startsWith('--') || line.startsWith('#')) {
       continue;
     }
 
@@ -259,7 +469,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       body = body.replace(/^sb:\s*/i, '');
     }
 
-    // Strip Archidekt trailing collection tags like ^Have,#Tag^
+    // Strip Archidekt trailing collection tags like ^Have,#37d67a^
     body = body.replace(/\s+\^[^^]+\^\s*$/, '').trim();
 
     // Extract inline Moxfield/Archidekt custom group tags like #Ramp #!Card_Draw
@@ -282,18 +492,67 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       body = body.replace(/\*[fFeE]\*|\(foil\)|\[foil\]|\(etched\)|\[etched\]/gi, '').trim();
     }
 
+    const applyArchidektCategories = (rawCatsStr: string) => {
+      const rawCats = rawCatsStr.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const cat of rawCats) {
+        const lc = cat.toLowerCase();
+        if (lc === 'commander' || lc === 'comandante') lineZone = 'commander';
+        else if (lc === 'sideboard') lineZone = 'sideboard';
+        else if (lc === 'maybeboard' || lc === 'considering') lineZone = 'maybeboard';
+        else customGroups.push(cat);
+      }
+    };
+
+    // Extract Archidekt trailing [Category,Tag] brackets:
+    // 1) When a (SET) code precedes them, e.g. "1x Sol Ring (cmm) 410 [Ramp,Artifact]"
+    const archBracketMatch = body.match(/^(.+?\([A-Za-z0-9]{2,6}\)(?:\s+[A-Za-z0-9★†‡\-]+)?)\s+\[([^\]]+)\]\s*$/);
+    if (archBracketMatch) {
+      body = archBracketMatch[1].trim();
+      applyArchidektCategories(archBracketMatch[2]);
+    } else {
+      // 2) Without (SET), e.g. "1x Sol Ring [Ramp,Artifact]" or "1x Sol Ring [Ramp]" (preserving "[2XM]" set codes)
+      const trailingBracket = body.match(/^(.+?)\s+\[([^\]]+)\]\s*$/);
+      if (trailingBracket) {
+        const content = trailingBracket[2].trim();
+        const isLikelySetCode =
+          /^[A-Z0-9]{2,6}$/.test(content) && !ARCHIDEKT_CATEGORY_WORDS.has(content.toLowerCase());
+        const isCategoryBracket =
+          !isLikelySetCode &&
+          (content.includes(',') ||
+            content.includes(' ') ||
+            content.length > 6 ||
+            ARCHIDEKT_CATEGORY_WORDS.has(content.toLowerCase()));
+        if (isCategoryBracket) {
+          body = trailingBracket[1].trim();
+          applyArchidektCategories(content);
+        }
+      }
+    }
+
     // Match: "2x Sol Ring (CMM) 410" or "1 Atraxa, Praetors' Voice [2XM] 190★"
+    // Require explicit `x` for 3+ digit quantities so card names like "1996 World Champion" keep their name intact.
     const match = body.match(
-      /^(?:(\d+)\s*[xX×]?\s+)?(.+?)(?:\s+[\(\[]([A-Za-z0-9]{2,6})[\)\]]\s*([A-Za-z0-9★†‡\-]+)?)?$/
+      /^(?:(?:(\d+)\s*[xX×]|(\d{1,2}))\s+)?(.+?)(?:\s+[\(\[]([A-Za-z0-9]{2,6})[\)\]]\s*([A-Za-z0-9★†‡\-]+)?)?$/
     );
     if (!match) continue;
 
-    const qty = match[1] ? Math.max(1, parseInt(match[1], 10)) : 1;
-    const name = match[2].trim();
-    const setCode = match[3] ? match[3].toUpperCase() : undefined;
-    const collectorNumber = match[4] ? match[4].trim() : undefined;
+    const rawQtyStr = match[1] ?? match[2];
+    if (rawQtyStr !== undefined && parseInt(rawQtyStr, 10) <= 0) continue;
+    let qty = rawQtyStr ? Math.max(1, Math.min(9999, parseInt(rawQtyStr, 10))) : 1;
+    const name = match[3].trim();
+    const setCode = match[4] ? match[4].toUpperCase() : undefined;
+    const collectorNumber = match[5] ? match[5].trim() : undefined;
 
     if (!name) continue;
+    const normKey = name.toLowerCase();
+    if (inCompanionSection) {
+      companionNamesSeen.add(normKey);
+    } else if (lineZone === 'sideboard' && companionNamesSeen.has(normKey)) {
+      // MTG Arena exports list the Companion in BOTH `Companion` and `Sideboard` — deduplicate 1 copy
+      companionNamesSeen.delete(normKey);
+      if (qty <= 1) continue;
+      qty -= 1;
+    }
     entries.push({
       name,
       qty,
@@ -316,9 +575,12 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
 export function parseImportContentAuto(rawText: string, filename = ''): UnifiedImportParseResult {
   const isExplicitTxt = /\.(txt|dec|mwdeck)$/i.test(filename);
   if (!isExplicitTxt) {
-    const csvRes = parseCsvImport(rawText);
-    if (csvRes.entries.length > 0) {
-      return { entries: csvRes.entries, isCsv: true, recognizedCols: csvRes.recognizedCols };
+    const { rows } = parseCsvMatrix(rawText);
+    if (rows.length >= 2 && rows[0].length >= 2) {
+      const csvRes = parseCsvImport(rawText);
+      if (csvRes.entries.length > 0) {
+        return { entries: csvRes.entries, isCsv: true, recognizedCols: csvRes.recognizedCols };
+      }
     }
   }
   const txtEntries = parseTxtDecklist(rawText);
@@ -327,28 +589,54 @@ export function parseImportContentAuto(rawText: string, filename = ''): UnifiedI
 
 export function exportDeckToTxt(deck: DeckRecord): string {
   const out: string[] = [];
-  if (deck.commander) {
+  const mainboard = Array.isArray(deck.mainboard) ? deck.mainboard : [];
+  const sideboard = Array.isArray(deck.sideboard) ? deck.sideboard : [];
+  const maybeboard = Array.isArray(deck.maybeboard) ? deck.maybeboard : [];
+  const formatLine = (c: {
+    name: string;
+    qty?: number;
+    setCode?: string;
+    collectorNumber?: string;
+    foil?: boolean;
+    customGroups?: string[];
+    customGroup?: string;
+  }, fixedQty?: number) => {
+    const qty = fixedQty ?? c.qty ?? 1;
+    const cleanSet = c.setCode && c.setCode !== '???' ? c.setCode : '';
+    const setPart = cleanSet ? ` (${cleanSet})${c.collectorNumber ? ` ${c.collectorNumber}` : ''}` : '';
+    const foilPart = c.foil ? ' *F*' : '';
+    const groups = Array.from(
+      new Set([
+        ...(Array.isArray(c.customGroups) ? c.customGroups : []),
+        ...(c.customGroup ? [c.customGroup] : []),
+      ].map((g) => g.trim()).filter(Boolean))
+    );
+    const groupPart = groups.length
+      ? ' ' + groups.map((g) => `#${g.replace(/\s+/g, '_')}`).join(' ')
+      : '';
+    return `${qty} ${c.name}${setPart}${foilPart}${groupPart}`;
+  };
+
+  if (deck.commander || deck.partnerCommander) {
     out.push('Commander');
-    out.push(`1 ${deck.commander.name}${deck.commander.setCode ? ` (${deck.commander.setCode})` : ''}`);
-    if (deck.partnerCommander) {
-      out.push(`1 ${deck.partnerCommander.name}${deck.partnerCommander.setCode ? ` (${deck.partnerCommander.setCode})` : ''}`);
-    }
+    if (deck.commander) out.push(formatLine(deck.commander, 1));
+    if (deck.partnerCommander) out.push(formatLine(deck.partnerCommander, 1));
     out.push('');
   }
   out.push('Deck');
-  for (const c of deck.mainboard) {
-    out.push(`${c.qty} ${c.name}${c.setCode ? ` (${c.setCode})` : ''}${c.foil ? ' *F*' : ''}`);
+  for (const c of mainboard) {
+    out.push(formatLine(c));
   }
-  if (deck.sideboard.length) {
+  if (sideboard.length) {
     out.push('', 'Sideboard');
-    for (const c of deck.sideboard) {
-      out.push(`${c.qty} ${c.name}${c.setCode ? ` (${c.setCode})` : ''}`);
+    for (const c of sideboard) {
+      out.push(formatLine(c));
     }
   }
-  if (deck.maybeboard.length) {
+  if (maybeboard.length) {
     out.push('', 'Maybeboard');
-    for (const c of deck.maybeboard) {
-      out.push(`${c.qty} ${c.name}${c.setCode ? ` (${c.setCode})` : ''}`);
+    for (const c of maybeboard) {
+      out.push(formatLine(c));
     }
   }
   return out.join('\n');
@@ -399,8 +687,12 @@ export function exportDeckToChatSummary(
 export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = []): string {
   const albumById = new Map(albums.map((a) => [a.id, a.name]));
   const esc = (v: unknown) => {
-    const s = String(v ?? '');
-    return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    let s = String(v ?? '');
+    // Prevent CSV formula injection in Excel/LibreOffice (including leading whitespace/newline bypass)
+    if (/^[\s\r\n]*[=+\-@|]/.test(s)) {
+      s = `'${s}`;
+    }
+    return /[",\n\r;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = [
     'Quantity',
@@ -436,7 +728,7 @@ export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = [])
       .map(esc)
       .join(',')
   );
-  return [header.join(','), ...rows].join('\n');
+  return `\uFEFF${[header.join(','), ...rows].join('\n')}`;
 }
 
 export const SAMPLE_COLLECTION_CSV = `Quantity,Name,Set,Condition,Language,Foil,Price

@@ -27,6 +27,7 @@ import {
   getCardImageUrl,
   handleCardImgError,
   normalizeCardName,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import {
   computePriceFromSnapshot,
@@ -41,6 +42,7 @@ import {
 import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 import { ConfirmModal } from './ConfirmModal';
+import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 
 interface CardDetailModalProps {
   card: CardRecord | null;
@@ -104,21 +106,46 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [activeRarity, setActiveRarity] = useState('');
   const [activeScryfallId, setActiveScryfallId] = useState<string | undefined>(undefined);
   const [activeSnap, setActiveSnap] = useState(active?.pricesSnapshot);
+  const [activeCardmarketUrl, setActiveCardmarketUrl] = useState<string | undefined>(undefined);
+  const [activeEdhrecUrl, setActiveEdhrecUrl] = useState<string | undefined>(undefined);
+  const [activeLegalities, setActiveLegalities] = useState<Record<string, string> | undefined>(undefined);
   const [confirmDel, setConfirmDel] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [modalTab, setModalTab] = useState<'edit' | 'rulings'>('edit');
   const [rulingsCount, setRulingsCount] = useState<number | null>(null);
+  const { isMobileOrTablet } = useDeviceMode();
+  const swipeHandlers = useHorizontalTouchSwipe({
+    enabled: isMobileOrTablet && !busy && Boolean(onPrev || onNext),
+    onSwipeLeft: hasNext ? onNext : undefined,
+    onSwipeRight: hasPrev ? onPrev : undefined,
+  });
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setModalTab('edit');
+      return;
+    }
+    setModalTab('edit');
     setRulingsCount(null);
     setFlipped(false);
     setQty(active.qty || 1);
     setFoil(Boolean(active.foil));
     setCondition((active.condition as CardCondition) || 'NM');
     setLanguage(active.language || 'IT');
-    setContainerId(card ? card.albumId : wishlistItem?.wishlistId || wishlists[0]?.id || 'wish_main');
+    const resolvedAlbumId =
+      card && albums.some((a) => a.id === card.albumId)
+        ? card.albumId
+        : albums[0]?.id || 'album_main';
+    const resolvedWishId =
+      wishlistItem && wishlists.some((w) => w.id === wishlistItem.wishlistId)
+        ? wishlistItem.wishlistId
+        : wishlists[0]?.id || 'wish_main';
+    setContainerId(card ? resolvedAlbumId : resolvedWishId);
     const safePrice = Number(active.priceEur) || 0;
-    const safeInit = Number(active.initialPrice ?? safePrice) || 0;
+    const safeInit =
+      active.initialPrice !== undefined && Number.isFinite(Number(active.initialPrice))
+        ? Math.max(0, Number(active.initialPrice))
+        : safePrice;
     const safeTarget = Number(wishlistItem?.targetPriceEur) || 0;
     setPriceEur(safePrice.toFixed(2));
     setInitialPrice(safeInit.toFixed(2));
@@ -133,6 +160,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setActiveRarity(active.rarity || '');
     setActiveScryfallId(active.scryfallId);
     setActiveSnap(sanitizePricesSnapshot(active.pricesSnapshot));
+    setActiveCardmarketUrl(active.cardmarketUrl);
+    setActiveEdhrecUrl(active.edhrecUrl);
+    setActiveLegalities(active.legalities);
     setQuickDeckId(decks[0]?.id || '');
 
     // Auto-load all Scryfall printings on modal open (matching v1!)
@@ -142,6 +172,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     fetchCardPrintings(active.name)
       .then((list) => {
         if (alive) setPrintings(list);
+      })
+      .catch(() => {
+        if (alive) setPrintings([]);
       })
       .finally(() => {
         if (alive) setLoadingPrints(false);
@@ -159,11 +192,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (confirmDel) return;
       if (e.key === 'Escape') {
-        onClose();
+        if (!busy) onClose();
         return;
       }
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || busy) return;
       if (e.key === 'ArrowLeft' && hasPrev && onPrev) {
         e.preventDefault();
         onPrev();
@@ -174,7 +207,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [active, confirmDel, hasPrev, hasNext, onPrev, onNext, onClose]);
+  }, [active, confirmDel, busy, hasPrev, hasNext, onPrev, onNext, onClose]);
 
   if (!active) return null;
 
@@ -218,111 +251,161 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   };
 
   const handleSave = async () => {
-    const tags = tagsRaw
-      .split(',')
-      .map((t) => t.trim())
-      .filter(Boolean);
-    const priceNum = parseFloat(priceEur.replace(',', '.')) || 0;
-    const initNum = parseFloat(initialPrice.replace(',', '.')) || priceNum;
+    if (busy) return;
+    setBusy(true);
+    try {
+      const tags = tagsRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const parsedPrice = parseFloat(priceEur.replace(',', '.'));
+      const priceNum = Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 0;
+      const parsedInit = parseFloat(initialPrice.replace(',', '.'));
+      const initNum = Number.isFinite(parsedInit) && parsedInit >= 0 ? parsedInit : priceNum;
+      const parsedTarget = parseFloat(targetPriceEur.replace(',', '.'));
+      const targetNum = Number.isFinite(parsedTarget) && parsedTarget > 0 ? parsedTarget : undefined;
 
-    if (card) {
-      await updateCard({
-        ...card,
-        qty: Math.max(1, qty),
-        foil,
-        condition,
-        language,
-        albumId: containerId,
-        priceEur: priceNum,
-        initialPrice: initNum,
-        pricesSnapshot: activeSnap,
-        tags,
-        notes,
-        image: activeImage,
-        imageBack: activeImageBack,
-        setCode: activeSet,
-        setName: activeSetName,
-        collectorNumber: activeCollector,
-        rarity: activeRarity,
-        scryfallId: activeScryfallId,
-      });
-    } else if (wishlistItem) {
-      await updateWishlistItem({
-        ...wishlistItem,
-        qty: Math.max(1, qty),
-        foil,
-        condition,
-        language,
-        wishlistId: containerId,
-        priceEur: priceNum,
-        initialPrice: initNum,
-        targetPriceEur: parseFloat(targetPriceEur.replace(',', '.')) || undefined,
-        pricesSnapshot: activeSnap,
-        tags,
-        notes,
-        image: activeImage,
-        imageBack: activeImageBack,
-        setCode: activeSet,
-        setName: activeSetName,
-        collectorNumber: activeCollector,
-        rarity: activeRarity,
-        scryfallId: activeScryfallId,
-      });
+      if (card) {
+        await updateCard({
+          ...card,
+          qty: Math.max(1, qty),
+          foil,
+          condition,
+          language,
+          albumId: containerId,
+          priceEur: priceNum,
+          initialPrice: initNum,
+          pricesSnapshot: activeSnap,
+          tags,
+          notes,
+          image: activeImage,
+          imageBack: activeImageBack,
+          setCode: activeSet,
+          setName: activeSetName,
+          collectorNumber: activeCollector,
+          rarity: activeRarity,
+          scryfallId: activeScryfallId,
+          cardmarketUrl: activeCardmarketUrl,
+          edhrecUrl: activeEdhrecUrl,
+          legalities: activeLegalities,
+        });
+      } else if (wishlistItem) {
+        await updateWishlistItem({
+          ...wishlistItem,
+          qty: Math.max(1, qty),
+          foil,
+          condition,
+          language,
+          wishlistId: containerId,
+          priceEur: priceNum,
+          initialPrice: initNum,
+          targetPriceEur: targetNum,
+          pricesSnapshot: activeSnap,
+          tags,
+          notes,
+          image: activeImage,
+          imageBack: activeImageBack,
+          setCode: activeSet,
+          setName: activeSetName,
+          collectorNumber: activeCollector,
+          rarity: activeRarity,
+          scryfallId: activeScryfallId,
+          cardmarketUrl: activeCardmarketUrl,
+          edhrecUrl: activeEdhrecUrl,
+          legalities: activeLegalities,
+        });
+      }
+      addToast(`"${active.name}" aggiornata!`, 'success');
+      onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore salvataggio modifiche.', 'error');
+    } finally {
+      setBusy(false);
     }
-    addToast(`"${active.name}" aggiornata!`, 'success');
-    onClose();
   };
 
   const handleDeleteConfirmed = async () => {
+    if (busy) return;
+    setBusy(true);
     setConfirmDel(false);
-    if (card) {
-      await deleteCards([card.id]);
-      addToast(`"${card.name}" rimossa dalla collezione`, 'info');
-    } else if (wishlistItem) {
-      await deleteWishlistItem(wishlistItem.id);
-      addToast(`"${wishlistItem.name}" rimossa dalla wishlist`, 'info');
+    try {
+      if (card) {
+        await deleteCards([card.id]);
+        addToast(`"${card.name}" rimossa dalla collezione`, 'info');
+      } else if (wishlistItem) {
+        await deleteWishlistItem(wishlistItem.id);
+        addToast(`"${wishlistItem.name}" rimossa dalla wishlist`, 'info');
+      }
+      onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore eliminazione carta.', 'error');
+    } finally {
+      setBusy(false);
     }
-    onClose();
   };
 
   const handleQuickAddToDeck = async () => {
-    if (!quickDeckId) return;
-    await addCardToDeck(
-      quickDeckId,
-      {
-        scryfallId: activeScryfallId,
-        name: active.name,
-        printedName: active.printedName,
-        setCode: activeSet,
-        setName: activeSetName,
-        collectorNumber: activeCollector,
-        rarity: activeRarity,
-        typeLine: active.typeLine,
-        manaCost: active.manaCost,
-        cmc: active.cmc,
-        colors: active.colors,
-        colorIdentity: active.colorIdentity,
-        oracleText: active.oracleText,
-        image: activeImage,
-        imageBack: activeImageBack,
-        priceEur: parseFloat(priceEur.replace(',', '.')) || 0,
-        qty: 1,
-        foil,
-        legalities: active.legalities,
-      },
-      'mainboard'
-    );
-    const dName = decks.find((d) => d.id === quickDeckId)?.name || 'mazzo';
-    addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
+    if (!quickDeckId || busy) return;
+    setBusy(true);
+    try {
+      await addCardToDeck(
+        quickDeckId,
+        {
+          scryfallId: activeScryfallId,
+          name: active.name,
+          printedName: active.printedName,
+          setCode: activeSet,
+          setName: activeSetName,
+          collectorNumber: activeCollector,
+          rarity: activeRarity,
+          typeLine: active.typeLine,
+          manaCost: active.manaCost,
+          cmc: active.cmc,
+          colors: active.colors,
+          colorIdentity: active.colorIdentity,
+          oracleText: active.oracleText,
+          image: activeImage,
+          imageBack: activeImageBack,
+          priceEur: parseFloat(priceEur.replace(',', '.')) || 0,
+          qty: 1,
+          foil,
+          legalities: active.legalities,
+        },
+        'mainboard'
+      );
+      const dName = decks.find((d) => d.id === quickDeckId)?.name || 'mazzo';
+      addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta carta al mazzo.', 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const parsedPriceEur = parseFloat(priceEur.replace(',', '.')) || 0;
-  const parsedInitPrice = parseFloat(initialPrice.replace(',', '.')) || 0;
+  const handleMoveBetweenContainers = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (card) await moveCollectionCardToWishlist(card.id);
+      else if (wishlistItem) await moveWishlistToCollection(wishlistItem.id);
+      onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore spostamento carta.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rawParsedPrice = parseFloat(priceEur.replace(',', '.'));
+  const parsedPriceEur = Number.isFinite(rawParsedPrice) && rawParsedPrice >= 0 ? rawParsedPrice : 0;
+  const rawParsedInit = parseFloat(initialPrice.replace(',', '.'));
+  const parsedInitPrice = Number.isFinite(rawParsedInit) && rawParsedInit >= 0 ? rawParsedInit : 0;
   const delta = computePriceDelta(parsedPriceEur, parsedInitPrice, qty);
   const rarInfo = RARITY_LABELS[(activeRarity || '').toLowerCase()];
+  const safeImageBack = sanitizeExternalUrl(activeImageBack);
   const shownImg =
-    flipped && activeImageBack
-      ? activeImageBack
+    flipped && safeImageBack
+      ? safeImageBack
       : getCardImageUrl({
           name: active.name,
           image: activeImage,
@@ -333,13 +416,22 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   return (
     <>
-      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 gap-3">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={active.printedName || active.name}
+        onClick={(e) => {
+          if (e.target === e.currentTarget && isMobileOrTablet && !busy) onClose();
+        }}
+        className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 gap-3 av-modal-backdrop"
+      >
         {/* Desktop Floating Left Arrow */}
         {(onPrev || onNext) && (
           <button
             type="button"
-            disabled={!hasPrev}
+            disabled={busy || !hasPrev}
             onClick={onPrev}
+            aria-label="Carta precedente"
             title="Carta precedente (←)"
             className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
           >
@@ -347,11 +439,14 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           </button>
         )}
 
-        <div className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col">
-          <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 gap-2">
+        <div
+          {...swipeHandlers}
+          className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
+        >
+          <div className="flex items-center justify-between px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 gap-2 shrink-0">
             <div className="min-w-0 space-y-0.5">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="font-display text-lg font-bold text-white truncate">
+                <h2 className="font-display text-lg phone:text-base font-bold text-white truncate">
                   {active.printedName || active.name}
                 </h2>
                 <ManaCost cost={active.manaCost} />
@@ -377,10 +472,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <div className="flex items-center gap-1 mr-1 px-1.5 py-1 rounded-xl bg-slate-900/90 border border-slate-800">
                   <button
                     type="button"
-                    disabled={!hasPrev}
+                    disabled={busy || !hasPrev}
                     onClick={onPrev}
+                    aria-label="Carta precedente"
                     title="Carta precedente (←)"
-                    className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                    className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
@@ -391,10 +487,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   )}
                   <button
                     type="button"
-                    disabled={!hasNext}
+                    disabled={busy || !hasNext}
                     onClick={onNext}
+                    aria-label="Carta successiva"
                     title="Carta successiva (→)"
-                    className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                    className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </button>
@@ -403,18 +500,20 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
               <button
                 type="button"
+                disabled={busy}
+                aria-label="Chiudi"
                 onClick={onClose}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer disabled:opacity-40 av-modal-close"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
           </div>
 
-          <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[235px_1fr] gap-6">
+          <div className="p-5 phone:p-4 overflow-y-auto grid grid-cols-1 md:grid-cols-[235px_1fr] gap-6 phone:gap-4">
             {/* Left Image Column */}
             <div className="flex flex-col items-center gap-2.5">
-              <div className={`w-full max-w-[235px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
+              <div className={`w-full max-w-[235px] phone:max-w-[155px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
                 <img
                   key={shownImg}
                   src={shownImg}
@@ -424,7 +523,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 />
               </div>
 
-              {activeImageBack && (
+              {safeImageBack && (
                 <button
                   type="button"
                   onClick={() => setFlipped((f) => !f)}
@@ -460,6 +559,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       {snap.eur && <span>CM: €{snap.eur.toFixed(2)}</span>}
                       {snap.eurFoil && <span>CM Foil: €{snap.eurFoil.toFixed(2)}</span>}
                       {snap.usd && <span>TCG: ${snap.usd.toFixed(2)}</span>}
+                      {snap.usdFoil && <span>TCG Foil: ${snap.usdFoil.toFixed(2)}</span>}
                     </div>
                   );
                 })()}
@@ -467,7 +567,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
               <div className="flex gap-2 w-full">
                 <a
-                  href={active.cardmarketUrl || buildCardmarketSearchUrl(active.name, activeSetName)}
+                  href={sanitizeExternalUrl(activeCardmarketUrl) || buildCardmarketSearchUrl(active.name, activeSetName)}
                   target="_blank"
                   rel="noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-xs font-medium text-center hover:bg-blue-500/25 flex items-center justify-center gap-1"
@@ -475,7 +575,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   Cardmarket <ExternalLink className="w-3 h-3" />
                 </a>
                 <a
-                  href={active.edhrecUrl || buildEdhrecUrl(active.name)}
+                  href={sanitizeExternalUrl(activeEdhrecUrl) || buildEdhrecUrl(active.name)}
                   target="_blank"
                   rel="noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-purple-500/15 border border-purple-400/30 text-purple-200 text-xs font-medium text-center hover:bg-purple-500/25 flex items-center justify-center gap-1"
@@ -488,12 +588,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               <div className="w-full space-y-1.5 pt-1">
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (card) await moveCollectionCardToWishlist(card.id);
-                    else if (wishlistItem) await moveWishlistToCollection(wishlistItem.id);
-                    onClose();
-                  }}
-                  className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  disabled={busy}
+                  onClick={handleMoveBetweenContainers}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                 >
                   <ArrowLeftRight className="w-3.5 h-3.5" />
                   {card ? 'Sposta in Wishlist' : 'Sposta in Collezione'}
@@ -540,7 +637,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 >
                   <Scale className="w-3.5 h-3.5" /> Regole &amp; Ruling
                   {rulingsCount !== null && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono">
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono">
                       {rulingsCount}
                     </span>
                   )}
@@ -569,7 +666,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               ) : (
                 <>
                   {active.oracleText && (
-                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-300 max-h-28 overflow-y-auto">
+                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-300 max-h-28 overflow-y-auto av-untrap-scroll">
                       <OracleText text={active.oracleText} size="xs" />
                     </div>
                   )}
@@ -609,8 +706,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                     </select>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={handleQuickAddToDeck}
-                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
                     >
                       + Mazzo
                     </button>
@@ -630,18 +728,40 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       : '__keep__'
                   }
                   onChange={(e) => {
-                    const chosen = printings.find((p) => p.id === e.target.value);
+                    const val = e.target.value;
+                    if (val === '__keep__') {
+                      setFlipped(false);
+                      setActiveScryfallId(active.scryfallId);
+                      setActiveSet(active.setCode || '???');
+                      setActiveSetName(active.setName || '');
+                      setActiveCollector(active.collectorNumber || '');
+                      setActiveRarity(active.rarity || '');
+                      setActiveImage(active.image);
+                      setActiveImageBack(active.imageBack);
+                      setActiveSnap(sanitizePricesSnapshot(active.pricesSnapshot));
+                      setActiveCardmarketUrl(active.cardmarketUrl);
+                      setActiveEdhrecUrl(active.edhrecUrl);
+                      setActiveLegalities(active.legalities);
+                      setPriceEur((Number(active.priceEur) || 0).toFixed(2));
+                      return;
+                    }
+                    const chosen = printings.find((p) => p.id === val);
                     if (chosen) {
-                      const snap = extractPricesSnapshot(chosen);
+                      const snap = sanitizePricesSnapshot(extractPricesSnapshot(chosen));
+                      const nextPrice = computePriceFromSnapshot(snap, foil, priceSettings);
+                      setFlipped(false);
                       setActiveScryfallId(chosen.id);
                       setActiveSet(chosen.set.toUpperCase());
                       setActiveSetName(chosen.set_name);
                       setActiveCollector(chosen.collector_number);
                       setActiveRarity(chosen.rarity);
-                      setActiveImage(extractScryfallImage(chosen, 'normal'));
+                      setActiveImage(extractScryfallImage(chosen, 'normal') || activeImage);
                       setActiveImageBack(extractScryfallBackImage(chosen));
                       setActiveSnap(snap);
-                      setPriceEur(computePriceFromSnapshot(snap, foil, priceSettings).toFixed(2));
+                      setActiveCardmarketUrl(sanitizeExternalUrl(chosen.purchase_uris?.cardmarket) || activeCardmarketUrl);
+                      setActiveEdhrecUrl(sanitizeExternalUrl(chosen.related_uris?.edhrec) || activeEdhrecUrl);
+                      setActiveLegalities(chosen.legalities || activeLegalities);
+                      if (nextPrice > 0) setPriceEur(nextPrice.toFixed(2));
                     }
                   }}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
@@ -716,6 +836,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   <label className="block text-xs text-slate-400 mb-1">Prezzo Attuale (€)</label>
                   <input
                     type="number"
+                    min="0"
                     step="0.01"
                     value={priceEur}
                     onChange={(e) => setPriceEur(e.target.value)}
@@ -726,6 +847,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   <label className="block text-xs text-slate-400 mb-1">Prezzo all&apos;aggiunta (€)</label>
                   <input
                     type="number"
+                    min="0"
                     step="0.01"
                     value={initialPrice}
                     onChange={(e) => setInitialPrice(e.target.value)}
@@ -733,10 +855,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   />
                 </div>
                 {isWishlist ? (
-                  <div>
+                  <div className="phone:col-span-2">
                     <label className="block text-xs text-amber-300 mb-1">Target Offerta (€)</label>
                     <input
                       type="number"
+                      inputMode="decimal"
+                      min="0"
                       step="0.50"
                       value={targetPriceEur}
                       onChange={(e) => setTargetPriceEur(e.target.value)}
@@ -745,7 +869,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                     />
                   </div>
                 ) : (
-                  <div>
+                  <div className="phone:col-span-2">
                     <label className="block text-xs text-slate-400 mb-1">Album</label>
                     <select
                       value={containerId}
@@ -780,7 +904,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
               )}
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
                   <label className="text-xs text-slate-400">Tag personalizzati</label>
                   <div className="flex flex-wrap gap-1">
                     {PRESET_CARD_TAGS.map((pt) => (
@@ -788,7 +912,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                         key={pt}
                         type="button"
                         onClick={() => togglePresetTag(pt)}
-                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/30 text-[10px] text-slate-300 cursor-pointer"
+                        className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1 rounded bg-slate-800 hover:bg-indigo-600/30 text-[10px] mobile-tablet:text-[11px] text-slate-300 cursor-pointer"
                       >
                         + {pt}
                       </button>
@@ -813,28 +937,31 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 />
               </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 av-modal-footer">
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={() => setConfirmDel(true)}
-                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                 >
                   <Trash2 className="w-3.5 h-3.5" /> Elimina
                 </button>
                 <div className="flex gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={onClose}
-                    className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer disabled:opacity-40"
                   >
                     Chiudi
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={handleSave}
-                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
-                    <Save className="w-3.5 h-3.5" /> Salva Modifiche
+                    <Save className="w-3.5 h-3.5" /> {busy ? 'Salvataggio...' : 'Salva Modifiche'}
                   </button>
                 </div>
               </div>
@@ -848,8 +975,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         {(onPrev || onNext) && (
           <button
             type="button"
-            disabled={!hasNext}
+            disabled={busy || !hasNext}
             onClick={onNext}
+            aria-label="Carta successiva"
             title="Carta successiva (→)"
             className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
           >

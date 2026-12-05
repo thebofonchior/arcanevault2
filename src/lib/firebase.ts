@@ -60,9 +60,15 @@ export async function registerWithEmail(
   password: string,
   displayName: string
 ): Promise<User> {
+  const cleanName = displayName.trim();
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-  if (displayName.trim()) {
-    await updateProfile(cred.user, { displayName: displayName.trim() });
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName });
+    try {
+      await cred.user.reload();
+    } catch {
+      // ignore non-fatal reload error
+    }
   }
   return cred.user;
 }
@@ -78,6 +84,17 @@ export async function resetPassword(email: string): Promise<void> {
 
 export async function logoutUser(): Promise<void> {
   await signOut(auth);
+}
+
+export async function getCurrentAuthToken(): Promise<string | null> {
+  try {
+    if (!auth.currentUser || typeof auth.currentUser.getIdToken !== 'function') {
+      return null;
+    }
+    return await auth.currentUser.getIdToken();
+  } catch {
+    return null;
+  }
 }
 
 export async function updateAuthDisplayName(displayName: string): Promise<void> {
@@ -97,9 +114,11 @@ export function translateFirebaseAuthError(err: unknown): string {
     case 'auth/invalid-credential':
       return 'Email o password non corretti.';
     case 'auth/email-already-in-use':
-      return 'Questa email è già registrata. Prova ad accedere.';
+      return 'Impossibile completare la registrazione con questa email. Se hai già un account, prova ad accedere.';
     case 'auth/weak-password':
       return 'La password deve avere almeno 6 caratteri.';
+    case 'auth/too-many-requests':
+      return 'Troppi tentativi ravvicinati. Attendi qualche minuto e riprova.';
     case 'auth/operation-not-allowed':
       return 'Metodo di accesso non abilitato su Firebase Console (Authentication → Sign-in method). Puoi comunque usare la Modalità Demo!';
     case 'auth/unauthorized-domain':
@@ -109,6 +128,6 @@ export function translateFirebaseAuthError(err: unknown): string {
     case 'auth/network-request-failed':
       return 'Errore di rete: controlla la connessione internet.';
     default:
-      return (err as { message?: string })?.message || 'Errore di autenticazione.';
+      return 'Errore di autenticazione. Riprova tra qualche istante.';
   }
 }

@@ -8,6 +8,7 @@ import {
   getCardImageUrl,
   handleCardImgError,
   normalizeCardName,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallBackImage,
@@ -17,6 +18,7 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { useVaultStore } from '../store/useVaultStore';
+import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
@@ -59,13 +61,26 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
 
   const [printings, setPrintings] = useState<ScryfallCard[]>([]);
   const [loadingPrints, setLoadingPrints] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [activeCard, setActiveCard] = useState<DeckCard | null>(card);
   const [modalTab, setModalTab] = useState<'manage' | 'rulings'>('manage');
   const [rulingsCount, setRulingsCount] = useState<number | null>(null);
+  const { isMobileOrTablet } = useDeviceMode();
+  const swipeHandlers = useHorizontalTouchSwipe({
+    enabled: isMobileOrTablet && !saving && Boolean(onPrev || onNext),
+    onSwipeLeft: hasNext ? onNext : undefined,
+    onSwipeRight: hasPrev ? onPrev : undefined,
+  });
 
   useEffect(() => {
-    if (!card) return;
+    if (!card) {
+      setActiveCard(null);
+      setModalTab('manage');
+      setPrintings([]);
+      return;
+    }
     setActiveCard(card);
+    setModalTab('manage');
     setRulingsCount(null);
     setFlipped(false);
     setQty(card.qty || 1);
@@ -73,28 +88,38 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     setPartialMoveOne(false);
     setSelectedGroups(getCardCustomGroups(card));
     setNewGroupInput('');
+    setPrintings([]);
 
     let alive = true;
     setLoadingPrints(true);
     fetchCardPrintings(card.name)
-      .then((list) => alive && setPrintings(list))
-      .finally(() => alive && setLoadingPrints(false));
+      .then((list) => {
+        if (alive) setPrintings(list);
+      })
+      .catch(() => {
+        if (alive) setPrintings([]);
+      })
+      .finally(() => {
+        if (alive) setLoadingPrints(false);
+      });
 
     return () => {
       alive = false;
     };
-  }, [card, sourceZone]);
+    // Reset edits only when switching to a different card ID or zone (not on background price sync!)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [card?.id, sourceZone]);
 
   // Keyboard navigation: Escape to close, ArrowLeft / ArrowRight to browse deck cards
   useEffect(() => {
     if (!card) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        if (!saving) onClose();
         return;
       }
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || saving) return;
       if (e.key === 'ArrowLeft' && hasPrev && onPrev) {
         e.preventDefault();
         onPrev();
@@ -105,7 +130,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [card, hasPrev, hasNext, onPrev, onNext, onClose]);
+  }, [card, saving, hasPrev, hasNext, onPrev, onNext, onClose]);
 
   if (!card || !activeCard) return null;
 
@@ -123,103 +148,141 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
   };
 
   const handleApply = async () => {
-    const updatedCard: DeckCard = {
-      ...activeCard,
-      qty: Math.max(1, qty),
-      customGroups: selectedGroups,
-      customGroup: selectedGroups[0],
-    };
+    if (saving) return;
+    setSaving(true);
+    try {
+      const updatedCard: DeckCard = {
+        ...activeCard,
+        qty: Math.max(1, qty),
+        customGroups: selectedGroups,
+        customGroup: selectedGroups[0],
+      };
 
-    // Ensure all chosen custom groups exist on deck.customGroups
-    const existingNames = new Set((deck.customGroups || []).map((g) => g.name));
-    const nextCustomGroups = [...(deck.customGroups || [])];
-    for (const g of selectedGroups) {
-      if (!existingNames.has(g)) {
-        nextCustomGroups.push({ id: generateId('cg'), name: g, color: '#818cf8' });
+      // Ensure all chosen custom groups exist on deck.customGroups
+      const existingNames = new Set((deck.customGroups || []).map((g) => g.name));
+      const nextCustomGroups = [...(deck.customGroups || [])];
+      for (const g of selectedGroups) {
+        if (!existingNames.has(g)) {
+          nextCustomGroups.push({ id: generateId('cg'), name: g, color: '#818cf8' });
+        }
       }
+
+      let nextDeck: DeckRecord = { ...deck, customGroups: nextCustomGroups };
+
+      const mergeIntoZone = (zoneList: DeckCard[], entry: DeckCard): DeckCard[] => {
+        const targetNorm = normalizeCardName(entry.name);
+        const idx = zoneList.findIndex((c) => normalizeCardName(c.name) === targetNorm);
+        if (idx >= 0) {
+          return zoneList.map((c, i) => {
+            if (i !== idx) return c;
+            const mergedGroups = Array.from(
+              new Set([...getCardCustomGroups(c), ...getCardCustomGroups(entry)])
+            );
+            return {
+              ...c,
+              ...entry,
+              id: c.id,
+              qty: (c.qty || 1) + (entry.qty || 1),
+              customGroups: mergedGroups.length ? mergedGroups : undefined,
+              customGroup: mergedGroups[0],
+            };
+          });
+        }
+        return [...zoneList, entry];
+      };
+
+      if (destZone === sourceZone) {
+        nextDeck = {
+          ...nextDeck,
+          [sourceZone]: nextDeck[sourceZone].map((c) => (c.id === card.id ? updatedCard : c)),
+        };
+      } else if (destZone === 'commander' || destZone === 'partner') {
+        // Always keep remaining copies (qty - 1) in sourceZone when promoting qty > 1
+        const remaining =
+          updatedCard.qty > 1
+            ? nextDeck[sourceZone].map((c) =>
+                c.id === card.id ? { ...updatedCard, qty: updatedCard.qty - 1 } : c
+              )
+            : nextDeck[sourceZone].filter((c) => c.id !== card.id);
+        const cmdObj: DeckCard = { ...updatedCard, qty: 1, isCommander: true };
+        const displaced = destZone === 'commander' ? nextDeck.commander : nextDeck.partnerCommander;
+        let nextMain = sourceZone === 'mainboard' ? remaining : [...nextDeck.mainboard];
+        if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(cmdObj.name)) {
+          nextMain = mergeIntoZone(nextMain, { ...displaced, id: generateId('dc'), qty: 1, isCommander: false });
+        }
+        nextDeck = {
+          ...nextDeck,
+          [sourceZone]: remaining,
+          mainboard: nextMain,
+          ...(destZone === 'commander'
+            ? { commander: cmdObj, coverImage: cmdObj.image || nextDeck.coverImage }
+            : { partnerCommander: cmdObj }),
+        };
+      } else {
+        const moveQty = partialMoveOne && updatedCard.qty > 1 ? 1 : updatedCard.qty;
+        const remaining =
+          partialMoveOne && updatedCard.qty > 1
+            ? nextDeck[sourceZone].map((c) =>
+                c.id === card.id ? { ...updatedCard, qty: updatedCard.qty - 1 } : c
+              )
+            : nextDeck[sourceZone].filter((c) => c.id !== card.id);
+        const movedEntry: DeckCard = { ...updatedCard, id: generateId('dc'), qty: moveQty };
+        nextDeck = {
+          ...nextDeck,
+          [sourceZone]: remaining,
+          [destZone]: mergeIntoZone(nextDeck[destZone], movedEntry),
+        };
+      }
+
+      await onSaveDeck(nextDeck);
+      addToast(`"${updatedCard.name}" aggiornata nel mazzo!`, 'success');
+      onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore salvataggio modifiche carta.', 'error');
+    } finally {
+      setSaving(false);
     }
-
-    let nextDeck: DeckRecord = { ...deck, customGroups: nextCustomGroups };
-
-    const mergeIntoZone = (zoneList: DeckCard[], entry: DeckCard): DeckCard[] => {
-      const targetNorm = normalizeCardName(entry.name);
-      const idx = zoneList.findIndex((c) => normalizeCardName(c.name) === targetNorm);
-      if (idx >= 0) {
-        return zoneList.map((c, i) =>
-          i === idx ? { ...c, qty: (c.qty || 1) + (entry.qty || 1) } : c
-        );
-      }
-      return [...zoneList, entry];
-    };
-
-    if (destZone === sourceZone) {
-      nextDeck = {
-        ...nextDeck,
-        [sourceZone]: nextDeck[sourceZone].map((c) => (c.id === card.id ? updatedCard : c)),
-      };
-    } else if (destZone === 'commander' || destZone === 'partner') {
-      const remaining =
-        partialMoveOne && updatedCard.qty > 1
-          ? nextDeck[sourceZone].map((c) =>
-              c.id === card.id ? { ...updatedCard, qty: updatedCard.qty - 1 } : c
-            )
-          : nextDeck[sourceZone].filter((c) => c.id !== card.id);
-      const cmdObj: DeckCard = { ...updatedCard, qty: 1, isCommander: true };
-      const displaced = destZone === 'commander' ? nextDeck.commander : nextDeck.partnerCommander;
-      let nextMain = sourceZone === 'mainboard' ? remaining : [...nextDeck.mainboard];
-      if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(cmdObj.name)) {
-        nextMain = mergeIntoZone(nextMain, { ...displaced, id: generateId('dc'), qty: 1, isCommander: false });
-      }
-      nextDeck = {
-        ...nextDeck,
-        [sourceZone]: remaining,
-        mainboard: nextMain,
-        ...(destZone === 'commander'
-          ? { commander: cmdObj, coverImage: cmdObj.image || nextDeck.coverImage }
-          : { partnerCommander: cmdObj }),
-      };
-    } else {
-      const moveQty = partialMoveOne && updatedCard.qty > 1 ? 1 : updatedCard.qty;
-      const remaining =
-        partialMoveOne && updatedCard.qty > 1
-          ? nextDeck[sourceZone].map((c) =>
-              c.id === card.id ? { ...updatedCard, qty: updatedCard.qty - 1 } : c
-            )
-          : nextDeck[sourceZone].filter((c) => c.id !== card.id);
-      const movedEntry: DeckCard = { ...updatedCard, id: generateId('dc'), qty: moveQty };
-      nextDeck = {
-        ...nextDeck,
-        [sourceZone]: remaining,
-        [destZone]: mergeIntoZone(nextDeck[destZone], movedEntry),
-      };
-    }
-
-    await onSaveDeck(nextDeck);
-    addToast(`"${updatedCard.name}" aggiornata nel mazzo!`, 'success');
-    onClose();
   };
 
   const handleRemove = async () => {
-    await onSaveDeck({
-      ...deck,
-      [sourceZone]: deck[sourceZone].filter((c) => c.id !== card.id),
-    });
-    addToast(`"${card.name}" rimossa dal mazzo`, 'info');
-    onClose();
+    if (saving) return;
+    setSaving(true);
+    try {
+      await onSaveDeck({
+        ...deck,
+        [sourceZone]: deck[sourceZone].filter((c) => c.id !== card.id),
+      });
+      addToast(`"${card.name}" rimossa dal mazzo`, 'info');
+      onClose();
+    } catch (err) {
+      addToast((err as Error).message || 'Errore rimozione carta.', 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
+  const safeImageBack = sanitizeExternalUrl(activeCard.imageBack);
   const shownImg =
-    flipped && activeCard.imageBack
-      ? activeCard.imageBack
+    flipped && safeImageBack
+      ? safeImageBack
       : getCardImageUrl(activeCard);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 gap-3">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Gestisci ${activeCard.name}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 gap-3 av-modal-backdrop"
+    >
       {(onPrev || onNext) && (
         <button
           type="button"
-          disabled={!hasPrev}
+          disabled={saving || !hasPrev}
           onClick={onPrev}
+          aria-label="Carta precedente"
           title="Carta precedente nel mazzo (←)"
           className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
         >
@@ -227,10 +290,13 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
         </button>
       )}
 
-      <div className="vault-panel max-w-2xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2">
+      <div
+        {...swipeHandlers}
+        className="vault-panel max-w-2xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
+      >
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <h3 className="font-display text-lg font-bold text-white truncate">{activeCard.name}</h3>
+            <h3 className="font-display text-lg phone:text-base font-bold text-white truncate">{activeCard.name}</h3>
             <ManaCost cost={activeCard.manaCost} />
           </div>
 
@@ -239,10 +305,11 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               <div className="flex items-center gap-1 mr-1 px-1.5 py-1 rounded-xl bg-slate-900/90 border border-slate-800">
                 <button
                   type="button"
-                  disabled={!hasPrev}
+                  disabled={saving || !hasPrev}
                   onClick={onPrev}
+                  aria-label="Carta precedente"
                   title="Carta precedente (←)"
-                  className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                  className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
@@ -253,32 +320,39 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 )}
                 <button
                   type="button"
-                  disabled={!hasNext}
+                  disabled={saving || !hasNext}
                   onClick={onNext}
+                  aria-label="Carta successiva"
                   title="Carta successiva (→)"
-                  className="p-1 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
+                  className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-200 cursor-pointer"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
             )}
 
-            <button type="button" onClick={onClose} className="text-slate-400 hover:text-white cursor-pointer">
+            <button
+              type="button"
+              disabled={saving}
+              aria-label="Chiudi"
+              onClick={onClose}
+              className="text-slate-400 hover:text-white cursor-pointer disabled:opacity-40 av-modal-close shrink-0"
+            >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[200px_1fr] gap-5 text-xs">
+        <div className="p-5 phone:p-4 overflow-y-auto grid grid-cols-1 md:grid-cols-[200px_1fr] gap-5 phone:gap-4 text-xs">
           <div className="flex flex-col items-center gap-2">
             <img
               key={shownImg}
               src={shownImg}
               alt={activeCard.name}
               onError={(e) => handleCardImgError(e, activeCard.name, activeCard.scryfallId)}
-              className="w-full max-w-[200px] aspect-[5/7] object-cover rounded-xl shadow-2xl"
+              className="w-full max-w-[200px] phone:max-w-[140px] aspect-[5/7] object-cover rounded-xl shadow-2xl"
             />
-            {activeCard.imageBack && (
+            {safeImageBack && (
               <button
                 type="button"
                 onClick={() => setFlipped((f) => !f)}
@@ -314,7 +388,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               >
                 <Scale className="w-3.5 h-3.5" /> Regole &amp; Ruling
                 {rulingsCount !== null && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono">
+                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500/25 text-amber-200 text-[10px] font-mono">
                     {rulingsCount}
                   </span>
                 )}
@@ -333,8 +407,9 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 <div className="flex justify-end pt-2 border-t border-slate-800">
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={onClose}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer disabled:opacity-40"
                   >
                     Chiudi
                   </button>
@@ -343,7 +418,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
             ) : (
               <>
                 {activeCard.oracleText && (
-                  <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-300 max-h-24 overflow-y-auto">
+                  <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-300 max-h-24 overflow-y-auto av-untrap-scroll">
                     <OracleText text={activeCard.oracleText} size="xs" />
                   </div>
                 )}
@@ -380,7 +455,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               </div>
             </div>
 
-            {destZone !== sourceZone && qty > 1 && (
+            {destZone !== sourceZone && destZone !== 'commander' && destZone !== 'partner' && qty > 1 && (
               <label className="flex items-center gap-2 text-indigo-200 cursor-pointer">
                 <input
                   type="checkbox"
@@ -404,17 +479,44 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                     : '__keep__'
                 }
                 onChange={(e) => {
-                  const chosen = printings.find((p) => p.id === e.target.value);
+                  const val = e.target.value;
+                  if (val === '__keep__') {
+                    setFlipped(false);
+                    setActiveCard({
+                      ...activeCard,
+                      scryfallId: card.scryfallId,
+                      setCode: card.setCode,
+                      setName: card.setName,
+                      collectorNumber: card.collectorNumber,
+                      rarity: card.rarity,
+                      image: card.image,
+                      imageBack: card.imageBack,
+                      priceEur: card.priceEur,
+                      legalities: card.legalities,
+                      cardmarketUrl: card.cardmarketUrl,
+                      edhrecUrl: card.edhrecUrl,
+                    });
+                    return;
+                  }
+                  const chosen = printings.find((p) => p.id === val);
                   if (chosen) {
+                    const nextPrice = extractScryfallPriceEur(chosen, Boolean(activeCard.foil), priceSettings);
+                    setFlipped(false);
                     setActiveCard({
                       ...activeCard,
                       scryfallId: chosen.id,
                       setCode: chosen.set.toUpperCase(),
                       setName: chosen.set_name,
                       collectorNumber: chosen.collector_number,
-                      image: extractScryfallImage(chosen, 'normal'),
+                      rarity: chosen.rarity || activeCard.rarity,
+                      image: extractScryfallImage(chosen, 'normal') || activeCard.image,
                       imageBack: extractScryfallBackImage(chosen),
-                      priceEur: extractScryfallPriceEur(chosen, Boolean(activeCard.foil), priceSettings),
+                      priceEur: nextPrice > 0 ? nextPrice : activeCard.priceEur,
+                      legalities: chosen.legalities || activeCard.legalities,
+                      cardmarketUrl: sanitizeExternalUrl(chosen.purchase_uris?.cardmarket) || activeCard.cardmarketUrl,
+                      edhrecUrl: sanitizeExternalUrl(chosen.related_uris?.edhrec) || activeCard.edhrecUrl,
+                      layout: chosen.layout || activeCard.layout,
+                      producedMana: Array.isArray(chosen.produced_mana) ? chosen.produced_mana : activeCard.producedMana,
                     });
                   }
                 }}
@@ -428,7 +530,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   return (
                     <option key={p.id} value={p.id}>
                       [{p.set.toUpperCase()} #{p.collector_number}{yr ? `, ${yr}` : ''}] {p.set_name} —{' '}
-                      {formatEur(extractScryfallPriceEur(p, false, priceSettings))}
+                      {formatEur(extractScryfallPriceEur(p, Boolean(activeCard.foil), priceSettings))}
                     </option>
                   );
                 })}
@@ -466,7 +568,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                     key={p}
                     type="button"
                     onClick={() => toggleGroup(p)}
-                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300 cursor-pointer"
+                    className="px-2 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] mobile-tablet:text-[11px] text-slate-300 cursor-pointer"
                   >
                     + {p}
                   </button>
@@ -497,11 +599,12 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 av-modal-footer">
               <button
                 type="button"
+                disabled={saving}
                 onClick={handleRemove}
-                className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Rimuovi dal Mazzo
               </button>
@@ -509,22 +612,24 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               <div className="flex gap-2">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={onClose}
-                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer disabled:opacity-40"
                 >
                   Annulla
                 </button>
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={handleApply}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {destZone === 'commander' || destZone === 'partner' ? (
                     <Crown className="w-3.5 h-3.5" />
                   ) : (
                     <Save className="w-3.5 h-3.5" />
                   )}
-                  Applica
+                  {saving ? 'Salvataggio...' : 'Applica'}
                 </button>
               </div>
             </div>
@@ -537,8 +642,9 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       {(onPrev || onNext) && (
         <button
           type="button"
-          disabled={!hasNext}
+          disabled={saving || !hasNext}
           onClick={onNext}
+          aria-label="Carta successiva"
           title="Carta successiva nel mazzo (→)"
           className="hidden lg:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/90 border border-slate-700 hover:border-indigo-400 hover:bg-indigo-600/30 disabled:opacity-25 disabled:cursor-not-allowed text-white shadow-xl transition shrink-0 cursor-pointer"
         >

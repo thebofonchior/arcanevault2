@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -31,6 +31,9 @@ import {
   CheckCircle2,
   MessageSquare,
   Infinity as InfinityIcon,
+  Lightbulb,
+  SlidersHorizontal,
+  ChevronDown,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { DeckCard, DeckFormat, DeckZone } from '../types/mtg';
@@ -46,8 +49,11 @@ import {
   getPrimaryCardTypeLabel,
   handleCardImgError,
   inferCardStrategicRole,
+  inferCardStrategicRoles,
   isBasicLandName,
+  matchesSearchQuery,
   normalizeCardName,
+  sanitizeExternalUrl,
   type StrategicRole,
 } from '../lib/mtgUtils';
 import {
@@ -58,13 +64,21 @@ import {
   getDeckColorIdentity,
   validateDeckRules,
 } from '../lib/analytics';
+import {
+  findDeckCombosSpellbook,
+  getCachedLiveCombosForBracket,
+  getDeckComboSignature,
+  type DeckComboScanResult,
+} from '../lib/spellbookCombos';
 import { exportDeckToChatSummary, exportDeckToTxt, parseImportContentAuto } from '../lib/parsers';
 import {
   extractScryfallImage,
+  extractScryfallPriceEur,
   findResolvedCard,
+  isAbortError,
   resolveScryfallEntriesBatch,
   scryfallToDeckCard,
-  searchScryfall,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import { ColorIdentityPips, MANA_COLOR_NAMES, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
@@ -75,10 +89,27 @@ import { DeckPlayabilityTab } from '../components/DeckPlayabilityTab';
 import { DeckBracketTab } from '../components/DeckBracketTab';
 import { DeckCombosTab } from '../components/DeckCombosTab';
 import { DeckGoldfishTab } from '../components/DeckGoldfishTab';
+import { DeckBalanceTab } from '../components/DeckBalanceTab';
 import { ShoppingListModal } from '../components/ShoppingListModal';
 import { ConfirmModal } from '../components/ConfirmModal';
+import {
+  computeDeckBalanceReport,
+  type DeckArchetype,
+} from '../lib/deckBalance';
+import { setLiveContextDetail } from '../lib/activityTracker';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
-type DeckTab = 'builder' | 'analytics' | 'playability' | 'bracket' | 'combos' | 'goldfish';
+type DeckTab = 'builder' | 'balance' | 'analytics' | 'playability' | 'bracket' | 'combos' | 'goldfish';
+
+const DECK_TAB_LABELS: Record<DeckTab, string> = {
+  builder: 'Editor Lista',
+  balance: 'Bilanciamento',
+  analytics: 'Analisi Mana & Curve',
+  playability: 'Giocabilità',
+  bracket: 'Commander Bracket',
+  combos: 'Rilevatore Combo',
+  goldfish: 'Goldfish / Test Mano',
+};
 type GroupCriterion = 'type' | 'cmc' | 'color' | 'rarity' | 'role' | 'owned' | 'custom';
 type SortCriterion = 'cmc_asc' | 'cmc_desc' | 'name_asc' | 'price_desc' | 'price_asc' | 'rarity_desc';
 
@@ -90,6 +121,10 @@ const FORMATS: DeckFormat[] = [
 export const DeckDetailPage: React.FC = () => {
   const { deckId } = useParams<{ deckId: string }>();
   const navigate = useNavigate();
+  const { isPhone, isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  const [showMobileFilters, setShowMobileFilters] = useState(false);
+  const [commanderPreview, setCommanderPreview] = useState<DeckCard | null>(null);
+  const [commanderPreviewFlipped, setCommanderPreviewFlipped] = useState(false);
 
   const decks = useVaultStore((s) => s.decks);
   const collection = useVaultStore((s) => s.collection);
@@ -100,14 +135,34 @@ export const DeckDetailPage: React.FC = () => {
   const duplicateDeck = useVaultStore((s) => s.duplicateDeck);
   const deleteDeck = useVaultStore((s) => s.deleteDeck);
   const addCardToDeck = useVaultStore((s) => s.addCardToDeck);
-  const addWishlistItem = useVaultStore((s) => s.addWishlistItem);
+  const addWishlistBulk = useVaultStore((s) => s.addWishlistBulk);
   const publishDeck = useVaultStore((s) => s.publishDeck);
   const unpublishDeck = useVaultStore((s) => s.unpublishDeck);
   const addToast = useVaultStore((s) => s.addToast);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const [wishlistBusy, setWishlistBusy] = useState(false);
+  const [deckBusy, setDeckBusy] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+
   const deck = decks.find((d) => d.id === deckId);
 
   const [tab, setTab] = useState<DeckTab>('builder');
+
+  useEffect(() => {
+    if (!deck) return;
+    setLiveContextDetail(
+      `/decks/${deck.id}`,
+      `${deck.format} · Tab: ${DECK_TAB_LABELS[tab] || tab}`
+    );
+  }, [deck?.id, deck?.format, tab]);
+  const [balanceArchetype, setBalanceArchetype] = useState<DeckArchetype>('balanced');
   const [activeZone, setActiveZone] = useState<DeckZone>('mainboard');
   const [groupBy, setGroupBy] = useState<GroupCriterion>('type');
   const [subGroupBy, setSubGroupBy] = useState<'' | GroupCriterion>('');
@@ -130,10 +185,10 @@ export const DeckDetailPage: React.FC = () => {
   const [filterRole, setFilterRole] = useState('ALL');
   const [filterOwned, setFilterOwned] = useState<'all' | 'owned' | 'missing'>('all');
 
-  // Sticky Preview Sidebar
-  const [hoveredCard, setHoveredCard] = useState<DeckCard | null>(null);
+  // Sticky Preview Sidebar (store IDs so live edits always show immediately)
+  const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
   const [previewFlipped, setPreviewFlipped] = useState(false);
-  const [actionCard, setActionCard] = useState<DeckCard | null>(null);
+  const [actionCardId, setActionCardId] = useState<string | null>(null);
 
   // Bulk Selection
   const [selectMode, setSelectMode] = useState(false);
@@ -175,13 +230,73 @@ export const DeckDetailPage: React.FC = () => {
 
   // Reset transient per-deck UI state when switching between decks
   useEffect(() => {
-    setHoveredCard(null);
+    setTab('builder');
+    setActiveZone('mainboard');
+    setAddDestZone('mainboard');
+    setHoveredCardId(null);
     setPreviewFlipped(false);
-    setActionCard(null);
+    setActionCardId(null);
     setSelectedIds(new Set());
     setSelectMode(false);
+    setBulkDupDeckId('');
+    setBulkGroupTarget('');
+    setAddQuery('');
+    setAddResults([]);
+    setSearchingAdd(false);
+    setComboScanState(null);
     setFilterSearch('');
+    setFilterColors([]);
+    setFilterType('ALL');
+    setFilterCmc('ALL');
+    setFilterRarity('ALL');
+    setFilterRole('ALL');
+    setFilterOwned('all');
+    setSettingsOpen(false);
+    setHistoryOpen(false);
+    setImportOpen(false);
+    setImportText('');
+    setImportFilename('');
+    setImportReplace(false);
+    setWantsOpen(false);
+    setProxyOpen(false);
+    setExportOpen(false);
+    setHyperInfoOpen(false);
+    setConfirmState(null);
+    setBalanceArchetype('balanced');
   }, [deckId]);
+
+  // Keep addDestZone valid when deck format changes
+  useEffect(() => {
+    if (!deck) return;
+    const fmtSupportsCmd =
+      deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
+    if (addDestZone === 'partner' && deck.format !== 'Commander') {
+      setAddDestZone('mainboard');
+    } else if (addDestZone === 'commander' && !fmtSupportsCmd) {
+      setAddDestZone('mainboard');
+    }
+  }, [deck?.format, addDestZone]);
+
+  // Escape handler for inline modals
+  useEffect(() => {
+    if (!settingsOpen && !importOpen && !exportOpen && !proxyOpen && !hyperInfoOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (hyperInfoOpen) setHyperInfoOpen(false);
+      else if (proxyOpen) setProxyOpen(false);
+      else if (exportOpen) setExportOpen(false);
+      else if (importOpen && !importing) {
+        setImportOpen(false);
+        setImportText('');
+        setImportFilename('');
+        setImportReplace(false);
+      } else if (settingsOpen && !savingSettings) {
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsOpen, savingSettings, importOpen, importing, exportOpen, proxyOpen, hyperInfoOpen]);
 
   useEffect(() => {
     if (!wishlists.some((w) => w.id === bulkWishlistId) && wishlists[0]) {
@@ -195,23 +310,68 @@ export const DeckDetailPage: React.FC = () => {
     fetchOfficialGameChangers().then((s) => setGcSet(s));
   }, []);
 
-  // Debounced Scryfall search for card adder (multilingual!)
+  // Automatic live Commander Spellbook combo scan for Bracket & Combos (tagged by deckComboSig to prevent cross-deck leaks)
+  const deckComboSig = useMemo(() => (deck ? getDeckComboSignature(deck) : ''), [deck]);
+  const [comboScanState, setComboScanState] = useState<{
+    sig: string;
+    result: DeckComboScanResult;
+  } | null>(null);
+  const [comboLoading, setComboLoading] = useState(false);
+
+  const comboScan =
+    comboScanState && comboScanState.sig === deckComboSig ? comboScanState.result : null;
+
+  const setComboScanForCurrentDeck = (scan: DeckComboScanResult) => {
+    setComboScanState({ sig: deckComboSig, result: scan });
+  };
+
   useEffect(() => {
-    if (addSource !== 'scryfall' || addQuery.trim().length < 2) {
-      setAddResults([]);
+    if (!deck || !deckComboSig || deck.format !== 'Commander') {
+      setComboScanState(null);
+      setComboLoading(false);
       return;
     }
     let alive = true;
+    const targetSig = deckComboSig;
+    setComboLoading(true);
+    findDeckCombosSpellbook(deck, false)
+      .then((res) => {
+        if (alive) setComboScanState({ sig: targetSig, result: res });
+      })
+      .catch(() => {
+        if (alive) setComboScanState((prev) => (prev?.sig === targetSig ? null : prev));
+      })
+      .finally(() => {
+        if (alive) setComboLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckComboSig, deck?.format]);
+
+  // Debounced Scryfall search for card adder (multilingual, exact-match boost & fallbacks)
+  useEffect(() => {
+    if (addSource !== 'scryfall' || addQuery.trim().length < 2) {
+      setAddResults([]);
+      setSearchingAdd(false);
+      return;
+    }
+    let alive = true;
+    const controller = new AbortController();
     const t = setTimeout(async () => {
       setSearchingAdd(true);
       try {
-        const res = await searchScryfall(`${addQuery.trim()} game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(addQuery, {
+          extraFilter: 'game:paper',
+          limit: 8,
           includeMultilingual: true,
+          signal: controller.signal,
         });
-        if (alive) setAddResults(res.data.slice(0, 8));
-      } catch {
-        if (alive) setAddResults([]);
+        if (alive) setAddResults(list);
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setAddResults([]);
       } finally {
         if (alive) setSearchingAdd(false);
       }
@@ -219,14 +379,15 @@ export const DeckDetailPage: React.FC = () => {
     return () => {
       alive = false;
       clearTimeout(t);
+      controller.abort();
     };
   }, [addQuery, addSource]);
 
   const collectionAdderMatches = useMemo(() => {
     if (addSource !== 'collection' || addQuery.trim().length < 2) return [];
-    const q = addQuery.trim().toLowerCase();
+    const q = addQuery.trim();
     return collection
-      .filter((c) => `${c.name} ${c.printedName || ''} ${c.setCode}`.toLowerCase().includes(q))
+      .filter((c) => matchesSearchQuery(`${c.name} ${c.printedName || ''} ${c.setCode}`, q))
       .slice(0, 8);
   }, [collection, addQuery, addSource]);
 
@@ -262,14 +423,27 @@ export const DeckDetailPage: React.FC = () => {
 
   const report = useMemo(() => (deck ? computeDeckPlayabilityReport(deck) : null), [deck]);
   const bracketReport = useMemo(
-    () => (deck ? evaluateCommanderBracket(deck, gcSet) : null),
-    [deck, gcSet]
+    () =>
+      deck
+        ? evaluateCommanderBracket(
+            deck,
+            gcSet,
+            comboScan?.included ?? getCachedLiveCombosForBracket(deck)
+          )
+        : null,
+    [deck, gcSet, comboScan]
   );
   const validation = useMemo(() => (deck ? validateDeckRules(deck) : null), [deck]);
 
   // Economy breakdown (Valore Mazzo incl. Side / Già Possedute / Da Acquistare)
   const economy = useMemo(() => {
-    if (!deck) return { total: 0, ownedEur: 0, missingEur: 0, missingList: [] as Array<{ card: DeckCard; missingQty: number }> };
+    if (!deck)
+      return {
+        total: 0,
+        ownedEur: 0,
+        missingEur: 0,
+        missingList: [] as Array<{ card: DeckCard; missingQty: number }>,
+      };
     const remainingOwned = new Map(ownedByName);
     const all = [
       ...(deck.commander ? [deck.commander] : []),
@@ -280,7 +454,7 @@ export const DeckDetailPage: React.FC = () => {
     let total = 0;
     let ownedEur = 0;
     let missingEur = 0;
-    const missingList: Array<{ card: DeckCard; missingQty: number }> = [];
+    const missingMap = new Map<string, { card: DeckCard; missingQty: number }>();
 
     for (const c of all) {
       const q = c.qty || 1;
@@ -293,121 +467,149 @@ export const DeckDetailPage: React.FC = () => {
       const miss = q - usedOwned;
       ownedEur += p * usedOwned;
       missingEur += p * miss;
-      if (miss > 0) missingList.push({ card: c, missingQty: miss });
+      if (miss > 0) {
+        const existing = missingMap.get(k);
+        if (existing) {
+          existing.missingQty += miss;
+        } else {
+          missingMap.set(k, { card: c, missingQty: miss });
+        }
+      }
     }
-    return { total, ownedEur, missingEur, missingList };
+    return {
+      total,
+      ownedEur,
+      missingEur,
+      missingList: Array.from(missingMap.values()),
+    };
   }, [deck, ownedByName]);
 
-  if (!deck || !report || !bracketReport || !validation) {
-    return (
-      <div className="vault-panel rounded-2xl p-10 text-center space-y-3">
-        <p className="text-slate-300">Mazzo non trovato.</p>
-        <Link to="/decks" className="text-indigo-400 text-xs hover:underline">
-          ← Torna ai Mazzi
-        </Link>
-      </div>
-    );
-  }
+  const zoneCards = useMemo(() => (deck ? deck[activeZone] || [] : []), [deck, activeZone]);
 
-  const zoneCards = deck[activeZone] || [];
-  const totalMain =
-    (deck.commander ? 1 : 0) +
-    (deck.partnerCommander ? 1 : 0) +
-    deck.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
-  const deckCi = getDeckColorIdentity(deck);
-  const deckFolderName = folders.find((f) => f.id === deck.folderId)?.name;
-
-  // Apply In-Deck Multi-Filters
-  const filteredZoneCards = zoneCards.filter((c) => {
-    if (filterSearch.trim()) {
-      const q = filterSearch.trim().toLowerCase();
-      const hay = `${c.name} ${c.printedName || ''} ${c.typeLine || ''} ${c.oracleText || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (filterColors.length) {
-      const cat = getCardColorCategory(c);
-      const cols = c.colors || [];
-      const ok = filterColors.some((fc) => (fc === 'M' ? cat === 'M' : fc === 'C' ? cat === 'C' : cols.includes(fc)));
-      if (!ok) return false;
-    }
-    if (filterType !== 'ALL' && getPrimaryCardTypeLabel(c.typeLine) !== filterType) return false;
-    if (filterCmc !== 'ALL') {
-      const cmc = Math.round(c.cmc || 0);
-      if (filterCmc === '7+' ? cmc < 7 : cmc !== Number(filterCmc)) return false;
-    }
-    if (filterRarity !== 'ALL' && (c.rarity || '').toLowerCase() !== filterRarity) return false;
-    if (filterRole !== 'ALL' && inferCardStrategicRole(c) !== filterRole) return false;
-    if (filterOwned !== 'all') {
-      const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
-      if (filterOwned === 'owned' && owned < (c.qty || 1)) return false;
-      if (filterOwned === 'missing' && owned >= (c.qty || 1)) return false;
-    }
-    return true;
-  });
-
-  const activeFiltersCount =
-    (filterSearch ? 1 : 0) +
-    (filterColors.length ? 1 : 0) +
-    (filterType !== 'ALL' ? 1 : 0) +
-    (filterCmc !== 'ALL' ? 1 : 0) +
-    (filterRarity !== 'ALL' ? 1 : 0) +
-    (filterRole !== 'ALL' ? 1 : 0) +
-    (filterOwned !== 'all' ? 1 : 0);
-
-  const getGroupKeys = (c: DeckCard, crit: GroupCriterion): string[] => {
-    switch (crit) {
-      case 'type':
-        return [getPrimaryCardTypeLabel(c.typeLine)];
-      case 'cmc': {
-        const v = Math.round(c.cmc || 0);
-        return [`CMC ${v >= 7 ? '7+' : v}`];
+  // Apply In-Deck Multi-Filters (memoized so hover preview doesn't recompute)
+  const filteredZoneCards = useMemo(() => {
+    return zoneCards.filter((c) => {
+      if (filterSearch.trim()) {
+        const hay = `${c.name} ${c.printedName || ''} ${c.typeLine || ''} ${c.oracleText || ''}`;
+        if (!matchesSearchQuery(hay, filterSearch)) return false;
       }
-      case 'color': {
+      if (filterColors.length) {
         const cat = getCardColorCategory(c);
-        const map: Record<string, string> = {
-          W: 'Bianco', U: 'Blu', B: 'Nero', R: 'Rosso', G: 'Verde', C: 'Incolore', M: 'Multicolore',
-        };
-        return [map[cat] || 'Altro'];
+        const cols = c.colors || [];
+        const ok = filterColors.some((fc) =>
+          fc === 'M' ? cat === 'M' : fc === 'C' ? cat === 'C' : cols.includes(fc)
+        );
+        if (!ok) return false;
       }
-      case 'rarity': {
-        const r = (c.rarity || 'common').toLowerCase();
-        return [r === 'mythic' ? 'Mitiche' : r === 'rare' ? 'Rare' : r === 'uncommon' ? 'Non Comuni' : 'Comuni'];
+      if (filterType !== 'ALL' && getPrimaryCardTypeLabel(c.typeLine) !== filterType) return false;
+      if (filterCmc !== 'ALL') {
+        const cmc = Math.round(c.cmc || 0);
+        if (filterCmc === '7+' ? cmc < 7 : cmc !== Number(filterCmc)) return false;
       }
-      case 'role': {
-        const r = inferCardStrategicRole(c);
-        return [`${ROLE_LABELS[r].icon} ${ROLE_LABELS[r].label}`];
+      if (filterRarity !== 'ALL' && (c.rarity || '').toLowerCase() !== filterRarity) return false;
+      if (filterRole !== 'ALL') {
+        const primaryMatch = inferCardStrategicRole(c) === filterRole;
+        const multiMatch = (inferCardStrategicRoles(c) as string[]).includes(filterRole);
+        if (!primaryMatch && !multiMatch) return false;
       }
-      case 'owned': {
+      if (filterOwned !== 'all') {
         const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
-        return [owned >= (c.qty || 1) ? '✓ Possedute in Vault' : '🛒 Mancanti'];
+        if (filterOwned === 'owned' && owned < (c.qty || 1)) return false;
+        if (filterOwned === 'missing' && owned >= (c.qty || 1)) return false;
       }
-      case 'custom': {
-        const g = getCardCustomGroups(c);
-        return g.length ? g : ['Senza Gruppo'];
+      return true;
+    });
+  }, [
+    zoneCards,
+    filterSearch,
+    filterColors,
+    filterType,
+    filterCmc,
+    filterRarity,
+    filterRole,
+    filterOwned,
+    ownedByName,
+  ]);
+
+  // Prune selectedIds whenever cards are removed or filtered out
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const validIds = new Set(filteredZoneCards.map((c) => c.id));
+    let needsPrune = false;
+    for (const id of selectedIds) {
+      if (!validIds.has(id)) {
+        needsPrune = true;
+        break;
       }
     }
-  };
+    if (needsPrune) {
+      setSelectedIds((prev) => {
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id);
+        }
+        return next;
+      });
+    }
+  }, [filteredZoneCards, selectedIds]);
 
-  const sortCardList = (cards: DeckCard[]) =>
-    cards.slice().sort((a, b) => {
-      switch (sortBy) {
-        case 'cmc_desc':
-          return (b.cmc || 0) - (a.cmc || 0) || a.name.localeCompare(b.name);
-        case 'name_asc':
-          return a.name.localeCompare(b.name);
-        case 'price_desc':
-          return (b.priceEur || 0) - (a.priceEur || 0);
-        case 'price_asc':
-          return (a.priceEur || 0) - (b.priceEur || 0);
-        case 'rarity_desc':
-          return (RARITY_RANK[(b.rarity || '').toLowerCase()] || 0) - (RARITY_RANK[(a.rarity || '').toLowerCase()] || 0);
-        default:
-          return (a.cmc || 0) - (b.cmc || 0) || a.name.localeCompare(b.name);
+  // 2-level grouping (memoized)
+  const groupedSections = useMemo(() => {
+    const getGroupKeys = (c: DeckCard, crit: GroupCriterion): string[] => {
+      switch (crit) {
+        case 'type':
+          return [getPrimaryCardTypeLabel(c.typeLine)];
+        case 'cmc': {
+          const v = Math.round(c.cmc || 0);
+          return [`CMC ${v >= 7 ? '7+' : v}`];
+        }
+        case 'color': {
+          const cat = getCardColorCategory(c);
+          const map: Record<string, string> = {
+            W: 'Bianco', U: 'Blu', B: 'Nero', R: 'Rosso', G: 'Verde', C: 'Incolore', M: 'Multicolore',
+          };
+          return [map[cat] || 'Altro'];
+        }
+        case 'rarity': {
+          const r = (c.rarity || 'common').toLowerCase();
+          return [r === 'mythic' ? 'Mitiche' : r === 'rare' ? 'Rare' : r === 'uncommon' ? 'Non Comuni' : 'Comuni'];
+        }
+        case 'role': {
+          const r = inferCardStrategicRole(c);
+          return [`${ROLE_LABELS[r].icon} ${ROLE_LABELS[r].label}`];
+        }
+        case 'owned': {
+          const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
+          return [owned >= (c.qty || 1) ? '✓ Possedute in Vault' : '🛒 Mancanti'];
+        }
+        case 'custom': {
+          const g = getCardCustomGroups(c);
+          return g.length ? g : ['Senza Gruppo'];
+        }
       }
-    });
+    };
 
-  // 2-level grouping
-  const groupedSections = (() => {
+    const sortCardList = (cards: DeckCard[]) =>
+      cards.slice().sort((a, b) => {
+        switch (sortBy) {
+          case 'cmc_desc':
+            return (b.cmc || 0) - (a.cmc || 0) || a.name.localeCompare(b.name);
+          case 'name_asc':
+            return a.name.localeCompare(b.name);
+          case 'price_desc':
+            return (b.priceEur || 0) - (a.priceEur || 0);
+          case 'price_asc':
+            return (a.priceEur || 0) - (b.priceEur || 0);
+          case 'rarity_desc':
+            return (
+              (RARITY_RANK[(b.rarity || '').toLowerCase()] || 0) -
+              (RARITY_RANK[(a.rarity || '').toLowerCase()] || 0)
+            );
+          default:
+            return (a.cmc || 0) - (b.cmc || 0) || a.name.localeCompare(b.name);
+        }
+      });
+
     const map = new Map<string, DeckCard[]>();
     for (const c of filteredZoneCards) {
       for (const k of getGroupKeys(c, groupBy)) {
@@ -439,319 +641,24 @@ export const DeckDetailPage: React.FC = () => {
         };
       })
       .sort((a, b) => b.count - a.count);
-  })();
+  }, [filteredZoneCards, groupBy, subGroupBy, sortBy, ownedByName]);
 
-  // Advice Engine (v1 Consigli & Sostituzioni)
-  const deckAdvice = (() => {
-    const tips: Array<{ level: 'warn' | 'ok'; text: string }> = [];
-    const targetLands = deck.format === 'Commander' ? 36 : 23;
-    if (report.totalLands < targetLands - 2) {
-      tips.push({ level: 'warn', text: `Solo ${report.totalLands} terre (consigliate ~${targetLands} in ${deck.format}).` });
-    } else {
-      tips.push({ level: 'ok', text: `Base terre solida (${report.totalLands} terre).` });
-    }
-    if (report.rampCount < (deck.format === 'Commander' ? 8 : 2)) {
-      tips.push({ level: 'warn', text: `Pochi acceleratori/ramp rilevati (${report.rampCount}). Valuta 8–12 carte ramp.` });
-    }
-    if (report.drawCount < (deck.format === 'Commander' ? 8 : 4)) {
-      tips.push({ level: 'warn', text: `Motori di pescata bassi (${report.drawCount}). Punta ad almeno 8–10 fonti di card advantage.` });
-    }
-    const inter = report.removalCount + report.counterCount + report.boardWipeCount;
-    if (inter < (deck.format === 'Commander' ? 8 : 6)) {
-      tips.push({ level: 'warn', text: `Interazione limitata (${inter} tra rimozioni, counter e wipe).` });
-    } else {
-      tips.push({ level: 'ok', text: `Buon pacchetto interazione (${inter} carte).` });
-    }
-    return tips;
-  })();
+  // Multi-role Balance & Diagnostics Engine (memoized)
+  const balanceReport = useMemo(
+    () =>
+      deck && report
+        ? computeDeckBalanceReport(deck, {
+            archetype: balanceArchetype,
+            playabilityReport: report,
+            bracketReport,
+          })
+        : null,
+    [deck, report, bracketReport, balanceArchetype]
+  );
 
-  const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]) => {
-    await saveDeck({ ...deck, [activeZone]: updater(deck[activeZone] || []) });
-  };
-
-  const toggleSelectCard = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const handleAddCardDirect = async (dc: Omit<DeckCard, 'id'>) => {
-    if (addDestZone === 'commander') {
-      const cmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
-      await saveDeck({ ...deck, commander: cmd, coverImage: cmd.image || deck.coverImage });
-      addToast(`"${dc.name}" impostato come Comandante!`, 'success');
-    } else if (addDestZone === 'partner') {
-      const pCmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
-      await saveDeck({ ...deck, partnerCommander: pCmd });
-      addToast(`"${dc.name}" impostato come Partner!`, 'success');
-    } else {
-      await addCardToDeck(deck.id, dc, addDestZone);
-      addToast(`"${dc.name}" aggiunta in ${addDestZone}!`, 'success');
-    }
-    setAddQuery('');
-    setAddResults([]);
-  };
-
-  const handleVerifyLegalityHydrate = async () => {
-    setVerifyingLegality(true);
-    try {
-      const all = [
-        ...(deck.commander ? [deck.commander] : []),
-        ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-        ...deck.mainboard,
-        ...deck.sideboard,
-        ...deck.maybeboard,
-      ];
-      const lookup = await resolveScryfallEntriesBatch(all);
-      const hydrate = (c: DeckCard): DeckCard => {
-        const sc = findResolvedCard(c, lookup);
-        if (!sc) return c;
-        const base = scryfallToDeckCard(sc, c.qty, priceSettings);
-        return {
-          ...c,
-          scryfallId: base.scryfallId,
-          manaCost: base.manaCost || c.manaCost,
-          cmc: base.cmc,
-          colors: base.colors,
-          colorIdentity: base.colorIdentity,
-          oracleText: base.oracleText || c.oracleText,
-          image: c.image || base.image,
-          imageBack: c.imageBack || base.imageBack,
-          legalities: base.legalities,
-          priceEur: base.priceEur && base.priceEur > 0 ? base.priceEur : c.priceEur,
-          priceUsd: base.priceUsd ?? c.priceUsd,
-          edhrecRank: base.edhrecRank ?? c.edhrecRank,
-          reserved: base.reserved ?? c.reserved,
-          producedMana: base.producedMana ?? c.producedMana,
-          layout: base.layout || c.layout,
-        };
-      };
-      await saveDeck({
-        ...deck,
-        commander: deck.commander ? hydrate(deck.commander) : null,
-        partnerCommander: deck.partnerCommander ? hydrate(deck.partnerCommander) : null,
-        mainboard: deck.mainboard.map(hydrate),
-        sideboard: deck.sideboard.map(hydrate),
-        maybeboard: deck.maybeboard.map(hydrate),
-      });
-      addToast('Legalità, costi mana e identità colore aggiornati da Scryfall!', 'success');
-    } catch (err) {
-      addToast((err as Error).message || 'Errore durante la verifica su Scryfall.', 'error');
-    } finally {
-      setVerifyingLegality(false);
-    }
-  };
-
-  const handleAddMissingToWishlist = async () => {
-    if (!economy.missingList.length) {
-      addToast('Possiedi già tutte le carte di questo mazzo!', 'success');
-      return;
-    }
-    const targetWl = wishlists[0]?.id || 'wish_main';
-    for (const m of economy.missingList) {
-      await addWishlistItem({
-        scryfallId: m.card.scryfallId,
-        name: m.card.name,
-        setCode: m.card.setCode,
-        setName: m.card.setName,
-        typeLine: m.card.typeLine,
-        manaCost: m.card.manaCost,
-        cmc: m.card.cmc,
-        image: m.card.image,
-        qty: m.missingQty,
-        priceEur: m.card.priceEur || 0,
-        wishlistId: targetWl,
-        priority: 'alta',
-      });
-    }
-    addToast(`${economy.missingList.length} carte mancanti aggiunte alla Wishlist!`, 'success');
-  };
-
-  const handleDeleteCustomGroup = async (groupName: string) => {
-    const strip = (cards: DeckCard[]) =>
-      cards.map((c) => {
-        const next = getCardCustomGroups(c).filter((g) => g !== groupName);
-        return { ...c, customGroups: next, customGroup: next[0] };
-      });
-    await saveDeck({
-      ...deck,
-      customGroups: (deck.customGroups || []).filter((g) => g.name !== groupName),
-      mainboard: strip(deck.mainboard),
-      sideboard: strip(deck.sideboard),
-      maybeboard: strip(deck.maybeboard),
-    });
-    addToast(`Gruppo "${groupName}" eliminato.`, 'info');
-  };
-
-  const mergeCardsIntoZone = (zoneList: DeckCard[], incoming: DeckCard[]): DeckCard[] => {
-    const out = [...zoneList];
-    for (const item of incoming) {
-      const k = normalizeCardName(item.name);
-      const idx = out.findIndex((c) => normalizeCardName(c.name) === k);
-      if (idx >= 0) {
-        out[idx] = { ...out[idx], qty: (out[idx].qty || 1) + (item.qty || 1) };
-      } else {
-        out.push(item);
-      }
-    }
-    return out;
-  };
-
-  const handleBulkMoveZone = async (dest: DeckZone | 'commander') => {
-    if (!selectedIds.size) return;
-    if (dest === 'commander') {
-      const first = zoneCards.find((c) => selectedIds.has(c.id));
-      if (!first) return;
-      const remaining = zoneCards.filter((c) => c.id !== first.id);
-      const displaced = deck.commander;
-      let nextMain = activeZone === 'mainboard' ? remaining : [...deck.mainboard];
-      if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(first.name)) {
-        nextMain = mergeCardsIntoZone(nextMain, [{ ...displaced, id: generateId('dc'), qty: 1, isCommander: false }]);
-      }
-      await saveDeck({
-        ...deck,
-        commander: { ...first, qty: 1, isCommander: true },
-        coverImage: first.image || deck.coverImage,
-        [activeZone]: remaining,
-        mainboard: nextMain,
-      });
-      setSelectedIds(new Set());
-      addToast(`"${first.name}" spostato a Comandante!`, 'success');
-      return;
-    }
-    if (dest === activeZone) return;
-    const moving = zoneCards.filter((c) => selectedIds.has(c.id));
-    const remaining = zoneCards.filter((c) => !selectedIds.has(c.id));
-    await saveDeck({
-      ...deck,
-      [activeZone]: remaining,
-      [dest]: mergeCardsIntoZone(deck[dest] || [], moving),
-    });
-    addToast(`${moving.length} carte spostate in ${dest}`, 'success');
-    setSelectedIds(new Set());
-  };
-
-  const handleBulkGroupAction = async (mode: 'add' | 'remove') => {
-    if (!bulkGroupTarget || !selectedIds.size) return;
-    const nextZone = zoneCards.map((c) => {
-      if (!selectedIds.has(c.id)) return c;
-      const cur = new Set(getCardCustomGroups(c));
-      if (mode === 'add') cur.add(bulkGroupTarget);
-      else cur.delete(bulkGroupTarget);
-      const arr = Array.from(cur);
-      return { ...c, customGroups: arr, customGroup: arr[0] };
-    });
-    await saveDeck({ ...deck, [activeZone]: nextZone });
-    addToast(
-      mode === 'add'
-        ? `Gruppo "${bulkGroupTarget}" assegnato a ${selectedIds.size} carte`
-        : `Gruppo "${bulkGroupTarget}" rimosso da ${selectedIds.size} carte`,
-      'success'
-    );
-  };
-
-  const handleImportIntoDeck = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!importText.trim()) return;
-    setImporting(true);
-    try {
-      const parsed = parseImportContentAuto(importText, importFilename);
-      if (!parsed.entries.length) {
-        addToast('Nessuna carta riconosciuta.', 'warning');
-        return;
-      }
-      const lookup = await resolveScryfallEntriesBatch(parsed.entries);
-      let nextCmd = importReplace ? null : deck.commander;
-      let nextPartner = importReplace ? null : deck.partnerCommander;
-      const nextMain = importReplace ? [] : [...deck.mainboard];
-      const nextSide = importReplace ? [] : [...deck.sideboard];
-      const nextMaybe = importReplace ? [] : [...deck.maybeboard];
-      const existingGroupNames = new Set((deck.customGroups || []).map((g) => g.name));
-      const nextCustomGroups = [...(deck.customGroups || [])];
-
-      const pushOrMerge = (list: DeckCard[], item: DeckCard) => {
-        const k = normalizeCardName(item.name);
-        const idx = list.findIndex((c) => normalizeCardName(c.name) === k);
-        if (idx >= 0) {
-          const mergedGroups = Array.from(
-            new Set([...getCardCustomGroups(list[idx]), ...getCardCustomGroups(item)])
-          );
-          list[idx] = {
-            ...list[idx],
-            qty: (list[idx].qty || 1) + (item.qty || 1),
-            customGroups: mergedGroups.length ? mergedGroups : list[idx].customGroups,
-            customGroup: mergedGroups[0] || list[idx].customGroup,
-          };
-        } else {
-          list.push(item);
-        }
-      };
-
-      for (const p of parsed.entries) {
-        const sc = findResolvedCard(p, lookup);
-        const item: DeckCard = sc
-          ? {
-              ...scryfallToDeckCard(sc, p.qty, priceSettings),
-              id: generateId('dc'),
-              foil: p.foil,
-              customGroups: p.customGroups,
-              customGroup: p.customGroups?.[0],
-            }
-          : {
-              id: generateId('dc'),
-              name: p.name,
-              setCode: p.setCode,
-              qty: p.qty,
-              foil: p.foil,
-              customGroups: p.customGroups,
-              customGroup: p.customGroups?.[0],
-            };
-
-        for (const g of p.customGroups || []) {
-          if (!existingGroupNames.has(g)) {
-            existingGroupNames.add(g);
-            nextCustomGroups.push({ id: generateId('cg'), name: g, color: '#818cf8' });
-          }
-        }
-
-        if (p.zone === 'commander') {
-          if (!nextCmd) nextCmd = { ...item, qty: 1, isCommander: true };
-          else if (!nextPartner) nextPartner = { ...item, qty: 1, isCommander: true };
-          else pushOrMerge(nextMain, item);
-        } else if (p.zone === 'sideboard') {
-          pushOrMerge(nextSide, item);
-        } else if (p.zone === 'maybeboard') {
-          pushOrMerge(nextMaybe, item);
-        } else {
-          pushOrMerge(nextMain, item);
-        }
-      }
-
-      await saveDeck({
-        ...deck,
-        commander: nextCmd,
-        partnerCommander: nextPartner,
-        coverImage: deck.coverImage || nextCmd?.image || nextMain[0]?.image,
-        mainboard: nextMain,
-        sideboard: nextSide,
-        maybeboard: nextMaybe,
-        customGroups: nextCustomGroups,
-      });
-      setImportText('');
-      setImportOpen(false);
-      addToast(`Importate ${parsed.entries.length} righe nel mazzo e salvate!`, 'success');
-    } catch (err) {
-      addToast((err as Error).message || 'Errore durante l\'importazione nel mazzo.', 'error');
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  // Proxy A4 filtered cards & standalone HTML generator
-  const proxyCards = (() => {
+  // Proxy A4 filtered cards (computed only when modal is open)
+  const proxyCards = useMemo(() => {
+    if (!proxyOpen || !deck) return [];
     const raw: Array<{ name: string; image?: string; scryfallId?: string; setCode?: string; collectorNumber?: string; qty: number }> = [];
     if (proxyScope === 'missing') {
       for (const m of economy.missingList) {
@@ -784,8 +691,469 @@ export const DeckDetailPage: React.FC = () => {
         });
       }
     }
-    return raw.flatMap((c) => Array.from({ length: c.qty }).map(() => c));
-  })();
+    return raw.flatMap((c) => {
+      const safeQty = Math.min(100, Math.max(0, Math.floor(Number(c.qty) || 0)));
+      return Array.from({ length: safeQty }).map(() => c);
+    });
+  }, [proxyOpen, deck, proxyScope, proxyIncludeBasics, economy.missingList]);
+
+  // Export preview text (computed only when modal is open)
+  const exportPreviewText = useMemo(() => {
+    if (!exportOpen || !deck || !report || !bracketReport) return '';
+    return exportMode === 'txt'
+      ? exportDeckToTxt(deck)
+      : exportDeckToChatSummary(deck, {
+          avgCmc: report.avgCmc,
+          totalLands: report.totalLands,
+          powerScore: report.powerScore,
+          bracket: deck.format === 'Commander' ? bracketReport.bracket : undefined,
+        });
+  }, [exportOpen, exportMode, deck, report, bracketReport]);
+
+  if (!deck || !report || !bracketReport || !validation || !balanceReport) {
+    return (
+      <div className="vault-panel rounded-2xl p-10 text-center space-y-3">
+        <p className="text-slate-300">Mazzo non trovato.</p>
+        <Link to="/decks" className="text-indigo-400 text-xs hover:underline">
+          ← Torna ai Mazzi
+        </Link>
+      </div>
+    );
+  }
+
+  const totalMain =
+    (deck.commander ? 1 : 0) +
+    (deck.partnerCommander ? 1 : 0) +
+    deck.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
+  const deckCi = getDeckColorIdentity(deck);
+  const deckFolderName = folders.find((f) => f.id === deck.folderId)?.name;
+
+  const activeFiltersCount =
+    (filterSearch ? 1 : 0) +
+    (filterColors.length ? 1 : 0) +
+    (filterType !== 'ALL' ? 1 : 0) +
+    (filterCmc !== 'ALL' ? 1 : 0) +
+    (filterRarity !== 'ALL' ? 1 : 0) +
+    (filterRole !== 'ALL' ? 1 : 0) +
+    (filterOwned !== 'all' ? 1 : 0);
+
+  const supportsCommander =
+    deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
+
+  const hoveredCard = useMemo(() => {
+    if (!hoveredCardId) return null;
+    if (deck.commander?.id === hoveredCardId) return deck.commander;
+    if (deck.partnerCommander?.id === hoveredCardId) return deck.partnerCommander;
+    return (
+      deck.mainboard.find((c) => c.id === hoveredCardId) ||
+      deck.sideboard.find((c) => c.id === hoveredCardId) ||
+      deck.maybeboard.find((c) => c.id === hoveredCardId) ||
+      null
+    );
+  }, [hoveredCardId, deck]);
+
+  const actionCard = useMemo(
+    () => (actionCardId ? zoneCards.find((c) => c.id === actionCardId) || null : null),
+    [actionCardId, zoneCards]
+  );
+
+  const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]) => {
+    try {
+      await saveDeck({ ...deck, [activeZone]: updater(deck[activeZone] || []) });
+    } catch (err) {
+      addToast((err as Error).message || 'Errore salvataggio modifiche al mazzo.', 'error');
+    }
+  };
+
+  const toggleSelectCard = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleAddCardDirect = async (dc: Omit<DeckCard, 'id'>) => {
+    if (deckBusy) return;
+    setDeckBusy(true);
+    try {
+      if (addDestZone === 'commander' && supportsCommander) {
+        const cmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
+        let nextMain = [...deck.mainboard];
+        if (deck.commander && normalizeCardName(deck.commander.name) !== normalizeCardName(cmd.name)) {
+          nextMain = mergeCardsIntoZone(nextMain, [
+            { ...deck.commander, id: generateId('dc'), qty: 1, isCommander: false },
+          ]);
+        }
+        await saveDeck({
+          ...deck,
+          commander: cmd,
+          mainboard: nextMain,
+          coverImage: cmd.image || deck.coverImage,
+        });
+        addToast(`"${dc.name}" impostato come Comandante!`, 'success');
+      } else if (addDestZone === 'partner' && deck.format === 'Commander') {
+        const pCmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
+        let nextMain = [...deck.mainboard];
+        if (
+          deck.partnerCommander &&
+          normalizeCardName(deck.partnerCommander.name) !== normalizeCardName(pCmd.name)
+        ) {
+          nextMain = mergeCardsIntoZone(nextMain, [
+            { ...deck.partnerCommander, id: generateId('dc'), qty: 1, isCommander: false },
+          ]);
+        }
+        await saveDeck({ ...deck, partnerCommander: pCmd, mainboard: nextMain });
+        addToast(`"${dc.name}" impostato come Partner!`, 'success');
+      } else {
+        const zone: DeckZone =
+          addDestZone === 'sideboard' || addDestZone === 'maybeboard' ? addDestZone : 'mainboard';
+        await addCardToDeck(deck.id, dc, zone);
+        addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
+      }
+      setAddQuery('');
+      setAddResults([]);
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta carta al mazzo.', 'error');
+    } finally {
+      if (mountedRef.current) setDeckBusy(false);
+    }
+  };
+
+  const handleVerifyLegalityHydrate = async () => {
+    if (verifyingLegality) return;
+    setVerifyingLegality(true);
+    try {
+      const all = [
+        ...(deck.commander ? [deck.commander] : []),
+        ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+        ...deck.mainboard,
+        ...deck.sideboard,
+        ...deck.maybeboard,
+      ];
+      const lookup = await resolveScryfallEntriesBatch(all);
+      const latestDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latestDeck) return;
+      const hydrate = (c: DeckCard): DeckCard => {
+        const sc = findResolvedCard(c, lookup);
+        if (!sc) return c;
+        const base = scryfallToDeckCard(sc, c.qty, priceSettings);
+        const foilAwarePrice = c.foil
+          ? extractScryfallPriceEur(sc, true, priceSettings)
+          : base.priceEur;
+        return {
+          ...c,
+          scryfallId: base.scryfallId,
+          setCode: c.setCode || base.setCode,
+          setName: c.setName || base.setName,
+          typeLine: base.typeLine || c.typeLine,
+          rarity: base.rarity || c.rarity,
+          manaCost: base.manaCost || c.manaCost,
+          cmc: base.cmc,
+          colors: base.colors,
+          colorIdentity: base.colorIdentity,
+          oracleText: base.oracleText || c.oracleText,
+          image: c.image || base.image,
+          imageBack: c.imageBack || base.imageBack,
+          legalities: base.legalities,
+          cardmarketUrl: base.cardmarketUrl || c.cardmarketUrl,
+          edhrecUrl: base.edhrecUrl || c.edhrecUrl,
+          priceEur: foilAwarePrice && foilAwarePrice > 0 ? foilAwarePrice : c.priceEur,
+          priceUsd: base.priceUsd ?? c.priceUsd,
+          edhrecRank: base.edhrecRank ?? c.edhrecRank,
+          reserved: base.reserved ?? c.reserved,
+          producedMana: base.producedMana ?? c.producedMana,
+          layout: base.layout || c.layout,
+        };
+      };
+      await saveDeck({
+        ...latestDeck,
+        commander: latestDeck.commander ? hydrate(latestDeck.commander) : null,
+        partnerCommander: latestDeck.partnerCommander ? hydrate(latestDeck.partnerCommander) : null,
+        mainboard: latestDeck.mainboard.map(hydrate),
+        sideboard: latestDeck.sideboard.map(hydrate),
+        maybeboard: latestDeck.maybeboard.map(hydrate),
+      });
+      addToast('Legalità, costi mana e identità colore aggiornati da Scryfall!', 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la verifica su Scryfall.', 'error');
+    } finally {
+      if (mountedRef.current) setVerifyingLegality(false);
+    }
+  };
+
+  const handleAddMissingToWishlist = async () => {
+    if (wishlistBusy) return;
+    if (!economy.missingList.length) {
+      addToast('Possiedi già tutte le carte di questo mazzo!', 'success');
+      return;
+    }
+    setWishlistBusy(true);
+    try {
+      const targetWl = wishlists[0]?.id || 'wish_main';
+      const now = Date.now();
+      await addWishlistBulk(
+        economy.missingList.map((m) => ({
+          id: generateId('wl'),
+          scryfallId: m.card.scryfallId,
+          name: m.card.name,
+          setCode: m.card.setCode,
+          setName: m.card.setName,
+          typeLine: m.card.typeLine,
+          manaCost: m.card.manaCost,
+          cmc: m.card.cmc,
+          image: m.card.image,
+          qty: m.missingQty,
+          priceEur: m.card.priceEur || 0,
+          wishlistId: targetWl,
+          priority: 'alta' as const,
+          addedAt: now,
+        }))
+      );
+      addToast(`${economy.missingList.length} carte mancanti aggiunte alla Wishlist!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante aggiunta alla Wishlist.', 'error');
+    } finally {
+      if (mountedRef.current) setWishlistBusy(false);
+    }
+  };
+
+  const handleDeleteCustomGroup = async (groupName: string) => {
+    if (deckBusy) return;
+    setDeckBusy(true);
+    try {
+      const strip = (cards: DeckCard[]) =>
+        cards.map((c) => {
+          const next = getCardCustomGroups(c).filter((g) => g !== groupName);
+          return { ...c, customGroups: next, customGroup: next[0] };
+        });
+      await saveDeck({
+        ...deck,
+        customGroups: (deck.customGroups || []).filter((g) => g.name !== groupName),
+        mainboard: strip(deck.mainboard),
+        sideboard: strip(deck.sideboard),
+        maybeboard: strip(deck.maybeboard),
+      });
+      if (bulkGroupTarget === groupName) setBulkGroupTarget('');
+      addToast(`Gruppo "${groupName}" eliminato.`, 'info');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore eliminazione gruppo custom.', 'error');
+    } finally {
+      if (mountedRef.current) setDeckBusy(false);
+    }
+  };
+
+  const mergeCardsIntoZone = (zoneList: DeckCard[], incoming: DeckCard[]): DeckCard[] => {
+    const out = [...zoneList];
+    for (const item of incoming) {
+      const k = normalizeCardName(item.name);
+      const idx = out.findIndex((c) => normalizeCardName(c.name) === k);
+      if (idx >= 0) {
+        out[idx] = { ...out[idx], qty: (out[idx].qty || 1) + (item.qty || 1) };
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  };
+
+  const handleBulkMoveZone = async (dest: DeckZone | 'commander') => {
+    if (!selectedIds.size || deckBusy) return;
+    setDeckBusy(true);
+    try {
+      if (dest === 'commander') {
+        if (!supportsCommander) return;
+        const first = zoneCards.find((c) => selectedIds.has(c.id));
+        if (!first) return;
+        const remaining =
+          (first.qty || 1) > 1
+            ? zoneCards.map((c) => (c.id === first.id ? { ...c, qty: c.qty - 1 } : c))
+            : zoneCards.filter((c) => c.id !== first.id);
+        const displaced = deck.commander;
+        let nextMain = activeZone === 'mainboard' ? remaining : [...deck.mainboard];
+        if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(first.name)) {
+          nextMain = mergeCardsIntoZone(nextMain, [{ ...displaced, id: generateId('dc'), qty: 1, isCommander: false }]);
+        }
+        await saveDeck({
+          ...deck,
+          commander: { ...first, qty: 1, isCommander: true },
+          coverImage: first.image || deck.coverImage,
+          [activeZone]: remaining,
+          mainboard: nextMain,
+        });
+        setSelectedIds(new Set());
+        addToast(`"${first.name}" spostato a Comandante!`, 'success');
+        return;
+      }
+      if (dest === activeZone) return;
+      const moving = zoneCards.filter((c) => selectedIds.has(c.id));
+      const remaining = zoneCards.filter((c) => !selectedIds.has(c.id));
+      await saveDeck({
+        ...deck,
+        [activeZone]: remaining,
+        [dest]: mergeCardsIntoZone(deck[dest] || [], moving),
+      });
+      addToast(`${moving.length} carte spostate in ${dest}`, 'success');
+      setSelectedIds(new Set());
+    } catch (err) {
+      addToast((err as Error).message || 'Errore spostamento carte.', 'error');
+    } finally {
+      if (mountedRef.current) setDeckBusy(false);
+    }
+  };
+
+  const handleBulkGroupAction = async (mode: 'add' | 'remove') => {
+    if (!bulkGroupTarget || !selectedIds.size || deckBusy) return;
+    setDeckBusy(true);
+    try {
+      const nextZone = zoneCards.map((c) => {
+        if (!selectedIds.has(c.id)) return c;
+        const cur = new Set(getCardCustomGroups(c));
+        if (mode === 'add') cur.add(bulkGroupTarget);
+        else cur.delete(bulkGroupTarget);
+        const arr = Array.from(cur);
+        return { ...c, customGroups: arr, customGroup: arr[0] };
+      });
+      await saveDeck({ ...deck, [activeZone]: nextZone });
+      addToast(
+        mode === 'add'
+          ? `Gruppo "${bulkGroupTarget}" assegnato a ${selectedIds.size} carte`
+          : `Gruppo "${bulkGroupTarget}" rimosso da ${selectedIds.size} carte`,
+        'success'
+      );
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiornamento gruppi custom.', 'error');
+    } finally {
+      if (mountedRef.current) setDeckBusy(false);
+    }
+  };
+
+  const handleImportIntoDeck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importText.trim() || importing) return;
+    setImporting(true);
+    try {
+      const parsed = parseImportContentAuto(importText, importFilename);
+      if (!parsed.entries.length) {
+        addToast('Nessuna carta riconosciuta.', 'warning');
+        return;
+      }
+      const lookup = await resolveScryfallEntriesBatch(parsed.entries);
+      const latestDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latestDeck) return;
+      const latestSupportsCmd =
+        latestDeck.format === 'Commander' ||
+        latestDeck.format === 'Brawl' ||
+        latestDeck.format === 'Oathbreaker';
+      let nextCmd = importReplace ? null : latestDeck.commander;
+      let nextPartner = importReplace ? null : latestDeck.partnerCommander;
+      const nextMain = importReplace ? [] : [...latestDeck.mainboard];
+      const nextSide = importReplace ? [] : [...latestDeck.sideboard];
+      const nextMaybe = importReplace ? [] : [...latestDeck.maybeboard];
+      const existingGroupNames = new Set((latestDeck.customGroups || []).map((g) => g.name));
+      const nextCustomGroups = [...(latestDeck.customGroups || [])];
+
+      const pushOrMerge = (list: DeckCard[], item: DeckCard) => {
+        const k = normalizeCardName(item.name);
+        const idx = list.findIndex((c) => normalizeCardName(c.name) === k);
+        if (idx >= 0) {
+          const mergedGroups = Array.from(
+            new Set([...getCardCustomGroups(list[idx]), ...getCardCustomGroups(item)])
+          );
+          list[idx] = {
+            ...list[idx],
+            qty: (list[idx].qty || 1) + (item.qty || 1),
+            customGroups: mergedGroups.length ? mergedGroups : list[idx].customGroups,
+            customGroup: mergedGroups[0] || list[idx].customGroup,
+          };
+        } else {
+          list.push(item);
+        }
+      };
+
+      for (const p of parsed.entries) {
+        const sc = findResolvedCard(p, lookup);
+        const resolvedBase = sc ? scryfallToDeckCard(sc, p.qty, priceSettings) : null;
+        const foilPrice =
+          sc && p.foil ? extractScryfallPriceEur(sc, true, priceSettings) : resolvedBase?.priceEur;
+        const item: DeckCard = resolvedBase
+          ? {
+              ...resolvedBase,
+              id: generateId('dc'),
+              foil: p.foil,
+              priceEur: foilPrice && foilPrice > 0 ? foilPrice : resolvedBase.priceEur,
+              customGroups: p.customGroups,
+              customGroup: p.customGroups?.[0],
+            }
+          : {
+              id: generateId('dc'),
+              name: p.name,
+              setCode: p.setCode,
+              qty: p.qty,
+              foil: p.foil,
+              customGroups: p.customGroups,
+              customGroup: p.customGroups?.[0],
+            };
+
+        for (const g of p.customGroups || []) {
+          if (!existingGroupNames.has(g)) {
+            existingGroupNames.add(g);
+            nextCustomGroups.push({ id: generateId('cg'), name: g, color: '#818cf8' });
+          }
+        }
+
+        if (p.zone === 'commander') {
+          if (!latestSupportsCmd) {
+            pushOrMerge(nextMain, item);
+          } else {
+            const normItem = normalizeCardName(item.name);
+            const sameCmd = nextCmd && normalizeCardName(nextCmd.name) === normItem;
+            const samePartner = nextPartner && normalizeCardName(nextPartner.name) === normItem;
+            if (sameCmd || samePartner) {
+              // Avoid promoting an existing commander into partner
+            } else if (!nextCmd) {
+              nextCmd = { ...item, qty: 1, isCommander: true };
+            } else if (latestDeck.format === 'Commander' && !nextPartner) {
+              nextPartner = { ...item, qty: 1, isCommander: true };
+            } else {
+              pushOrMerge(nextMain, item);
+            }
+          }
+        } else if (p.zone === 'sideboard') {
+          pushOrMerge(nextSide, item);
+        } else if (p.zone === 'maybeboard') {
+          pushOrMerge(nextMaybe, item);
+        } else {
+          pushOrMerge(nextMain, item);
+        }
+      }
+
+      await saveDeck({
+        ...latestDeck,
+        commander: nextCmd,
+        partnerCommander: nextPartner,
+        coverImage: importReplace
+          ? nextCmd?.image || nextMain[0]?.image
+          : latestDeck.coverImage || nextCmd?.image || nextMain[0]?.image,
+        mainboard: nextMain,
+        sideboard: nextSide,
+        maybeboard: nextMaybe,
+        customGroups: nextCustomGroups,
+      });
+      if (mountedRef.current) {
+        setImportText('');
+        setImportFilename('');
+        setImportReplace(false);
+        setImportOpen(false);
+      }
+      addToast(`Importate ${parsed.entries.length} righe nel mazzo e salvate!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante l\'importazione nel mazzo.', 'error');
+    } finally {
+      if (mountedRef.current) setImporting(false);
+    }
+  };
 
   const handleDownloadProxyHtml = () => {
     const escHtml = (s: string) =>
@@ -802,7 +1170,8 @@ export const DeckDetailPage: React.FC = () => {
       pages.push(`<div class="page">${imgs}</div>`);
     }
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>Proxy A4 - ${escHtml(deck.name)}</title><style>@page{size:A4;margin:6mm}body{margin:0;background:#fff}.page{display:grid;grid-template-columns:repeat(3,63mm);gap:1.5mm;justify-content:center;page-break-after:always;padding-top:4mm}img{width:63mm;height:88mm;object-fit:cover;border:0.25mm dashed #94a3b8;box-sizing:border-box}</style></head><body>${pages.join('')}</body></html>`;
-    downloadTextFile(`proxy-${deck.name.replace(/\s+/g, '_')}.html`, html, 'text/html;charset=utf-8');
+    const safeFileName = (deck.name || 'mazzo').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^_+|_+$/g, '') || 'mazzo';
+    downloadTextFile(`proxy-${safeFileName}.html`, html, 'text/html;charset=utf-8');
     addToast('File HTML A4 pronto per la stampa scaricato!', 'success');
   };
 
@@ -817,24 +1186,16 @@ export const DeckDetailPage: React.FC = () => {
 
   const shareUrl = deck.shareId ? `${window.location.origin}/share/${deck.shareId}` : '';
   const previewTarget = hoveredCard || deck.commander || deck.mainboard[0] || null;
-  const exportPreviewText =
-    exportMode === 'txt'
-      ? exportDeckToTxt(deck)
-      : exportDeckToChatSummary(deck, {
-          avgCmc: report.avgCmc,
-          totalLands: report.totalLands,
-          powerScore: report.powerScore,
-          bracket: deck.format === 'Commander' ? bracketReport.bracket : undefined,
-        });
+  const safePreviewBack = previewTarget ? sanitizeExternalUrl(previewTarget.imageBack) : undefined;
 
   return (
     <div className="space-y-5">
       {/* Top Deck Banner */}
-      <div className="vault-panel rounded-2xl p-5 space-y-4 no-print">
+      <div className="vault-panel rounded-2xl p-5 phone:p-4 space-y-4 no-print">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 min-w-0">
             <div className="flex items-center gap-2 text-xs text-slate-400">
-              <Link to="/decks" className="hover:text-indigo-300 inline-flex items-center gap-1">
+              <Link to="/decks" className="hover:text-indigo-300 inline-flex items-center gap-1 mobile-tablet:py-1">
                 <ArrowLeft className="w-3.5 h-3.5" /> Tutti i Mazzi
               </Link>
               {deckFolderName && (
@@ -889,11 +1250,11 @@ export const DeckDetailPage: React.FC = () => {
           </div>
 
           {/* Action Toolbar */}
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs mobile-tablet:w-full av-scroll-tabs">
             <button
               type="button"
               onClick={openDeckSettingsModal}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" /> Impostazioni
             </button>
@@ -901,7 +1262,7 @@ export const DeckDetailPage: React.FC = () => {
               type="button"
               disabled={verifyingLegality}
               onClick={handleVerifyLegalityHydrate}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               {verifyingLegality ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -913,8 +1274,9 @@ export const DeckDetailPage: React.FC = () => {
             {economy.missingList.length > 0 && (
               <button
                 type="button"
+                disabled={wishlistBusy}
                 onClick={handleAddMissingToWishlist}
-                className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/35 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/35 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
               >
                 <Star className="w-3.5 h-3.5" /> + Mancanti ({economy.missingList.length})
               </button>
@@ -922,62 +1284,88 @@ export const DeckDetailPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setImportOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 text-emerald-400" /> Importa
             </button>
             <button
               type="button"
               onClick={() => setExportOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" /> Esporta / Chat
             </button>
             <button
               type="button"
               onClick={() => setHistoryOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <History className="w-3.5 h-3.5 text-indigo-300" /> Versioni ({deck.versions?.length || 0})
             </button>
             <button
               type="button"
               onClick={() => setWantsOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <ShoppingCart className="w-3.5 h-3.5 text-amber-300" /> Wants
             </button>
             <button
               type="button"
               onClick={() => setProxyOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" /> Proxy A4
             </button>
             <button
               type="button"
+              disabled={deckBusy}
               onClick={async () => {
-                const cloned = await duplicateDeck(deck.id);
-                if (cloned) navigate(`/decks/${cloned.id}`);
+                if (deckBusy) return;
+                setDeckBusy(true);
+                try {
+                  const cloned = await duplicateDeck(deck.id);
+                  if (cloned) navigate(`/decks/${cloned.id}`);
+                } catch (err) {
+                  addToast((err as Error).message || 'Errore duplicazione mazzo.', 'error');
+                } finally {
+                  if (mountedRef.current) setDeckBusy(false);
+                }
               }}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" /> Duplica
             </button>
             <button
               type="button"
+              disabled={deckBusy}
               onClick={async () => {
+                if (deckBusy) return;
                 if (deck.isPublic && deck.shareId) {
-                  await navigator.clipboard.writeText(shareUrl).catch(() => {});
-                  addToast('Link pubblico copiato negli appunti!', 'success');
-                } else {
+                  try {
+                    await navigator.clipboard.writeText(shareUrl);
+                    addToast('Link pubblico copiato negli appunti!', 'success');
+                  } catch {
+                    addToast('Impossibile copiare automaticamente. Copia il link manualmente.', 'warning');
+                  }
+                  return;
+                }
+                setDeckBusy(true);
+                try {
                   const sid = await publishDeck(deck.id);
                   if (sid) {
-                    await navigator.clipboard.writeText(`${window.location.origin}/share/${sid}`).catch(() => {});
+                    try {
+                      await navigator.clipboard.writeText(`${window.location.origin}/share/${sid}`);
+                    } catch {
+                      // publishDeck already shows success toast; ignore clipboard block
+                    }
                   }
+                } catch (err) {
+                  addToast((err as Error).message || 'Errore condivisione pubblica mazzo.', 'error');
+                } finally {
+                  if (mountedRef.current) setDeckBusy(false);
                 }
               }}
-              className={`px-3 py-1.5 rounded-xl font-semibold flex items-center gap-1 cursor-pointer ${
+              className={`px-3 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold flex items-center gap-1 disabled:opacity-50 cursor-pointer ${
                 deck.isPublic
                   ? 'bg-emerald-600/25 border border-emerald-500/40 text-emerald-200'
                   : 'bg-indigo-600 hover:bg-indigo-500 text-white'
@@ -988,19 +1376,28 @@ export const DeckDetailPage: React.FC = () => {
             </button>
             <button
               type="button"
+              disabled={deckBusy}
               onClick={() =>
                 setConfirmState({
                   title: 'Elimina Mazzo',
                   message: `Eliminare definitivamente il mazzo "${deck.name}"?`,
                   onConfirm: async () => {
-                    await deleteDeck(deck.id);
                     setConfirmState(null);
-                    navigate('/decks');
+                    setDeckBusy(true);
+                    try {
+                      await deleteDeck(deck.id);
+                      navigate('/decks');
+                    } catch (err) {
+                      addToast((err as Error).message || 'Errore eliminazione mazzo.', 'error');
+                    } finally {
+                      if (mountedRef.current) setDeckBusy(false);
+                    }
                   },
                 })
               }
-              className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
+              className="p-1.5 mobile-tablet:p-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 text-rose-300 cursor-pointer"
               title="Elimina mazzo"
+              aria-label="Elimina mazzo"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -1039,14 +1436,25 @@ export const DeckDetailPage: React.FC = () => {
             ))}
           </div>
           {deck.isPublic && shareUrl && (
-            <div className="flex items-center gap-2 text-[11px]">
-              <a href={shareUrl} target="_blank" rel="noreferrer" className="underline text-emerald-300 font-mono">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] min-w-0 max-w-full">
+              <a href={shareUrl} target="_blank" rel="noreferrer" className="underline text-emerald-300 font-mono break-all">
                 /share/{deck.shareId}
               </a>
               <button
                 type="button"
-                onClick={() => unpublishDeck(deck.id)}
-                className="text-rose-300 hover:underline cursor-pointer"
+                disabled={deckBusy}
+                onClick={async () => {
+                  if (deckBusy) return;
+                  setDeckBusy(true);
+                  try {
+                    await unpublishDeck(deck.id);
+                  } catch (err) {
+                    addToast((err as Error).message || 'Errore rimozione link pubblico.', 'error');
+                  } finally {
+                    if (mountedRef.current) setDeckBusy(false);
+                  }
+                }}
+                className="text-rose-300 hover:underline disabled:opacity-50 cursor-pointer mobile-tablet:py-1"
               >
                 Disattiva
               </button>
@@ -1055,10 +1463,11 @@ export const DeckDetailPage: React.FC = () => {
         </div>
 
         {/* Sub-Navigation Tabs */}
-        <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800">
+        <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800 av-scroll-tabs">
           {(
             [
               ['builder', 'Costruzione Mazzo', Layers],
+              ['balance', 'Bilanciamento', Lightbulb],
               ['analytics', 'Analisi & Curva', BarChart3],
               ['playability', 'Giocabilità & Power', Activity],
               ['bracket', 'Bracket', Trophy],
@@ -1070,7 +1479,7 @@ export const DeckDetailPage: React.FC = () => {
               key={id}
               type="button"
               onClick={() => setTab(id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-3.5 py-2 mobile-tablet:py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
                 tab === id
                   ? 'bg-indigo-600 text-white shadow'
                   : 'bg-slate-900/80 text-slate-400 hover:text-white border border-slate-800'
@@ -1082,6 +1491,7 @@ export const DeckDetailPage: React.FC = () => {
         </div>
       </div>
 
+      <div className="no-print">
       {/* ================= TAB 1: COSTRUZIONE MAZZO ================= */}
       {tab === 'builder' && (
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_275px] gap-5 items-start">
@@ -1120,11 +1530,11 @@ export const DeckDetailPage: React.FC = () => {
                   <option value="mainboard">→ Mainboard</option>
                   <option value="sideboard">→ Sideboard</option>
                   <option value="maybeboard">→ Maybeboard</option>
-                  <option value="commander">→ 👑 Comandante</option>
-                  <option value="partner">→ 🤝 Partner</option>
+                  {supportsCommander && <option value="commander">→ 👑 Comandante</option>}
+                  {deck.format === 'Commander' && <option value="partner">→ 🤝 Partner</option>}
                 </select>
 
-                <div className="relative flex-1 min-w-[200px]">
+                <div className="relative flex-1 min-w-[200px] phone:min-w-0 phone:w-full">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
@@ -1142,7 +1552,7 @@ export const DeckDetailPage: React.FC = () => {
                   )}
 
                   {(addResults.length > 0 || collectionAdderMatches.length > 0) && (
-                    <div className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl bg-[#141724] border border-slate-700 shadow-2xl max-h-80 overflow-y-auto divide-y divide-slate-800">
+                    <div className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl bg-[#141724] border border-slate-700 shadow-2xl max-h-80 overflow-y-auto overscroll-contain divide-y divide-slate-800">
                       {addSource === 'scryfall'
                         ? addResults.map((sc) => (
                             <div
@@ -1168,7 +1578,7 @@ export const DeckDetailPage: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleAddCardDirect(scryfallToDeckCard(sc, 1, priceSettings))}
-                                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                                className="px-2.5 py-1 mobile-tablet:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
                               >
                                 + Aggiungi
                               </button>
@@ -1217,7 +1627,7 @@ export const DeckDetailPage: React.FC = () => {
                                     legalities: c.legalities,
                                   })
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                                className="px-2.5 py-1 mobile-tablet:py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
                               >
                                 + Aggiungi
                               </button>
@@ -1298,7 +1708,7 @@ export const DeckDetailPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setLayoutMode((m) => (m === 'list' ? 'stacks' : 'list'))}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 cursor-pointer"
+                  className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 cursor-pointer"
                 >
                   {layoutMode === 'list' ? '🃏 Pile Visuali' : '📋 Vista Lista'}
                 </button>
@@ -1309,7 +1719,7 @@ export const DeckDetailPage: React.FC = () => {
                     setSelectMode((s) => !s);
                     setSelectedIds(new Set());
                   }}
-                  className={`px-2.5 py-1.5 rounded-xl font-semibold border flex items-center gap-1 cursor-pointer ${
+                  className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold border flex items-center gap-1 cursor-pointer ${
                     selectMode
                       ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
                       : 'bg-slate-900 border-slate-700 text-slate-300'
@@ -1317,8 +1727,34 @@ export const DeckDetailPage: React.FC = () => {
                 >
                   <CheckSquare className="w-3.5 h-3.5" /> Seleziona
                 </button>
+
+                {isPhone && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMobileFilters((v) => !v)}
+                    aria-expanded={showMobileFilters}
+                    className={`px-2.5 py-2 rounded-xl font-semibold border flex items-center gap-1.5 cursor-pointer ${
+                      showMobileFilters || activeFiltersCount > 0
+                        ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-100'
+                        : 'bg-slate-900 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Filtri &amp; Gruppi
+                    {activeFiltersCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-indigo-500 text-white text-[10px] font-bold">
+                        {activeFiltersCount}
+                      </span>
+                    )}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${showMobileFilters ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+                )}
               </div>
 
+              {(!isPhone || showMobileFilters) && (
+              <>
               {/* In-Deck Multi-Filter Bar */}
               <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-800/70 text-[11px]">
                 <input
@@ -1326,7 +1762,7 @@ export const DeckDetailPage: React.FC = () => {
                   value={filterSearch}
                   onChange={(e) => setFilterSearch(e.target.value)}
                   placeholder="Filtra carte nel mazzo..."
-                  className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white w-40"
+                  className="px-2.5 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-white w-40 phone:w-full min-w-0"
                 />
                 {(['W', 'U', 'B', 'R', 'G', 'C', 'M'] as const).map((col) => {
                   const on = filterColors.includes(col);
@@ -1339,7 +1775,7 @@ export const DeckDetailPage: React.FC = () => {
                           prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
                         )
                       }
-                      className={`p-0.5 rounded-md border cursor-pointer ${
+                      className={`p-0.5 mobile-tablet:p-1.5 rounded-md border cursor-pointer ${
                         on ? 'bg-indigo-600/35 border-indigo-400' : 'bg-slate-900 border-slate-800 opacity-70'
                       }`}
                     >
@@ -1350,7 +1786,7 @@ export const DeckDetailPage: React.FC = () => {
                 <select
                   value={filterType}
                   onChange={(e) => setFilterType(e.target.value)}
-                  className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                  className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
                 >
                   <option value="ALL">Tipo</option>
                   <option value="Creature">Creature</option>
@@ -1360,11 +1796,13 @@ export const DeckDetailPage: React.FC = () => {
                   <option value="Istantanei">Istantanei</option>
                   <option value="Stregonerie">Stregonerie</option>
                   <option value="Planeswalker">Planeswalker</option>
+                  <option value="Battaglie">Battaglie</option>
+                  <option value="Altro">Altro</option>
                 </select>
                 <select
                   value={filterCmc}
                   onChange={(e) => setFilterCmc(e.target.value)}
-                  className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                  className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
                 >
                   <option value="ALL">CMC</option>
                   {['0', '1', '2', '3', '4', '5', '6', '7+'].map((v) => (
@@ -1374,9 +1812,22 @@ export const DeckDetailPage: React.FC = () => {
                   ))}
                 </select>
                 <select
+                  value={filterRarity}
+                  onChange={(e) => setFilterRarity(e.target.value)}
+                  className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                >
+                  <option value="ALL">Rarità</option>
+                  <option value="mythic">Mitica</option>
+                  <option value="rare">Rara</option>
+                  <option value="uncommon">Non Comune</option>
+                  <option value="common">Comune</option>
+                  <option value="special">Speciale</option>
+                  <option value="bonus">Bonus</option>
+                </select>
+                <select
                   value={filterRole}
                   onChange={(e) => setFilterRole(e.target.value)}
-                  className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                  className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
                 >
                   <option value="ALL">Ruolo</option>
                   {(Object.keys(ROLE_LABELS) as StrategicRole[]).map((r) => (
@@ -1388,7 +1839,7 @@ export const DeckDetailPage: React.FC = () => {
                 <select
                   value={filterOwned}
                   onChange={(e) => setFilterOwned(e.target.value as typeof filterOwned)}
-                  className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                  className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
                 >
                   <option value="all">Possesso</option>
                   <option value="owned">✓ In Collezione</option>
@@ -1406,7 +1857,7 @@ export const DeckDetailPage: React.FC = () => {
                       setFilterRole('ALL');
                       setFilterOwned('all');
                     }}
-                    className="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-300 flex items-center gap-1 cursor-pointer"
+                    className="px-2 py-1 mobile-tablet:py-2 rounded-lg bg-rose-500/15 text-rose-300 flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" /> Reset ({activeFiltersCount})
                   </button>
@@ -1421,14 +1872,15 @@ export const DeckDetailPage: React.FC = () => {
                 {(deck.customGroups || []).map((g) => (
                   <span
                     key={g.id}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-[11px]"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 mobile-tablet:py-1 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-[11px]"
                   >
                     ⊞ {g.name}
                     <button
                       type="button"
                       title={`Elimina gruppo ${g.name}`}
+                      aria-label={`Elimina gruppo ${g.name}`}
                       onClick={() => handleDeleteCustomGroup(g.name)}
-                      className="text-indigo-300/70 hover:text-rose-300 cursor-pointer"
+                      className="text-indigo-300/70 hover:text-rose-300 cursor-pointer av-hit-expand"
                     >
                       ×
                     </button>
@@ -1437,13 +1889,28 @@ export const DeckDetailPage: React.FC = () => {
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!newGroupName.trim()) return;
-                    const next = [
-                      ...(deck.customGroups || []),
-                      { id: generateId('cg'), name: newGroupName.trim(), color: '#818cf8' },
-                    ];
-                    await saveDeck({ ...deck, customGroups: next });
-                    setNewGroupName('');
+                    const trimmed = newGroupName.trim();
+                    if (!trimmed || deckBusy) return;
+                    const exists = (deck.customGroups || []).some(
+                      (g) => g.name.toLowerCase() === trimmed.toLowerCase()
+                    );
+                    if (exists) {
+                      addToast(`Il gruppo "${trimmed}" esiste già.`, 'warning');
+                      return;
+                    }
+                    setDeckBusy(true);
+                    try {
+                      const next = [
+                        ...(deck.customGroups || []),
+                        { id: generateId('cg'), name: trimmed, color: '#818cf8' },
+                      ];
+                      await saveDeck({ ...deck, customGroups: next });
+                      setNewGroupName('');
+                    } catch (err) {
+                      addToast((err as Error).message || 'Errore creazione gruppo custom.', 'error');
+                    } finally {
+                      if (mountedRef.current) setDeckBusy(false);
+                    }
                   }}
                   className="inline-flex items-center gap-1"
                 >
@@ -1452,36 +1919,38 @@ export const DeckDetailPage: React.FC = () => {
                     value={newGroupName}
                     onChange={(e) => setNewGroupName(e.target.value)}
                     placeholder="+ Gruppo..."
-                    className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white w-28"
+                    className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white w-28 phone:w-36"
                   />
                   <button
                     type="submit"
-                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 cursor-pointer"
+                    className="px-2 py-1 mobile-tablet:px-3 mobile-tablet:py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 cursor-pointer"
                   >
                     +
                   </button>
                 </form>
               </div>
+              </>
+              )}
 
               {/* Always-Visible Bulk Action Bar when selectMode is ON */}
               {selectMode && (
-                <div className="p-3 rounded-xl bg-indigo-950/75 border border-indigo-500/45 space-y-2 text-xs">
+                <div className="p-3 rounded-xl bg-indigo-950/75 border border-indigo-500/45 space-y-2 text-xs mobile-tablet:sticky mobile-tablet:top-16 mobile-tablet:z-30 mobile-tablet:bg-indigo-950/95 mobile-tablet:backdrop-blur-md">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-bold text-indigo-100">
                       {selectedIds.size} carte selezionate
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => setSelectedIds(new Set(filteredZoneCards.map((c) => c.id)))}
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
                       >
                         Tutte visibili ({filteredZoneCards.length})
                       </button>
                       <button
                         type="button"
                         onClick={() => setSelectedIds(new Set())}
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-800 text-slate-300 cursor-pointer"
                       >
                         Deseleziona
                       </button>
@@ -1491,12 +1960,12 @@ export const DeckDetailPage: React.FC = () => {
                   {selectedIds.size > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-indigo-500/25">
                       <select
-                        defaultValue=""
+                        value=""
+                        disabled={deckBusy}
                         onChange={(e) => {
-                          if (e.target.value) handleBulkMoveZone(e.target.value as DeckZone | 'commander');
-                          e.target.value = '';
+                          if (e.target.value) void handleBulkMoveZone(e.target.value as DeckZone | 'commander');
                         }}
-                        className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white disabled:opacity-50 max-w-full"
                       >
                         <option value="" disabled>
                           Sposta zona...
@@ -1504,13 +1973,13 @@ export const DeckDetailPage: React.FC = () => {
                         {activeZone !== 'mainboard' && <option value="mainboard">Mainboard</option>}
                         {activeZone !== 'sideboard' && <option value="sideboard">Sideboard</option>}
                         {activeZone !== 'maybeboard' && <option value="maybeboard">Maybeboard</option>}
-                        <option value="commander">👑 Comandante</option>
+                        {supportsCommander && <option value="commander">👑 Comandante</option>}
                       </select>
 
                       <select
                         value={bulkGroupTarget}
                         onChange={(e) => setBulkGroupTarget(e.target.value)}
-                        className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white max-w-full"
                       >
                         <option value="">Gruppo custom...</option>
                         {(deck.customGroups || []).map((g) => (
@@ -1523,7 +1992,7 @@ export const DeckDetailPage: React.FC = () => {
                         type="button"
                         disabled={!bulkGroupTarget}
                         onClick={() => handleBulkGroupAction('add')}
-                        className="px-2 py-1 rounded-lg bg-indigo-600 text-white disabled:opacity-40 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-indigo-600 text-white disabled:opacity-40 cursor-pointer"
                       >
                         + Assegna
                       </button>
@@ -1531,17 +2000,17 @@ export const DeckDetailPage: React.FC = () => {
                         type="button"
                         disabled={!bulkGroupTarget}
                         onClick={() => handleBulkGroupAction('remove')}
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 disabled:opacity-40 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-800 text-slate-200 disabled:opacity-40 cursor-pointer"
                       >
                         − Rimuovi
                       </button>
 
                       {decks.length > 1 && (
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex flex-wrap items-center gap-1 max-w-full">
                           <select
                             value={bulkDupDeckId}
                             onChange={(e) => setBulkDupDeckId(e.target.value)}
-                            className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                            className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white min-w-0 max-w-full"
                           >
                             <option value="">Copia in mazzo...</option>
                             {decks
@@ -1555,7 +2024,7 @@ export const DeckDetailPage: React.FC = () => {
                           <select
                             value={bulkDupZone}
                             onChange={(e) => setBulkDupZone(e.target.value as DeckZone)}
-                            className="px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
+                            className="px-1.5 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
                           >
                             <option value="mainboard">Main</option>
                             <option value="sideboard">Side</option>
@@ -1563,15 +2032,35 @@ export const DeckDetailPage: React.FC = () => {
                           </select>
                           <button
                             type="button"
-                            disabled={!bulkDupDeckId}
+                            disabled={!bulkDupDeckId || deckBusy}
                             onClick={async () => {
-                              const chosen = zoneCards.filter((c) => selectedIds.has(c.id));
-                              for (const c of chosen) {
-                                await addCardToDeck(bulkDupDeckId, { ...c }, bulkDupZone);
+                              if (deckBusy) return;
+                              const destDeck = decks.find((d) => d.id === bulkDupDeckId);
+                              if (!destDeck) return;
+                              const chosen = zoneCards
+                                .filter((c) => selectedIds.has(c.id))
+                                .map((c) => ({
+                                  ...c,
+                                  id: generateId('dc'),
+                                  customGroups: undefined,
+                                  customGroup: undefined,
+                                  isCommander: false,
+                                }));
+                              if (!chosen.length) return;
+                              setDeckBusy(true);
+                              try {
+                                await saveDeck({
+                                  ...destDeck,
+                                  [bulkDupZone]: mergeCardsIntoZone(destDeck[bulkDupZone] || [], chosen),
+                                });
+                                addToast(`${chosen.length} carte copiate in "${destDeck.name}"!`, 'success');
+                              } catch (err) {
+                                addToast((err as Error).message || 'Errore copia carte nel mazzo.', 'error');
+                              } finally {
+                                if (mountedRef.current) setDeckBusy(false);
                               }
-                              addToast(`${chosen.length} carte copiate!`, 'success');
                             }}
-                            className="px-2 py-1 rounded-lg bg-purple-600 text-white disabled:opacity-40 cursor-pointer"
+                            className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-purple-600 text-white disabled:opacity-40 cursor-pointer"
                           >
                             Copia
                           </button>
@@ -1587,7 +2076,7 @@ export const DeckDetailPage: React.FC = () => {
                             )
                           )
                         }
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 mobile-tablet:px-2.5 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
                       >
                         -1
                       </button>
@@ -1598,7 +2087,7 @@ export const DeckDetailPage: React.FC = () => {
                             cards.map((c) => (selectedIds.has(c.id) ? { ...c, qty: c.qty + 1 } : c))
                           )
                         }
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 mobile-tablet:px-2.5 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
                       >
                         +1
                       </button>
@@ -1609,7 +2098,7 @@ export const DeckDetailPage: React.FC = () => {
                             cards.map((c) => (selectedIds.has(c.id) ? { ...c, qty: 1 } : c))
                           )
                         }
-                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 mobile-tablet:px-2.5 rounded-lg bg-slate-800 text-slate-200 cursor-pointer"
                       >
                         1x
                       </button>
@@ -1617,7 +2106,7 @@ export const DeckDetailPage: React.FC = () => {
                       <select
                         value={bulkWishlistId}
                         onChange={(e) => setBulkWishlistId(e.target.value)}
-                        className="px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-amber-200"
+                        className="px-1.5 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-amber-200 max-w-full"
                       >
                         {wishlists.map((w) => (
                           <option key={w.id} value={w.id}>
@@ -1627,25 +2116,39 @@ export const DeckDetailPage: React.FC = () => {
                       </select>
                       <button
                         type="button"
+                        disabled={wishlistBusy}
                         onClick={async () => {
+                          if (wishlistBusy) return;
                           const chosen = zoneCards.filter((c) => selectedIds.has(c.id));
-                          for (const c of chosen) {
-                            await addWishlistItem({
-                              scryfallId: c.scryfallId,
-                              name: c.name,
-                              setCode: c.setCode,
-                              typeLine: c.typeLine,
-                              manaCost: c.manaCost,
-                              image: c.image,
-                              qty: c.qty,
-                              priceEur: c.priceEur || 0,
-                              wishlistId: bulkWishlistId || wishlists[0]?.id || 'wish_main',
-                              priority: 'media',
-                            });
+                          if (!chosen.length) return;
+                          setWishlistBusy(true);
+                          try {
+                            const targetWl = bulkWishlistId || wishlists[0]?.id || 'wish_main';
+                            const now = Date.now();
+                            await addWishlistBulk(
+                              chosen.map((c) => ({
+                                id: generateId('wl'),
+                                scryfallId: c.scryfallId,
+                                name: c.name,
+                                setCode: c.setCode,
+                                typeLine: c.typeLine,
+                                manaCost: c.manaCost,
+                                image: c.image,
+                                qty: c.qty,
+                                priceEur: c.priceEur || 0,
+                                wishlistId: targetWl,
+                                priority: 'media' as const,
+                                addedAt: now,
+                              }))
+                            );
+                            addToast(`${chosen.length} carte aggiunte alla Wishlist!`, 'success');
+                          } catch (err) {
+                            addToast((err as Error).message || 'Errore aggiunta alla Wishlist.', 'error');
+                          } finally {
+                            if (mountedRef.current) setWishlistBusy(false);
                           }
-                          addToast(`${chosen.length} carte aggiunte alla Wishlist!`, 'success');
                         }}
-                        className="px-2 py-1 rounded-lg bg-amber-500/20 text-amber-200 cursor-pointer"
+                        className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-amber-500/20 text-amber-200 disabled:opacity-40 cursor-pointer"
                       >
                         + Wishlist
                       </button>
@@ -1663,7 +2166,7 @@ export const DeckDetailPage: React.FC = () => {
                             },
                           })
                         }
-                        className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                        className="px-2.5 py-1 mobile-tablet:py-1.5 rounded-lg bg-rose-600 text-white font-semibold flex items-center gap-1 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" /> Elimina
                       </button>
@@ -1685,10 +2188,20 @@ export const DeckDetailPage: React.FC = () => {
                     <div
                       key={key}
                       onMouseEnter={() => {
-                        setHoveredCard(card!);
+                        setHoveredCardId(card!.id);
                         setPreviewFlipped(false);
                       }}
-                      className="vault-panel rounded-2xl p-3.5 flex items-center justify-between gap-3 border-amber-500/30"
+                      onClick={() => {
+                        if (isMobileOrTablet) {
+                          setHoveredCardId(card!.id);
+                          setPreviewFlipped(false);
+                          setCommanderPreview(card!);
+                          setCommanderPreviewFlipped(false);
+                        }
+                      }}
+                      className={`vault-panel rounded-2xl p-3.5 flex items-center justify-between gap-3 border-amber-500/30 ${
+                        isMobileOrTablet ? 'cursor-pointer active:scale-[0.99] transition' : ''
+                      }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <img
@@ -1705,8 +2218,20 @@ export const DeckDetailPage: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        onClick={() => saveDeck({ ...deck, [key]: null })}
-                        className="text-xs text-slate-400 hover:text-rose-300 shrink-0 cursor-pointer"
+                        disabled={deckBusy}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (deckBusy) return;
+                          setDeckBusy(true);
+                          try {
+                            await saveDeck({ ...deck, [key]: null });
+                          } catch (err) {
+                            addToast((err as Error).message || 'Errore rimozione comandante.', 'error');
+                          } finally {
+                            if (mountedRef.current) setDeckBusy(false);
+                          }
+                        }}
+                        className="text-xs text-slate-400 hover:text-rose-300 disabled:opacity-40 shrink-0 cursor-pointer mobile-tablet:px-2.5 mobile-tablet:py-1.5 mobile-tablet:rounded-lg mobile-tablet:bg-slate-800/70"
                       >
                         Rimuovi
                       </button>
@@ -1725,6 +2250,40 @@ export const DeckDetailPage: React.FC = () => {
                 {groupedSections.map((sec) => {
                   const renderRows = (cardsToRender: DeckCard[]) =>
                     layoutMode === 'stacks' ? (
+                      isMobileOrTablet ? (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                          {cardsToRender.map((c) => {
+                            const isSel = selectedIds.has(c.id);
+                            return (
+                              <div
+                                key={c.id}
+                                onClick={(e) => {
+                                  if (selectMode || e.ctrlKey || e.metaKey) {
+                                    setSelectMode(true);
+                                    toggleSelectCard(c.id);
+                                  } else {
+                                    setActionCardId(c.id);
+                                  }
+                                }}
+                                className={`relative rounded-xl overflow-hidden border transition cursor-pointer shadow-lg ${
+                                  isSel ? 'border-indigo-400 ring-2 ring-indigo-500/50' : 'border-slate-700'
+                                }`}
+                              >
+                                <img
+                                  src={getCardImageUrl(c)}
+                                  alt={c.name}
+                                  onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
+                                  loading="lazy"
+                                  className="w-full aspect-[5/7] object-cover"
+                                />
+                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/85 text-[10px] font-bold text-white">
+                                  {c.qty}x
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
                       <div className="flex flex-col pt-1">
                         {cardsToRender.map((c, idx) => {
                           const isSel = selectedIds.has(c.id);
@@ -1732,7 +2291,7 @@ export const DeckDetailPage: React.FC = () => {
                             <div
                               key={c.id}
                               onMouseEnter={() => {
-                                setHoveredCard(c);
+                                setHoveredCardId(c.id);
                                 setPreviewFlipped(false);
                               }}
                               onClick={(e) => {
@@ -1740,7 +2299,7 @@ export const DeckDetailPage: React.FC = () => {
                                   setSelectMode(true);
                                   toggleSelectCard(c.id);
                                 } else {
-                                  setActionCard(c);
+                                  setActionCardId(c.id);
                                 }
                               }}
                               style={{ marginTop: idx === 0 ? 0 : -150 }}
@@ -1762,6 +2321,7 @@ export const DeckDetailPage: React.FC = () => {
                           );
                         })}
                       </div>
+                      )
                     ) : (
                       <div className="divide-y divide-slate-800/60">
                         {cardsToRender.map((c) => {
@@ -1770,6 +2330,7 @@ export const DeckDetailPage: React.FC = () => {
                           const usage = deckUsageMap.get(norm);
                           const otherDecks = (usage?.decks || []).filter((u) => u.id !== deck.id);
                           const isContended =
+                            activeZone !== 'maybeboard' &&
                             !isBasicLandName(c.name) &&
                             owned > 0 &&
                             usage !== undefined &&
@@ -1784,7 +2345,7 @@ export const DeckDetailPage: React.FC = () => {
                             <div
                               key={`${sec.title}-${c.id}`}
                               onMouseEnter={() => {
-                                setHoveredCard(c);
+                                setHoveredCardId(c.id);
                                 setPreviewFlipped(false);
                               }}
                               onClick={(e) => {
@@ -1792,25 +2353,27 @@ export const DeckDetailPage: React.FC = () => {
                                   setSelectMode(true);
                                   toggleSelectCard(c.id);
                                 } else {
-                                  setActionCard(c);
+                                  setActionCardId(c.id);
                                 }
                               }}
-                              className={`py-2 px-1.5 flex items-center justify-between gap-2 rounded-lg transition text-xs cursor-pointer ${
+                              className={`py-2 px-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 phone:flex-wrap phone:gap-y-1.5 rounded-lg transition text-xs cursor-pointer ${
                                 isSel ? 'bg-indigo-600/25' : 'hover:bg-white/5'
                               }`}
                             >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0 flex-1 phone:min-w-[180px]">
                                 {selectMode && (
                                   <input
                                     type="checkbox"
                                     checked={isSel}
                                     onChange={() => toggleSelectCard(c.id)}
                                     onClick={(e) => e.stopPropagation()}
+                                    className="mobile-tablet:w-4 mobile-tablet:h-4 shrink-0"
                                   />
                                 )}
-                                <div className="inline-flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <div className="inline-flex items-center gap-0.5 mobile-tablet:gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                                   <button
                                     type="button"
+                                    aria-label={`Riduci quantità ${c.name}`}
                                     onClick={() =>
                                       updateZoneCards((cards) =>
                                         cards
@@ -1818,19 +2381,20 @@ export const DeckDetailPage: React.FC = () => {
                                           .filter((x) => x.qty > 0)
                                       )
                                     }
-                                    className="w-4 h-4 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
+                                    className="w-4 h-4 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
                                   >
                                     -
                                   </button>
-                                  <span className="w-4 text-center font-bold text-slate-100">{c.qty}</span>
+                                  <span className="w-4 mobile-tablet:w-5 text-center font-bold text-slate-100">{c.qty}</span>
                                   <button
                                     type="button"
+                                    aria-label={`Aumenta quantità ${c.name}`}
                                     onClick={() =>
                                       updateZoneCards((cards) =>
                                         cards.map((x) => (x.id === c.id ? { ...x, qty: x.qty + 1 } : x))
                                       )
                                     }
-                                    className="w-4 h-4 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
+                                    className="w-4 h-4 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
                                   >
                                     +
                                   </button>
@@ -1846,22 +2410,32 @@ export const DeckDetailPage: React.FC = () => {
                                 </span>
 
                                 <div className="min-w-0 flex-1 flex items-center gap-1 flex-wrap">
-                                  <span className="font-medium text-slate-100 truncate" title={c.name}>
+                                  <span className="font-medium text-slate-100 truncate phone:whitespace-normal phone:leading-tight" title={c.name}>
                                     {c.name}
                                   </span>
                                   {legalIssue.colorViolation && (
-                                    <span className="px-1 py-0.2 rounded bg-rose-600/30 border border-rose-500/50 text-rose-200 text-[9px] font-bold">
+                                    <span className="px-1 py-0.5 rounded bg-rose-600/30 border border-rose-500/50 text-rose-200 text-[9px] font-bold">
                                       ⚠ Colore
                                     </span>
                                   )}
                                   {legalIssue.banned && (
-                                    <span className="px-1 py-0.2 rounded bg-rose-600/40 text-rose-100 text-[9px] font-bold">
+                                    <span className="px-1 py-0.5 rounded bg-rose-600/40 text-rose-100 text-[9px] font-bold">
                                       🚫 Bandita
                                     </span>
                                   )}
                                   {legalIssue.notLegal && (
-                                    <span className="px-1 py-0.2 rounded bg-amber-600/30 text-amber-200 text-[9px] font-bold">
+                                    <span className="px-1 py-0.5 rounded bg-amber-600/30 text-amber-200 text-[9px] font-bold">
                                       🚫 Non legale
+                                    </span>
+                                  )}
+                                  {legalIssue.restricted && (
+                                    <span className="px-1 py-0.5 rounded bg-amber-600/30 border border-amber-500/45 text-amber-100 text-[9px] font-bold">
+                                      ⚠ Limitata (1x)
+                                    </span>
+                                  )}
+                                  {legalIssue.tooManyCopies && (
+                                    <span className="px-1 py-0.5 rounded bg-rose-600/35 border border-rose-500/50 text-rose-100 text-[9px] font-bold">
+                                      ⚠ Copie
                                     </span>
                                   )}
                                   {isContended && (
@@ -1869,7 +2443,7 @@ export const DeckDetailPage: React.FC = () => {
                                       title={`Possiedi ${owned}x, usata in: ${usage!.decks
                                         .map((d) => `${d.name} (${d.qty}x)`)
                                         .join(', ')}`}
-                                      className="px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[9px] font-bold shrink-0"
+                                      className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[9px] font-bold shrink-0"
                                     >
                                       ⚠ Contesa ({otherDecks.length + 1})
                                     </span>
@@ -1877,7 +2451,7 @@ export const DeckDetailPage: React.FC = () => {
                                   {cGroups.map((g) => (
                                     <span
                                       key={g}
-                                      className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[9px] font-semibold shrink-0"
+                                      className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[9px] font-semibold shrink-0"
                                     >
                                       ⊞ {g}
                                     </span>
@@ -1887,7 +2461,7 @@ export const DeckDetailPage: React.FC = () => {
 
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <ManaCost cost={c.manaCost} size="xs" />
-                                <span className="text-[11px] text-emerald-300/90 font-mono w-11 text-right">
+                                <span className="text-[11px] text-emerald-300/90 font-mono min-w-[3.25rem] whitespace-nowrap text-right">
                                   {formatEur(c.priceEur)}
                                 </span>
                               </div>
@@ -1949,15 +2523,15 @@ export const DeckDetailPage: React.FC = () => {
 
           {/* Right Sticky Sidebar: Card Preview + Consigli & Sostituzioni */}
           <aside className="space-y-4 lg:sticky lg:top-20">
-            <div className="vault-panel rounded-2xl p-4 space-y-3">
+            <div className="vault-panel rounded-2xl p-4 space-y-3 max-lg:hidden">
               <div className="text-xs font-bold uppercase text-indigo-300">Anteprima Carta</div>
               {previewTarget ? (
                 <>
                   <img
                     key={`${previewTarget.id}-${previewFlipped ? 'b' : 'f'}`}
                     src={
-                      previewFlipped && previewTarget.imageBack
-                        ? previewTarget.imageBack
+                      previewFlipped && safePreviewBack
+                        ? safePreviewBack
                         : getCardImageUrl(previewTarget)
                     }
                     alt={previewTarget.name}
@@ -1977,17 +2551,17 @@ export const DeckDetailPage: React.FC = () => {
                       <span className="text-emerald-300 font-bold">{formatEur(previewTarget.priceEur)}</span>
                     </div>
                     {previewTarget.oracleText && (
-                      <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto">
+                      <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto av-untrap-scroll">
                         <OracleText text={previewTarget.oracleText} size="xs" />
                       </div>
                     )}
                   </div>
                   <div className="flex gap-1.5">
-                    {previewTarget.imageBack && (
+                    {safePreviewBack && (
                       <button
                         type="button"
                         onClick={() => setPreviewFlipped((f) => !f)}
-                        className="flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                        className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <RotateCw className="w-3 h-3" /> Gira
                       </button>
@@ -1995,8 +2569,8 @@ export const DeckDetailPage: React.FC = () => {
                     {zoneCards.some((z) => z.id === previewTarget.id) && (
                       <button
                         type="button"
-                        onClick={() => setActionCard(previewTarget)}
-                        className="flex-1 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 text-xs font-semibold cursor-pointer"
+                        onClick={() => setActionCardId(previewTarget.id)}
+                        className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 text-xs font-semibold cursor-pointer"
                       >
                         ⚙ Zona / Gruppo / Set
                       </button>
@@ -2004,39 +2578,134 @@ export const DeckDetailPage: React.FC = () => {
                   </div>
                 </>
               ) : (
-                <p className="text-xs text-slate-500 py-8 text-center">Passa su una carta per l&apos;anteprima.</p>
+                <p className="text-xs text-slate-500 py-8 text-center">
+                  {isTouchDevice ? "Tocca una carta per gestirla o vederla in anteprima." : "Passa su una carta per l'anteprima."}
+                </p>
               )}
             </div>
 
-            {/* Consigli & Sostituzioni */}
-            <div className="vault-panel rounded-2xl p-4 space-y-2.5">
-              <div className="text-xs font-bold uppercase text-amber-300">💡 Consigli & Bilanciamento</div>
-              <div className="space-y-2 text-[11px]">
-                {deckAdvice.map((tip, i) => (
+            {/* Mini Salute & Bilanciamento (collega al tab completo!) */}
+            <div className="vault-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-bold uppercase text-amber-300">
+                  💡 Salute & Bilanciamento
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                    balanceReport.score >= 82
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      : balanceReport.score >= 65
+                      ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                      : balanceReport.score >= 50
+                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                      : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  }`}
+                >
+                  {balanceReport.score}/100 ({balanceReport.grade})
+                </span>
+              </div>
+
+              {/* Compact 4-pillar pills */}
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                {balanceReport.categories
+                  .filter((c) => ['lands', 'ramp', 'draw', 'removal'].includes(c.key))
+                  .map((cat) => (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => {
+                        if (cat.builderRoleFilter) {
+                          setActiveZone('mainboard');
+                          setFilterRole(cat.builderRoleFilter);
+                        }
+                      }}
+                      title={`Clicca per filtrare ${cat.label} nel builder`}
+                      className={`px-2 py-1 mobile-tablet:py-2 rounded-lg border flex items-center justify-between gap-1 cursor-pointer transition hover:brightness-110 ${
+                        cat.status === 'low'
+                          ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                          : cat.status === 'high'
+                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
+                      }`}
+                    >
+                      <span className="truncate">
+                        {cat.icon} {cat.label.split(' ')[0]}
+                      </span>
+                      <span className="font-mono font-bold shrink-0">
+                        {cat.count}/{cat.ideal}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+
+              {/* Top 3 prioritized alerts */}
+              <div className="space-y-1.5 text-[11px]">
+                {balanceReport.issues.slice(0, 3).map((tip) => (
                   <div
-                    key={i}
-                    className={`p-2 rounded-xl border ${
-                      tip.level === 'warn'
+                    key={tip.id}
+                    className={`p-2 rounded-xl border leading-snug ${
+                      tip.severity === 'error'
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-100'
+                        : tip.severity === 'warn'
                         ? 'bg-amber-500/10 border-amber-500/30 text-amber-100'
+                        : tip.severity === 'info'
+                        ? 'bg-sky-500/10 border-sky-500/25 text-sky-100'
                         : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
                     }`}
                   >
-                    {tip.level === 'warn' ? '⚠️ ' : '✓ '}
-                    {tip.text}
+                    {tip.severity === 'error' || tip.severity === 'warn'
+                      ? '⚠️ '
+                      : tip.severity === 'ok'
+                      ? '✓ '
+                      : 'ℹ️ '}
+                    {tip.title}
                   </div>
                 ))}
               </div>
+
+              <button
+                type="button"
+                onClick={() => setTab('balance')}
+                className="w-full py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/35 text-indigo-200 text-xs font-semibold transition cursor-pointer"
+              >
+                Apri Bilanciamento & Coach AI →
+              </button>
             </div>
           </aside>
         </div>
       )}
 
-      {/* ================= TAB 2: ANALISI & CURVA ================= */}
+      {/* ================= TAB 2: BILANCIAMENTO & COACH AI ================= */}
+      {tab === 'balance' && (
+        <DeckBalanceTab
+          deck={deck}
+          collection={collection}
+          playabilityReport={report}
+          bracketReport={bracketReport}
+          balanceReport={balanceReport}
+          archetype={balanceArchetype}
+          onArchetypeChange={setBalanceArchetype}
+          priceSettings={priceSettings}
+          onAddCard={async (dc, zone) => {
+            await addCardToDeck(deck.id, dc, zone);
+            addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
+          }}
+          onSaveDeck={saveDeck}
+          onJumpToBuilderRole={(role) => {
+            setFilterRole(role);
+            setActiveZone('mainboard');
+            setTab('builder');
+          }}
+          onNotify={addToast}
+        />
+      )}
+
+      {/* ================= TAB 3: ANALISI & CURVA ================= */}
       {tab === 'analytics' && (
         <div className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <section className="vault-panel rounded-2xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
+            <section className="vault-panel rounded-2xl p-5 phone:p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display text-base font-bold text-white">Curva di Mana (CMC)</h2>
                 <span className="text-xs text-slate-400">
                   CMC Medio (senza terre): <strong className="text-indigo-300">{report.avgCmc.toFixed(2)}</strong>
@@ -2102,15 +2771,15 @@ export const DeckDetailPage: React.FC = () => {
           </section>
 
           {/* ⊞ Gruppi Custom & Probabilità Ipergeometrica (con Singola Pescata + Non Assegnate!) */}
-          <section className="vault-panel rounded-2xl p-5 space-y-3 border-indigo-500/25">
-            <div className="flex items-center justify-between gap-2">
+          <section className="vault-panel rounded-2xl p-5 phone:p-4 space-y-3 border-indigo-500/25">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-base font-bold text-white">
                 ⊞ Gruppi Custom & Probabilità di Pescata
               </h2>
               <button
                 type="button"
                 onClick={() => setHyperInfoOpen(true)}
-                className="px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-xs flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1 mobile-tablet:py-2 rounded-lg bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-xs flex items-center gap-1 cursor-pointer"
               >
                 <Info className="w-3.5 h-3.5" /> Come funziona?
               </button>
@@ -2121,29 +2790,34 @@ export const DeckDetailPage: React.FC = () => {
                 Nessun Gruppo Custom definito. Crea gruppi nella tab Costruzione Mazzo per analizzarne le probabilità!
               </p>
             ) : (
-              <div className="overflow-x-auto">
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Tabella probabilità gruppi custom"
+                className="overflow-x-auto av-table-scroll"
+              >
                 <table className="w-full text-xs text-left">
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <th className="py-2 pr-3">Gruppo Custom</th>
-                      <th className="py-2 px-2 text-center">Carte</th>
-                      <th className="py-2 px-2 text-right">Singola Pescata (1)</th>
-                      <th className="py-2 px-2 text-right">Mano Iniziale (7)</th>
-                      <th className="py-2 px-2 text-right">Turno 3 (10)</th>
-                      <th className="py-2 px-2 text-right">Turno 5 (12)</th>
-                      <th className="py-2 pl-2 text-right">Turno 8 (15)</th>
+                      <th className="py-2 pr-3 whitespace-nowrap av-sticky-col">Gruppo Custom</th>
+                      <th className="py-2 px-2 text-center whitespace-nowrap">Carte</th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">Singola Pescata (1)</th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">Mano Iniziale (7)</th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">Turno 3 (10)</th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">Turno 5 (12)</th>
+                      <th className="py-2 pl-2 text-right whitespace-nowrap">Turno 8 (15)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {report.customGroupProbs.map((row) => (
                       <tr key={row.groupName} className="hover:bg-white/5">
-                        <td className="py-2.5 pr-3 font-semibold text-indigo-200">⊞ {row.groupName}</td>
-                        <td className="py-2.5 px-2 text-center font-mono text-white">{row.count}</td>
-                        <td className="py-2.5 px-2 text-right font-mono text-slate-300">{row.singleDrawPct}%</td>
-                        <td className="py-2.5 px-2 text-right font-mono text-emerald-300">{row.probOpening7}%</td>
-                        <td className="py-2.5 px-2 text-right font-mono text-emerald-300">{row.probTurn3}%</td>
-                        <td className="py-2.5 px-2 text-right font-mono text-sky-300">{row.probTurn5}%</td>
-                        <td className="py-2.5 pl-2 text-right font-mono text-indigo-300">{row.probTurn8}%</td>
+                        <td className="py-2.5 pr-3 font-semibold text-indigo-200 whitespace-nowrap av-sticky-col">⊞ {row.groupName}</td>
+                        <td className="py-2.5 px-2 text-center font-mono text-white whitespace-nowrap">{row.count}</td>
+                        <td className="py-2.5 px-2 text-right font-mono text-slate-300 whitespace-nowrap">{row.singleDrawPct}%</td>
+                        <td className="py-2.5 px-2 text-right font-mono text-emerald-300 whitespace-nowrap">{row.probOpening7}%</td>
+                        <td className="py-2.5 px-2 text-right font-mono text-emerald-300 whitespace-nowrap">{row.probTurn3}%</td>
+                        <td className="py-2.5 px-2 text-right font-mono text-sky-300 whitespace-nowrap">{row.probTurn5}%</td>
+                        <td className="py-2.5 pl-2 text-right font-mono text-indigo-300 whitespace-nowrap">{row.probTurn8}%</td>
                       </tr>
                     ))}
                   </tbody>
@@ -2168,15 +2842,19 @@ export const DeckDetailPage: React.FC = () => {
           deck={deck}
           gcSet={gcSet}
           onRefreshGc={setGcSet}
+          comboScan={comboScan}
+          comboLoading={comboLoading}
+          onRefreshCombos={setComboScanForCurrentDeck}
           onOpenCombos={() => setTab('combos')}
         />
       )}
 
       {/* ================= TAB 5: RILEVATORE COMBO LIVE ================= */}
-      {tab === 'combos' && <DeckCombosTab deck={deck} />}
+      {tab === 'combos' && <DeckCombosTab deck={deck} onScanUpdate={setComboScanForCurrentDeck} />}
 
       {/* ================= TAB 6: SIMULATORE MANO (GOLDFISH) ================= */}
       {tab === 'goldfish' && <DeckGoldfishTab deck={deck} />}
+      </div>
 
       {/* ================= MODALS ================= */}
       {(() => {
@@ -2199,16 +2877,16 @@ export const DeckDetailPage: React.FC = () => {
             deck={deck}
             card={actionCard}
             sourceZone={activeZone}
-            onClose={() => setActionCard(null)}
+            onClose={() => setActionCardId(null)}
             onSaveDeck={saveDeck}
             hasPrev={actIdx > 0}
             hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
             positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
-            onPrev={() => actIdx > 0 && setActionCard(orderedCards[actIdx - 1])}
+            onPrev={() => actIdx > 0 && setActionCardId(orderedCards[actIdx - 1].id)}
             onNext={() =>
               actIdx >= 0 &&
               actIdx < orderedCards.length - 1 &&
-              setActionCard(orderedCards[actIdx + 1])
+              setActionCardId(orderedCards[actIdx + 1].id)
             }
           />
         );
@@ -2228,26 +2906,48 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Deck Settings Edit Modal */}
       {settingsOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Impostazioni Mazzo"
+          onClick={(e) => {
+            if (isMobileOrTablet && !savingSettings && e.target === e.currentTarget) setSettingsOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await saveDeck({
-                ...deck,
-                name: sName.trim() || deck.name,
-                format: sFormat,
-                folderId: sFolder || undefined,
-                description: sDesc.trim(),
-                colorIdentity: sCi.length ? sCi : undefined,
-              });
-              setSettingsOpen(false);
-              addToast('Impostazioni mazzo salvate!', 'success');
+              if (savingSettings) return;
+              setSavingSettings(true);
+              try {
+                await saveDeck({
+                  ...deck,
+                  name: (sName.trim() || deck.name).slice(0, 150),
+                  format: sFormat,
+                  folderId: sFolder || undefined,
+                  description: sDesc.trim(),
+                  colorIdentity: sCi.length ? sCi : undefined,
+                });
+                setSettingsOpen(false);
+                addToast('Impostazioni mazzo salvate!', 'success');
+              } catch (err) {
+                addToast((err as Error).message || 'Errore salvataggio impostazioni mazzo.', 'error');
+              } finally {
+                if (mountedRef.current) setSavingSettings(false);
+              }
             }}
-            className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs"
+            className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-display text-lg font-bold text-white">⚙ Impostazioni Mazzo</h3>
-              <button type="button" onClick={() => setSettingsOpen(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={savingSettings}
+                onClick={() => setSettingsOpen(false)}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -2256,12 +2956,14 @@ export const DeckDetailPage: React.FC = () => {
               <input
                 type="text"
                 required
+                maxLength={150}
+                disabled={savingSettings}
                 value={sName}
                 onChange={(e) => setSName(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white disabled:opacity-50"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 phone:grid-cols-1 gap-3">
               <div>
                 <label className="block text-slate-400 mb-1">Formato</label>
                 <select
@@ -2293,20 +2995,28 @@ export const DeckDetailPage: React.FC = () => {
               </div>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Identità Colore</label>
-              <div className="flex gap-1.5">
+              <label className="block text-slate-400 mb-1">
+                Identità Colore
+                {(deck.commander || deck.partnerCommander) && (
+                  <span className="text-[10px] text-amber-300 ml-1.5">
+                    (determinata automaticamente dal Comandante)
+                  </span>
+                )}
+              </label>
+              <div className="flex flex-wrap gap-1.5">
                 {(['W', 'U', 'B', 'R', 'G'] as const).map((col) => {
                   const on = sCi.includes(col);
                   return (
                     <button
                       key={col}
                       type="button"
+                      disabled={savingSettings || Boolean(deck.commander || deck.partnerCommander)}
                       onClick={() =>
                         setSCi((prev) =>
                           prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
                         )
                       }
-                      className={`p-1 rounded-lg border cursor-pointer ${
+                      className={`p-1 mobile-tablet:p-2 rounded-lg border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                         on ? 'bg-indigo-600/35 border-indigo-400' : 'bg-slate-900 border-slate-800 opacity-60'
                       }`}
                     >
@@ -2320,17 +3030,27 @@ export const DeckDetailPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione / Note</label>
               <textarea
                 rows={3}
+                disabled={savingSettings}
                 value={sDesc}
                 onChange={(e) => setSDesc(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
               />
             </div>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-              <button type="button" onClick={() => setSettingsOpen(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
+              <button
+                type="button"
+                disabled={savingSettings}
+                onClick={() => setSettingsOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"
+              >
                 Annulla
               </button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold cursor-pointer">
-                Salva
+              <button
+                type="submit"
+                disabled={savingSettings}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
+              >
+                {savingSettings ? 'Salvataggio...' : 'Salva'}
               </button>
             </div>
           </form>
@@ -2339,23 +3059,53 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Import into Existing Deck Modal (with Replace Mode!) */}
       {importOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleImportIntoDeck} className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 text-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Importa Carte nel Mazzo"
+          onClick={(e) => {
+            if (isMobileOrTablet && !importing && e.target === e.currentTarget) {
+              setImportOpen(false);
+              setImportText('');
+              setImportFilename('');
+              setImportReplace(false);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <form onSubmit={handleImportIntoDeck} className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-white">Importa Carte da TXT / CSV</h3>
-              <button type="button" onClick={() => setImportOpen(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={importing}
+                onClick={() => {
+                  setImportOpen(false);
+                  setImportText('');
+                  setImportFilename('');
+                  setImportReplace(false);
+                }}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <input
               type="file"
-              accept=".txt,.csv,.dec,.mwdeck"
+              accept=".txt,.csv,.dec,.mwdeck,text/plain,text/csv"
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = '';
                 if (!file) return;
+                if (file.size > 5 * 1024 * 1024) {
+                  addToast('File troppo grande (massimo 5 MB).', 'warning');
+                  return;
+                }
                 setImportFilename(file.name);
                 const r = new FileReader();
                 r.onload = () => setImportText(String(r.result || ''));
+                r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
                 r.readAsText(file);
               }}
               className="block w-full text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200"
@@ -2366,25 +3116,35 @@ export const DeckDetailPage: React.FC = () => {
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
               placeholder="1 Sol Ring #Ramp&#10;1 Rhystic Study #Card_Draw"
-              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100"
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100 mobile-tablet:max-h-44"
             />
-            <label className="flex items-center gap-2 text-amber-200 cursor-pointer">
+            <label className="flex items-center gap-2 text-amber-200 cursor-pointer mobile-tablet:py-1">
               <input
                 type="checkbox"
                 checked={importReplace}
                 onChange={(e) => setImportReplace(e.target.checked)}
-                className="accent-amber-500"
+                className="accent-amber-500 mobile-tablet:w-4 mobile-tablet:h-4"
               />
               Sostituisci completamente le carte attuali del mazzo
             </label>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setImportOpen(false)} className="px-4 py-2 rounded-xl bg-slate-800">
+            <div className="flex flex-wrap justify-end gap-2 av-modal-footer">
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => {
+                  setImportOpen(false);
+                  setImportText('');
+                  setImportFilename('');
+                  setImportReplace(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
                 Annulla
               </button>
               <button
                 type="submit"
                 disabled={importing}
-                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {importing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {importing ? 'Risoluzione & Salvataggio...' : 'Importa nel Mazzo'}
@@ -2396,11 +3156,19 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Export / Chat Share Modal */}
       {exportOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 text-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Esporta e Condividi Lista"
+          onClick={(e) => {
+            if (isMobileOrTablet && e.target === e.currentTarget) setExportOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <div className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-display text-lg font-bold text-white">Esporta & Condividi Lista</h3>
-              <button type="button" onClick={() => setExportOpen(false)} className="text-slate-400 hover:text-white">
+              <button type="button" aria-label="Chiudi" onClick={() => setExportOpen(false)} className="text-slate-400 hover:text-white cursor-pointer av-modal-close">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -2409,7 +3177,7 @@ export const DeckDetailPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setExportMode('txt')}
-                className={`py-2 rounded-lg font-semibold cursor-pointer ${
+                className={`py-2 mobile-tablet:py-2.5 rounded-lg font-semibold cursor-pointer ${
                   exportMode === 'txt' ? 'bg-indigo-600 text-white' : 'text-slate-400'
                 }`}
               >
@@ -2418,7 +3186,7 @@ export const DeckDetailPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setExportMode('chat')}
-                className={`py-2 rounded-lg font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                className={`py-2 mobile-tablet:py-2.5 rounded-lg font-semibold flex items-center justify-center gap-1 cursor-pointer ${
                   exportMode === 'chat' ? 'bg-emerald-600 text-white' : 'text-slate-400'
                 }`}
               >
@@ -2430,15 +3198,17 @@ export const DeckDetailPage: React.FC = () => {
               readOnly
               rows={12}
               value={exportPreviewText}
-              className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-200"
+              className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-200 mobile-tablet:max-h-[40dvh]"
             />
 
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2 av-modal-footer">
               <button
                 type="button"
-                onClick={() =>
-                  downloadTextFile(`${deck.name.replace(/\s+/g, '_')}.txt`, exportPreviewText)
-                }
+                onClick={() => {
+                  const safeFileName =
+                    (deck.name || 'mazzo').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^_+|_+$/g, '') || 'mazzo';
+                  downloadTextFile(`${safeFileName}.txt`, exportPreviewText);
+                }}
                 className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> Scarica .TXT
@@ -2446,8 +3216,12 @@ export const DeckDetailPage: React.FC = () => {
               <button
                 type="button"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(exportPreviewText).catch(() => {});
-                  addToast('Testo copiato negli appunti!', 'success');
+                  try {
+                    await navigator.clipboard.writeText(exportPreviewText);
+                    addToast('Testo copiato negli appunti!', 'success');
+                  } catch {
+                    addToast('Impossibile copiare automaticamente. Seleziona e copia il testo.', 'warning');
+                  }
                 }}
                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1 cursor-pointer"
               >
@@ -2460,9 +3234,14 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Proxy A4 Modal (with Scope, Exclude Basics, Page Count, Standalone HTML Export!) */}
       {proxyOpen && (
-        <div className="fixed inset-0 z-50 bg-black/90 overflow-y-auto p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Generatore Proxy A4"
+          className="fixed inset-0 z-50 bg-black/90 overflow-y-auto overscroll-contain p-4 av-safe-all proxy-print-overlay"
+        >
           <div className="max-w-4xl mx-auto space-y-4">
-            <div className="vault-panel rounded-2xl p-4 space-y-3 no-print">
+            <div className="vault-panel rounded-2xl p-4 space-y-3 no-print mobile-tablet:sticky mobile-tablet:top-0 mobile-tablet:z-20">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="font-display text-base font-bold text-white">
@@ -2503,7 +3282,7 @@ export const DeckDetailPage: React.FC = () => {
                 <select
                   value={proxyScope}
                   onChange={(e) => setProxyScope(e.target.value as typeof proxyScope)}
-                  className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-900 border border-slate-700 text-white max-w-full min-w-0 phone:w-full"
                 >
                   <option value="missing">Solo carte mancanti in collezione</option>
                   <option value="main">Mainboard + Comandante completo</option>
@@ -2514,14 +3293,14 @@ export const DeckDetailPage: React.FC = () => {
                     type="checkbox"
                     checked={proxyIncludeBasics}
                     onChange={(e) => setProxyIncludeBasics(e.target.checked)}
-                    className="accent-indigo-500"
+                    className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
                   />
                   Includi terre base
                 </label>
               </div>
             </div>
 
-            <div className="proxy-grid-print grid grid-cols-3 gap-2 bg-white p-4 rounded-xl">
+            <div className="proxy-grid-print grid grid-cols-3 gap-2 bg-white p-4 phone:p-2 rounded-xl">
               {proxyCards.map((c, idx) => (
                 <img
                   key={`${c.name}_${idx}`}
@@ -2543,11 +3322,19 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Dynamic Hypergeometric Info Modal */}
       {hyperInfoOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="vault-panel max-w-lg w-full rounded-2xl p-5 space-y-3 text-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Distribuzione Ipergeometrica"
+          onClick={(e) => {
+            if (isMobileOrTablet && e.target === e.currentTarget) setHyperInfoOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <div className="vault-panel max-w-lg w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-white">Distribuzione Ipergeometrica</h3>
-              <button type="button" onClick={() => setHyperInfoOpen(false)} className="text-slate-400 hover:text-white">
+              <button type="button" aria-label="Chiudi" onClick={() => setHyperInfoOpen(false)} className="text-slate-400 hover:text-white cursor-pointer av-modal-close">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -2565,6 +3352,71 @@ export const DeckDetailPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Touch Quick Commander Preview Modal (mobile/tablet only) */}
+      {commanderPreview && isMobileOrTablet && (() => {
+        const backUrl = sanitizeExternalUrl(commanderPreview.imageBack);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Anteprima ${commanderPreview.name}`}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setCommanderPreview(null);
+            }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+          >
+            <div className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                <h3 className="font-display text-base font-bold text-white truncate">
+                  {commanderPreview.name}
+                </h3>
+                <button
+                  type="button"
+                  aria-label="Chiudi"
+                  onClick={() => setCommanderPreview(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer av-modal-close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <img
+                src={commanderPreviewFlipped && backUrl ? backUrl : getCardImageUrl(commanderPreview)}
+                alt={commanderPreview.name}
+                onError={(e) => handleCardImgError(e, commanderPreview.name, commanderPreview.scryfallId)}
+                className="w-full max-w-[260px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{commanderPreview.typeLine}</span>
+                <ManaCost cost={commanderPreview.manaCost} size="xs" />
+              </div>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-400">
+                  In Vault:{' '}
+                  <strong className="text-white">
+                    {ownedByName.get(normalizeCardName(commanderPreview.name)) || 0}x
+                  </strong>
+                </span>
+                <span className="text-emerald-300 font-bold">{formatEur(commanderPreview.priceEur)}</span>
+              </div>
+              {commanderPreview.oracleText && (
+                <div className="p-2.5 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300">
+                  <OracleText text={commanderPreview.oracleText} size="xs" />
+                </div>
+              )}
+              {backUrl && (
+                <button
+                  type="button"
+                  onClick={() => setCommanderPreviewFlipped((f) => !f)}
+                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCw className="w-4 h-4" /> Gira Carta
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       <ConfirmModal
         open={Boolean(confirmState)}

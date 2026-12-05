@@ -1,21 +1,473 @@
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users/{userId}/meta/profile
+// Document ID: 'profile' (singleton per authenticated user; owner-only)
+// Fields (merge patches supported; max 30 keys):
+//   - displayName: string (optional, <= 100 chars)
+//   - nicknameConfirmed: bool (optional)
+//   - email: string (optional, <= 200 chars)
+//   - albums: list (optional, <= 100 items)
+//   - wishlists: list (optional, <= 100 items)
+//   - deckFolders: list (optional, <= 100 items)
+//   - valueHistory: list (optional, <= 365 items)
+//   - matchHistory: list (optional, <= 250 items)
+//   - priceSettings: map (optional)
+//   - migratedFromV1: bool (optional)
+//   - updatedAt: number (optional)
+//
+// Collection: users/{userId}/cards/{cardId}
+// Collection: users/{userId}/wishlist/{itemId}
+// Document ID: {cardId} / {itemId} (owner-only)
+// Fields (max 45 keys; legacy-compatible):
+//   - name: string (required, 1..200 chars)
+//   - qty: int (required, 1..9999)
+//   - priceEur: number (optional, 0..10000000)
+//   - [additional MTG card metadata fields]
+//
+// Collection: users/{userId}/decks/{deckId}
+// Document ID: {deckId} (owner-only)
+// Fields (max 30 keys; legacy-compatible):
+//   - name: string (required, 1..150 chars)
+//   - format: string (optional, <= 40 chars)
+//   - description: string (optional, <= 4000 chars)
+//   - mainboard: list (required, <= 500 items)
+//   - sideboard: list (optional, <= 150 items)
+//   - maybeboard: list (optional, <= 300 items)
+//   - customGroups: list (optional, <= 100 items)
+//   - versions: list (optional, <= 25 snapshots)
+//   - [additional deck metadata fields]
+//
+// Collection: public_decks/{shareId}
+// Document ID: {shareId} (matches ^[A-Za-z0-9_-]{6,64}$; public get, list forbidden)
+// Fields (strict allowlist):
+//   - shareId: string (required, immutable, must equal shareId)
+//   - ownerUid: string (required, immutable, must equal request.auth.uid)
+//   - ownerName: string (required, <= 100 chars)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
+//   - deck: map (required, strict allowlist of 17 sanitized DeckRecord keys;
+//     folderId forbidden, maybeboard/versions must be empty lists when present)
+//
+// Collection: artifacts/{appId}/public/data/{document=**}
+//   - Disabled (legacy v1 archive; all reads/writes denied)
+//
+// Collection: user_presence
+// Document ID: {userId} (matches authenticated user's UID; get: owner/admin, list/delete: admin)
+// Fields (strict allowlist):
+//   - uid: string (required, immutable, must equal userId)
+//   - email: string (required, <= 200 chars, matches auth token email or '' if absent)
+//   - displayName: string (required, <= 100 chars)
+//   - photoUrl: string (optional, <= 500 chars, must match ^https://.*)
+//   - status: string (required, enum: 'online' | 'idle' | 'offline')
+//   - currentPath: string (required, <= 200 chars)
+//   - currentSection: string (required, <= 150 chars)
+//   - currentDetail: string (optional, <= 250 chars)
+//   - lastAction: string (optional, <= 250 chars)
+//   - lastActionAt: number (optional, 0..request.time+5m)
+//   - lastSeenAt: number (required, within [-10m, +5m] of request.time)
+//   - sessionStartedAt: number (required, > 0, <= lastSeenAt + 5000, immutable within same sessionId)
+//   - cardsCount: int (required, 0..1000000)
+//   - decksCount: int (required, 0..10000)
+//   - wishlistCount: int (required, 0..100000)
+//   - deviceType: string (required, enum: 'desktop' | 'tablet' | 'mobile')
+//   - viewport: string (required, <= 40 chars)
+//   - sessionId: string (required, 4..80 chars)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
+//
+// Collection: activity_logs
+// Document ID: {eventId} (matches ^[A-Za-z0-9_-]{6,80}$; read/delete: admin, create: signed-in, update: denied)
+// Fields (append-only, strict allowlist):
+//   - id: string (required, must equal eventId)
+//   - uid: string (required, must equal request.auth.uid)
+//   - email: string (required, <= 200 chars, matches auth token email or '' if absent)
+//   - displayName: string (required, <= 100 chars)
+//   - category: string (required, enum of 10 allowed categories)
+//   - action: string (required, 1..60 chars)
+//   - summary: string (required, 1..250 chars)
+//   - detail: string (optional, <= 300 chars)
+//   - path: string (required, <= 200 chars)
+//   - sessionId: string (required, 4..80 chars)
+//   - timestamp: number (required, within [-10m, +5m] of request.time)
+//
+// ===============================================================
+
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Dati privati di ogni utente autenticato (Collezione, Wishlist, Mazzi, Profilo)
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'ricfio90@gmail.com';
+    }
+
+    function matchesAuthEmail(email) {
+      return email is string
+        && email.size() <= 200
+        && (
+          (('email' in request.auth.token && request.auth.token.email is string)
+            && email.lower() == request.auth.token.email.lower())
+          || ((!('email' in request.auth.token) || !(request.auth.token.email is string))
+            && email == '')
+        );
+    }
+
+    // Allows 10 minutes past / 5 minutes future clock-skew around server request.time
+    function isRecentMillis(ts) {
+      return ts is number
+        && ts >= request.time.toMillis() - 600000
+        && ts <= request.time.toMillis() + 300000;
+    }
+
+    function isValidHttpsUrl(url, maxLen) {
+      return url is string
+        && url.size() <= maxLen
+        && url.matches('^https://.*');
+    }
+
+    function isValidOptionalHttpUrl(url, maxLen) {
+      return url is string
+        && url.size() <= maxLen
+        && (url == '' || url.matches('^https?://.*'));
+    }
+
+    // ===============================================================
+    // Domain Validators (used in both create and update)
+    // ===============================================================
+
+    function isValidProfileMeta() {
+      let data = request.resource.data;
+      return data.keys().size() <= 30
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('albums' in data) || (data.albums is list && data.albums.size() <= 100))
+        && (!('wishlists' in data) || (data.wishlists is list && data.wishlists.size() <= 100))
+        && (!('deckFolders' in data) || (data.deckFolders is list && data.deckFolders.size() <= 100))
+        && (!('valueHistory' in data) || (data.valueHistory is list && data.valueHistory.size() <= 365))
+        && (!('matchHistory' in data) || (data.matchHistory is list && data.matchHistory.size() <= 250));
+    }
+
+    function isValidVaultCardItem() {
+      let data = request.resource.data;
+      return data.keys().size() <= 45
+        && data.keys().hasAll(['name', 'qty'])
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 200
+        && data.qty is int
+        && data.qty >= 1
+        && data.qty <= 9999
+        && (!('priceEur' in data) || (data.priceEur is number && data.priceEur >= 0 && data.priceEur <= 10000000));
+    }
+
+    function isValidDeck() {
+      let data = request.resource.data;
+      return data.keys().size() <= 30
+        && data.keys().hasAll(['name', 'mainboard'])
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 150
+        && (!('format' in data) || (data.format is string && data.format.size() <= 40))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
+        && data.mainboard is list
+        && data.mainboard.size() <= 500
+        && (!('sideboard' in data) || (data.sideboard is list && data.sideboard.size() <= 150))
+        && (!('maybeboard' in data) || (data.maybeboard is list && data.maybeboard.size() <= 300))
+        && (!('customGroups' in data) || (data.customGroups is list && data.customGroups.size() <= 100))
+        && (!('versions' in data) || (data.versions is list && data.versions.size() <= 25));
+    }
+
+    function isValidUserPresence(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoUrl',
+          'status',
+          'currentPath',
+          'currentSection',
+          'currentDetail',
+          'lastAction',
+          'lastActionAt',
+          'lastSeenAt',
+          'sessionStartedAt',
+          'cardsCount',
+          'decksCount',
+          'wishlistCount',
+          'deviceType',
+          'viewport',
+          'sessionId',
+          'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'status',
+          'currentPath',
+          'currentSection',
+          'lastSeenAt',
+          'sessionStartedAt',
+          'cardsCount',
+          'decksCount',
+          'wishlistCount',
+          'deviceType',
+          'viewport',
+          'sessionId',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && matchesAuthEmail(data.email)
+        && data.displayName is string
+        && data.displayName.size() <= 100
+        && (!('photoUrl' in data) || isValidHttpsUrl(data.photoUrl, 500))
+        && data.status is string
+        && data.status in ['online', 'idle', 'offline']
+        && data.currentPath is string
+        && data.currentPath.size() <= 200
+        && data.currentSection is string
+        && data.currentSection.size() <= 150
+        && (!('currentDetail' in data) || (data.currentDetail is string && data.currentDetail.size() <= 250))
+        && (!('lastAction' in data) || (data.lastAction is string && data.lastAction.size() <= 250))
+        && (!('lastActionAt' in data) || (data.lastActionAt is number && data.lastActionAt >= 0 && data.lastActionAt <= request.time.toMillis() + 300000))
+        && isRecentMillis(data.lastSeenAt)
+        && data.sessionStartedAt is number
+        && data.sessionStartedAt > 0
+        && data.sessionStartedAt <= data.lastSeenAt + 5000
+        && data.cardsCount is int
+        && data.cardsCount >= 0
+        && data.cardsCount <= 1000000
+        && data.decksCount is int
+        && data.decksCount >= 0
+        && data.decksCount <= 10000
+        && data.wishlistCount is int
+        && data.wishlistCount >= 0
+        && data.wishlistCount <= 100000
+        && data.deviceType is string
+        && data.deviceType in ['desktop', 'tablet', 'mobile']
+        && data.viewport is string
+        && data.viewport.size() <= 40
+        && data.sessionId is string
+        && data.sessionId.size() >= 4
+        && data.sessionId.size() <= 80
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidActivityLog(eventId) {
+      let data = request.resource.data;
+      return eventId.matches('^[A-Za-z0-9_-]{6,80}$')
+        && data.keys().hasOnly([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'category',
+          'action',
+          'summary',
+          'detail',
+          'path',
+          'sessionId',
+          'timestamp'
+        ])
+        && data.keys().hasAll([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'category',
+          'action',
+          'summary',
+          'path',
+          'sessionId',
+          'timestamp'
+        ])
+        && data.id is string
+        && data.id == eventId
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && matchesAuthEmail(data.email)
+        && data.displayName is string
+        && data.displayName.size() <= 100
+        && data.category is string
+        && data.category in [
+          'auth',
+          'navigation',
+          'collection',
+          'deck',
+          'wishlist',
+          'search',
+          'companion',
+          'import_export',
+          'price_sync',
+          'profile'
+        ]
+        && data.action is string
+        && data.action.size() >= 1
+        && data.action.size() <= 60
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 250
+        && (!('detail' in data) || (data.detail is string && data.detail.size() <= 300))
+        && data.path is string
+        && data.path.size() <= 200
+        && data.sessionId is string
+        && data.sessionId.size() >= 4
+        && data.sessionId.size() <= 80
+        && isRecentMillis(data.timestamp);
+    }
+
+    function validPublicSharePayload(shareId) {
+      let data = request.resource.data;
+      return shareId.matches('^[A-Za-z0-9_-]{6,64}$')
+        && data.keys().hasOnly(['shareId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
+        && data.keys().hasAll(['shareId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
+        && data.shareId is string
+        && data.shareId == shareId
+        && data.ownerUid is string
+        && data.ownerUid == request.auth.uid
+        && data.ownerName is string
+        && data.ownerName.size() <= 100
+        && isRecentMillis(data.updatedAt)
+        && data.deck is map
+        && data.deck.keys().hasOnly([
+          'id',
+          'name',
+          'format',
+          'description',
+          'coverImage',
+          'colorIdentity',
+          'commander',
+          'partnerCommander',
+          'mainboard',
+          'sideboard',
+          'maybeboard',
+          'customGroups',
+          'versions',
+          'isPublic',
+          'shareId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.deck.keys().hasAll(['name', 'format', 'mainboard'])
+        && (!('id' in data.deck) || (data.deck.id is string && data.deck.id.size() >= 1 && data.deck.id.size() <= 128))
+        && data.deck.name is string
+        && data.deck.name.size() >= 1
+        && data.deck.name.size() <= 150
+        && data.deck.format is string
+        && data.deck.format.size() >= 1
+        && data.deck.format.size() <= 40
+        && (!('description' in data.deck) || (data.deck.description is string && data.deck.description.size() <= 4000))
+        && (!('coverImage' in data.deck) || isValidOptionalHttpUrl(data.deck.coverImage, 500))
+        && (!('colorIdentity' in data.deck) || (data.deck.colorIdentity is list && data.deck.colorIdentity.size() <= 10))
+        && (!('commander' in data.deck) || data.deck.commander == null || data.deck.commander is map)
+        && (!('partnerCommander' in data.deck) || data.deck.partnerCommander == null || data.deck.partnerCommander is map)
+        && data.deck.mainboard is list
+        && data.deck.mainboard.size() <= 300
+        && (!('sideboard' in data.deck) || (data.deck.sideboard is list && data.deck.sideboard.size() <= 100))
+        && (!('maybeboard' in data.deck) || (data.deck.maybeboard is list && data.deck.maybeboard.size() == 0))
+        && (!('customGroups' in data.deck) || (data.deck.customGroups is list && data.deck.customGroups.size() <= 100))
+        && (!('versions' in data.deck) || (data.deck.versions is list && data.deck.versions.size() == 0))
+        && (!('isPublic' in data.deck) || data.deck.isPublic is bool)
+        && (!('shareId' in data.deck) || (data.deck.shareId is string && data.deck.shareId == shareId))
+        && (!('createdAt' in data.deck) || (data.deck.createdAt is number && data.deck.createdAt >= 0))
+        && (!('updatedAt' in data.deck) || (data.deck.updatedAt is number && data.deck.updatedAt >= 0));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Dati privati di ogni utente autenticato: solo sottocollezioni esplicitamente consentite
+    match /users/{userId}/meta/profile {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidProfileMeta();
+    }
+
+    match /users/{userId}/cards/{cardId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidVaultCardItem();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/wishlist/{itemId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidVaultCardItem();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/decks/{deckId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidDeck();
+      allow delete: if isOwner(userId);
     }
 
     // Mazzi condivisi pubblicamente tramite link /share/{shareId}
+    // Solo lettura diretta per ID (get), vietata l'enumerazione della collezione (list)
     match /public_decks/{shareId} {
-      allow read: if true;
-      allow create: if request.auth != null && request.resource.data.ownerUid == request.auth.uid;
-      allow update, delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
+      allow get: if true;
+      allow list: if false;
+      allow create: if isSignedIn() && validPublicSharePayload(shareId);
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.shareId == resource.data.shareId
+        && validPublicSharePayload(shareId);
+      allow delete: if isSignedIn()
+        && (resource == null || resource.data.ownerUid == request.auth.uid);
     }
 
-    // Compatibilità in lettura/migrazione con l'archivio v1 legacy (archivio_principale)
+    // Archivio legacy v1 disabilitato per prevenire esposizione cross-utente.
+    // Se fosse necessaria una migrazione futura, sostituire `false` con:
+    // `request.auth != null && request.auth.uid == '<TUO_UID_PROPRIETARIO>'` solo su `allow get`.
     match /artifacts/{appId}/public/data/{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
+    }
+
+    // Monitoraggio presenza in tempo reale (1 documento per utente autenticato)
+    match /user_presence/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isValidUserPresence(userId);
+      allow update: if isOwner(userId)
+        && request.resource.data.uid == resource.data.uid
+        && (
+          request.resource.data.sessionId != resource.data.sessionId
+          || request.resource.data.sessionStartedAt == resource.data.sessionStartedAt
+        )
+        && isValidUserPresence(userId);
+      allow delete: if isAdmin();
+    }
+
+    // Feed append-only delle attività utente per la dashboard admin live
+    match /activity_logs/{eventId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() && isValidActivityLog(eventId);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Default deny for all unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

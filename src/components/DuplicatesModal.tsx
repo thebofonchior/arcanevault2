@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Copy, Sparkles, BookMarked } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { CardRecord } from '../types/mtg';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 interface DuplicatesModalProps {
   open: boolean;
@@ -15,19 +16,23 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
   const mergeDuplicateGroups = useVaultStore((s) => s.mergeDuplicateGroups);
   const addToast = useVaultStore((s) => s.addToast);
 
+  const [merging, setMerging] = useState(false);
+  const { isMobileOrTablet } = useDeviceMode();
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !merging) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, merging, onClose]);
 
   const albumNameById = useMemo(() => new Map(albums.map((a) => [a.id, a.name])), [albums]);
 
   const { exactGroups, spreadCards } = useMemo(() => {
-    // 1. Exact duplicate rows (same name + set + foil + condition + language, even across albums)
+    if (!open) return { exactGroups: [] as CardRecord[][], spreadCards: [] };
+    // 1. Exact duplicate rows matching useVaultStore's 7-field key (includes albumId so Trade Binder stays separate!)
     const exactMap = new Map<string, CardRecord[]>();
     const byNameAlbums = new Map<string, { displayName: string; totalQty: number; albums: Map<string, number> }>();
 
@@ -39,6 +44,7 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
         c.foil ? '1' : '0',
         c.condition || 'NM',
         (c.language || 'IT').toUpperCase(),
+        c.albumId || 'album_main',
       ].join('|');
       if (!exactMap.has(exactKey)) exactMap.set(exactKey, []);
       exactMap.get(exactKey)!.push(c);
@@ -48,9 +54,9 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
         byNameAlbums.set(nKey, { displayName: c.name, totalQty: 0, albums: new Map() });
       }
       const entry = byNameAlbums.get(nKey)!;
+      const aId = c.albumId || 'album_main';
       entry.totalQty += c.qty || 1;
-      const aName = albumNameById.get(c.albumId) || c.albumId;
-      entry.albums.set(aName, (entry.albums.get(aName) || 0) + (c.qty || 1));
+      entry.albums.set(aId, (entry.albums.get(aId) || 0) + (c.qty || 1));
     }
 
     const exact = Array.from(exactMap.values()).filter((g) => g.length >= 2);
@@ -59,51 +65,82 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
       .sort((a, b) => b.totalQty - a.totalQty);
 
     return { exactGroups: exact, spreadCards: spread };
-  }, [collection, albumNameById]);
+  }, [open, collection]);
 
   if (!open) return null;
 
   const handleMergeOne = async (group: CardRecord[]) => {
-    const removed = await mergeDuplicateGroups([group]);
-    if (removed > 0) addToast(`Unite ${group.length} righe di "${group[0].name}" in 1!`, 'success');
+    if (merging) return;
+    setMerging(true);
+    try {
+      const removed = await mergeDuplicateGroups([group]);
+      if (removed > 0) addToast(`Unite ${group.length} righe di "${group[0].name}" in 1!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la fusione duplicati.', 'error');
+    } finally {
+      setMerging(false);
+    }
   };
 
   const handleMergeAll = async () => {
-    const removed = await mergeDuplicateGroups(exactGroups);
-    if (removed > 0) addToast(`Uniti tutti i duplicati esatti (${removed} righe consolidate)!`, 'success');
+    if (merging) return;
+    setMerging(true);
+    try {
+      const removed = await mergeDuplicateGroups(exactGroups);
+      if (removed > 0) addToast(`Uniti tutti i duplicati esatti (${removed} righe consolidate)!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la fusione duplicati.', 'error');
+    } finally {
+      setMerging(false);
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <div>
-            <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-              <Copy className="w-5 h-5 text-amber-400" /> Rilevatore Duplicati & Unione
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="duplicates-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !merging) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="min-w-0">
+            <h3 id="duplicates-modal-title" className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2">
+              <Copy className="w-5 h-5 text-amber-400 shrink-0" /> Rilevatore Duplicati & Unione
             </h3>
             <p className="text-[11px] text-slate-400">
-              Trova righe duplicate della stessa stampa e carte sparse in più album.
+              Trova righe duplicate della stessa stampa nello stesso album e carte sparse in più album.
             </p>
           </div>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            disabled={merging}
+            aria-label="Chiudi"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-5 overflow-y-auto space-y-6">
+        <div className="p-5 phone:p-4 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto space-y-6">
           {/* Exact Duplicates Section */}
           <section className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wider text-amber-300">
                 Righe Duplicate Esatte ({exactGroups.length} gruppi)
               </h4>
               {exactGroups.length > 0 && (
                 <button
                   type="button"
+                  disabled={merging}
                   onClick={handleMergeAll}
-                  className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> Unisci Tutti i Duplicati
+                  <Sparkles className="w-3.5 h-3.5" /> {merging ? 'Unione...' : 'Unisci Tutti i Duplicati'}
                 </button>
               )}
             </div>
@@ -117,6 +154,10 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
                 {exactGroups.map((group) => {
                   const first = group[0];
                   const totQty = group.reduce((s, c) => s + (c.qty || 1), 0);
+                  const bestPrice = group.reduce(
+                    (max, c) => ((c.priceEur || 0) > max ? c.priceEur || 0 : max),
+                    0
+                  );
                   return (
                     <div
                       key={first.id}
@@ -126,22 +167,24 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
                         <div className="font-bold text-white">
                           {first.name}{' '}
                           <span className="font-mono text-slate-400">
-                            ({first.setCode} · {first.condition} · {first.language || 'IT'}
+                            ({first.setCode}
+                            {first.collectorNumber ? ` #${first.collectorNumber}` : ''} · {first.condition || 'NM'} · {first.language || 'IT'}
                             {first.foil ? ' · ✨ Foil' : ''})
                           </span>
                         </div>
                         <div className="text-[11px] text-slate-400">
                           {group.length} righe → <strong>{totQty} copie totali</strong> (
                           {group
-                            .map((c) => `${albumNameById.get(c.albumId) || 'Album'}: ${c.qty}x`)
+                            .map((c) => `${albumNameById.get(c.albumId || 'album_main') || 'Album'}: ${c.qty || 1}x`)
                             .join(' + ')}
-                          ) • {formatEur(first.priceEur)} cad.
+                          ) • {formatEur(bestPrice)} cad.
                         </div>
                       </div>
                       <button
                         type="button"
+                        disabled={merging}
                         onClick={() => handleMergeOne(group)}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                       >
                         Unisci in 1 riga
                       </button>
@@ -169,12 +212,12 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
                       {sp.displayName} <span className="text-slate-400">({sp.totalQty}x totali)</span>
                     </span>
                     <div className="flex flex-wrap gap-1.5">
-                      {Array.from(sp.albums.entries()).map(([aName, q]) => (
+                      {Array.from(sp.albums.entries()).map(([aId, q]) => (
                         <span
-                          key={aName}
+                          key={aId}
                           className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 text-[10px]"
                         >
-                          {aName}: {q}x
+                          {albumNameById.get(aId) || aId}: {q}x
                         </span>
                       ))}
                     </div>

@@ -21,10 +21,17 @@ import {
   ExternalLink,
   Pencil,
   Swords,
+  Radio,
+  MoreHorizontal,
+  Wand2,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { logoutUser } from '../lib/firebase';
-import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgError } from '../lib/mtgUtils';
+import { isAdminUser } from '../lib/adminConfig';
+import { logUserActivity, markUserOffline } from '../lib/activityTracker';
+import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
+import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { CardAddModal } from './CardAddModal';
 import { CardmarketDealsModal } from './CardmarketDealsModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
@@ -50,8 +57,6 @@ export const Layout: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
   const syncStatus = useVaultStore((s) => s.syncStatus);
   const syncError = useVaultStore((s) => s.syncError);
-  const toasts = useVaultStore((s) => s.toasts);
-  const removeToast = useVaultStore((s) => s.removeToast);
   const exitDemoMode = useVaultStore((s) => s.exitDemoMode);
   const setNickname = useVaultStore((s) => s.setNickname);
 
@@ -61,21 +66,121 @@ export const Layout: React.FC = () => {
   const [dealsModalOpen, setDealsModalOpen] = useState(false);
   const [editNicknameOpen, setEditNicknameOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLDialogElement | null>(null);
+  const drawerScrollerRef = useRef<HTMLDivElement | null>(null);
+  const drawerSheetRef = useRef<HTMLElement | null>(null);
+  const drawerOpeningRef = useRef(false);
+  const { isCompactViewport } = useDeviceMode();
+
+  const openDrawer = () => {
+    const dialog = drawerRef.current;
+    const scroller = drawerScrollerRef.current;
+    const sheet = drawerSheetRef.current;
+    if (!dialog || !scroller || !sheet) {
+      setMobileMenu(true);
+      return;
+    }
+    drawerOpeningRef.current = true;
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    setMobileMenu(true);
+    scroller.scrollTo({ left: 0, behavior: 'instant' as ScrollBehavior });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!dialog.open) return;
+        scroller.scrollTo({ left: sheet.offsetWidth, behavior: 'auto' });
+      });
+    });
+    window.setTimeout(() => {
+      drawerOpeningRef.current = false;
+    }, 400);
+  };
+
+  const closeDrawer = (instant = false) => {
+    const dialog = drawerRef.current;
+    const scroller = drawerScrollerRef.current;
+    drawerOpeningRef.current = false;
+    if (!dialog || !dialog.open) {
+      setMobileMenu(false);
+      return;
+    }
+    if (instant || !scroller || scroller.scrollLeft <= 2) {
+      dialog.close();
+      setMobileMenu(false);
+      return;
+    }
+    scroller.scrollTo({ left: 0, behavior: 'auto' });
+  };
 
   const needsFirstNickname = !isDemo && Boolean(user) && metaHydrated && !meta.nicknameConfirmed;
 
   const priceAlerts = useMemo(() => {
     return wishlist
+      .filter((w) => (w.priceEur || 0) > 0)
       .map((w) => {
         const underTarget = Boolean(w.targetPriceEur && w.targetPriceEur > 0 && w.priceEur <= w.targetPriceEur);
-        const base = w.initialPrice && w.initialPrice > 0 ? w.initialPrice : w.priceEur;
-        const dropPct = base > 0 ? ((base - (w.priceEur || 0)) / base) * 100 : 0;
+        const base =
+          w.initialPrice !== undefined && Number.isFinite(w.initialPrice) && w.initialPrice >= 0
+            ? w.initialPrice
+            : w.priceEur;
+        const dropPct = base > 0 ? ((base - w.priceEur) / base) * 100 : 0;
         const bigDrop = dropPct >= 10;
         return { item: w, underTarget, dropPct, bigDrop };
       })
       .filter((x) => x.underTarget || x.bigDrop)
       .sort((a, b) => Number(b.underTarget) - Number(a.underTarget) || b.dropPct - a.dropPct);
   }, [wishlist]);
+
+  useEffect(() => {
+    closeDrawer(true);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!isCompactViewport) {
+      closeDrawer(true);
+    }
+  }, [isCompactViewport]);
+
+  // Modern swipe-to-dismiss native <dialog> drawer observer + scroll backdrop fallback
+  useEffect(() => {
+    const dialog = drawerRef.current;
+    const scroller = drawerScrollerRef.current;
+    const sheet = drawerSheetRef.current;
+    if (!dialog || !scroller || !sheet) return;
+
+    const visibleThreshold = Math.max(0.01, 1 / Math.max(320, window.innerWidth));
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry || !dialog.open) return;
+        if (entry.intersectionRatio >= 0.35) {
+          drawerOpeningRef.current = false;
+        }
+        if (!drawerOpeningRef.current && entry.intersectionRatio < visibleThreshold) {
+          dialog.close();
+          setMobileMenu(false);
+        }
+      },
+      { root: dialog, threshold: [visibleThreshold, 0.35, 0.99] }
+    );
+    observer.observe(sheet);
+
+    const supportsScrollTimeline =
+      typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('animation-timeline: scroll()');
+    const onScroll = () => {
+      if (supportsScrollTimeline) return;
+      const w = Math.max(1, sheet.offsetWidth);
+      const ratio = Math.min(1, Math.max(0, scroller.scrollLeft / w));
+      dialog.style.setProperty('--av-drawer-backdrop', String(ratio));
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener('scroll', onScroll);
+    };
+  }, []);
 
   useEffect(() => {
     if (!alertsOpen) return;
@@ -95,12 +200,13 @@ export const Layout: React.FC = () => {
     };
   }, [alertsOpen]);
 
-  // Global keyboard shortcut: '/' focuses the primary search input on the page
+  // Global keyboard shortcut: '/' focuses the primary search input on the page (ignored when any modal is open)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], .fixed.inset-0.z-50')) return;
       const input = document.querySelector<HTMLInputElement>('main input[type="text"], main input[type="search"]');
       if (input) {
         e.preventDefault();
@@ -112,21 +218,55 @@ export const Layout: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const addToast = useVaultStore((s) => s.addToast);
+  const isAdmin = !isDemo && isAdminUser(user);
+
+  const navItems = useMemo(
+    () =>
+      isAdmin
+        ? [...NAV_ITEMS, { to: '/admin', label: 'Live', icon: Radio }]
+        : NAV_ITEMS,
+    [isAdmin]
+  );
+
   const handleLogout = async () => {
-    if (isDemo) {
-      exitDemoMode();
-    } else {
-      await logoutUser();
+    try {
+      if (isDemo) {
+        exitDemoMode();
+      } else {
+        if (user) {
+          await logUserActivity({
+            uid: user.uid,
+            email: user.email || '',
+            displayName: meta.displayName || user.displayName || user.email?.split('@')[0] || 'Collezionista',
+            category: 'auth',
+            action: 'logout',
+            summary: 'Disconnessione effettuata',
+            path: location.pathname,
+            syncPresenceAction: false,
+          });
+          await markUserOffline(user.uid);
+        }
+        await logoutUser();
+      }
+    } catch {
+      addToast('Errore durante la disconnessione. Riprova.', 'error');
     }
   };
 
   const defaultAddTarget = location.pathname.startsWith('/wishlist') ? 'wishlist' : 'collection';
+  const isOverflowRouteActive =
+    location.pathname.startsWith('/wishlist') ||
+    location.pathname.startsWith('/companion') ||
+    location.pathname.startsWith('/stats') ||
+    location.pathname.startsWith('/import-export') ||
+    location.pathname.startsWith('/admin');
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0a0b10] text-slate-100">
+    <div className="min-h-screen mobile-tablet:min-h-dvh flex flex-col bg-[#0a0b10] text-slate-100">
       {/* Top Navigation */}
-      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#0d0f17]/90 backdrop-blur-md no-print">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#0d0f17]/90 backdrop-blur-md no-print av-safe-top">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 max-lg:h-14 flex items-center justify-between gap-3 av-safe-x">
           {/* Brand */}
           <div className="flex items-center gap-2.5 shrink-0">
             <NavLink to="/" className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
@@ -157,17 +297,21 @@ export const Layout: React.FC = () => {
           </div>
 
           {/* Desktop Nav */}
-          <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 min-w-0">
-            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+          <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 min-w-0 touch-device:overflow-x-auto touch-device:py-1">
+            {navItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `px-2 xl:px-3 py-2 rounded-xl text-[11px] xl:text-xs font-semibold flex items-center gap-1 xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                  `px-2 xl:px-3 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] xl:text-xs font-semibold flex items-center gap-1 xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
                     isActive
-                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
+                      ? to === '/admin'
+                        ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                        : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                      : to === '/admin'
+                        ? 'text-emerald-300/80 hover:text-emerald-200 hover:bg-emerald-500/10 border border-emerald-500/20'
+                        : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
                   }`
                 }
               >
@@ -222,12 +366,14 @@ export const Layout: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setAlertsOpen((o) => !o)}
+                aria-label="Alert calo prezzi Wishlist"
+                aria-expanded={alertsOpen}
                 title={
                   priceAlerts.length > 0
                     ? `${priceAlerts.length} alert calo prezzi in Wishlist`
                     : 'Nessun alert calo prezzi al momento'
                 }
-                className={`relative p-2 rounded-xl border transition cursor-pointer ${
+                className={`relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl border transition cursor-pointer ${
                   priceAlerts.length > 0
                     ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
                     : 'bg-slate-800/80 border-slate-700/80 text-slate-400 hover:text-white'
@@ -242,7 +388,7 @@ export const Layout: React.FC = () => {
               </button>
 
               {alertsOpen && (
-                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-2xl vault-panel border border-slate-700 shadow-2xl z-50 overflow-hidden">
+                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 phone:fixed phone:left-3 phone:right-3 phone:top-[calc(3.85rem+env(safe-area-inset-top,0px))] phone:w-auto phone:mt-0 rounded-2xl vault-panel border border-slate-700 shadow-2xl z-50 overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
                     <div>
                       <div className="text-xs font-bold text-white flex items-center gap-1.5">
@@ -255,7 +401,8 @@ export const Layout: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setAlertsOpen(false)}
-                      className="text-slate-400 hover:text-white cursor-pointer"
+                      aria-label="Chiudi alert prezzi"
+                      className="text-slate-400 hover:text-white cursor-pointer av-modal-close"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -286,12 +433,12 @@ export const Layout: React.FC = () => {
                               <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
                                 <span className="font-bold text-emerald-300">{formatEur(item.priceEur)}</span>
                                 {underTarget && (
-                                  <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
                                     🔥 ≤ {formatEur(item.targetPriceEur)}
                                   </span>
                                 )}
                                 {dropPct >= 10 && (
-                                  <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 font-bold">
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-bold">
                                     -{dropPct.toFixed(0)}%
                                   </span>
                                 )}
@@ -300,7 +447,7 @@ export const Layout: React.FC = () => {
                           </div>
 
                           <a
-                            href={item.cardmarketUrl || buildCardmarketSearchUrl(item.name, item.setName)}
+                            href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
                             target="_blank"
                             rel="noreferrer"
                             className="p-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 shrink-0"
@@ -339,7 +486,8 @@ export const Layout: React.FC = () => {
             <button
               type="button"
               onClick={() => setAddOpen(true)}
-              className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
+              aria-label={defaultAddTarget === 'wishlist' ? 'Aggiungi carta in Wishlist' : 'Aggiungi carta in Collezione'}
+              className="px-3 py-2 av-touch-btn rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">
@@ -350,66 +498,189 @@ export const Layout: React.FC = () => {
             <button
               type="button"
               onClick={handleLogout}
+              aria-label={isDemo ? 'Esci dalla Demo o Accedi' : 'Disconnetti'}
               title={isDemo ? 'Esci dalla Demo / Accedi' : 'Disconnetti'}
-              className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer"
+              className="p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-sm:hidden"
             >
               <LogOut className="w-4 h-4" />
             </button>
 
             <button
               type="button"
-              onClick={() => setMobileMenu((m) => !m)}
-              className="lg:hidden p-2 rounded-xl bg-slate-800/80 text-slate-300"
+              onClick={() => (mobileMenu ? closeDrawer() : openDrawer())}
+              aria-label={mobileMenu ? 'Chiudi menu navigazione' : 'Apri menu navigazione'}
+              aria-expanded={mobileMenu}
+              className="lg:hidden p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 text-slate-300 cursor-pointer"
             >
               {mobileMenu ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
             </button>
           </div>
         </div>
+      </header>
 
-        {/* Mobile Drawer */}
-        {mobileMenu && (
-          <div className="lg:hidden border-t border-slate-800 bg-[#0d0f17] px-3 py-2 grid grid-cols-2 gap-1.5">
-            {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={end}
-                onClick={() => setMobileMenu(false)}
-                className={({ isActive }) =>
-                  `px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${
-                    isActive
-                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
-                      : 'text-slate-400 hover:bg-white/5'
-                  }`
-                }
+      {/* Swipe-to-dismiss Native <dialog> Navigation Drawer (mobile & portrait tablet < 1024px only) */}
+      <dialog
+        ref={drawerRef}
+        className="av-drawer lg:hidden no-print"
+        aria-label="Menu di navigazione"
+        onCancel={(e) => {
+          if (e.cancelable) {
+            e.preventDefault();
+            closeDrawer();
+          }
+        }}
+        onClose={() => setMobileMenu(false)}
+        onClick={(e) => {
+          if (drawerSheetRef.current && !drawerSheetRef.current.contains(e.target as Node)) {
+            closeDrawer();
+          }
+        }}
+      >
+        <div ref={drawerScrollerRef} className="av-drawer-scroller">
+          <div className="av-drawer-spacer" aria-hidden="true" />
+          <nav ref={drawerSheetRef} className="av-drawer-sheet gap-3">
+            {/* Drawer Header */}
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5 text-indigo-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-display font-bold text-base text-white truncate">
+                    Arcane Vault <span className="text-indigo-400 text-xs font-sans">2.0</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                    <span
+                      className={`inline-block w-2 h-2 rounded-full ${
+                        syncStatus === 'demo'
+                          ? 'bg-amber-400'
+                          : syncStatus === 'synced'
+                          ? 'bg-emerald-400'
+                          : syncStatus === 'syncing'
+                          ? 'bg-indigo-400 animate-pulse'
+                          : 'bg-rose-400'
+                      }`}
+                    />
+                    <span className="truncate">
+                      {syncStatus === 'demo'
+                        ? 'Modalità Demo'
+                        : syncStatus === 'synced'
+                        ? 'Sincronizzato Cloud'
+                        : syncStatus === 'syncing'
+                        ? 'Sincronizzazione...'
+                        : 'Errore Sync'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => closeDrawer()}
+                aria-label="Chiudi menu"
+                className="av-modal-close text-slate-400 hover:text-white hover:bg-white/5 cursor-pointer"
               >
-                <Icon className="w-4 h-4" />
-                {label}
-              </NavLink>
-            ))}
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Profile Card */}
             {!isDemo && user && (
               <button
                 type="button"
                 onClick={() => {
-                  setMobileMenu(false);
+                  closeDrawer(true);
                   setEditNicknameOpen(true);
                 }}
-                className="col-span-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-300 bg-slate-900/90 border border-slate-800 hover:border-indigo-500/40 flex items-center justify-between cursor-pointer"
+                className="w-full px-3 py-2.5 min-h-[46px] rounded-xl text-xs font-medium text-slate-300 bg-slate-900/90 border border-slate-800 hover:border-indigo-500/40 flex items-center justify-between gap-2 cursor-pointer text-left"
               >
                 <span className="truncate">
                   Profilo: <strong className="text-white">{meta.displayName || user.email}</strong>
                 </span>
                 <span className="inline-flex items-center gap-1 text-indigo-300 text-[11px] shrink-0">
-                  <Pencil className="w-3 h-3" /> Modifica
+                  <Pencil className="w-3.5 h-3.5" /> Modifica
                 </span>
               </button>
             )}
-          </div>
-        )}
-      </header>
+
+            {/* Navigation Links */}
+            <div className="flex flex-col gap-1 flex-1">
+              {navItems.map(({ to, label, icon: Icon, end }) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  end={end}
+                  onClick={() => closeDrawer(true)}
+                  className={({ isActive }) =>
+                    `px-3.5 py-3 min-h-[46px] rounded-xl text-sm font-semibold flex items-center justify-between gap-3 transition ${
+                      isActive
+                        ? to === '/admin'
+                          ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                          : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                        : to === '/admin'
+                          ? 'text-emerald-300/80 hover:bg-emerald-500/10 border border-emerald-500/20'
+                          : 'text-slate-300 hover:bg-white/5 border border-transparent'
+                    }`
+                  }
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{label}</span>
+                  </span>
+                  {to === '/wishlist' && priceAlerts.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[11px] font-extrabold shrink-0">
+                      {priceAlerts.length}
+                    </span>
+                  )}
+                </NavLink>
+              ))}
+
+              <NavLink
+                to="/decks/ai-builder"
+                onClick={() => closeDrawer(true)}
+                className={({ isActive }) =>
+                  `px-3.5 py-3 min-h-[46px] rounded-xl text-sm font-semibold flex items-center gap-3 transition ${
+                    isActive
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                      : 'text-amber-300/90 hover:bg-amber-500/10 border border-amber-500/20'
+                  }`
+                }
+              >
+                <Wand2 className="w-4 h-4 shrink-0" />
+                <span>AI Deck Builder</span>
+              </NavLink>
+            </div>
+
+            {/* Drawer Footer Actions */}
+            <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  closeDrawer(true);
+                  setAddOpen(true);
+                }}
+                className="w-full py-3 min-h-[46px] rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {defaultAddTarget === 'wishlist' ? 'Aggiungi in Wishlist' : 'Aggiungi Carta'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeDrawer(true);
+                  handleLogout();
+                }}
+                className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                {isDemo ? 'Esci dalla Demo / Accedi' : 'Disconnetti'}
+              </button>
+            </div>
+          </nav>
+        </div>
+      </dialog>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-4 sm:py-5">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-4 sm:py-5 max-lg:pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))] av-safe-x">
         {syncError && (
           <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2 no-print">
             <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -419,11 +690,70 @@ export const Layout: React.FC = () => {
           </div>
         )}
 
-        {/* Persistent Global 5-Card KPI Bar (hidden on Companion tabletop for max vertical room) */}
-        {location.pathname !== '/companion' && <GlobalKpiBar />}
+        {/* Persistent Global 5-Card KPI Bar (hidden on Companion tabletop and Admin dashboard for max vertical room) */}
+        {location.pathname !== '/companion' && location.pathname !== '/admin' && <GlobalKpiBar />}
+
+        <ActivityPresenceTracker />
 
         <Outlet />
       </main>
+
+      {/* Fixed Bottom Navigation Bar (mobile & portrait tablet < 1024px only; never rendered on PC desktop) */}
+      <nav
+        aria-label="Navigazione rapida mobile"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 border-t border-slate-800/90 bg-[#0d0f17]/95 backdrop-blur-md no-print pb-[max(0.3rem,env(safe-area-inset-bottom,0px))] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)]"
+      >
+        <div className="grid grid-cols-5 items-stretch max-w-xl mx-auto px-1">
+          {[
+            { to: '/', label: 'Home', icon: Home, end: true },
+            { to: '/collection', label: 'Collezione', icon: Library, end: false },
+            { to: '/decks', label: 'Mazzi', icon: Layers, end: false },
+            { to: '/search', label: 'Ricerca', icon: Search, end: false },
+          ].map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              className={({ isActive }) =>
+                `relative flex flex-col items-center justify-center gap-0.5 py-2 min-h-[54px] text-[10px] font-semibold transition ${
+                  isActive ? 'text-indigo-300' : 'text-slate-400 active:text-slate-200'
+                }`
+              }
+            >
+              {({ isActive }) => (
+                <>
+                  {isActive && (
+                    <span className="absolute top-0 inset-x-3 h-0.5 rounded-b-full bg-indigo-400" aria-hidden="true" />
+                  )}
+                  <Icon className={`w-5 h-5 ${isActive ? 'text-indigo-300' : ''}`} />
+                  <span className="truncate max-w-full px-0.5">{label}</span>
+                </>
+              )}
+            </NavLink>
+          ))}
+
+          <button
+            type="button"
+            onClick={() => (mobileMenu ? closeDrawer() : openDrawer())}
+            aria-label="Altre sezioni e menu"
+            aria-expanded={mobileMenu}
+            className={`relative flex flex-col items-center justify-center gap-0.5 py-2 min-h-[54px] text-[10px] font-semibold transition cursor-pointer ${
+              mobileMenu || isOverflowRouteActive ? 'text-indigo-300' : 'text-slate-400 active:text-slate-200'
+            }`}
+          >
+            {(mobileMenu || isOverflowRouteActive) && (
+              <span className="absolute top-0 inset-x-3 h-0.5 rounded-b-full bg-indigo-400" aria-hidden="true" />
+            )}
+            <span className="relative inline-flex">
+              <MoreHorizontal className="w-5 h-5" />
+              {priceAlerts.length > 0 && (
+                <span className="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" />
+              )}
+            </span>
+            <span>Altro</span>
+          </button>
+        </div>
+      </nav>
 
       {/* Global Add Modal (context-aware!) */}
       <CardAddModal
@@ -441,27 +771,6 @@ export const Layout: React.FC = () => {
         onSave={setNickname}
         onClose={() => setEditNicknameOpen(false)}
       />
-
-      {/* Toast Stack */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm no-print">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            onClick={() => removeToast(t.id)}
-            className={`px-4 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md cursor-pointer transition ${
-              t.type === 'success'
-                ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
-                : t.type === 'error'
-                ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
-                : t.type === 'warning'
-                ? 'bg-amber-950/90 border-amber-500/40 text-amber-100'
-                : 'bg-slate-900/95 border-indigo-500/40 text-slate-100'
-            }`}
-          >
-            {t.message}
-          </div>
-        ))}
-      </div>
     </div>
   );
 };

@@ -25,9 +25,12 @@ import {
   Landmark,
   Clock,
   Layers,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { formatShortDate, getCardImageUrl } from '../lib/mtgUtils';
+import { formatShortDate, getCardImageUrl, sanitizeExternalUrl } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import {
   QuickCardLookupModal,
   SaveMatchModal,
@@ -95,6 +98,7 @@ interface CompanionSavedState {
   tabletopRotate: boolean;
   cmdDamageReducesLife: boolean;
   turnCount: number;
+  firstPlayerIdx?: number;
   activePlayerIdx: number;
   monarchId: string | null;
   initiativeId: string | null;
@@ -103,7 +107,13 @@ interface CompanionSavedState {
   players: CompanionPlayer[];
 }
 
-const STORAGE_KEY = 'arcane_vault_companion_v2';
+const LEGACY_STORAGE_KEY = 'arcane_vault_companion_v2';
+
+function getCompanionStorageKey(uid?: string, isDemo?: boolean): string {
+  if (isDemo) return `${LEGACY_STORAGE_KEY}_demo`;
+  if (uid) return `${LEGACY_STORAGE_KEY}_${uid}`;
+  return LEGACY_STORAGE_KEY;
+}
 
 function createEmptyTokens(): CompanionTokens {
   return { treasure: 0, clue: 0, food: 0, blood: 0, creature: 0 };
@@ -137,21 +147,74 @@ function buildPlayers(
   });
 }
 
-function loadInitialState(ownerName: string): CompanionSavedState {
+function safeNum(val: unknown, fallback: number): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function loadInitialState(ownerName: string, storageKey: string): CompanionSavedState {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(storageKey) ||
+      (storageKey !== LEGACY_STORAGE_KEY && !storageKey.endsWith('_demo')
+        ? localStorage.getItem(LEGACY_STORAGE_KEY)
+        : null);
     if (raw) {
       const parsed = JSON.parse(raw) as CompanionSavedState;
       if (parsed && Array.isArray(parsed.players) && parsed.players.length >= 2) {
+        const safePlayers = parsed.players.slice(0, 6).map((p, idx) => {
+          const rawCmdDmg =
+            p && typeof p.commanderDamage === 'object' && p.commanderDamage !== null
+              ? p.commanderDamage
+              : {};
+          const cleanCmdDmg: Record<string, number> = {};
+          for (const [k, v] of Object.entries(rawCmdDmg)) {
+            const n = Number(v);
+            if (Number.isFinite(n) && n >= 0) cleanCmdDmg[k] = Math.min(999, Math.round(n));
+          }
+          const rawTokens = p && typeof p.tokens === 'object' && p.tokens !== null ? p.tokens : createEmptyTokens();
+          return {
+            ...p,
+            id: typeof p?.id === 'string' && p.id ? p.id : `p_${idx + 1}`,
+            name: typeof p?.name === 'string' && p.name ? p.name : `Giocatore ${idx + 1}`,
+            color: typeof p?.color === 'string' && p.color ? p.color : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+            commanderImage: sanitizeExternalUrl(p?.commanderImage),
+            life: Math.round(safeNum(p?.life, 40)),
+            poison: Math.max(0, Math.round(safeNum(p?.poison, 0))),
+            commanderTax: Math.max(0, Math.round(safeNum(p?.commanderTax, 0))),
+            energy: Math.max(0, Math.round(safeNum(p?.energy, 0))),
+            experience: Math.max(0, Math.round(safeNum(p?.experience, 0))),
+            storm: Math.max(0, Math.round(safeNum(p?.storm, 0))),
+            ascend: Boolean(p?.ascend),
+            commanderDamage: cleanCmdDmg,
+            tokens: {
+              treasure: Math.max(0, Math.round(safeNum(rawTokens.treasure, 0))),
+              clue: Math.max(0, Math.round(safeNum(rawTokens.clue, 0))),
+              food: Math.max(0, Math.round(safeNum(rawTokens.food, 0))),
+              blood: Math.max(0, Math.round(safeNum(rawTokens.blood, 0))),
+              creature: Math.max(0, Math.round(safeNum(rawTokens.creature, 0))),
+            },
+          };
+        });
+        const validPreset = FORMAT_PRESETS.some((f) => f.key === parsed.presetKey)
+          ? parsed.presetKey
+          : 'commander';
         return {
           ...parsed,
-          players: parsed.players.map((p, idx) => ({
-            ...p,
-            id: p.id || `p_${idx + 1}`,
-            color: p.color || PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
-            commanderDamage: p.commanderDamage || {},
-            tokens: { ...createEmptyTokens(), ...(p.tokens || {}) },
-          })),
+          presetKey: validPreset,
+          startingLife: Math.max(1, Math.round(safeNum(parsed.startingLife, 40))),
+          turnCount: Math.max(1, Math.round(safeNum(parsed.turnCount, 1))),
+          firstPlayerIdx: Math.min(
+            safePlayers.length - 1,
+            Math.max(0, Math.round(safeNum(parsed.firstPlayerIdx, 0)))
+          ),
+          activePlayerIdx: Math.min(
+            safePlayers.length - 1,
+            Math.max(0, Math.round(safeNum(parsed.activePlayerIdx, 0)))
+          ),
+          timerMode: parsed.timerMode === 'round50' ? 'round50' : 'stopwatch',
+          timerSeconds: Math.max(0, Math.round(safeNum(parsed.timerSeconds, 0))),
+          players: safePlayers,
         };
       }
     }
@@ -164,6 +227,7 @@ function loadInitialState(ownerName: string): CompanionSavedState {
     tabletopRotate: false,
     cmdDamageReducesLife: true,
     turnCount: 1,
+    firstPlayerIdx: 0,
     activePlayerIdx: 0,
     monarchId: null,
     initiativeId: null,
@@ -191,12 +255,18 @@ function formatTimer(totalSec: number, mode: 'stopwatch' | 'round50'): string {
 }
 
 export const CompanionPage: React.FC = () => {
+  const { isMobileOrTablet } = useDeviceMode();
+  const [fullscreenControlsOpen, setFullscreenControlsOpen] = useState(false);
+  const user = useVaultStore((s) => s.user);
+  const isDemo = useVaultStore((s) => s.isDemo);
   const decks = useVaultStore((s) => s.decks);
   const meta = useVaultStore((s) => s.meta);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const recordMatchHistory = useVaultStore((s) => s.recordMatchHistory);
   const deleteMatchHistory = useVaultStore((s) => s.deleteMatchHistory);
   const addToast = useVaultStore((s) => s.addToast);
 
+  const storageKey = getCompanionStorageKey(user?.uid, isDemo);
   const ownerName = meta.displayName || 'Giocatore 1';
   const matchHistory = useMemo(
     () => (Array.isArray(meta.matchHistory) ? meta.matchHistory : []),
@@ -204,9 +274,25 @@ export const CompanionPage: React.FC = () => {
   );
 
   const [sectionTab, setSectionTab] = useState<'table' | 'history'>('table');
-  const [state, setState] = useState<CompanionSavedState>(() => loadInitialState(ownerName));
+  const [state, setState] = useState<CompanionSavedState>(() => loadInitialState(ownerName, storageKey));
   const [timerRunning, setTimerRunning] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const prevStorageKeyRef = useRef(storageKey);
+
+  // Sync Player 1 default name once Firestore profile hydrates
+  useEffect(() => {
+    if (!metaHydrated || !meta.displayName) return;
+    setState((prev) => {
+      if (!prev.players[0]) return prev;
+      const curName = prev.players[0].name;
+      if (curName === 'Collezionista' || curName === 'Giocatore 1') {
+        const nextPlayers = [...prev.players];
+        nextPlayers[0] = { ...nextPlayers[0], name: meta.displayName };
+        return { ...prev, players: nextPlayers };
+      }
+      return prev;
+    });
+  }, [metaHydrated, meta.displayName]);
 
   // Per-player expandable drawers
   const [openCmdPanelId, setOpenCmdPanelId] = useState<string | null>(null);
@@ -227,30 +313,96 @@ export const CompanionPage: React.FC = () => {
 
   const preset = FORMAT_PRESETS.find((f) => f.key === state.presetKey) || FORMAT_PRESETS[0];
 
-  // Persist live tabletop state automatically
+  // Persist live tabletop state automatically (scoped per user/demo + flushed on pagehide/unmount)
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const latestKeyRef = useRef(storageKey);
+  latestKeyRef.current = storageKey;
+
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
+    if (prevStorageKeyRef.current !== storageKey) {
+      prevStorageKeyRef.current = storageKey;
+      setTimerRunning(false);
+      setState(loadInitialState(ownerName, storageKey));
     }
+  }, [storageKey, ownerName]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem(latestKeyRef.current, JSON.stringify(latestStateRef.current));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 800);
+    return () => window.clearTimeout(t);
   }, [state]);
 
-  // Match timer tick
+  useEffect(() => {
+    const flush = () => {
+      try {
+        localStorage.setItem(latestKeyRef.current, JSON.stringify(latestStateRef.current));
+      } catch {
+        // Ignore storage quota errors
+      }
+    };
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, []);
+
+  // Escape exits fullscreen when no modal is open
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !toolsOpen &&
+        !lookupOpen &&
+        !saveMatchOpen &&
+        !confirmResetOpen &&
+        !deleteMatchId
+      ) {
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreen, toolsOpen, lookupOpen, saveMatchOpen, confirmResetOpen, deleteMatchId]);
+
+  // Match timer tick (auto-stops at 00:00 in round50 mode)
   useEffect(() => {
     if (!timerRunning) return;
     const id = window.setInterval(() => {
-      setState((prev) => ({ ...prev, timerSeconds: prev.timerSeconds + 1 }));
+      setState((prev) => {
+        if (prev.timerMode === 'round50' && prev.timerSeconds >= 50 * 60) {
+          return prev;
+        }
+        return { ...prev, timerSeconds: prev.timerSeconds + 1 };
+      });
     }, 1000);
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
+  useEffect(() => {
+    if (timerRunning && state.timerMode === 'round50' && state.timerSeconds >= 50 * 60) {
+      setTimerRunning(false);
+    }
+  }, [timerRunning, state.timerMode, state.timerSeconds]);
+
   // Cleanup delta timers on unmount
+  const clearAllDeltaTimers = () => {
+    for (const t of Object.values(deltaTimersRef.current)) {
+      window.clearTimeout(t);
+    }
+    deltaTimersRef.current = {};
+  };
+
   useEffect(() => {
     return () => {
-      for (const t of Object.values(deltaTimersRef.current)) {
-        window.clearTimeout(t);
-      }
+      clearAllDeltaTimers();
     };
   }, []);
 
@@ -281,14 +433,15 @@ export const CompanionPage: React.FC = () => {
   };
 
   const adjustCommanderDamage = (targetPlayerId: string, sourcePlayerId: string, delta: number) => {
-    const targetPlayer = state.players.find((p) => p.id === targetPlayerId);
+    const curState = latestStateRef.current;
+    const targetPlayer = curState.players.find((p) => p.id === targetPlayerId);
     if (!targetPlayer) return;
     const cur = targetPlayer.commanderDamage[sourcePlayerId] || 0;
     const nextVal = Math.max(0, cur + delta);
     const appliedDiff = nextVal - cur;
     if (appliedDiff === 0) return;
 
-    const lifeDelta = state.cmdDamageReducesLife ? -appliedDiff : 0;
+    const lifeDelta = curState.cmdDamageReducesLife ? -appliedDiff : 0;
     setState((prev) => ({
       ...prev,
       players: prev.players.map((p) => {
@@ -312,11 +465,14 @@ export const CompanionPage: React.FC = () => {
   const applyFormatPreset = (key: FormatPresetKey) => {
     const target = FORMAT_PRESETS.find((f) => f.key === key) || FORMAT_PRESETS[0];
     setTimerRunning(false);
+    clearAllDeltaTimers();
+    setRecentDeltas({});
     setState((prev) => ({
       ...prev,
       presetKey: target.key,
       startingLife: target.startingLife,
       turnCount: 1,
+      firstPlayerIdx: 0,
       activePlayerIdx: 0,
       monarchId: null,
       initiativeId: null,
@@ -332,10 +488,35 @@ export const CompanionPage: React.FC = () => {
 
   const setPlayerCount = (count: number) => {
     setState((prev) => {
-      const nextPlayers = buildPlayers(count, prev.startingLife, ownerName, prev.players);
-      const validIds = new Set(nextPlayers.map((p) => p.id));
+      const nextPlayersRaw: CompanionPlayer[] = Array.from({ length: count }, (_, idx) => {
+        const existing = prev.players[idx];
+        if (existing) return existing;
+        return {
+          id: `p_${idx + 1}`,
+          name: idx === 0 ? ownerName || 'Giocatore 1' : `Giocatore ${idx + 1}`,
+          color: PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+          life: prev.startingLife,
+          poison: 0,
+          commanderTax: 0,
+          energy: 0,
+          experience: 0,
+          storm: 0,
+          ascend: false,
+          commanderDamage: {},
+          tokens: createEmptyTokens(),
+        };
+      });
+      const validIds = new Set(nextPlayersRaw.map((p) => p.id));
+      const nextPlayers = nextPlayersRaw.map((p) => {
+        const prunedCmdDmg: Record<string, number> = {};
+        for (const [srcId, dmg] of Object.entries(p.commanderDamage || {})) {
+          if (validIds.has(srcId)) prunedCmdDmg[srcId] = dmg;
+        }
+        return { ...p, commanderDamage: prunedCmdDmg };
+      });
       return {
         ...prev,
+        firstPlayerIdx: Math.min(prev.firstPlayerIdx ?? 0, count - 1),
         activePlayerIdx: Math.min(prev.activePlayerIdx, count - 1),
         monarchId: prev.monarchId && validIds.has(prev.monarchId) ? prev.monarchId : null,
         initiativeId: prev.initiativeId && validIds.has(prev.initiativeId) ? prev.initiativeId : null,
@@ -346,9 +527,11 @@ export const CompanionPage: React.FC = () => {
 
   const resetGameConfirmed = () => {
     setTimerRunning(false);
+    clearAllDeltaTimers();
     setState((prev) => ({
       ...prev,
       turnCount: 1,
+      firstPlayerIdx: 0,
       activePlayerIdx: 0,
       monarchId: null,
       initiativeId: null,
@@ -379,22 +562,23 @@ export const CompanionPage: React.FC = () => {
       const total = prev.players.length;
       if (total === 0) return prev;
       const curPreset = FORMAT_PRESETS.find((f) => f.key === prev.presetKey) || FORMAT_PRESETS[0];
-      let nextIdx = (prev.activePlayerIdx + 1) % total;
-      let wrapped = nextIdx <= prev.activePlayerIdx;
+      const aliveFlags = prev.players.map((p) => !isPlayerEliminated(p, curPreset.isCommander).eliminated);
+      if (!aliveFlags.some(Boolean)) return prev;
+
+      const startIdx = Math.min(total - 1, Math.max(0, prev.firstPlayerIdx ?? 0));
+      let nextIdx = prev.activePlayerIdx;
+      let crossedStart = false;
 
       for (let step = 0; step < total; step++) {
-        if (!isPlayerEliminated(prev.players[nextIdx], curPreset.isCommander).eliminated) {
-          break;
-        }
-        const candidate = (nextIdx + 1) % total;
-        if (candidate <= nextIdx) wrapped = true;
-        nextIdx = candidate;
+        nextIdx = (nextIdx + 1) % total;
+        if (nextIdx === startIdx) crossedStart = true;
+        if (aliveFlags[nextIdx]) break;
       }
 
       return {
         ...prev,
         activePlayerIdx: nextIdx,
-        turnCount: wrapped ? prev.turnCount + 1 : prev.turnCount,
+        turnCount: crossedStart ? prev.turnCount + 1 : prev.turnCount,
         // Reset storm count for new turn
         players: prev.players.map((p) => (p.storm > 0 ? { ...p, storm: 0 } : p)),
       };
@@ -438,17 +622,30 @@ export const CompanionPage: React.FC = () => {
   const historyStats = useMemo(() => {
     const total = matchHistory.length;
     const normOwner = ownerName.trim().toLowerCase();
-    const myWins = matchHistory.filter(
-      (m) => m.winnerName.trim().toLowerCase() === normOwner
-    ).length;
+    const myWins = matchHistory.filter((m) => {
+      const winnerNorm = String(m?.winnerName || '').trim().toLowerCase();
+      if (!winnerNorm) return false;
+      const playersArr = Array.isArray(m?.players) ? m.players : [];
+      const ownerInMatch = playersArr.some(
+        (pl) => String(pl?.name || '').trim().toLowerCase() === normOwner
+      );
+      if (ownerInMatch || !playersArr.length) {
+        return winnerNorm === normOwner;
+      }
+      // Resilient fallback if the user later changed their profile displayName: Seat 1 is the host player
+      const seat1Norm = String(playersArr[0]?.name || '').trim().toLowerCase();
+      return Boolean(seat1Norm && winnerNorm === seat1Norm);
+    }).length;
     const avgDuration = total
-      ? Math.round(matchHistory.reduce((s, m) => s + (m.durationSeconds || 0), 0) / total)
+      ? Math.round(matchHistory.reduce((s, m) => s + (Number(m?.durationSeconds) || 0), 0) / total)
       : 0;
 
     const deckMap = new Map<string, { id: string; name: string; played: number; wins: number }>();
     for (const m of matchHistory) {
-      for (const pl of m.players) {
-        if (!pl.deckId && !pl.deckName) continue;
+      const winnerNorm = String(m?.winnerName || '').trim().toLowerCase();
+      let creditedWinForMatch = false;
+      for (const pl of Array.isArray(m?.players) ? m.players : []) {
+        if (!pl || (!pl.deckId && !pl.deckName)) continue;
         const key = pl.deckId || pl.deckName || '';
         const cur = deckMap.get(key) || {
           id: key,
@@ -457,10 +654,14 @@ export const CompanionPage: React.FC = () => {
           wins: 0,
         };
         cur.played += 1;
-        const isWinnerPlayer =
-          pl.name.trim().toLowerCase() === m.winnerName.trim().toLowerCase();
-        if (isWinnerPlayer && (!pl.deckId || !m.winnerDeckId || m.winnerDeckId === pl.deckId)) {
+        const plNameNorm = String(pl.name || '').trim().toLowerCase();
+        const isWinnerPlayer = Boolean(winnerNorm && plNameNorm === winnerNorm);
+        const deckMatches = !m.winnerDeckId
+          ? !pl.deckId || m.winnerDeckName === pl.deckName
+          : m.winnerDeckId === pl.deckId;
+        if (!creditedWinForMatch && isWinnerPlayer && deckMatches) {
           cur.wins += 1;
+          creditedWinForMatch = true;
         }
         deckMap.set(key, cur);
       }
@@ -483,12 +684,12 @@ export const CompanionPage: React.FC = () => {
   const gridColsClass =
     state.players.length === 2
       ? state.tabletopRotate
-        ? 'grid-cols-1 max-w-2xl mx-auto'
-        : 'grid-cols-1 md:grid-cols-2'
-      : 'grid-cols-1 md:grid-cols-2';
+        ? 'grid-cols-1 w-full max-w-2xl mx-auto'
+        : 'grid-cols-1 md:grid-cols-2 max-md:landscape:grid-cols-2'
+      : 'grid-cols-1 md:grid-cols-2 max-md:landscape:grid-cols-2';
 
   const containerClasses = fullscreen
-    ? 'fixed inset-0 z-50 bg-[#080a10] p-3 sm:p-4 overflow-y-auto flex flex-col gap-3'
+    ? 'fixed inset-0 z-50 bg-[#080a10] p-3 sm:p-4 overflow-y-auto flex flex-col gap-3 mobile-tablet:h-dvh mobile-tablet:min-h-dvh mobile-tablet:overscroll-contain av-safe-all'
     : 'space-y-4';
 
   return (
@@ -528,7 +729,7 @@ export const CompanionPage: React.FC = () => {
             >
               <Trophy className="w-3.5 h-3.5" /> Storico Partite
               {matchHistory.length > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-black/25 text-[10px] font-mono">
+                <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-mono">
                   {matchHistory.length}
                 </span>
               )}
@@ -539,7 +740,67 @@ export const CompanionPage: React.FC = () => {
 
       {sectionTab === 'table' || fullscreen ? (
         <>
+          {/* Compact Fullscreen Mini-Bar on Mobile/Tablet */}
+          {fullscreen && isMobileOrTablet && !fullscreenControlsOpen && (
+            <div className="vault-panel rounded-2xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="font-mono font-bold text-white">T{state.turnCount}</span>
+                <button
+                  type="button"
+                  onClick={passTurn}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  Passa <SkipForward className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono text-slate-300 text-[11px]">
+                  {formatTimer(state.timerSeconds, state.timerMode)}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setToolsOpen(true)}
+                  aria-label="Dadi e Moneta"
+                  className="p-2 rounded-lg bg-indigo-500/15 border border-indigo-400/35 text-indigo-200 cursor-pointer"
+                >
+                  <Dices className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }))}
+                  aria-label="Ruota 180 gradi"
+                  className={`p-2 rounded-lg border cursor-pointer ${
+                    state.tabletopRotate
+                      ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <FlipVertical2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFullscreenControlsOpen(true)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  Menu <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFullscreen(false);
+                    setFullscreenControlsOpen(false);
+                  }}
+                  aria-label="Esci da Schermo Intero"
+                  className="p-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 cursor-pointer"
+                >
+                  <Minimize2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Compact Tabletop Control Strip */}
+          {(!fullscreen || !isMobileOrTablet || fullscreenControlsOpen) && (
           <div className="vault-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
             {/* Left: Format & Players */}
             <div className="flex flex-wrap items-center gap-1.5">
@@ -547,7 +808,7 @@ export const CompanionPage: React.FC = () => {
                 value={state.presetKey}
                 onChange={(e) => applyFormatPreset(e.target.value as FormatPresetKey)}
                 aria-label="Formato partita"
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-100 font-semibold cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-100 font-semibold cursor-pointer"
               >
                 {FORMAT_PRESETS.map((f) => (
                   <option key={f.key} value={f.key}>
@@ -562,7 +823,7 @@ export const CompanionPage: React.FC = () => {
                     key={cnt}
                     type="button"
                     onClick={() => setPlayerCount(cnt)}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                    className={`px-2.5 py-1 mobile-tablet:px-3 mobile-tablet:py-1.5 rounded-lg font-bold transition cursor-pointer ${
                       state.players.length === cnt
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-400 hover:text-slate-200'
@@ -581,7 +842,7 @@ export const CompanionPage: React.FC = () => {
                   type="button"
                   onClick={passTurn}
                   title="Passa al turno del giocatore successivo"
-                  className="ml-1 px-2 py-0.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
+                  className="ml-1 px-2 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
                 >
                   Passa <SkipForward className="w-3 h-3" />
                 </button>
@@ -599,18 +860,38 @@ export const CompanionPage: React.FC = () => {
                     }))
                   }
                   title="Clicca per alternare Cronometro / Round 50 min"
-                  className="font-mono font-bold text-slate-200 hover:text-white cursor-pointer"
+                  className="font-mono font-bold text-slate-200 hover:text-white cursor-pointer mobile-tablet:py-1"
                 >
                   {formatTimer(state.timerSeconds, state.timerMode)}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTimerRunning((r) => !r)}
+                  onClick={() => {
+                    if (!timerRunning && state.timerMode === 'round50' && state.timerSeconds >= 50 * 60) {
+                      setState((p) => ({ ...p, timerSeconds: 0 }));
+                    }
+                    setTimerRunning((r) => !r);
+                  }}
                   title={timerRunning ? 'Pausa timer' : 'Avvia timer'}
-                  className="p-1 rounded-lg hover:bg-white/10 text-indigo-300 cursor-pointer"
+                  aria-label={timerRunning ? 'Pausa timer' : 'Avvia timer'}
+                  className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 text-indigo-300 cursor-pointer"
                 >
                   {timerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 </button>
+                {state.timerSeconds > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimerRunning(false);
+                      setState((p) => ({ ...p, timerSeconds: 0 }));
+                    }}
+                    title="Azzera timer"
+                    aria-label="Azzera timer"
+                    className="p-1 mobile-tablet:p-2 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -619,7 +900,7 @@ export const CompanionPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setToolsOpen(true)}
-                className="px-2.5 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-200 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Dices className="w-3.5 h-3.5" /> Dadi &amp; Moneta
               </button>
@@ -627,7 +908,7 @@ export const CompanionPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setLookupOpen(true)}
-                className="px-2.5 py-1.5 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-400/35 text-purple-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-purple-500/15 hover:bg-purple-500/25 border border-purple-400/35 text-purple-200 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <BookOpen className="w-3.5 h-3.5" /> Carte &amp; Ruling
               </button>
@@ -636,7 +917,7 @@ export const CompanionPage: React.FC = () => {
                 type="button"
                 onClick={() => setState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }))}
                 title="Ruota di 180° la fila superiore per giocare su tablet/telefono al centro del tavolo"
-                className={`px-2.5 py-1.5 rounded-xl border font-semibold flex items-center gap-1 cursor-pointer transition ${
+                className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl border font-semibold flex items-center gap-1 cursor-pointer transition ${
                   state.tabletopRotate
                     ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
                     : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
@@ -647,9 +928,14 @@ export const CompanionPage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setFullscreen((f) => !f)}
+                onClick={() => {
+                  setFullscreen((f) => {
+                    if (f) setFullscreenControlsOpen(false);
+                    return !f;
+                  });
+                }}
                 title={fullscreen ? 'Esci da Schermo Intero' : 'Modalità Schermo Intero'}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
               >
                 {fullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
                 <span className="hidden sm:inline">{fullscreen ? 'Esci' : 'Full'}</span>
@@ -658,7 +944,7 @@ export const CompanionPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSaveMatchOpen(true)}
-                className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Trophy className="w-3.5 h-3.5" /> Salva Partita
               </button>
@@ -667,12 +953,24 @@ export const CompanionPage: React.FC = () => {
                 type="button"
                 onClick={() => setConfirmResetOpen(true)}
                 title="Azzera vite e inizia nuova partita"
-                className="p-1.5 rounded-xl bg-slate-900 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 cursor-pointer"
+                aria-label="Azzera vite e inizia nuova partita"
+                className="p-1.5 mobile-tablet:p-2 rounded-xl bg-slate-900 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
               </button>
+
+              {fullscreen && isMobileOrTablet && (
+                <button
+                  type="button"
+                  onClick={() => setFullscreenControlsOpen(false)}
+                  className="px-2.5 py-2 rounded-xl bg-slate-800 text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" /> Riduci
+                </button>
+              )}
             </div>
           </div>
+          )}
 
           {/* Player Tabletop Grid */}
           <div className={`grid ${gridColsClass} gap-4 flex-1`}>
@@ -695,7 +993,13 @@ export const CompanionPage: React.FC = () => {
                   style={{
                     borderColor: isActiveTurn ? p.color : undefined,
                   }}
-                  className={`relative rounded-2xl overflow-hidden border transition-all flex flex-col justify-between min-h-[275px] select-none ${
+                  className={`relative rounded-2xl overflow-hidden border transition-all flex flex-col justify-between min-h-[275px] phone:min-h-[210px] ${
+                    fullscreen ? 'mobile-tablet:min-h-0' : ''
+                  } ${
+                    isMobileOrTablet && state.players.length === 3 && idx === 2
+                      ? 'md:col-span-2 max-md:landscape:col-span-2'
+                      : ''
+                  } select-none ${
                     rotated ? 'rotate-180' : ''
                   } ${
                     elim.eliminated
@@ -706,12 +1010,16 @@ export const CompanionPage: React.FC = () => {
                   }`}
                 >
                   {/* Optional Commander Art Backdrop */}
-                  {p.commanderImage && (
-                    <div
-                      className="absolute inset-0 bg-cover bg-center opacity-20 pointer-events-none"
-                      style={{ backgroundImage: `url(${p.commanderImage})` }}
-                    />
-                  )}
+                  {(() => {
+                    const safeBackdrop = sanitizeExternalUrl(p.commanderImage);
+                    if (!safeBackdrop) return null;
+                    return (
+                      <div
+                        className="absolute inset-0 bg-cover bg-center opacity-20 pointer-events-none"
+                        style={{ backgroundImage: `url("${safeBackdrop.replace(/"/g, '%22')}")` }}
+                      />
+                    );
+                  })()}
                   <div
                     className="absolute inset-0 pointer-events-none"
                     style={{
@@ -729,7 +1037,8 @@ export const CompanionPage: React.FC = () => {
                         type="button"
                         onClick={() => setState((prev) => ({ ...prev, activePlayerIdx: idx }))}
                         title="Imposta come giocatore attivo"
-                        className={`w-2.5 h-2.5 rounded-full shrink-0 cursor-pointer transition ${
+                        aria-label={`Imposta ${p.name} come giocatore attivo`}
+                        className={`w-2.5 h-2.5 av-hit-expand rounded-full shrink-0 cursor-pointer transition ${
                           isActiveTurn ? 'scale-125 ring-4 ring-white/20' : 'opacity-45 hover:opacity-100'
                         }`}
                         style={{ backgroundColor: p.color }}
@@ -740,22 +1049,22 @@ export const CompanionPage: React.FC = () => {
                             {p.name}
                           </span>
                           {isActiveTurn && !elim.eliminated && (
-                            <span className="px-1.5 py-0.2 rounded bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 text-[9px] font-bold uppercase">
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 text-[9px] font-bold uppercase">
                               Turno
                             </span>
                           )}
                           {isMonarch && (
-                            <span className="px-1.5 py-0.2 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[9px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[9px] font-bold">
                               👑 Monarca
                             </span>
                           )}
                           {isInitiative && (
-                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[9px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[9px] font-bold">
                               🗺️ Iniziativa
                             </span>
                           )}
                           {p.ascend && (
-                            <span className="px-1.5 py-0.2 rounded bg-yellow-500/20 border border-yellow-400/40 text-yellow-200 text-[9px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 border border-yellow-400/40 text-yellow-200 text-[9px] font-bold">
                               🏛️ Ascend
                             </span>
                           )}
@@ -778,7 +1087,8 @@ export const CompanionPage: React.FC = () => {
                       type="button"
                       onClick={() => setOpenSettingsId((cur) => (cur === p.id ? null : p.id))}
                       title="Nome giocatore, colore e collegamento mazzo"
-                      className={`p-1.5 rounded-xl border transition cursor-pointer shrink-0 ${
+                      aria-label={`Impostazioni ${p.name}`}
+                      className={`p-1.5 mobile-tablet:p-2.5 rounded-xl border transition cursor-pointer shrink-0 ${
                         openSettingsId === p.id
                           ? 'bg-indigo-600 border-indigo-400 text-white'
                           : 'bg-black/35 border-slate-700/80 text-slate-300 hover:text-white'
@@ -811,6 +1121,11 @@ export const CompanionPage: React.FC = () => {
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                           >
                             <option value="">— Nessun mazzo collegato —</option>
+                            {p.deckId && !decks.some((d) => d.id === p.deckId) && (
+                              <option value={p.deckId}>
+                                {p.deckName || 'Mazzo rimosso'} (non più nel Vault)
+                              </option>
+                            )}
                             {decks.map((d) => (
                               <option key={d.id} value={d.id}>
                                 {d.name} ({d.format})
@@ -819,15 +1134,16 @@ export const CompanionPage: React.FC = () => {
                           </select>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[10px] text-slate-400">Colore:</span>
                           {PLAYER_ACCENTS.map((hex) => (
                             <button
                               key={hex}
                               type="button"
+                              aria-label={`Colore ${hex}`}
                               onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, color: hex }))}
-                              className={`w-5 h-5 rounded-full cursor-pointer transition ${
+                              className={`w-5 h-5 mobile-tablet:w-7 mobile-tablet:h-7 rounded-full cursor-pointer transition ${
                                 p.color === hex ? 'ring-2 ring-white scale-110' : 'opacity-70 hover:opacity-100'
                               }`}
                               style={{ backgroundColor: hex }}
@@ -837,7 +1153,7 @@ export const CompanionPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setOpenSettingsId(null)}
-                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold cursor-pointer"
+                          className="px-2.5 py-1 mobile-tablet:px-3.5 mobile-tablet:py-2 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold cursor-pointer"
                         >
                           Fatto
                         </button>
@@ -846,12 +1162,12 @@ export const CompanionPage: React.FC = () => {
                   )}
 
                   {/* Center Life Total + Big Tactile Controls */}
-                  <div className="relative z-10 px-4 py-3 flex items-center justify-between gap-2 sm:gap-4">
-                    <div className="flex flex-col sm:flex-row gap-1.5">
+                  <div className="relative z-10 px-4 max-lg:px-3 py-3 flex items-center justify-between gap-2 sm:gap-4 max-lg:md:gap-2">
+                    <div className="flex flex-col sm:flex-row max-lg:md:flex-col gap-1.5">
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, -5)}
-                        className="w-12 h-11 sm:w-13 sm:h-14 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 active:scale-95 border border-rose-500/35 text-rose-200 font-mono font-bold text-sm transition cursor-pointer"
+                        className="w-12 h-11 sm:w-13 sm:h-14 max-lg:md:w-12 max-lg:md:h-11 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 active:scale-95 border border-rose-500/35 text-rose-200 font-mono font-bold text-sm transition cursor-pointer touch-manipulation"
                       >
                         -5
                       </button>
@@ -859,13 +1175,13 @@ export const CompanionPage: React.FC = () => {
                         type="button"
                         onClick={() => adjustLife(p.id, -1)}
                         aria-label={`Togli 1 vita a ${p.name}`}
-                        className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-slate-800/90 hover:bg-rose-500/25 active:scale-95 border border-slate-700 hover:border-rose-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer"
+                        className="w-12 h-12 sm:w-14 sm:h-14 max-lg:md:w-12 max-lg:md:h-12 rounded-xl bg-slate-800/90 hover:bg-rose-500/25 active:scale-95 border border-slate-700 hover:border-rose-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer touch-manipulation"
                       >
                         <Minus className="w-5 h-5" />
                       </button>
                     </div>
 
-                    <div className="text-center relative px-2">
+                    <div className="text-center relative px-2 min-w-0">
                       {delta !== undefined && delta !== 0 && (
                         <span
                           className={`absolute -top-5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full text-xs font-mono font-bold shadow ${
@@ -878,7 +1194,7 @@ export const CompanionPage: React.FC = () => {
                         </span>
                       )}
                       <div
-                        className={`font-display text-6xl sm:text-7xl font-black tracking-tight leading-none ${
+                        className={`font-display text-6xl sm:text-7xl max-lg:md:text-6xl font-black tracking-tight leading-none ${
                           p.life <= 0
                             ? 'text-rose-400'
                             : p.life <= 5
@@ -890,19 +1206,19 @@ export const CompanionPage: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex flex-col sm:flex-row gap-1.5">
+                    <div className="flex flex-col sm:flex-row max-lg:md:flex-col gap-1.5">
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, 1)}
                         aria-label={`Aggiungi 1 vita a ${p.name}`}
-                        className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-slate-800/90 hover:bg-emerald-500/25 active:scale-95 border border-slate-700 hover:border-emerald-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer"
+                        className="w-12 h-12 sm:w-14 sm:h-14 max-lg:md:w-12 max-lg:md:h-12 rounded-xl bg-slate-800/90 hover:bg-emerald-500/25 active:scale-95 border border-slate-700 hover:border-emerald-400/40 text-white font-mono font-black text-xl flex items-center justify-center transition cursor-pointer touch-manipulation"
                       >
                         <Plus className="w-5 h-5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, 5)}
-                        className="w-12 h-11 sm:w-13 sm:h-14 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/30 active:scale-95 border border-emerald-500/35 text-emerald-200 font-mono font-bold text-sm transition cursor-pointer"
+                        className="w-12 h-11 sm:w-13 sm:h-14 max-lg:md:w-12 max-lg:md:h-11 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/30 active:scale-95 border border-emerald-500/35 text-emerald-200 font-mono font-bold text-sm transition cursor-pointer touch-manipulation"
                       >
                         +5
                       </button>
@@ -912,7 +1228,7 @@ export const CompanionPage: React.FC = () => {
                   {/* Expandable Commander Damage Matrix */}
                   {openCmdPanelId === p.id && (
                     <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-indigo-500/35 space-y-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-indigo-200 text-[11px] flex items-center gap-1">
                           <Swords className="w-3.5 h-3.5" /> Danni da Comandante subiti (letale: 21)
                         </span>
@@ -926,12 +1242,12 @@ export const CompanionPage: React.FC = () => {
                                 cmdDamageReducesLife: e.target.checked,
                               }))
                             }
-                            className="accent-indigo-500"
+                            className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
                           />
                           Scala vita
                         </label>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 max-lg:md:grid-cols-1 gap-1.5">
                         {opponents.map((opp) => {
                           const dmg = p.commanderDamage[opp.id] || 0;
                           const lethal = dmg >= 21;
@@ -955,7 +1271,7 @@ export const CompanionPage: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => adjustCommanderDamage(p.id, opp.id, -1)}
-                                  className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                                  className="w-6 h-6 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
                                 >
                                   -
                                 </button>
@@ -969,7 +1285,7 @@ export const CompanionPage: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => adjustCommanderDamage(p.id, opp.id, 1)}
-                                  className="w-6 h-6 rounded bg-slate-800 hover:bg-rose-500/40 font-bold cursor-pointer"
+                                  className="w-6 h-6 av-stepper-btn rounded bg-slate-800 hover:bg-rose-500/40 font-bold cursor-pointer"
                                 >
                                   +
                                 </button>
@@ -987,7 +1303,7 @@ export const CompanionPage: React.FC = () => {
                       <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
                         🪙 Pedine Rapide
                       </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 max-lg:sm:grid-cols-3 gap-1.5">
                         {(
                           [
                             ['treasure', '🪙 Tesori'],
@@ -1011,7 +1327,7 @@ export const CompanionPage: React.FC = () => {
                                     tokens: { ...cur.tokens, [tk]: Math.max(0, cur.tokens[tk] - 1) },
                                   }))
                                 }
-                                className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                                className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
                               >
                                 -
                               </button>
@@ -1026,7 +1342,7 @@ export const CompanionPage: React.FC = () => {
                                     tokens: { ...cur.tokens, [tk]: cur.tokens[tk] + 1 },
                                   }))
                                 }
-                                className="w-5 h-5 rounded bg-slate-800 hover:bg-amber-600/40 font-bold cursor-pointer"
+                                className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-amber-600/40 font-bold cursor-pointer"
                               >
                                 +
                               </button>
@@ -1062,7 +1378,7 @@ export const CompanionPage: React.FC = () => {
                                     [field]: Math.max(0, cur[field] - 1),
                                   }))
                                 }
-                                className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                                className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
                               >
                                 -
                               </button>
@@ -1075,7 +1391,7 @@ export const CompanionPage: React.FC = () => {
                                     [field]: cur[field] + 1,
                                   }))
                                 }
-                                className="w-5 h-5 rounded bg-slate-800 hover:bg-purple-600/40 font-bold cursor-pointer"
+                                className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-purple-600/40 font-bold cursor-pointer"
                               >
                                 +
                               </button>
@@ -1093,7 +1409,7 @@ export const CompanionPage: React.FC = () => {
                               monarchId: prev.monarchId === p.id ? null : p.id,
                             }))
                           }
-                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                          className={`flex-1 py-1.5 mobile-tablet:py-2 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
                             isMonarch
                               ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
                               : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
@@ -1109,7 +1425,7 @@ export const CompanionPage: React.FC = () => {
                               initiativeId: prev.initiativeId === p.id ? null : p.id,
                             }))
                           }
-                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                          className={`flex-1 py-1.5 mobile-tablet:py-2 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
                             isInitiative
                               ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
                               : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
@@ -1120,7 +1436,7 @@ export const CompanionPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, ascend: !cur.ascend }))}
-                          className={`flex-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                          className={`flex-1 py-1.5 mobile-tablet:py-2 px-2 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
                             p.ascend
                               ? 'bg-yellow-500/25 border-yellow-400/50 text-yellow-200'
                               : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
@@ -1139,7 +1455,7 @@ export const CompanionPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setOpenCmdPanelId((cur) => (cur === p.id ? null : p.id))}
-                        className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                        className={`px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-2 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
                           openCmdPanelId === p.id || maxCmdTaken >= 21
                             ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
                             : totalCmdTaken > 0
@@ -1164,18 +1480,20 @@ export const CompanionPage: React.FC = () => {
                       <Skull className="w-3 h-3" />
                       <button
                         type="button"
+                        aria-label={`Riduci veleno ${p.name}`}
                         onClick={() =>
                           updatePlayer(p.id, (cur) => ({ ...cur, poison: Math.max(0, cur.poison - 1) }))
                         }
-                        className="px-1 hover:text-white font-bold cursor-pointer"
+                        className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
                       >
                         -
                       </button>
                       <span className="font-mono font-bold">{p.poison}</span>
                       <button
                         type="button"
+                        aria-label={`Aumenta veleno ${p.name}`}
                         onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, poison: cur.poison + 1 }))}
-                        className="px-1 hover:text-white font-bold cursor-pointer"
+                        className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
                       >
                         +
                       </button>
@@ -1194,26 +1512,28 @@ export const CompanionPage: React.FC = () => {
                         <Crown className="w-3 h-3" />
                         <button
                           type="button"
+                          aria-label={`Riduci tassa comandante ${p.name}`}
                           onClick={() =>
                             updatePlayer(p.id, (cur) => ({
                               ...cur,
                               commanderTax: Math.max(0, cur.commanderTax - 2),
                             }))
                           }
-                          className="px-1 hover:text-white font-bold cursor-pointer"
+                          className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
                         >
                           -
                         </button>
                         <span className="font-mono font-bold">+{p.commanderTax}</span>
                         <button
                           type="button"
+                          aria-label={`Aumenta tassa comandante ${p.name}`}
                           onClick={() =>
                             updatePlayer(p.id, (cur) => ({
                               ...cur,
                               commanderTax: cur.commanderTax + 2,
                             }))
                           }
-                          className="px-1 hover:text-white font-bold cursor-pointer"
+                          className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
                         >
                           +
                         </button>
@@ -1224,7 +1544,7 @@ export const CompanionPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setOpenTokensId((cur) => (cur === p.id ? null : p.id))}
-                      className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                      className={`px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-2 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
                         openTokensId === p.id || totalTokens > 0
                           ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
                           : 'bg-black/40 border-slate-800 text-slate-300 hover:border-slate-600'
@@ -1237,7 +1557,7 @@ export const CompanionPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setOpenExtrasId((cur) => (cur === p.id ? null : p.id))}
-                      className={`px-2 py-1 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                      className={`px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-2 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
                         openExtrasId === p.id ||
                         p.energy > 0 ||
                         p.experience > 0 ||
@@ -1315,14 +1635,19 @@ export const CompanionPage: React.FC = () => {
               <h2 className="font-display text-base font-bold text-white">
                 📊 Winrate per Mazzo
               </h2>
-              <div className="overflow-x-auto">
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Winrate per mazzo"
+                className="overflow-x-auto av-table-scroll"
+              >
                 <table className="w-full text-xs text-left">
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <th className="py-2 pr-3">Mazzo</th>
-                      <th className="py-2 px-3 text-center">Giocate</th>
-                      <th className="py-2 px-3 text-center">Vittorie</th>
-                      <th className="py-2 pl-3 text-right">Winrate</th>
+                      <th className="py-2 pr-3 whitespace-nowrap">Mazzo</th>
+                      <th className="py-2 px-3 text-center whitespace-nowrap">Giocate</th>
+                      <th className="py-2 px-3 text-center whitespace-nowrap">Vittorie</th>
+                      <th className="py-2 pl-3 text-right whitespace-nowrap">Winrate</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
@@ -1348,8 +1673,8 @@ export const CompanionPage: React.FC = () => {
           )}
 
           {/* Chronological Match Log */}
-          <section className="vault-panel rounded-2xl p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+          <section className="vault-panel rounded-2xl p-5 phone:p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-base font-bold text-white">
                 🏆 Registro Serate ({matchHistory.length})
               </h2>
@@ -1359,7 +1684,7 @@ export const CompanionPage: React.FC = () => {
                   setSectionTab('table');
                   setSaveMatchOpen(true);
                 }}
-                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" /> Registra Partita Attuale
               </button>
@@ -1400,7 +1725,8 @@ export const CompanionPage: React.FC = () => {
                           type="button"
                           onClick={() => setDeleteMatchId(m.id)}
                           title="Elimina partita"
-                          className="p-1 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                          aria-label="Elimina partita"
+                          className="p-1 mobile-tablet:p-2 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1408,19 +1734,24 @@ export const CompanionPage: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap gap-1.5">
-                      {m.players.map((pl, pIdx) => (
-                        <span
-                          key={pIdx}
-                          className={`px-2 py-0.5 rounded-lg border text-[11px] ${
-                            pl.name === m.winnerName
-                              ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
-                              : 'bg-slate-950/70 border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {pl.name}
-                          {pl.deckName ? ` · ${pl.deckName}` : ''} (❤️ {pl.finalLife})
-                        </span>
-                      ))}
+                      {m.players.map((pl, pIdx) => {
+                        const isWinnerRow =
+                          pl.name === m.winnerName &&
+                          (!m.winnerDeckId || pl.deckId === m.winnerDeckId);
+                        return (
+                          <span
+                            key={pIdx}
+                            className={`px-2 py-0.5 rounded-lg border text-[11px] ${
+                              isWinnerRow
+                                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                                : 'bg-slate-950/70 border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {pl.name}
+                            {pl.deckName ? ` · ${pl.deckName}` : ''} (❤️ {pl.finalLife})
+                          </span>
+                        );
+                      })}
                     </div>
 
                     {m.notes && (
@@ -1441,7 +1772,9 @@ export const CompanionPage: React.FC = () => {
         open={toolsOpen}
         players={simplePlayers}
         onClose={() => setToolsOpen(false)}
-        onSelectFirstPlayer={(idx) => setState((prev) => ({ ...prev, activePlayerIdx: idx }))}
+        onSelectFirstPlayer={(idx) =>
+          setState((prev) => ({ ...prev, firstPlayerIdx: idx, activePlayerIdx: idx }))
+        }
       />
 
       <QuickCardLookupModal open={lookupOpen} onClose={() => setLookupOpen(false)} />
@@ -1471,8 +1804,15 @@ export const CompanionPage: React.FC = () => {
         message="Sei sicuro di voler rimuovere questa partita dallo storico?"
         confirmLabel="Elimina"
         onConfirm={async () => {
-          if (deleteMatchId) await deleteMatchHistory(deleteMatchId);
+          const idToDel = deleteMatchId;
           setDeleteMatchId(null);
+          if (!idToDel) return;
+          try {
+            await deleteMatchHistory(idToDel);
+            addToast('Partita rimossa dallo storico.', 'info');
+          } catch (err) {
+            addToast((err as Error).message || 'Errore rimozione partita dallo storico.', 'error');
+          }
         }}
         onCancel={() => setDeleteMatchId(null)}
       />

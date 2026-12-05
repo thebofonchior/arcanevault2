@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import {
   BarChart3,
@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Loader2,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { CardRecord } from '../types/mtg';
@@ -20,17 +21,20 @@ import {
   getCardColorCategory,
   getPrimaryCardTypeLabel,
   isLandCard,
+  matchesSearchQuery,
   resolveColorHex,
 } from '../lib/mtgUtils';
 import {
   extractScryfallPriceEur,
+  isAbortError,
   scryfallToCardBase,
-  searchScryfall,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import { AreaLineChart, DonutChart, StackedBarChart } from '../components/SvgCharts';
 import { ManaPip } from '../components/ManaSymbol';
 import { CardDetailModal } from '../components/CardDetailModal';
+import { ConfirmModal } from '../components/ConfirmModal';
 
 interface TradeGivenRow {
   card: CardRecord;
@@ -45,6 +49,7 @@ interface TradeReceivedRow {
 export const StatsPage: React.FC = () => {
   const location = useLocation();
   const collection = useVaultStore((s) => s.collection);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const albums = useVaultStore((s) => s.meta.albums);
   const valueHistory = useVaultStore((s) => s.meta.valueHistory);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -52,7 +57,12 @@ export const StatsPage: React.FC = () => {
   const applyTradeToCollection = useVaultStore((s) => s.applyTradeToCollection);
   const addToast = useVaultStore((s) => s.addToast);
 
-  const [inspectCard, setInspectCard] = useState<CardRecord | null>(null);
+  const [inspectCardId, setInspectCardId] = useState<string | null>(null);
+  const inspectCard = useMemo(
+    () => (inspectCardId ? collection.find((c) => c.id === inspectCardId) || null : null),
+    [inspectCardId, collection]
+  );
+  const [recordingSnapshot, setRecordingSnapshot] = useState(false);
 
   // Real Trade Binder Calculator state (v1 full parity!)
   const [giveSearch, setGiveSearch] = useState('');
@@ -60,9 +70,12 @@ export const StatsPage: React.FC = () => {
   const [recvSearch, setRecvSearch] = useState('');
   const [recvResults, setRecvResults] = useState<ScryfallCard[]>([]);
   const [recvLoading, setRecvLoading] = useState(false);
+  const [recvSearched, setRecvSearched] = useState(false);
+  const [recvError, setRecvError] = useState<string | null>(null);
   const [receivedRows, setReceivedRows] = useState<TradeReceivedRow[]>([]);
   const [recvTargetAlbum, setRecvTargetAlbum] = useState(albums[0]?.id || 'album_main');
   const [applyingTrade, setApplyingTrade] = useState(false);
+  const [confirmTradeOpen, setConfirmTradeOpen] = useState(false);
 
   // Smooth-scroll to #trade when navigated from Home / Collection links
   useEffect(() => {
@@ -78,31 +91,47 @@ export const StatsPage: React.FC = () => {
     }
   }, [albums, recvTargetAlbum]);
 
-  // Auto-record today's snapshot on first visit to Stats if collection has cards
+  // Auto-record today's snapshot ONLY after both meta & collection hydrate on Stats page
+  const snapshotRecordedRef = useRef(false);
   useEffect(() => {
-    if (collection.length > 0) {
-      recordValueSnapshot();
+    if (metaHydrated && collection.length > 0 && !snapshotRecordedRef.current) {
+      snapshotRecordedRef.current = true;
+      recordValueSnapshot().catch(() => {
+        // Non-fatal snapshot failure
+      });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [metaHydrated, collection.length, recordValueSnapshot]);
 
   // Debounced Scryfall search for Trade Receive side
   useEffect(() => {
     if (recvSearch.trim().length < 2) {
       setRecvResults([]);
+      setRecvLoading(false);
+      setRecvSearched(false);
+      setRecvError(null);
       return;
     }
     let alive = true;
+    const controller = new AbortController();
     const t = setTimeout(async () => {
       setRecvLoading(true);
+      setRecvError(null);
       try {
-        const res = await searchScryfall(`${recvSearch.trim()} game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(recvSearch, {
+          extraFilter: 'game:paper',
+          limit: 8,
           includeMultilingual: true,
+          signal: controller.signal,
         });
-        if (alive) setRecvResults(res.data.slice(0, 8));
-      } catch {
-        if (alive) setRecvResults([]);
+        if (alive) {
+          setRecvResults(list);
+          setRecvSearched(true);
+        }
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setRecvResults([]);
+        setRecvSearched(true);
+        setRecvError((err as Error).message || 'Errore ricerca Scryfall.');
       } finally {
         if (alive) setRecvLoading(false);
       }
@@ -110,21 +139,29 @@ export const StatsPage: React.FC = () => {
     return () => {
       alive = false;
       clearTimeout(t);
+      controller.abort();
     };
   }, [recvSearch]);
 
   const giveMatches = useMemo(() => {
     if (giveSearch.trim().length < 2) return [];
-    const q = giveSearch.trim().toLowerCase();
+    const q = giveSearch.trim();
     return collection
-      .filter((c) => `${c.name} ${c.printedName || ''} ${c.setCode}`.toLowerCase().includes(q))
+      .filter((c) => matchesSearchQuery(`${c.name} ${c.printedName || ''} ${c.setCode}`, q))
       .slice(0, 8);
   }, [collection, giveSearch]);
 
   const analytics = useMemo(() => {
     // 7 categories including Multicolore (no double counting!)
     const colorCounts: Record<string, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0, M: 0 };
-    const rarityCounts: Record<string, number> = { mythic: 0, rare: 0, uncommon: 0, common: 0 };
+    const rarityCounts: Record<string, number> = {
+      mythic: 0,
+      rare: 0,
+      uncommon: 0,
+      common: 0,
+      special: 0,
+      bonus: 0,
+    };
     const typeCounts = new Map<string, number>();
     const curveCounts = [0, 0, 0, 0, 0, 0, 0, 0]; // CMC 0..7+
 
@@ -141,6 +178,7 @@ export const StatsPage: React.FC = () => {
 
       const rar = (c.rarity || 'common').toLowerCase();
       if (rarityCounts[rar] !== undefined) rarityCounts[rar] += qty;
+      else rarityCounts.special += qty;
 
       const tp = getPrimaryCardTypeLabel(c.typeLine);
       typeCounts.set(tp, (typeCounts.get(tp) || 0) + qty);
@@ -173,14 +211,23 @@ export const StatsPage: React.FC = () => {
       .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0))
       .slice(0, 5);
 
+    const knownAlbumIds = new Set(albums.map((a) => a.id));
     const albumBreakdown = albums.map((a) => {
-      const items = collection.filter((c) => c.albumId === a.id);
+      const items = collection.filter((c) => (c.albumId || 'album_main') === a.id);
       return {
         album: a,
         copies: items.reduce((s, c) => s + (c.qty || 1), 0),
         value: items.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0),
       };
     });
+    const orphaned = collection.filter((c) => !knownAlbumIds.has(c.albumId || 'album_main'));
+    if (orphaned.length > 0) {
+      albumBreakdown.push({
+        album: { id: '__orphaned__', name: 'Altri / Non assegnati', color: '#64748b' },
+        copies: orphaned.reduce((s, c) => s + (c.qty || 1), 0),
+        value: orphaned.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0),
+      });
+    }
 
     return {
       totalValue,
@@ -196,25 +243,43 @@ export const StatsPage: React.FC = () => {
     };
   }, [collection, albums]);
 
+  const sortedHistory = useMemo(
+    () => valueHistory.slice().sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))),
+    [valueHistory]
+  );
+
   const historyDelta = useMemo(() => {
-    if (valueHistory.length < 2) return null;
-    const first = valueHistory[0].totalValue;
-    const last = valueHistory[valueHistory.length - 1].totalValue;
+    if (sortedHistory.length < 2) return null;
+    const first = sortedHistory[0].totalValue;
+    const last = sortedHistory[sortedHistory.length - 1].totalValue;
     const diff = last - first;
     const pct = first > 0 ? (diff / first) * 100 : 0;
     return { diff, pct };
-  }, [valueHistory]);
+  }, [sortedHistory]);
 
-  const givenTotal = givenRows.reduce((s, r) => s + (r.card.priceEur || 0) * r.qty, 0);
+  // Resolve live collection entries so trade quantities & prices stay accurate if collection changes
+  const liveGivenRows = useMemo(() => {
+    const byId = new Map(collection.map((c) => [c.id, c]));
+    return givenRows
+      .map((r) => {
+        const live = byId.get(r.card.id);
+        if (!live) return null;
+        return { card: live, qty: Math.min(live.qty || 1, Math.max(1, r.qty)) };
+      })
+      .filter((x): x is TradeGivenRow => x !== null);
+  }, [collection, givenRows]);
+
+  const givenTotal = liveGivenRows.reduce((s, r) => s + (r.card.priceEur || 0) * r.qty, 0);
   const receivedTotal = receivedRows.reduce((s, r) => s + r.priceEur * r.qty, 0);
   const tradeDiff = receivedTotal - givenTotal;
 
   const handleApplyTrade = async () => {
-    if (!givenRows.length && !receivedRows.length) return;
+    if (!liveGivenRows.length && !receivedRows.length) return;
+    setConfirmTradeOpen(false);
     setApplyingTrade(true);
     try {
       await applyTradeToCollection(
-        givenRows.map((g) => ({ cardId: g.card.id, qty: g.qty })),
+        liveGivenRows.map((g) => ({ cardId: g.card.id, qty: g.qty })),
         receivedRows.map((r) => ({
           ...scryfallToCardBase(r.sc, false, priceSettings),
           albumId: recvTargetAlbum || albums[0]?.id || 'album_main',
@@ -248,13 +313,23 @@ export const StatsPage: React.FC = () => {
         </div>
         <button
           type="button"
+          disabled={recordingSnapshot}
           onClick={async () => {
-            await recordValueSnapshot();
-            addToast('Snapshot valore di oggi salvato nello storico!', 'success');
+            if (recordingSnapshot) return;
+            setRecordingSnapshot(true);
+            try {
+              await recordValueSnapshot();
+              addToast('Snapshot valore di oggi salvato nello storico!', 'success');
+            } catch (err) {
+              addToast((err as Error).message || 'Errore salvataggio snapshot valore.', 'error');
+            } finally {
+              setRecordingSnapshot(false);
+            }
           }}
-          className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
         >
-          <Camera className="w-3.5 h-3.5" /> Registra Valore Oggi ({formatEur(analytics.totalValue)})
+          {recordingSnapshot ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+          {recordingSnapshot ? 'Salvataggio...' : `Registra Valore Oggi (${formatEur(analytics.totalValue)})`}
         </button>
       </div>
 
@@ -283,7 +358,7 @@ export const StatsPage: React.FC = () => {
             </div>
           </div>
           <AreaLineChart
-            points={valueHistory.map((p) => ({
+            points={sortedHistory.map((p) => ({
               label: p.date,
               value: p.totalValue,
               meta: `${p.totalCards} carte`,
@@ -308,7 +383,7 @@ export const StatsPage: React.FC = () => {
       </div>
 
       {/* 3 Donut charts (with Multicolore in Colors!) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 md:grid-cols-3 max-lg:md:grid-cols-1 gap-5">
         <section className="vault-panel rounded-2xl p-5 space-y-3">
           <h2 className="font-display text-sm font-bold text-white">Distribuzione Colori (7 categorie)</h2>
           <DonutChart
@@ -333,6 +408,15 @@ export const StatsPage: React.FC = () => {
               { label: 'Rare', value: analytics.rarityCounts.rare, color: '#fbbf24' },
               { label: 'Non Comuni', value: analytics.rarityCounts.uncommon, color: '#cbd5e1' },
               { label: 'Comuni', value: analytics.rarityCounts.common, color: '#64748b' },
+              ...(analytics.rarityCounts.special + analytics.rarityCounts.bonus > 0
+                ? [
+                    {
+                      label: 'Special / Bonus',
+                      value: analytics.rarityCounts.special + analytics.rarityCounts.bonus,
+                      color: '#c084fc',
+                    },
+                  ]
+                : []),
             ]}
             centerSub="Rarità"
           />
@@ -352,7 +436,7 @@ export const StatsPage: React.FC = () => {
       </div>
 
       {/* Top 5 Preziose + Valore per Album + Top 5 Rialzi + Top 5 Ribassi */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 touch-device:lg:grid-cols-2 gap-4 text-xs">
         <section className="vault-panel rounded-2xl p-4 space-y-2.5">
           <h3 className="font-display text-sm font-bold text-amber-300">🏆 Top 5 Carte Preziose</h3>
           <div className="divide-y divide-slate-800/70">
@@ -360,7 +444,7 @@ export const StatsPage: React.FC = () => {
               <button
                 key={c.id}
                 type="button"
-                onClick={() => setInspectCard(c)}
+                onClick={() => setInspectCardId(c.id)}
                 className="w-full py-2 flex items-center justify-between gap-2 hover:bg-white/5 px-1 rounded text-left cursor-pointer"
               >
                 <span className="truncate text-slate-100 font-medium">{c.printedName || c.name}</span>
@@ -401,7 +485,7 @@ export const StatsPage: React.FC = () => {
                 <button
                   key={m.card.id}
                   type="button"
-                  onClick={() => setInspectCard(m.card)}
+                  onClick={() => setInspectCardId(m.card.id)}
                   className="w-full py-2 flex items-center justify-between gap-2 hover:bg-white/5 px-1 rounded text-left cursor-pointer"
                 >
                   <span className="truncate text-slate-100">{m.card.name}</span>
@@ -426,7 +510,7 @@ export const StatsPage: React.FC = () => {
                 <button
                   key={m.card.id}
                   type="button"
-                  onClick={() => setInspectCard(m.card)}
+                  onClick={() => setInspectCardId(m.card.id)}
                   className="w-full py-2 flex items-center justify-between gap-2 hover:bg-white/5 px-1 rounded text-left cursor-pointer"
                 >
                   <span className="truncate text-slate-100">{m.card.name}</span>
@@ -441,7 +525,7 @@ export const StatsPage: React.FC = () => {
       </div>
 
       {/* FULL REAL TRADE BINDER CALCULATOR (v1 parity!) */}
-      <section id="trade" className="vault-panel rounded-2xl p-5 space-y-4 border-indigo-500/30">
+      <section id="trade" className="vault-panel rounded-2xl p-5 space-y-4 border-indigo-500/30 scroll-mt-20">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
@@ -492,8 +576,18 @@ export const StatsPage: React.FC = () => {
                 value={giveSearch}
                 onChange={(e) => setGiveSearch(e.target.value)}
                 placeholder="Cerca in tutta la tua collezione..."
-                className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                className="w-full pl-8 pr-8 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
               />
+              {giveSearch && (
+                <button
+                  type="button"
+                  aria-label="Cancella ricerca carte che cedi"
+                  onClick={() => setGiveSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer av-hit-expand"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
               {giveMatches.length > 0 && (
                 <div className="absolute left-0 right-0 top-full mt-1 z-20 rounded-xl bg-[#141724] border border-slate-700 shadow-2xl max-h-52 overflow-y-auto divide-y divide-slate-800">
                   {giveMatches.map((c) => (
@@ -512,11 +606,11 @@ export const StatsPage: React.FC = () => {
                         });
                         setGiveSearch('');
                       }}
-                      className="w-full p-2 text-left hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer"
+                      className="w-full p-2 mobile-tablet:p-3 text-left hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer"
                     >
-                      <span className="truncate text-white">
+                      <span className="truncate mobile-tablet:whitespace-normal text-white">
                         {c.printedName || c.name}{' '}
-                        <span className="text-slate-400 font-mono">
+                        <span className="text-slate-400 font-mono phone:block">
                           ({c.setCode} · {c.condition} · disp. {c.qty}x{c.foil ? ' ✨' : ''})
                         </span>
                       </span>
@@ -528,7 +622,7 @@ export const StatsPage: React.FC = () => {
             </div>
 
             <div className="space-y-1.5 min-h-[90px]">
-              {givenRows.map((row) => (
+              {liveGivenRows.map((row) => (
                 <div
                   key={row.card.id}
                   className="p-2 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-2"
@@ -542,40 +636,47 @@ export const StatsPage: React.FC = () => {
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      aria-label="Riduci quantità"
                       onClick={() =>
                         setGivenRows((p) =>
-                          p.map((x) => (x.card.id === row.card.id ? { ...x, qty: Math.max(1, x.qty - 1) } : x))
+                          p.map((x) =>
+                            x.card.id === row.card.id ? { ...x, qty: Math.max(1, row.qty - 1) } : x
+                          )
                         )
                       }
-                      className="w-5 h-5 rounded bg-slate-800 text-white cursor-pointer"
+                      className="w-5 h-5 av-stepper-btn rounded bg-slate-800 text-white cursor-pointer"
                     >
                       -
                     </button>
                     <span className="font-bold w-4 text-center">{row.qty}</span>
                     <button
                       type="button"
+                      aria-label="Aumenta quantità"
                       onClick={() =>
                         setGivenRows((p) =>
                           p.map((x) =>
-                            x.card.id === row.card.id ? { ...x, qty: Math.min(row.card.qty, x.qty + 1) } : x
+                            x.card.id === row.card.id
+                              ? { ...x, qty: Math.min(row.card.qty || 1, row.qty + 1) }
+                              : x
                           )
                         )
                       }
-                      className="w-5 h-5 rounded bg-slate-800 text-white cursor-pointer"
+                      className="w-5 h-5 av-stepper-btn rounded bg-slate-800 text-white cursor-pointer"
                     >
                       +
                     </button>
                     <button
                       type="button"
+                      aria-label={`Rimuovi ${row.card.name}`}
                       onClick={() => setGivenRows((p) => p.filter((x) => x.card.id !== row.card.id))}
-                      className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                      className="p-1 mobile-tablet:p-2 text-slate-500 hover:text-rose-400 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                     </button>
                   </div>
                 </div>
               ))}
-              {givenRows.length === 0 && (
+              {liveGivenRows.length === 0 && (
                 <p className="text-slate-500 text-center py-6">Cerca e aggiungi carte che cedi.</p>
               )}
             </div>
@@ -597,8 +698,31 @@ export const StatsPage: React.FC = () => {
                 placeholder="Cerca carte su Scryfall (IT/EN)..."
                 className="w-full pl-8 pr-8 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
               />
+              {recvSearch && !recvLoading && (
+                <button
+                  type="button"
+                  aria-label="Cancella ricerca Scryfall"
+                  onClick={() => {
+                    setRecvSearch('');
+                    setRecvResults([]);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer av-hit-expand"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
               {recvLoading && (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              )}
+              {recvError && (
+                <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] text-rose-200">
+                  {recvError}
+                </div>
+              )}
+              {!recvLoading && !recvError && recvSearched && recvResults.length === 0 && recvSearch.trim().length >= 2 && (
+                <div className="mt-1.5 text-[11px] text-slate-400">
+                  Nessuna carta trovata su Scryfall per &ldquo;{recvSearch.trim()}&rdquo;.
+                </div>
               )}
               {recvResults.length > 0 && (
                 <div className="absolute left-0 right-0 top-full mt-1 z-20 rounded-xl bg-[#141724] border border-slate-700 shadow-2xl max-h-52 overflow-y-auto divide-y divide-slate-800">
@@ -619,7 +743,7 @@ export const StatsPage: React.FC = () => {
                           setRecvSearch('');
                           setRecvResults([]);
                         }}
-                        className="w-full p-2 text-left hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer"
+                        className="w-full p-2 mobile-tablet:p-3 text-left hover:bg-white/5 flex items-center justify-between gap-2 cursor-pointer"
                       >
                         <span className="truncate text-white">
                           {sc.printed_name || sc.name}{' '}
@@ -648,33 +772,36 @@ export const StatsPage: React.FC = () => {
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      aria-label="Riduci quantità"
                       onClick={() =>
                         setReceivedRows((p) =>
                           p.map((x) => (x.sc.id === row.sc.id ? { ...x, qty: Math.max(1, x.qty - 1) } : x))
                         )
                       }
-                      className="w-5 h-5 rounded bg-slate-800 text-white cursor-pointer"
+                      className="w-5 h-5 av-stepper-btn rounded bg-slate-800 text-white cursor-pointer"
                     >
                       -
                     </button>
                     <span className="font-bold w-4 text-center">{row.qty}</span>
                     <button
                       type="button"
+                      aria-label="Aumenta quantità"
                       onClick={() =>
                         setReceivedRows((p) =>
                           p.map((x) => (x.sc.id === row.sc.id ? { ...x, qty: x.qty + 1 } : x))
                         )
                       }
-                      className="w-5 h-5 rounded bg-slate-800 text-white cursor-pointer"
+                      className="w-5 h-5 av-stepper-btn rounded bg-slate-800 text-white cursor-pointer"
                     >
                       +
                     </button>
                     <button
                       type="button"
+                      aria-label={`Rimuovi ${row.sc.name}`}
                       onClick={() => setReceivedRows((p) => p.filter((x) => x.sc.id !== row.sc.id))}
-                      className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                      className="p-1 mobile-tablet:p-2 text-slate-500 hover:text-rose-400 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                     </button>
                   </div>
                 </div>
@@ -688,12 +815,12 @@ export const StatsPage: React.FC = () => {
 
         {/* Apply Trade Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-slate-400">Album per carte ricevute:</span>
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <span className="text-slate-400 shrink-0">Album per carte ricevute:</span>
             <select
               value={recvTargetAlbum}
               onChange={(e) => setRecvTargetAlbum(e.target.value)}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+              className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white min-w-0 max-w-full"
             >
               {albums.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -705,9 +832,9 @@ export const StatsPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={applyingTrade || (!givenRows.length && !receivedRows.length)}
-            onClick={handleApplyTrade}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+            disabled={applyingTrade || (!liveGivenRows.length && !receivedRows.length)}
+            onClick={() => setConfirmTradeOpen(true)}
+            className="px-4 py-2 phone:w-full phone:justify-center rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
             {applyingTrade ? 'Applicazione scambio...' : 'Conferma e Applica Scambio alla Collezione'}
@@ -715,7 +842,16 @@ export const StatsPage: React.FC = () => {
         </div>
       </section>
 
-      <CardDetailModal card={inspectCard} onClose={() => setInspectCard(null)} />
+      <CardDetailModal card={inspectCard} onClose={() => setInspectCardId(null)} />
+      <ConfirmModal
+        open={confirmTradeOpen}
+        title="Conferma Applicazione Scambio"
+        message={`Applicare lo scambio? Cederai ${liveGivenRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(givenTotal)}) e riceverai ${receivedRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(receivedTotal)}).`}
+        confirmLabel="Applica Scambio"
+        danger={false}
+        onConfirm={handleApplyTrade}
+        onCancel={() => setConfirmTradeOpen(false)}
+      />
     </div>
   );
 };

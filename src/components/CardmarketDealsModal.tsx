@@ -6,7 +6,9 @@ import {
   formatEur,
   getCardImageUrl,
   handleCardImgError,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 interface CardmarketDealsModalProps {
   open: boolean;
@@ -20,6 +22,13 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
   const [selectedWl, setSelectedWl] = useState('ALL');
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<'pct' | 'eur' | 'price'>('pct');
+  const { isMobileOrTablet } = useDeviceMode();
+
+  useEffect(() => {
+    if (selectedWl !== 'ALL' && !wishlists.some((w) => w.id === selectedWl)) {
+      setSelectedWl('ALL');
+    }
+  }, [wishlists, selectedWl]);
 
   useEffect(() => {
     if (!open) return;
@@ -36,6 +45,7 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
   );
 
   const rows = useMemo(() => {
+    if (!open) return [];
     const q = search.trim().toLowerCase();
     return wishlist
       .filter((w) => {
@@ -46,19 +56,26 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
         return true;
       })
       .map((w) => {
-        const baseline = w.initialPrice && w.initialPrice > 0 ? w.initialPrice : w.priceEur;
-        const unitSaving = Math.max(0, baseline - (w.priceEur || 0));
+        const hasValidPrice = (w.priceEur || 0) > 0;
+        const baseline =
+          w.initialPrice !== undefined && Number.isFinite(w.initialPrice) && w.initialPrice >= 0
+            ? w.initialPrice
+            : w.priceEur;
+        const unitSaving = hasValidPrice ? Math.max(0, baseline - w.priceEur) : 0;
         const totalSaving = unitSaving * (w.qty || 1);
-        const pctDrop = baseline > 0 ? (unitSaving / baseline) * 100 : 0;
-        const underTarget = Boolean(w.targetPriceEur && w.priceEur <= w.targetPriceEur);
+        const pctDrop = hasValidPrice && baseline > 0 ? (unitSaving / baseline) * 100 : 0;
+        const underTarget = Boolean(hasValidPrice && w.targetPriceEur && w.targetPriceEur > 0 && w.priceEur <= w.targetPriceEur);
         return { ...w, baseline, unitSaving, totalSaving, pctDrop, underTarget };
       })
       .sort((a, b) => {
         if (sortBy === 'pct') return b.pctDrop - a.pctDrop || b.totalSaving - a.totalSaving;
         if (sortBy === 'eur') return b.totalSaving - a.totalSaving;
-        return (a.priceEur || 0) - (b.priceEur || 0);
+        const pa = (a.priceEur || 0) > 0 ? a.priceEur : Number.POSITIVE_INFINITY;
+        const pb = (b.priceEur || 0) > 0 ? b.priceEur : Number.POSITIVE_INFINITY;
+        if (pa === pb) return a.name.localeCompare(b.name);
+        return pa - pb;
       });
-  }, [wishlist, selectedWl, search, sortBy]);
+  }, [open, wishlist, selectedWl, search, sortBy]);
 
   const summary = useMemo(() => {
     const totalCost = rows.reduce((s, r) => s + (r.priceEur || 0) * (r.qty || 1), 0);
@@ -69,18 +86,31 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <Tag className="w-5 h-5 text-emerald-400" /> Migliori Offerte su Cardmarket (Wishlist)
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Migliori Offerte su Cardmarket"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
+            <Tag className="w-5 h-5 text-emerald-400 shrink-0" /> Migliori Offerte su Cardmarket (Wishlist)
           </h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            aria-label="Chiudi"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 border-b border-slate-800 space-y-3">
+        <div className="p-4 phone:p-3 border-b border-slate-800 space-y-3 phone:space-y-2 shrink-0">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
             <select
               value={selectedWl}
@@ -133,10 +163,10 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
           </div>
         </div>
 
-        <div className="p-4 overflow-y-auto divide-y divide-slate-800/70">
+        <div className="p-4 phone:p-3 phone:pb-[max(1rem,env(safe-area-inset-bottom,0px))] overflow-y-auto divide-y divide-slate-800/70">
           {rows.map((r) => (
-            <div key={r.id} className="py-2.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
+            <div key={r.id} className="py-2.5 flex items-center justify-between gap-3 phone:flex-wrap">
+              <div className="flex items-center gap-3 min-w-0 phone:flex-1">
                 <img
                   src={getCardImageUrl(r)}
                   alt={r.name}
@@ -147,11 +177,11 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                   <div className="text-xs font-bold text-white truncate">
                     {r.qty}x {r.printedName || r.name}
                   </div>
-                  <div className="text-[11px] text-slate-400">
+                  <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-1 gap-y-0.5">
                     <span className="font-mono uppercase">{r.setCode || 'ANY'}</span> •{' '}
-                    {wlNameById.get(r.wishlistId) || 'Wishlist'}
+                    <span>{wlNameById.get(r.wishlistId) || 'Wishlist'}</span>
                     {r.underTarget && (
-                      <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                      <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
                         🔥 Sotto Target
                       </span>
                     )}
@@ -159,8 +189,8 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 shrink-0">
-                <div className="text-right">
+              <div className="flex items-center gap-3 shrink-0 phone:w-full phone:justify-between phone:pl-[52px]">
+                <div className="text-right phone:text-left">
                   <div className="text-xs font-bold text-white">{formatEur(r.priceEur)}</div>
                   {r.pctDrop >= 1 ? (
                     <div className="text-[10px] font-bold text-emerald-400">
@@ -171,10 +201,10 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                   )}
                 </div>
                 <a
-                  href={r.cardmarketUrl || buildCardmarketSearchUrl(r.name, r.setName)}
+                  href={sanitizeExternalUrl(r.cardmarketUrl) || buildCardmarketSearchUrl(r.name, r.setName)}
                   target="_blank"
                   rel="noreferrer"
-                  className="px-2.5 py-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-400/30 text-blue-200 text-[11px] font-semibold flex items-center gap-1"
+                  className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-400/30 text-blue-200 text-[11px] font-semibold flex items-center gap-1"
                 >
                   Cardmarket <ExternalLink className="w-3 h-3" />
                 </a>

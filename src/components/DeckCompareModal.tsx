@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { X, Scale } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { formatEur, isLandCard, normalizeCardName } from '../lib/mtgUtils';
+import { formatEur, inferCardStrategicRoles, isLandCard, normalizeCardName } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import type { DeckRecord } from '../types/mtg';
 
 interface DeckCompareModalProps {
@@ -11,30 +12,42 @@ interface DeckCompareModalProps {
 
 function summarizeDeck(deck?: DeckRecord) {
   if (!deck) return null;
-  const all = [
+  const mainAll = [
     ...(deck.commander ? [deck.commander] : []),
     ...(deck.partnerCommander ? [deck.partnerCommander] : []),
     ...deck.mainboard,
   ];
+  const sideAll = deck.sideboard || [];
   const map = new Map<string, { name: string; qty: number }>();
   let lands = 0;
   let nonLands = 0;
   let cmcSum = 0;
   let value = 0;
-  for (const c of all) {
+  for (const c of mainAll) {
     const q = c.qty || 1;
     const k = normalizeCardName(c.name);
     if (!map.has(k)) map.set(k, { name: c.name, qty: 0 });
     map.get(k)!.qty += q;
     value += (c.priceEur || 0) * q;
-    if (isLandCard(c.typeLine)) lands += q;
+    const isLandOrMdfc = isLandCard(c.typeLine) || inferCardStrategicRoles(c).includes('land');
+    if (isLandOrMdfc) lands += q;
     else {
       nonLands += q;
       cmcSum += (c.cmc || 0) * q;
     }
   }
+  let sideTotal = 0;
+  for (const c of sideAll) {
+    const q = c.qty || 1;
+    sideTotal += q;
+    const k = `sb|${normalizeCardName(c.name)}`;
+    if (!map.has(k)) map.set(k, { name: `${c.name} [SB]`, qty: 0 });
+    map.get(k)!.qty += q;
+    value += (c.priceEur || 0) * q;
+  }
   return {
     total: lands + nonLands,
+    sideTotal,
     lands,
     avgCmc: nonLands > 0 ? cmcSum / nonLands : 0,
     value,
@@ -46,6 +59,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
   const decks = useVaultStore((s) => s.decks);
   const [deckAId, setDeckAId] = useState(decks[0]?.id || '');
   const [deckBId, setDeckBId] = useState(decks[1]?.id || decks[0]?.id || '');
+  const { isMobileOrTablet } = useDeviceMode();
 
   useEffect(() => {
     if (!open) return;
@@ -64,6 +78,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
   const deckB = decks.find((d) => d.id === deckBId);
 
   const comparison = useMemo(() => {
+    if (!open) return null;
     const sA = summarizeDeck(deckA);
     const sB = summarizeDeck(deckB);
     if (!sA || !sB) return null;
@@ -86,23 +101,36 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
     onlyB.sort((a, b) => a.name.localeCompare(b.name));
 
     return { sA, sB, common, onlyA, onlyB };
-  }, [deckA, deckB]);
+  }, [open, deckA, deckB]);
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <Scale className="w-5 h-5 text-indigo-400" /> Confronta Mazzi (Diff)
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Confronta Mazzi"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
+            <Scale className="w-5 h-5 text-indigo-400 shrink-0" /> Confronta Mazzi (Diff)
           </h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            aria-label="Chiudi"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div className="p-4 phone:p-3 border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 phone:gap-2 text-xs shrink-0">
           <div>
             <label className="block text-slate-400 mb-1 font-semibold">🅰️ Mazzo A</label>
             <select
@@ -133,14 +161,17 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
           </div>
         </div>
 
-        {comparison && (
-          <div className="p-4 overflow-y-auto space-y-4">
+        {comparison ? (
+          <div className="p-4 phone:p-3 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto space-y-4">
             {/* Metric Comparison */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center text-xs">
               <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-                <div className="text-slate-400 text-[10px]">Carte Totali</div>
+                <div className="text-slate-400 text-[10px]">Carte Main (+Side)</div>
                 <div className="font-bold text-white mt-0.5">
-                  {comparison.sA.total} vs {comparison.sB.total}
+                  {comparison.sA.total}
+                  {comparison.sA.sideTotal > 0 ? ` (+${comparison.sA.sideTotal})` : ''} vs{' '}
+                  {comparison.sB.total}
+                  {comparison.sB.sideTotal > 0 ? ` (+${comparison.sB.sideTotal})` : ''}
                 </div>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
@@ -165,7 +196,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
 
             {/* 3 Diff Columns */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-              <div className="rounded-xl bg-slate-900/75 border border-emerald-500/25 p-3 space-y-2 max-h-96 overflow-y-auto">
+              <div className="rounded-xl bg-slate-900/75 border border-emerald-500/25 p-3 space-y-2 max-h-96 overflow-y-auto phone:max-h-none phone:overflow-visible">
                 <div className="font-bold text-emerald-300 pb-1 border-b border-slate-800">
                   🤝 In Comune ({comparison.common.length})
                 </div>
@@ -179,7 +210,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
                 ))}
               </div>
 
-              <div className="rounded-xl bg-slate-900/75 border border-indigo-500/25 p-3 space-y-2 max-h-96 overflow-y-auto">
+              <div className="rounded-xl bg-slate-900/75 border border-indigo-500/25 p-3 space-y-2 max-h-96 overflow-y-auto phone:max-h-none phone:overflow-visible">
                 <div className="font-bold text-indigo-300 pb-1 border-b border-slate-800 truncate">
                   🅰️ Solo in {deckA?.name} ({comparison.onlyA.length})
                 </div>
@@ -191,7 +222,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
                 ))}
               </div>
 
-              <div className="rounded-xl bg-slate-900/75 border border-amber-500/25 p-3 space-y-2 max-h-96 overflow-y-auto">
+              <div className="rounded-xl bg-slate-900/75 border border-amber-500/25 p-3 space-y-2 max-h-96 overflow-y-auto phone:max-h-none phone:overflow-visible">
                 <div className="font-bold text-amber-300 pb-1 border-b border-slate-800 truncate">
                   🅱️ Solo in {deckB?.name} ({comparison.onlyB.length})
                 </div>
@@ -203,6 +234,10 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
                 ))}
               </div>
             </div>
+          </div>
+        ) : (
+          <div className="p-10 text-center text-xs text-slate-400">
+            Crea almeno un mazzo per confrontare liste, curva di mana e valore stimato.
           </div>
         )}
       </div>

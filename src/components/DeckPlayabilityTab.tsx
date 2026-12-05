@@ -38,14 +38,35 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
   const [metaMap, setMetaMap] = useState<Map<string, AnalyticsCardMetadata>>(() => new Map());
   const [hydratingMeta, setHydratingMeta] = useState(false);
 
-  const deckSig = useMemo(() => getDeckComboSignature(deck), [deck]);
+  const deckSig = useMemo(() => {
+    const base = getDeckComboSignature(deck);
+    const prints = [
+      ...(deck.commander ? [deck.commander] : []),
+      ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+      ...(deck.mainboard || []),
+    ]
+      .map((c) => `${c.scryfallId || ''}:${c.setCode || ''}:${c.collectorNumber || ''}`)
+      .sort()
+      .join(',');
+    return `${base}#${prints}`;
+  }, [deck]);
+
+  useEffect(() => {
+    setMetaMap(new Map());
+  }, [deck.id]);
 
   useEffect(() => {
     let active = true;
     setHydratingMeta(true);
     fetchMissingAnalyticsMetadata(deck)
       .then((map) => {
-        if (active) setMetaMap(map);
+        if (active && map.size > 0) {
+          setMetaMap((prev) => {
+            const merged = new Map(prev);
+            for (const [k, v] of map.entries()) merged.set(k, v);
+            return merged;
+          });
+        }
       })
       .catch(() => {
         // Fallback estimates remain active if offline
@@ -122,8 +143,14 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
         return true;
       })
       .sort((a, b) => {
-        if (cardSort === 'prob_asc') return a.probOnCurve - b.probOnCurve;
-        if (cardSort === 'prob_desc') return b.probOnCurve - a.probOnCurve;
+        if (cardSort === 'prob_asc') {
+          if (a.isLand !== b.isLand) return a.isLand ? 1 : -1;
+          return a.probOnCurve - b.probOnCurve;
+        }
+        if (cardSort === 'prob_desc') {
+          if (a.isLand !== b.isLand) return a.isLand ? 1 : -1;
+          return b.probOnCurve - a.probOnCurve;
+        }
         if (cardSort === 'impact_desc') return b.impact - a.impact;
         if (cardSort === 'cmc_asc') return a.cmc - b.cmc || a.name.localeCompare(b.name);
         return a.name.localeCompare(b.name);
@@ -202,11 +229,11 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       {/* Top Analysis Controls */}
       <div className="vault-panel rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800">
+          <div className="inline-flex phone:grid phone:grid-cols-2 phone:w-full rounded-xl bg-slate-900 p-1 border border-slate-800">
             <button
               type="button"
               onClick={() => setOnTheDraw(false)}
-              className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${
+              className={`px-3 py-1 mobile-tablet:py-2 rounded-lg font-semibold cursor-pointer ${
                 !onTheDraw ? 'bg-indigo-600 text-white' : 'text-slate-400'
               }`}
             >
@@ -215,7 +242,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             <button
               type="button"
               onClick={() => setOnTheDraw(true)}
-              className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${
+              className={`px-3 py-1 mobile-tablet:py-2 rounded-lg font-semibold cursor-pointer ${
                 onTheDraw ? 'bg-indigo-600 text-white' : 'text-slate-400'
               }`}
             >
@@ -236,7 +263,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
           </label>
         </div>
 
-        <div className="flex items-center gap-3 text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
           {hydratingMeta ? (
             <span className="inline-flex items-center gap-1 text-indigo-300">
               <Loader2 className="w-3 h-3 animate-spin" /> Sync EDHREC Rank &amp; prezzi USD...
@@ -282,8 +309,8 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
               🌊 Simulatore Interattivo Mana Screw vs Flood
             </h2>
             <p className="text-[11px] text-slate-400">
-              Calcolato su <strong>{report.totalLands} terre (incl. MDFC)</strong> e{' '}
-              <strong>{Math.max(0, report.totalDeckCards - report.totalLands)} magie</strong> nel grimorio (formula EDHPowerLevel).
+              Calcolato su <strong>{report.totalLandsInLibrary} terre (incl. MDFC)</strong> e{' '}
+              <strong>{Math.max(0, report.totalDeckCards - report.totalLandsInLibrary)} magie</strong> nel grimorio (formula EDHPowerLevel).
             </p>
           </div>
           <div className="text-xs text-slate-400">
@@ -312,7 +339,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             <select
               value={targetLands}
               onChange={(e) => setTargetLands(Number(e.target.value))}
-              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
+              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white max-w-full min-w-0"
             >
               {[1, 2, 3, 4, 5, 6, 7, 8].map((v) => (
                 <option key={v} value={v}>
@@ -342,7 +369,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             <select
               value={targetLands}
               onChange={(e) => setTargetLands(Number(e.target.value))}
-              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
+              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white max-w-full min-w-0"
             >
               {[1, 2, 3, 4, 5, 6, 7, 8].map((v) => (
                 <option key={v} value={v}>
@@ -373,7 +400,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
               title={`Flood: ${floodScrew.floodPct}%`}
             />
           </div>
-          <div className="flex justify-between text-[11px] font-semibold">
+          <div className="flex flex-wrap justify-between gap-1 text-[11px] font-semibold">
             <span className="text-rose-300">🔩 Screw: {floodScrew.screwPct}%</span>
             <span className="text-emerald-300">🍬 Sweet Spot: {floodScrew.sweetSpotPct}%</span>
             <span className="text-amber-300">🌊 Flood: {floodScrew.floodPct}%</span>
@@ -462,14 +489,14 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
             Tabella Giocabilità Carta per Carta ({filteredRows.length})
           </h3>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <div className="relative">
+            <div className="relative phone:w-full">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={cardSearch}
                 onChange={(e) => setCardSearch(e.target.value)}
                 placeholder="Cerca carta..."
-                className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white w-44"
+                className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white w-44 phone:w-full"
               />
             </div>
             <select
@@ -496,82 +523,145 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[460px]">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Tabella giocabilità carta per carta"
+          className="overflow-x-auto max-h-[460px] mobile-tablet:max-h-none av-table-scroll"
+        >
           <table className="w-full text-xs text-left">
             <thead className="border-b border-slate-800 text-slate-400 sticky top-0 bg-[#121521]">
               <tr>
-                <th className="py-2 pr-2">Qtà</th>
-                <th className="py-2 px-2">Carta</th>
-                <th className="py-2 px-2">Costo</th>
-                <th className="py-2 px-2 text-center">💥 Impact</th>
-                <th className="py-2 px-2 text-right">🕹️ Playability</th>
-                <th className="py-2 px-2">Fonti Colore (Reali / Cons.)</th>
-                <th className="py-2 pl-2 text-right">Prob. Pesca (T#)</th>
+                <th className="py-2 pr-2 whitespace-nowrap">Qtà</th>
+                <th className="py-2 px-2 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>
+                <th className="py-2 px-2 whitespace-nowrap">Costo</th>
+                <th className="py-2 px-2 text-center whitespace-nowrap">💥 Impact</th>
+                <th className="py-2 px-2 text-right whitespace-nowrap">🕹️ Playability</th>
+                <th className="py-2 px-2 whitespace-nowrap">Fonti Colore (Reali / Cons.)</th>
+                <th className="py-2 pl-2 text-right whitespace-nowrap">Prob. Pesca (T#)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {filteredRows.map((r) => (
-                <tr key={r.id} className="hover:bg-white/5">
-                  <td className="py-2 pr-2 font-mono text-slate-400">
-                    {r.isCommander ? '👑' : `${r.qty}x`}
-                  </td>
-                  <td className="py-2 px-2 font-medium text-slate-100">{r.name}</td>
-                  <td className="py-2 px-2">
-                    <ManaCost cost={r.manaCost} size="xs" />
-                  </td>
-                  <td className="py-2 px-2 text-center font-mono text-purple-300 font-semibold">
-                    {r.impact.toFixed(2)}
-                  </td>
-                  <td className="py-2 px-2 text-right font-mono font-bold">
-                    {r.isLand ? (
-                      <span className="text-slate-500">—</span>
-                    ) : (
-                      <span
-                        className={
-                          r.status === 'ottima'
-                            ? 'text-emerald-300'
-                            : r.status === 'buona'
-                            ? 'text-amber-300'
-                            : 'text-rose-300'
-                        }
-                      >
-                        {r.probOnCurve}%
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2 px-2">
-                    <div className="flex flex-wrap gap-1.5">
-                      {(['W', 'U', 'B', 'R', 'G'] as const)
-                        .filter((c) => r.pips[c] > 0)
-                        .map((c) => {
-                          const real = r.colorSourcesReal[c];
-                          const rec = r.colorSourcesRec[c];
-                          const ok = real >= rec;
-                          return (
-                            <span
-                              key={c}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                                ok ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
-                              }`}
-                            >
-                              <ManaPip symbol={c} size="xs" />
-                              {real}/{rec}
-                            </span>
-                          );
-                        })}
-                    </div>
-                  </td>
-                  <td className="py-2 pl-2 text-right font-mono text-slate-300">
-                    {r.isCommander ? (
-                      <span className="text-amber-300">Zona Cmd</span>
-                    ) : (
-                      <>
-                        {r.probDrawByTurn}% <span className="text-slate-500">(T{r.turnToCast})</span>
-                      </>
-                    )}
+              {filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-400">
+                    Nessuna carta corrisponde ai filtri selezionati.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                filteredRows.map((r) => {
+                  const frontCost = (r.manaCost || '').split('//')[0];
+                  const costTokens = (frontCost.match(/\{([^}]+)\}/g) || []).map((t) =>
+                    t.slice(1, -1).toUpperCase()
+                  );
+                  const hasStrictColorOrHybrid = (sym: 'W' | 'U' | 'B' | 'R' | 'G' | 'C') =>
+                    costTokens.some((tok) => {
+                      if (tok === sym) return true;
+                      if (!tok.includes('/')) return false;
+                      const parts = tok.split('/');
+                      if (parts.includes('P') || parts.includes('2')) return false;
+                      return parts.includes(sym);
+                    });
+                  const karstenForC = (pips: number, turn: number) => {
+                    const p = Math.ceil(pips);
+                    if (p <= 0) return 0;
+                    const scale = Math.max(1, report.totalDeckCards) / 60;
+                    const base =
+                      p === 1 ? (turn <= 1 ? 14 : turn === 2 ? 13 : 11) : p === 2 ? (turn <= 2 ? 20 : 18) : 23;
+                    return Math.max(1, Math.round(base * scale));
+                  };
+                  return (
+                    <tr key={r.id} className="hover:bg-white/5">
+                      <td className="py-2 pr-2 font-mono text-slate-400">
+                        {r.isCommander ? '👑' : `${r.qty}x`}
+                      </td>
+                      <td className="py-2 px-2 font-medium text-slate-100 av-sticky-col">{r.name}</td>
+                      <td className="py-2 px-2">
+                        <ManaCost cost={r.manaCost} size="xs" />
+                      </td>
+                      <td className="py-2 px-2 text-center font-mono text-purple-300 font-semibold">
+                        {r.impact.toFixed(2)}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono font-bold">
+                        {r.isLand ? (
+                          <span className="text-slate-500">—</span>
+                        ) : (
+                          <span
+                            className={
+                              r.status === 'ottima'
+                                ? 'text-emerald-300'
+                                : r.status === 'buona'
+                                ? 'text-amber-300'
+                                : 'text-rose-300'
+                            }
+                          >
+                            {r.probOnCurve}%
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          {(['W', 'U', 'B', 'R', 'G'] as const)
+                            .filter((c) => r.pips[c] > 0)
+                            .map((c) => {
+                              const real = r.colorSourcesReal[c];
+                              const rec = r.colorSourcesRec[c];
+                              const optionalOnly = !hasStrictColorOrHybrid(c);
+                              const ok = optionalOnly || real >= rec;
+                              return (
+                                <span
+                                  key={c}
+                                  title={optionalOnly ? 'Pagabile anche con vite/mana generico (Phyrexian/2-brid)' : undefined}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                    optionalOnly
+                                      ? 'bg-slate-800 text-slate-300'
+                                      : ok
+                                      ? 'bg-emerald-500/15 text-emerald-300'
+                                      : 'bg-rose-500/15 text-rose-300'
+                                  }`}
+                                >
+                                  <ManaPip symbol={c} size="xs" />
+                                  {real}/{rec}
+                                </span>
+                              );
+                            })}
+                          {r.pips.C > 0 && (() => {
+                            const realC = Math.round(report.landSources.C || 0);
+                            const recC = karstenForC(r.pips.C, r.turnToCast);
+                            const optionalOnly = !hasStrictColorOrHybrid('C');
+                            const okC = optionalOnly || realC >= recC;
+                            return (
+                              <span
+                                key="C"
+                                title={optionalOnly ? 'Pagabile anche con 2 vite (Phyrexian {C/P})' : undefined}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                  optionalOnly
+                                    ? 'bg-slate-800 text-slate-300'
+                                    : okC
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-300'
+                                }`}
+                              >
+                                <ManaPip symbol="C" size="xs" />
+                                {realC}/{recC}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                      </td>
+                      <td className="py-2 pl-2 text-right font-mono text-slate-300">
+                        {r.isCommander ? (
+                          <span className="text-amber-300">Zona Cmd</span>
+                        ) : (
+                          <>
+                            {r.probDrawByTurn}% <span className="text-slate-500">(T{r.turnToCast})</span>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -579,16 +669,30 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
 
       {/* Interactive Metric Detail Modal (6-tab switcher!) */}
       {metricModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="vault-panel max-w-2xl w-full rounded-2xl p-5 space-y-4 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Dettaglio Metriche EDHPowerLevel"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+          onClick={() => setMetricModal(null)}
+        >
+          <div
+            className="vault-panel max-w-2xl w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4 text-xs av-modal-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <h3 className="font-display text-lg font-bold text-white">Dettaglio Metriche EDHPowerLevel</h3>
-              <button type="button" onClick={() => setMetricModal(null)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                onClick={() => setMetricModal(null)}
+                className="text-slate-400 hover:text-white cursor-pointer av-modal-close shrink-0"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5 av-scroll-tabs">
               {metricCards.map((m) => (
                 <button
                   key={m.key}
@@ -639,12 +743,16 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                   </p>
                   <div className="font-semibold text-white pt-1">Top 5 Carte per Impact:</div>
                   <div className="space-y-1">
-                    {report.topImpactCards.map((c) => (
-                      <div key={c.name} className="flex justify-between px-2 py-1 rounded bg-slate-950">
-                        <span>{c.name} (CMC {c.cmc})</span>
-                        <strong className="text-purple-300">{c.impact.toFixed(2)}</strong>
-                      </div>
-                    ))}
+                    {report.topImpactCards.length === 0 ? (
+                      <div className="text-slate-500 italic">Nessuna magia non-terra nel mazzo.</div>
+                    ) : (
+                      report.topImpactCards.map((c, idx) => (
+                        <div key={`${c.name}-${idx}`} className="flex justify-between px-2 py-1 rounded bg-slate-950">
+                          <span>{c.name} (CMC {c.cmc})</span>
+                          <strong className="text-purple-300">{c.impact.toFixed(2)}</strong>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </>
               )}
@@ -664,12 +772,16 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                   </p>
                   <div className="font-semibold text-rose-300 pt-1">4 Carte più Critiche in Curva:</div>
                   <div className="space-y-1">
-                    {report.worstPlayabilityCards.map((c) => (
-                      <div key={c.name} className="flex justify-between px-2 py-1 rounded bg-slate-950">
-                        <span>{c.name} (CMC {c.cmc})</span>
-                        <strong className="text-rose-300">{c.probOnCurve}%</strong>
-                      </div>
-                    ))}
+                    {report.worstPlayabilityCards.length === 0 ? (
+                      <div className="text-slate-500 italic">Nessuna magia non-terra nel mazzo.</div>
+                    ) : (
+                      report.worstPlayabilityCards.map((c, idx) => (
+                        <div key={`${c.name}-${idx}`} className="flex justify-between px-2 py-1 rounded bg-slate-950">
+                          <span>{c.name} (CMC {c.cmc})</span>
+                          <strong className="text-rose-300">{c.probOnCurve}%</strong>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </>
               )}

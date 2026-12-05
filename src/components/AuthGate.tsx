@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Sparkles, Mail, Lock, User, LogIn, UserPlus, Play, KeyRound, RefreshCw } from 'lucide-react';
+import { Sparkles, Mail, Lock, User, LogIn, UserPlus, Play, KeyRound, RefreshCw, Eye, EyeOff } from 'lucide-react';
 import {
   loginWithEmail,
   loginWithGoogle,
@@ -26,12 +26,13 @@ export const AuthGate: React.FC = () => {
   const enterDemoMode = useVaultStore((s) => s.enterDemoMode);
   const addToast = useVaultStore((s) => s.addToast);
 
-  const deckRef = useRef<number[]>(buildShuffledIndices(MTG_LORE_QUOTES.length));
+  const [deckOrder, setDeckOrder] = useState<number[]>(() => buildShuffledIndices(MTG_LORE_QUOTES.length));
   const posRef = useRef<number>(0);
-  const [quoteIdx, setQuoteIdx] = useState<number>(() => deckRef.current[0]);
+  const [quoteIdx, setQuoteIdx] = useState<number>(() => deckOrder[0]);
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,13 +40,15 @@ export const AuthGate: React.FC = () => {
   const currentQuote = MTG_LORE_QUOTES[quoteIdx];
   const nextQuote = () => {
     const nextPos = posRef.current + 1;
-    if (nextPos >= deckRef.current.length) {
-      deckRef.current = buildShuffledIndices(MTG_LORE_QUOTES.length, deckRef.current[posRef.current]);
+    if (nextPos >= deckOrder.length) {
+      const reshuffled = buildShuffledIndices(MTG_LORE_QUOTES.length, deckOrder[posRef.current]);
+      setDeckOrder(reshuffled);
       posRef.current = 0;
+      setQuoteIdx(reshuffled[0]);
     } else {
       posRef.current = nextPos;
+      setQuoteIdx(deckOrder[nextPos]);
     }
-    setQuoteIdx(deckRef.current[posRef.current]);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -85,7 +88,7 @@ export const AuthGate: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-4 bg-[radial-gradient(ellipse_at_top,_rgba(99,102,241,0.18),_transparent_55%),#0a0b10]">
+    <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all flex items-center justify-center p-4 bg-[radial-gradient(ellipse_at_top,_rgba(99,102,241,0.18),_transparent_55%),#0a0b10]">
       <div className="w-full max-w-md vault-panel rounded-2xl p-6 sm:p-8 space-y-6">
         <div className="text-center space-y-2">
           <div className="mx-auto w-14 h-14 rounded-2xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow-lg shadow-indigo-500/15">
@@ -116,6 +119,7 @@ export const AuthGate: React.FC = () => {
             type="button"
             onClick={() => {
               setMode('login');
+              setShowPassword(false);
               setError(null);
             }}
             className={`py-2 rounded-lg text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
@@ -130,6 +134,7 @@ export const AuthGate: React.FC = () => {
             type="button"
             onClick={() => {
               setMode('register');
+              setShowPassword(false);
               setError(null);
             }}
             className={`py-2 rounded-lg text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
@@ -157,6 +162,7 @@ export const AuthGate: React.FC = () => {
                 <input
                   type="text"
                   required
+                  autoComplete="name"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Es. Riccardo"
@@ -173,6 +179,7 @@ export const AuthGate: React.FC = () => {
               <input
                 type="email"
                 required
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="nome@esempio.it"
@@ -187,14 +194,24 @@ export const AuthGate: React.FC = () => {
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Almeno 6 caratteri"
-                  className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-sm text-white focus:outline-none focus:border-indigo-500"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Nascondi password' : 'Mostra password'}
+                  title={showPassword ? 'Nascondi password' : 'Mostra password'}
+                  className="absolute right-2.5 mobile-tablet:right-1 top-1/2 -translate-y-1/2 p-1 mobile-tablet:min-h-[40px] mobile-tablet:min-w-[40px] mobile-tablet:inline-flex mobile-tablet:items-center mobile-tablet:justify-center rounded-lg text-slate-400 hover:text-slate-200 transition cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
           )}
@@ -216,8 +233,11 @@ export const AuthGate: React.FC = () => {
           {mode === 'login' && (
             <button
               type="button"
-              onClick={() => setMode('reset')}
-              className="w-full text-center text-xs text-slate-400 hover:text-indigo-300 flex items-center justify-center gap-1 pt-1"
+              onClick={() => {
+                setMode('reset');
+                setError(null);
+              }}
+              className="w-full text-center text-xs text-slate-400 hover:text-indigo-300 flex items-center justify-center gap-1 pt-1 mobile-tablet:min-h-[44px] mobile-tablet:py-2"
             >
               <KeyRound className="w-3 h-3" /> Password dimenticata?
             </button>
@@ -251,15 +271,16 @@ export const AuthGate: React.FC = () => {
 
           <button
             type="button"
+            disabled={loading}
             onClick={enterDemoMode}
-            className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-sm font-medium text-emerald-300 transition flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 border border-emerald-500/30 text-sm font-medium text-emerald-300 transition flex items-center justify-center gap-2 cursor-pointer"
           >
-            <Play className="w-4 h-4" /> Prova subito in Modalità Demo (senza login)
+            <Play className="w-4 h-4 shrink-0" /> Prova subito in Modalità Demo (senza login)
           </button>
         </div>
 
         <p className="text-[11px] text-center text-slate-500 leading-relaxed">
-          Dopo l&apos;accesso potrai migrare in 1 clic tutti i dati del vecchio Arcane Vault v1 (<code className="text-slate-400">archivio_principale</code>) dalla sezione <strong>Importa / Esporta</strong>.
+          Dopo l&apos;accesso potrai importare la tua collezione da CSV, TXT o backup JSON nella sezione <strong>Importa / Esporta</strong>.
         </p>
       </div>
     </div>

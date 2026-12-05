@@ -17,10 +17,12 @@ import {
   extractScryfallImage,
   extractScryfallManaCost,
   extractScryfallOracleText,
-  searchScryfall,
+  isAbortError,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import { getFallbackCardSvg, handleCardImgError } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import { ManaCost } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
@@ -49,9 +51,14 @@ export const TabletopToolsModal: React.FC<{
   const [highRolls, setHighRolls] = useState<Array<{ id: string; name: string; color: string; val: number }>>([]);
   const [coinResults, setCoinResults] = useState<Array<'Testa' | 'Croce'>>([]);
   const [chosenStarterIdx, setChosenStarterIdx] = useState<number | null>(null);
+  const { isMobileOrTablet } = useDeviceMode();
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setHighRolls([]);
+      setChosenStarterIdx(null);
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -68,6 +75,7 @@ export const TabletopToolsModal: React.FC<{
   };
 
   const rollHighRollAll = () => {
+    if (!players.length) return;
     const results = players.map((p) => ({
       id: p.id,
       name: p.name,
@@ -105,16 +113,25 @@ export const TabletopToolsModal: React.FC<{
   const maxHighRoll = highRolls.length ? Math.max(...highRolls.map((r) => r.val)) : 0;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="vault-panel w-full max-w-lg rounded-2xl p-5 space-y-4 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <Dices className="w-5 h-5 text-indigo-400" /> Strumenti da Tavolo
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Strumenti da Tavolo"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel w-full max-w-lg rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <h2 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+            <Dices className="w-5 h-5 text-indigo-400 shrink-0" /> Strumenti da Tavolo
           </h2>
           <button
             type="button"
+            aria-label="Chiudi"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer av-modal-close shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -215,7 +232,7 @@ export const TabletopToolsModal: React.FC<{
 
         {tab === 'coin' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-4 gap-2">
+            <div className="grid grid-cols-4 phone:grid-cols-2 gap-2">
               {[1, 2, 5, 10].map((n) => (
                 <button
                   key={n}
@@ -316,8 +333,11 @@ export const QuickCardLookupModal: React.FC<{
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ScryfallCard[]>([]);
   const [loading, setLoading] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ScryfallCard | null>(null);
   const [flipped, setFlipped] = useState(false);
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
     if (!open) return;
@@ -329,23 +349,45 @@ export const QuickCardLookupModal: React.FC<{
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery('');
+      setResults([]);
+      setSelected(null);
+      setFlipped(false);
+      setLoading(false);
+      setSearched(false);
+      setSearchError(null);
+      return;
+    }
     const q = query.trim();
     if (q.length < 2) {
       setResults([]);
+      setLoading(false);
+      setSearched(false);
+      setSearchError(null);
       return;
     }
     let alive = true;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       setLoading(true);
+      setSearchError(null);
       try {
-        const res = await searchScryfall(`${q} game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(q, {
+          extraFilter: 'game:paper',
+          limit: 12,
           includeMultilingual: true,
+          signal: controller.signal,
         });
-        if (alive) setResults(res.data.slice(0, 12));
-      } catch {
-        if (alive) setResults([]);
+        if (alive) {
+          setResults(list);
+          setSearched(true);
+        }
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setResults([]);
+        setSearched(true);
+        setSearchError((err as Error).message || 'Impossibile interrogare Scryfall.');
       } finally {
         if (alive) setLoading(false);
       }
@@ -353,6 +395,7 @@ export const QuickCardLookupModal: React.FC<{
     return () => {
       alive = false;
       clearTimeout(timer);
+      controller.abort();
     };
   }, [query, open]);
 
@@ -367,11 +410,19 @@ export const QuickCardLookupModal: React.FC<{
   const oracleText = selected ? extractScryfallOracleText(selected) : '';
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel w-full max-w-3xl max-h-[90vh] rounded-2xl overflow-hidden flex flex-col shadow-2xl">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-lg font-bold text-white">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Ricerca Rapida Carte e Ruling"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel w-full max-w-3xl max-h-[90vh] rounded-2xl overflow-hidden flex flex-col shadow-2xl av-modal-shell">
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <h2 className="font-display text-lg phone:text-base font-bold text-white">
               📜 Ricerca Rapida Carte &amp; Ruling al Tavolo
             </h2>
             <p className="text-[11px] text-slate-400">
@@ -380,19 +431,20 @@ export const QuickCardLookupModal: React.FC<{
           </div>
           <button
             type="button"
+            aria-label="Chiudi"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer av-modal-close shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 border-b border-slate-800">
+        <div className="p-4 phone:p-3 border-b border-slate-800 shrink-0">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              autoFocus
+              autoFocus={!isTouchDevice}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Es. Rhystic Study, Spighe in Vomeri, Humility, Blood Moon..."
@@ -403,8 +455,20 @@ export const QuickCardLookupModal: React.FC<{
             )}
           </div>
 
+          {searchError && (
+            <div className="mt-2 px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200">
+              {searchError}
+            </div>
+          )}
+
+          {!loading && !searchError && searched && results.length === 0 && (
+            <div className="mt-2 text-xs text-slate-400">
+              Nessuna carta trovata per &ldquo;{query.trim()}&rdquo;.
+            </div>
+          )}
+
           {results.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+            <div className="mt-2.5 flex flex-wrap gap-1.5 max-h-28 overflow-y-auto phone:flex-nowrap phone:overflow-x-auto phone:max-h-none av-scroll-tabs">
               {results.map((c) => {
                 const active = selected?.id === c.id;
                 return (
@@ -430,7 +494,7 @@ export const QuickCardLookupModal: React.FC<{
           )}
         </div>
 
-        <div className="p-5 overflow-y-auto flex-1">
+        <div className="p-5 phone:p-4 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto flex-1">
           {!selected ? (
             <div className="py-12 text-center text-sm text-slate-500 space-y-1">
               <p className="text-slate-300 font-medium">Digita il nome di una carta per consultare Oracle e Ruling</p>
@@ -444,7 +508,7 @@ export const QuickCardLookupModal: React.FC<{
                   src={shownImg}
                   alt={selected.name}
                   onError={(e) => handleCardImgError(e, selected.name, selected.id)}
-                  className="w-full max-w-[210px] aspect-[5/7] object-cover rounded-xl shadow-2xl"
+                  className="w-full max-w-[210px] phone:max-w-[150px] aspect-[5/7] object-cover rounded-xl shadow-2xl"
                 />
                 {backImg && (
                   <button
@@ -466,6 +530,7 @@ export const QuickCardLookupModal: React.FC<{
 
               <div className="min-w-0">
                 <CardRulingsPanel
+                  key={selected.id}
                   scryfallId={selected.id}
                   cardName={selected.name}
                   oracleText={oracleText}
@@ -496,15 +561,20 @@ export const SaveMatchModal: React.FC<{
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const { isMobileOrTablet } = useDeviceMode();
+
   useEffect(() => {
     if (!open || !players.length) return;
     const alive = players.filter((p) => !p.eliminated);
+    const pool = alive.length > 0 ? alive : players;
     const best =
       alive.length === 1
         ? alive[0]
-        : [...players].sort((a, b) => b.life - a.life)[0];
+        : [...pool].sort((a, b) => b.life - a.life)[0];
     setWinnerId(best?.id || players[0].id);
     setNotes('');
+    setSaveError(null);
     // Initialize only when modal opens so live match timer ticks never wipe user input
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -512,11 +582,11 @@ export const SaveMatchModal: React.FC<{
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, saving, onClose]);
 
   if (!open) return null;
 
@@ -524,8 +594,9 @@ export const SaveMatchModal: React.FC<{
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!winner) return;
+    if (!winner || saving) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const mappedPlayers: MatchHistoryPlayer[] = players.map((p) => ({
         name: p.name,
@@ -546,24 +617,36 @@ export const SaveMatchModal: React.FC<{
         notes: notes.trim() || undefined,
       });
       onClose();
+    } catch (err) {
+      setSaveError((err as Error).message || 'Errore durante il salvataggio della partita.');
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="vault-panel w-full max-w-md rounded-2xl p-5 space-y-4 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <Trophy className="w-5 h-5 text-amber-400" /> Registra Esito Partita
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Registra Esito Partita"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel w-full max-w-md rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <h2 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+            <Trophy className="w-5 h-5 text-amber-400 shrink-0" /> Registra Esito Partita
           </h2>
           <button
             type="button"
+            aria-label="Chiudi"
+            disabled={saving}
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer disabled:opacity-40 av-modal-close shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4 mobile-tablet:w-5 mobile-tablet:h-5" />
           </button>
         </div>
 
@@ -587,13 +670,14 @@ export const SaveMatchModal: React.FC<{
             <label className="block text-slate-400 font-semibold">Chi ha vinto la partita?</label>
             <div className="space-y-1.5">
               {players.map((p) => {
-                const isSel = p.id === winnerId;
+                const isSel = p.id === winner?.id;
                 return (
                   <button
                     key={p.id}
                     type="button"
+                    disabled={saving}
                     onClick={() => setWinnerId(p.id)}
-                    className={`w-full px-3 py-2.5 rounded-xl border flex items-center justify-between text-left transition cursor-pointer ${
+                    className={`w-full px-3 py-2.5 rounded-xl border flex items-center justify-between text-left transition cursor-pointer disabled:opacity-60 ${
                       isSel
                         ? 'bg-amber-500/15 border-amber-400/50 text-amber-100'
                         : 'bg-slate-900/80 border-slate-800 hover:border-slate-700 text-slate-300'
@@ -628,11 +712,18 @@ export const SaveMatchModal: React.FC<{
             />
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+          {saveError && (
+            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200">
+              {saveError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
             <button
               type="button"
+              disabled={saving}
               onClick={onClose}
-              className="px-3.5 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer disabled:opacity-40"
             >
               Annulla
             </button>

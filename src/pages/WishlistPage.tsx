@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Star,
   Plus,
@@ -11,7 +11,7 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import type { WishlistMeta, WishlistRecord } from '../types/mtg';
+import type { WishlistMeta } from '../types/mtg';
 import {
   ACCENT_COLORS,
   buildCardmarketSearchUrl,
@@ -20,12 +20,14 @@ import {
   getCardImageUrl,
   handleCardImgError,
   resolveColorHex,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import { CardAddModal } from '../components/CardAddModal';
 import { CardDetailModal } from '../components/CardDetailModal';
 import { CardmarketDealsModal } from '../components/CardmarketDealsModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { ManaCost } from '../components/ManaSymbol';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 export const WishlistPage: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
@@ -39,9 +41,21 @@ export const WishlistPage: React.FC = () => {
   const addToast = useVaultStore((s) => s.addToast);
 
   const [activeList, setActiveList] = useState<string>('ALL');
+  const [movingIds, setMovingIds] = useState<Set<string>>(() => new Set());
+  const [savingWl, setSavingWl] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+
+  useEffect(() => {
+    if (activeList !== 'ALL' && !wishlists.some((w) => w.id === activeList)) {
+      setActiveList('ALL');
+    }
+  }, [activeList, wishlists]);
   const [dealsOpen, setDealsOpen] = useState(false);
-  const [inspectItem, setInspectItem] = useState<WishlistRecord | null>(null);
+  const [inspectItemId, setInspectItemId] = useState<string | null>(null);
+  const inspectItem = useMemo(
+    () => (inspectItemId ? wishlist.find((w) => w.id === inspectItemId) || null : null),
+    [inspectItemId, wishlist]
+  );
 
   // Create/Edit Wishlist Modal
   const [wlModalOpen, setWlModalOpen] = useState(false);
@@ -49,6 +63,16 @@ export const WishlistPage: React.FC = () => {
   const [wlName, setWlName] = useState('');
   const [wlDesc, setWlDesc] = useState('');
   const [wlColor, setWlColor] = useState('#f59e0b');
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+
+  useEffect(() => {
+    if (!wlModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !savingWl) setWlModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [wlModalOpen, savingWl]);
 
   const [confirmState, setConfirmState] = useState<{
     title: string;
@@ -79,26 +103,33 @@ export const WishlistPage: React.FC = () => {
 
   const handleSaveWl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!wlName.trim()) return;
-    if (editingWl) {
-      await updateWishlistMeta({
-        ...editingWl,
-        name: wlName.trim(),
-        description: wlDesc.trim(),
-        color: wlColor,
-      });
-      addToast(`Wishlist "${wlName.trim()}" aggiornata!`, 'success');
-    } else {
-      const created = await addWishlistMeta({
-        name: wlName.trim(),
-        description: wlDesc.trim(),
-        color: wlColor,
-        icon: '⭐',
-      });
-      setActiveList(created.id);
-      addToast(`Wishlist "${created.name}" creata!`, 'success');
+    if (!wlName.trim() || savingWl) return;
+    setSavingWl(true);
+    try {
+      if (editingWl) {
+        await updateWishlistMeta({
+          ...editingWl,
+          name: wlName.trim(),
+          description: wlDesc.trim(),
+          color: wlColor,
+        });
+        addToast(`Wishlist "${wlName.trim()}" aggiornata!`, 'success');
+      } else {
+        const created = await addWishlistMeta({
+          name: wlName.trim(),
+          description: wlDesc.trim(),
+          color: wlColor,
+          icon: '⭐',
+        });
+        setActiveList(created.id);
+        addToast(`Wishlist "${created.name}" creata!`, 'success');
+      }
+      setWlModalOpen(false);
+    } catch (err) {
+      addToast((err as Error).message || 'Errore salvataggio wishlist.', 'error');
+    } finally {
+      setSavingWl(false);
     }
-    setWlModalOpen(false);
   };
 
   return (
@@ -180,13 +211,14 @@ export const WishlistPage: React.FC = () => {
                       </div>
                       <button
                         type="button"
+                        aria-label={`Modifica wishlist ${wl.name}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           openWlModal(wl);
                         }}
-                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                        className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
+                        <Edit3 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                       </button>
                     </div>
                   </div>
@@ -203,7 +235,7 @@ export const WishlistPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setActiveList('ALL')}
-                className="text-xs text-amber-300 hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-xs text-amber-300 hover:underline flex items-center gap-1 cursor-pointer mobile-tablet:py-1.5"
               >
                 <ArrowLeft className="w-3.5 h-3.5" /> Tutte le Wishlist
               </button>
@@ -214,11 +246,11 @@ export const WishlistPage: React.FC = () => {
                 <div className="text-xs text-slate-400">{activeWlObj.description}</div>
               )}
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => openWlModal(activeWlObj)}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1 cursor-pointer"
+                className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs flex items-center gap-1 cursor-pointer"
               >
                 <Edit3 className="w-3.5 h-3.5" /> Modifica
               </button>
@@ -230,13 +262,18 @@ export const WishlistPage: React.FC = () => {
                       title: 'Elimina Wishlist',
                       message: `Eliminare "${activeWlObj.name}"? Le sue carte verranno spostate automaticamente in un'altra wishlist.`,
                       onConfirm: async () => {
-                        await deleteWishlistMeta(activeWlObj.id);
-                        setActiveList('ALL');
-                        setConfirmState(null);
+                        try {
+                          await deleteWishlistMeta(activeWlObj.id);
+                          setActiveList('ALL');
+                        } catch (err) {
+                          addToast((err as Error).message || 'Errore eliminazione wishlist.', 'error');
+                        } finally {
+                          setConfirmState(null);
+                        }
                       },
                     })
                   }
-                  className="px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs cursor-pointer"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs cursor-pointer"
                 >
                   ✕ Elimina
                 </button>
@@ -254,12 +291,12 @@ export const WishlistPage: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {filtered.map((item) => {
-            const dealAlert = Boolean(item.targetPriceEur && item.priceEur <= item.targetPriceEur);
+            const dealAlert = Boolean(item.priceEur > 0 && item.targetPriceEur && item.targetPriceEur > 0 && item.priceEur <= item.targetPriceEur);
             const delta = computePriceDelta(item.priceEur, item.initialPrice, 1);
             return (
               <div
                 key={item.id}
-                onClick={() => setInspectItem(item)}
+                onClick={() => setInspectItemId(item.id)}
                 className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 cursor-pointer hover:border-amber-500/50 transition ${
                   dealAlert ? 'border-emerald-500/60' : ''
                 }`}
@@ -304,58 +341,91 @@ export const WishlistPage: React.FC = () => {
                 </div>
 
                 <div
-                  className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/70"
+                  className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <select
                     value={item.priority || 'media'}
-                    onChange={(e) =>
-                      updateWishlistItem({
-                        ...item,
-                        priority: e.target.value as 'alta' | 'media' | 'bassa',
-                      })
-                    }
-                    className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-200"
+                    disabled={movingIds.has(item.id)}
+                    onChange={async (e) => {
+                      try {
+                        await updateWishlistItem({
+                          ...item,
+                          priority: e.target.value as 'alta' | 'media' | 'bassa',
+                        });
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore aggiornamento priorità.', 'error');
+                      }
+                    }}
+                    className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-200 disabled:opacity-50"
                   >
                     <option value="alta">🔴 Alta</option>
                     <option value="media">🟡 Media</option>
                     <option value="bassa">🟢 Bassa</option>
                   </select>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 mobile-tablet:gap-2">
                     <a
-                      href={item.cardmarketUrl || buildCardmarketSearchUrl(item.name, item.setName)}
+                      href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
                       target="_blank"
                       rel="noreferrer"
+                      aria-label={`Cerca ${item.name} su Cardmarket`}
                       title="Cerca su Cardmarket"
-                      className="p-1.5 rounded-lg bg-blue-500/15 text-blue-300 hover:bg-blue-500/25"
+                      className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-blue-500/15 text-blue-300 hover:bg-blue-500/25"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" />
+                      <ExternalLink className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                     </a>
                     <button
                       type="button"
+                      disabled={movingIds.has(item.id)}
                       title="Acquistata! Sposta in Collezione"
-                      onClick={() => moveWishlistToCollection(item.id)}
-                      className="px-2 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                      onClick={async () => {
+                        if (movingIds.has(item.id)) return;
+                        setMovingIds((prev) => {
+                          const next = new Set(prev);
+                          next.add(item.id);
+                          return next;
+                        });
+                        try {
+                          await moveWishlistToCollection(item.id);
+                        } catch (err) {
+                          addToast((err as Error).message || 'Errore spostamento in Collezione.', 'error');
+                        } finally {
+                          setMovingIds((prev) => {
+                            if (!prev.has(item.id)) return prev;
+                            const next = new Set(prev);
+                            next.delete(item.id);
+                            return next;
+                          });
+                        }
+                      }}
+                      className="px-2 py-1 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 disabled:opacity-50 text-emerald-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                     >
                       <ArrowRightCircle className="w-3.5 h-3.5" /> Vault
                     </button>
                     <button
                       type="button"
+                      disabled={movingIds.has(item.id)}
+                      aria-label={`Rimuovi ${item.name} dalla wishlist`}
                       title="Rimuovi"
                       onClick={() =>
                         setConfirmState({
                           title: 'Rimuovi dalla Wishlist',
                           message: `Eliminare "${item.name}" dalla wishlist?`,
                           onConfirm: async () => {
-                            await deleteWishlistItem(item.id);
-                            setConfirmState(null);
+                            try {
+                              await deleteWishlistItem(item.id);
+                            } catch (err) {
+                              addToast((err as Error).message || 'Errore eliminazione dalla wishlist.', 'error');
+                            } finally {
+                              setConfirmState(null);
+                            }
                           },
                         })
                       }
-                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 cursor-pointer"
+                      className="p-1.5 mobile-tablet:p-2.5 rounded-lg text-slate-500 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                     </button>
                   </div>
                 </div>
@@ -367,13 +437,27 @@ export const WishlistPage: React.FC = () => {
 
       {/* Create / Edit Wishlist Modal */}
       {wlModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleSaveWl} className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingWl ? 'Modifica Wishlist' : 'Nuova Wishlist'}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && isMobileOrTablet && !savingWl) setWlModalOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <form onSubmit={handleSaveWl} className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <h3 className="font-display text-lg font-bold text-white">
                 {editingWl ? 'Modifica Wishlist' : 'Nuova Wishlist'}
               </h3>
-              <button type="button" onClick={() => setWlModalOpen(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={savingWl}
+                onClick={() => setWlModalOpen(false)}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -382,20 +466,22 @@ export const WishlistPage: React.FC = () => {
               <input
                 type="text"
                 required
-                autoFocus
+                autoFocus={!isTouchDevice}
+                disabled={savingWl}
                 value={wlName}
                 onChange={(e) => setWlName(e.target.value)}
                 placeholder="Es. Upgrade Commander Atraxa"
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white disabled:opacity-50"
               />
             </div>
             <div>
               <label className="block text-slate-400 mb-1">Descrizione</label>
               <input
                 type="text"
+                disabled={savingWl}
                 value={wlDesc}
                 onChange={(e) => setWlDesc(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
               />
             </div>
             <div>
@@ -405,8 +491,9 @@ export const WishlistPage: React.FC = () => {
                   <button
                     key={c.id}
                     type="button"
+                    disabled={savingWl}
                     onClick={() => setWlColor(c.hex)}
-                    className={`px-2.5 py-1 rounded-lg border flex items-center gap-1 cursor-pointer ${
+                    className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg border flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
                       wlColor === c.hex ? 'border-white text-white bg-white/10' : 'border-slate-700 text-slate-400'
                     }`}
                   >
@@ -416,12 +503,21 @@ export const WishlistPage: React.FC = () => {
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-              <button type="button" onClick={() => setWlModalOpen(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
+              <button
+                type="button"
+                disabled={savingWl}
+                onClick={() => setWlModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"
+              >
                 Annulla
               </button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold cursor-pointer">
-                Salva Wishlist
+              <button
+                type="submit"
+                disabled={savingWl}
+                className="px-4 py-2 rounded-xl bg-amber-500 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+              >
+                {savingWl ? 'Salvataggio...' : 'Salva Wishlist'}
               </button>
             </div>
           </form>
@@ -440,13 +536,13 @@ export const WishlistPage: React.FC = () => {
           <CardDetailModal
             card={null}
             wishlistItem={inspectItem}
-            onClose={() => setInspectItem(null)}
+            onClose={() => setInspectItemId(null)}
             hasPrev={idx > 0}
             hasNext={idx >= 0 && idx < filtered.length - 1}
             positionLabel={idx >= 0 ? `${idx + 1} / ${filtered.length}` : undefined}
-            onPrev={() => idx > 0 && setInspectItem(filtered[idx - 1])}
+            onPrev={() => idx > 0 && setInspectItemId(filtered[idx - 1].id)}
             onNext={() =>
-              idx >= 0 && idx < filtered.length - 1 && setInspectItem(filtered[idx + 1])
+              idx >= 0 && idx < filtered.length - 1 && setInspectItemId(filtered[idx + 1].id)
             }
           />
         );

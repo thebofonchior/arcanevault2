@@ -6,11 +6,12 @@ import type {
   PricesSnapshot,
   WishlistRecord,
 } from '../types/mtg';
-import { normalizeCardName } from './mtgUtils';
+import { normalizeCardName, normalizeSearchText } from './mtgUtils';
 
 export interface ScryfallCard {
   id: string;
   oracle_id?: string;
+  lang?: string;
   name: string;
   printed_name?: string;
   set: string;
@@ -55,6 +56,9 @@ export interface ScryfallCard {
     mana_cost?: string;
     type_line?: string;
     oracle_text?: string;
+    power?: string;
+    toughness?: string;
+    loyalty?: string;
     colors?: string[];
     image_uris?: {
       small?: string;
@@ -136,22 +140,36 @@ export function computePriceFromSnapshot(
 ): number {
   const clean = sanitizePricesSnapshot(snap);
   if (!clean) return 0;
-  const rate = Number(settings.usdToEurRate) > 0 ? Number(settings.usdToEurRate) : 0.92;
+  const rateRaw = Number(settings.usdToEurRate);
+  const rate = Number.isFinite(rateRaw) && rateRaw > 0 && rateRaw < 100 ? rateRaw : 0.92;
   const mode = settings.priceSource || 'hybrid';
 
-  const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
-  const tcgVal = foil ? clean.usdFoil ?? clean.usd : clean.usd ?? clean.usdFoil;
-
   if (mode === 'cardmarket_live') {
+    const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
     return cmVal ? Number(cmVal.toFixed(2)) : 0;
   }
   if (mode === 'tcgplayer') {
-    if (tcgVal) return Number((tcgVal * rate).toFixed(2));
-    return cmVal ? Number(cmVal.toFixed(2)) : 0;
+    const tcgExact = foil ? clean.usdFoil : clean.usd;
+    if (tcgExact) return Number((tcgExact * rate).toFixed(2));
+    const cmExact = foil ? clean.eurFoil : clean.eur;
+    if (cmExact) return Number(cmExact.toFixed(2));
+    const tcgCross = foil ? clean.usd : clean.usdFoil;
+    if (tcgCross) return Number((tcgCross * rate).toFixed(2));
+    const cmCross = foil ? clean.eur : clean.eurFoil;
+    return cmCross ? Number(cmCross.toFixed(2)) : 0;
   }
-  // hybrid: Cardmarket EUR first, fallback TCGplayer USD * rate
-  if (cmVal) return Number(cmVal.toFixed(2));
-  if (tcgVal) return Number((tcgVal * rate).toFixed(2));
+  // hybrid: prioritize matching finish (Cardmarket EUR -> TCGplayer USD * rate) before cross-finish fallback
+  if (foil) {
+    if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
+    if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
+    if (clean.eur) return Number(clean.eur.toFixed(2));
+    if (clean.usd) return Number((clean.usd * rate).toFixed(2));
+    return 0;
+  }
+  if (clean.eur) return Number(clean.eur.toFixed(2));
+  if (clean.usd) return Number((clean.usd * rate).toFixed(2));
+  if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
+  if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
   return 0;
 }
 
@@ -207,9 +225,9 @@ export function scryfallToCardBase(
     colors: card.colors || card.card_faces?.[0]?.colors || [],
     colorIdentity: card.color_identity || [],
     oracleText: extractScryfallOracleText(card),
-    power: card.power,
-    toughness: card.toughness,
-    loyalty: card.loyalty,
+    power: card.power ?? card.card_faces?.[0]?.power,
+    toughness: card.toughness ?? card.card_faces?.[0]?.toughness,
+    loyalty: card.loyalty ?? card.card_faces?.[0]?.loyalty,
     image: extractScryfallImage(card, 'normal'),
     imageBack: extractScryfallBackImage(card),
     foil,
@@ -253,7 +271,7 @@ export function scryfallToDeckCard(
     priceUsd: extractScryfallPriceUsd(card, false),
     edhrecRank: typeof card.edhrec_rank === 'number' ? card.edhrec_rank : undefined,
     reserved: Boolean(card.reserved),
-    producedMana: Array.isArray(card.produced_mana) ? card.produced_mana : undefined,
+    producedMana: Array.isArray(card.produced_mana) ? card.produced_mana : [],
     layout: card.layout,
     qty,
     legalities: card.legalities,
@@ -266,10 +284,11 @@ export function scryfallToWishlistBase(
   card: ScryfallCard,
   wishlistId: string,
   qty = 1,
-  settings: PriceSettings = DEFAULT_PRICE_SETTINGS
+  settings: PriceSettings = DEFAULT_PRICE_SETTINGS,
+  foil = false
 ): Omit<WishlistRecord, 'id' | 'addedAt'> {
   const pricesSnapshot = extractPricesSnapshot(card);
-  const priceEur = computePriceFromSnapshot(pricesSnapshot, false, settings);
+  const priceEur = computePriceFromSnapshot(pricesSnapshot, foil, settings);
   return {
     scryfallId: card.id,
     name: card.name,
@@ -286,7 +305,7 @@ export function scryfallToWishlistBase(
     oracleText: extractScryfallOracleText(card),
     image: extractScryfallImage(card, 'normal'),
     imageBack: extractScryfallBackImage(card),
-    foil: false,
+    foil,
     condition: 'NM',
     language: 'IT',
     qty,
@@ -301,7 +320,180 @@ export function scryfallToWishlistBase(
   };
 }
 
-const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const delay = (ms: number): Promise<void> => new Promise<void>((r) => setTimeout(r, ms));
+
+function makeAbortError(): Error {
+  const err = new Error('Richiesta annullata');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      ((err as { name?: string }).name === 'AbortError' ||
+        (err as { code?: number }).code === 20)
+  );
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return delay(ms);
+  if (signal.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function createRequestSignal(callerSignal?: AbortSignal, timeoutMs = 12000): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  if (!callerSignal) {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  if (callerSignal.aborted) {
+    controller.abort(callerSignal.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('Timeout Scryfall')), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
+function escapeScryfallQuoted(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Normalizes smart quotes, typographic dashes, extra spaces, and single spaced slashes (" / " -> " // ")
+ * before sending a card-name search to Scryfall.
+ */
+export function sanitizeCardSearchInput(raw: string): string {
+  return (raw || '')
+    .replace(/[’‘`´]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+\/\s+/g, ' // ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Strips common copy-pasted decklist/marketplace decorations from a card name:
+ * leading quantities ("1x Sol Ring"), trailing set/collector ("Sol Ring (CMM) 410"),
+ * foil markers ("*F*"), custom tags ("#Ramp"), and variant suffixes ("- Borderless").
+ */
+export function stripDecklistDecorations(raw: string): string {
+  let s = sanitizeCardSearchInput(raw);
+  // Leading copy quantity (1-99) only when followed by a letter (preserves cards like "1996 World Champion")
+  s = s.replace(/^\d{1,2}\s*[xX×]?\s+(?=[A-Za-zÀ-ÿ'"!])/, '');
+  // Strip inline tags like #Ramp or ^Have^
+  s = s.replace(/\s+#\S+/g, '').replace(/\s+\^[^^]*\^/g, '');
+  // Strip trailing foil/etched flags
+  s = s.replace(/\s+\*[FE]\*\s*$/i, '');
+  // Strip trailing set code + optional collector number: (CMM) 410 or [MH3] 123
+  s = s.replace(/\s+[\[(][A-Za-z0-9]{2,6}[\])](?:\s+[A-Za-z0-9★†-]+)?\s*$/, '');
+  // Strip trailing marketplace finish/frame suffixes after " - "
+  s = s.replace(
+    /\s+-\s+(?:borderless|showcase|extended\s*art|full\s*art|retro\s*frame|foil(?:\s*etched)?|etched|promo|prerelease|prerelease\s*promo|surge\s*foil|textured\s*foil|serialized|alt\s*art|alternate\s*art|jp\s*alt|anime|halo\s*foil|confetti\s*foil|galaxy\s*foil|rainbow\s*foil|gilded\s*foil|step-and-compleat|oil\s*slick)\b.*$/i,
+    ''
+  );
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+const SCRYFALL_BOOLEAN_WORDS = new Set(['or', 'and', 'not']);
+
+/**
+ * Builds a syntax-safe Scryfall query from a user-typed card name so that:
+ * - boolean words inside card names ("Fight or Flight", "Stand or Fall", "Live or Die") are literal
+ * - punctuation/operators (":", "/", "-", "!", "(", ")", '"', "=", "<", ">") never cause 400 errors
+ * - split/DFC names with "//" stay intact
+ * - omitted commas/apostrophes ("Atraxa Praetors Voice") still match via token search.
+ */
+export function buildSafeScryfallNameQuery(nameInput: string, extraFilter = ''): string {
+  const clean = sanitizeCardSearchInput(nameInput);
+  const suffix = extraFilter.trim();
+  if (!clean) return suffix;
+
+  let nameClause: string;
+  if (clean.includes('//')) {
+    nameClause = `"${escapeScryfallQuoted(clean)}"`;
+  } else {
+    const tokens = clean.split(' ').filter(Boolean);
+    const safeTokens = tokens.map((tok) => {
+      const lower = tok.toLowerCase();
+      const needsQuoting =
+        SCRYFALL_BOOLEAN_WORDS.has(lower) ||
+        tok.startsWith('-') ||
+        tok.startsWith('+') ||
+        tok.startsWith('!') ||
+        /[:/<>=()"{}\\]/.test(tok);
+      return needsQuoting ? `"${escapeScryfallQuoted(tok)}"` : tok;
+    });
+    nameClause = safeTokens.join(' ');
+  }
+
+  return suffix ? `${nameClause} ${suffix}` : nameClause;
+}
+
+function getCardNameMatchScore(card: ScryfallCard, normQuery: string): number {
+  if (!normQuery) return 4;
+  const fullNames = [card.name, card.printed_name].filter((v): v is string => Boolean(v));
+  const normFulls = fullNames.map((n) => normalizeSearchText(n));
+  if (normFulls.some((n) => n === normQuery)) return 0;
+
+  const faceNames: string[] = [];
+  for (const n of fullNames) {
+    if (n.includes('//')) {
+      for (const part of n.split('//')) {
+        if (part.trim()) faceNames.push(part.trim());
+      }
+    }
+  }
+  if (Array.isArray(card.card_faces)) {
+    for (const face of card.card_faces) {
+      if (face.name) faceNames.push(face.name);
+      if (face.printed_name) faceNames.push(face.printed_name);
+    }
+  }
+  const normFaces = faceNames.map((n) => normalizeSearchText(n));
+  if (normFaces.some((n) => n === normQuery)) return 1;
+
+  if (normFulls.some((n) => n.startsWith(normQuery)) || normFaces.some((n) => n.startsWith(normQuery))) {
+    return 2;
+  }
+  if (normFulls.some((n) => n.includes(normQuery)) || normFaces.some((n) => n.includes(normQuery))) {
+    return 3;
+  }
+  return 4;
+}
+
+/**
+ * Ranks Scryfall search results so exact full-name and face-name matches always appear first,
+ * preserving Scryfall's popularity order (order=edhrec) within each relevance tier.
+ */
+export function rankCardSearchResults(cards: ScryfallCard[], rawQuery: string): ScryfallCard[] {
+  const normQ = normalizeSearchText(rawQuery);
+  if (!normQ || cards.length <= 1) return cards;
+  return [...cards].sort((a, b) => getCardNameMatchScore(a, normQ) - getCardNameMatchScore(b, normQ));
+}
 
 export async function searchScryfall(
   query: string,
@@ -311,8 +503,12 @@ export async function searchScryfall(
     dir?: string;
     unique?: 'cards' | 'prints';
     includeMultilingual?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<ScryfallSearchResponse> {
+  if (options?.signal?.aborted) {
+    throw makeAbortError();
+  }
   const params = new URLSearchParams();
   params.set('q', query);
   if (options?.page && options.page > 1) params.set('page', String(options.page));
@@ -321,21 +517,274 @@ export async function searchScryfall(
   if (options?.unique) params.set('unique', options.unique);
   if (options?.includeMultilingual) params.set('include_multilingual', 'true');
 
-  const res = await fetch(`https://api.scryfall.com/cards/search?${params.toString()}`);
-  if (res.status === 404) {
-    return { data: [], has_more: false, total_cards: 0 };
+  const url = `https://api.scryfall.com/cards/search?${params.toString()}`;
+  let res: Response | null = null;
+  let lastCleanup: (() => void) | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (options?.signal?.aborted) {
+      throw makeAbortError();
+    }
+    const { signal, cleanup } = createRequestSignal(options?.signal, 12000);
+    lastCleanup = cleanup;
+    try {
+      res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+    } catch (err) {
+      cleanup();
+      lastCleanup = null;
+      if (options?.signal?.aborted || isAbortError(err)) {
+        throw makeAbortError();
+      }
+      if (attempt < 3) {
+        await delayWithAbort(400 * attempt, options?.signal);
+        continue;
+      }
+      throw err;
+    }
+    if (res.status === 429 || res.status >= 500) {
+      cleanup();
+      lastCleanup = null;
+      if (attempt < 3) {
+        const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+        const waitMs = Math.min(5000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * attempt);
+        await delayWithAbort(waitMs, options?.signal);
+        continue;
+      }
+    }
+    break;
   }
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.details || `Errore Scryfall (${res.status})`);
+  try {
+    if (!res) {
+      throw new Error('Errore di rete verso Scryfall');
+    }
+    if (res.status === 404) {
+      return { data: [], has_more: false, total_cards: 0 };
+    }
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.details || `Errore Scryfall (${res.status})`);
+    }
+    const json = await res.json().catch(() => null);
+    return {
+      data: Array.isArray(json?.data) ? json.data : [],
+      has_more: Boolean(json?.has_more),
+      total_cards: Number(json?.total_cards || 0),
+      next_page: typeof json?.next_page === 'string' ? json.next_page : undefined,
+    };
+  } finally {
+    lastCleanup?.();
   }
-  return res.json();
+}
+
+export async function fetchCardNamedFuzzy(
+  name: string,
+  signal?: AbortSignal
+): Promise<ScryfallCard | null> {
+  const clean = sanitizeCardSearchInput(name);
+  if (clean.length < 2) return null;
+  if (signal?.aborted) throw makeAbortError();
+  const { signal: reqSignal, cleanup } = createRequestSignal(signal, 8000);
+  try {
+    const res = await fetch(
+      `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}`,
+      { headers: { Accept: 'application/json' }, signal: reqSignal }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json().catch(() => null)) as ScryfallCard | null;
+    return json && typeof json.id === 'string' && typeof json.name === 'string' ? json : null;
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) throw makeAbortError();
+    return null;
+  } finally {
+    cleanup();
+  }
+}
+
+const cardNameSearchCache = new Map<string, { ts: number; data: ScryfallCard[] }>();
+const CARD_SEARCH_CACHE_TTL_MS = 2 * 60 * 1000;
+const CARD_SEARCH_CACHE_MAX = 120;
+
+export function clearCardSearchCache(): void {
+  cardNameSearchCache.clear();
+}
+
+function getCachedCardSearch(key: string): ScryfallCard[] | null {
+  const hit = cardNameSearchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > CARD_SEARCH_CACHE_TTL_MS) {
+    cardNameSearchCache.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+function setCachedCardSearch(key: string, data: ScryfallCard[]): void {
+  if (cardNameSearchCache.size >= CARD_SEARCH_CACHE_MAX) {
+    const first = cardNameSearchCache.keys().next().value;
+    if (first) cardNameSearchCache.delete(first);
+  }
+  cardNameSearchCache.set(key, { ts: Date.now(), data });
+}
+
+function mergeUniqueCards(primary: ScryfallCard[], extra: ScryfallCard[]): ScryfallCard[] {
+  const seen = new Set<string>();
+  const out: ScryfallCard[] = [];
+  for (const c of [...extra, ...primary]) {
+    if (!seen.has(c.id)) {
+      seen.add(c.id);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resilient card-name search for all app search bars (Collection, Add Card modal, Deck builder, Trade, etc.):
+ * - Sanitizes Scryfall syntax tokens ("or", ":", "/", "-", quotes, smart apostrophes)
+ * - Rescues exact full-name matches buried by popularity ordering (e.g. "Ice", "Fire", "Opt")
+ * - Falls back smoothly for split/DFC names, copy-pasted decklist lines, typos (/cards/named?fuzzy),
+ *   and non-paper printings when strict search returns 0 results
+ * - Supports AbortSignal cancellation and short-TTL caching to prevent Scryfall 429 rate limits.
+ */
+export async function searchCardsByName(
+  rawQuery: string,
+  options?: {
+    extraFilter?: string;
+    limit?: number;
+    includeMultilingual?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<ScryfallCard[]> {
+  const cleaned = sanitizeCardSearchInput(rawQuery);
+  if (cleaned.length < 2) return [];
+  if (options?.signal?.aborted) throw makeAbortError();
+
+  const extraFilter = (options?.extraFilter ?? 'game:paper').trim();
+  const includeMultilingual = options?.includeMultilingual ?? true;
+  const limit = options?.limit;
+  const cacheKey = `${extraFilter}|${includeMultilingual ? '1' : '0'}|${cleaned.toLowerCase()}`;
+
+  const cached = getCachedCardSearch(cacheKey);
+  if (cached) {
+    return limit ? cached.slice(0, limit) : cached;
+  }
+
+  const primaryQuery = buildSafeScryfallNameQuery(cleaned, extraFilter);
+  let res = await searchScryfall(primaryQuery, {
+    order: 'edhrec',
+    includeMultilingual,
+    signal: options?.signal,
+  });
+
+  let cards = res.data;
+
+  // If a "//" quoted phrase had 0 hits (e.g. slight punctuation omission on a DFC), retry with safe tokens
+  if (cards.length === 0 && cleaned.includes('//')) {
+    const looseSplit = cleaned.replace(/\s*\/\/\s*/g, ' ').trim();
+    if (looseSplit.length >= 2) {
+      const looseRes = await searchScryfall(buildSafeScryfallNameQuery(looseSplit, extraFilter), {
+        order: 'edhrec',
+        includeMultilingual,
+        signal: options?.signal,
+      });
+      cards = looseRes.data;
+      res = looseRes;
+    }
+  }
+
+  // Exact-match rescue: when Scryfall paginated results (has_more), ensure an exact full/face match is never buried
+  const normQ = normalizeSearchText(cleaned);
+  const hasExactHit = cards.some((c) => getCardNameMatchScore(c, normQ) <= 1);
+  if (cards.length > 0 && !hasExactHit && res.has_more) {
+    try {
+      const exactQ = `!"${escapeScryfallQuoted(cleaned)}"${extraFilter ? ` ${extraFilter}` : ''}`;
+      const exactRes = await searchScryfall(exactQ, {
+        includeMultilingual,
+        signal: options?.signal,
+      });
+      if (exactRes.data.length > 0) {
+        cards = mergeUniqueCards(cards, exactRes.data);
+      }
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+    }
+  }
+
+  // Zero-result progressive fallbacks
+  if (cards.length === 0) {
+    // 1. DFC / Split front face fallback
+    if (cleaned.includes('//')) {
+      const front = cleaned.split('//')[0].trim();
+      if (front.length >= 2) {
+        const frontRes = await searchScryfall(buildSafeScryfallNameQuery(front, extraFilter), {
+          order: 'edhrec',
+          includeMultilingual,
+          signal: options?.signal,
+        });
+        cards = frontRes.data;
+      }
+    }
+
+    // 2. Strip copy-pasted decklist/marketplace decorations ("1x Sol Ring (CMM)", "Name - Borderless")
+    const stripped = stripDecklistDecorations(cleaned);
+    if (cards.length === 0 && stripped.length >= 2 && stripped.toLowerCase() !== cleaned.toLowerCase()) {
+      const strippedRes = await searchScryfall(buildSafeScryfallNameQuery(stripped, extraFilter), {
+        order: 'edhrec',
+        includeMultilingual,
+        signal: options?.signal,
+      });
+      cards = strippedRes.data;
+    }
+
+    // 3. Fuzzy named endpoint fallback (handles typos & minor word mismatches)
+    if (cards.length === 0) {
+      const fuzzyCandidate = stripped.length >= 2 ? stripped : cleaned;
+      const fuzzyCard = await fetchCardNamedFuzzy(fuzzyCandidate, options?.signal);
+      if (fuzzyCard) {
+        const nonPaperFilter = extraFilter.replace(/\bgame:paper\b/gi, '').replace(/\s+/g, ' ').trim();
+        if (nonPaperFilter) {
+          try {
+            const verified = await searchScryfall(
+              `!"${escapeScryfallQuoted(fuzzyCard.name)}" ${extraFilter}`,
+              { includeMultilingual, signal: options?.signal }
+            );
+            cards = verified.data;
+          } catch (err) {
+            if (isAbortError(err)) throw err;
+          }
+        } else {
+          cards = [fuzzyCard];
+        }
+      }
+    }
+
+    // 4. Relax game:paper filter if user explicitly searched a digital/Arena/special card
+    if (cards.length === 0 && /\bgame:paper\b/i.test(extraFilter)) {
+      const relaxedFilter = extraFilter.replace(/\bgame:paper\b/gi, '').replace(/\s+/g, ' ').trim();
+      const targetName = stripped.length >= 2 ? stripped : cleaned;
+      const relaxedRes = await searchScryfall(buildSafeScryfallNameQuery(targetName, relaxedFilter), {
+        order: 'edhrec',
+        includeMultilingual,
+        signal: options?.signal,
+      });
+      cards = relaxedRes.data;
+    }
+  }
+
+  const ranked = rankCardSearchResults(cards, stripDecklistDecorations(cleaned) || cleaned);
+  if (ranked.length > 0) {
+    setCachedCardSearch(cacheKey, ranked);
+  }
+  return limit ? ranked.slice(0, limit) : ranked;
 }
 
 export async function autocompleteScryfall(query: string): Promise<string[]> {
   if (!query || query.trim().length < 2) return [];
   const res = await fetch(
-    `https://api.scryfall.com/cards/autocomplete?q=${encodeURIComponent(query.trim())}`
+    `https://api.scryfall.com/cards/autocomplete?q=${encodeURIComponent(query.trim())}`,
+    { signal: AbortSignal.timeout(8000) }
   );
   if (!res.ok) return [];
   const json = await res.json();
@@ -343,9 +792,20 @@ export async function autocompleteScryfall(query: string): Promise<string[]> {
 }
 
 export async function fetchCardPrintings(cardName: string): Promise<ScryfallCard[]> {
-  const q = `!"${cardName.split('//')[0].trim()}" game:paper`;
-  const res = await searchScryfall(q, { unique: 'prints', order: 'released', dir: 'desc' });
-  return res.data;
+  const fullClean = cardName.trim();
+  const qFull = `!"${escapeScryfallQuoted(fullClean)}" game:paper`;
+  const res = await searchScryfall(qFull, { unique: 'prints', order: 'released', dir: 'desc' });
+  if (res.data.length > 0 || !fullClean.includes('//')) {
+    return res.data;
+  }
+  // Fallback to front face for DFCs if full name returned no printings
+  const front = fullClean.split('//')[0].trim();
+  const resFront = await searchScryfall(`!"${escapeScryfallQuoted(front)}" game:paper`, {
+    unique: 'prints',
+    order: 'released',
+    dir: 'desc',
+  });
+  return resFront.data;
 }
 
 export interface ScryfallRuling {
@@ -356,59 +816,107 @@ export interface ScryfallRuling {
 }
 
 const rulingsCache = new Map<string, ScryfallRuling[]>();
+const MAX_RULINGS_CACHE = 500;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function setRulingsCache(key: string, list: ScryfallRuling[]) {
+  if (rulingsCache.size >= MAX_RULINGS_CACHE) {
+    const first = rulingsCache.keys().next().value;
+    if (first) rulingsCache.delete(first);
+  }
+  rulingsCache.set(key, list);
+}
 
 export async function fetchCardRulings(
   scryfallId?: string,
   cardName?: string
 ): Promise<ScryfallRuling[]> {
-  const frontName = (cardName || '').split('//')[0].trim();
+  const fullName = (cardName || '').trim();
+  const frontName = fullName.split('//')[0].trim();
   const validUuid = scryfallId && UUID_REGEX.test(scryfallId) ? scryfallId : undefined;
-  const cacheKey = (validUuid || frontName).toLowerCase();
+  const cacheKey = (validUuid || fullName || frontName).toLowerCase();
   if (!cacheKey) return [];
 
   if (rulingsCache.has(cacheKey)) {
     return rulingsCache.get(cacheKey)!;
   }
 
-  let rulingsUrl = validUuid ? `https://api.scryfall.com/cards/${validUuid}/rulings` : '';
+  const rulingsUrl = validUuid ? `https://api.scryfall.com/cards/${validUuid}/rulings` : '';
+  let lastNetworkError: Error | null = null;
 
   if (rulingsUrl) {
     try {
-      const res = await fetch(rulingsUrl);
+      const res = await fetch(rulingsUrl, { signal: AbortSignal.timeout(10000) });
       if (res.ok) {
-        const json = await res.json();
-        const list = ((json.data || []) as ScryfallRuling[]).sort((a, b) =>
+        const json = await res.json().catch(() => null);
+        const list = (Array.isArray(json?.data) ? (json.data as ScryfallRuling[]) : []).sort((a, b) =>
           (b.published_at || '').localeCompare(a.published_at || '')
         );
-        rulingsCache.set(cacheKey, list);
+        setRulingsCache(cacheKey, list);
         return list;
       }
-    } catch {
-      // Fallback to name lookup below
+      if (res.status === 429 || res.status >= 500) {
+        lastNetworkError = new Error(`Errore Scryfall (${res.status})`);
+      }
+    } catch (err) {
+      lastNetworkError = err instanceof Error ? err : new Error('Errore di rete verso Scryfall');
     }
   }
 
-  if (!frontName) return [];
+  if (!fullName) {
+    if (lastNetworkError) throw lastNetworkError;
+    return [];
+  }
 
-  const namedRes = await fetch(
-    `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(frontName)}`
-  );
-  if (!namedRes.ok) return [];
-  const cardJson = (await namedRes.json()) as { rulings_uri?: string; id?: string };
-  const uri =
-    cardJson.rulings_uri ||
-    (cardJson.id ? `https://api.scryfall.com/cards/${cardJson.id}/rulings` : '');
-  if (!uri) return [];
+  // Try full card name first (preserves Split cards like "Wear // Tear"), then fall back to front face for DFCs
+  const lookupCandidates =
+    fullName.includes('//') && frontName && frontName !== fullName
+      ? [fullName, frontName]
+      : [fullName];
 
-  const rRes = await fetch(uri);
-  if (!rRes.ok) return [];
-  const rJson = await rRes.json();
-  const list = ((rJson.data || []) as ScryfallRuling[]).sort((a, b) =>
+  let cardJson: { rulings_uri?: string; id?: string } | null = null;
+  for (const candidate of lookupCandidates) {
+    try {
+      const namedRes = await fetch(
+        `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(candidate)}`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      if (namedRes.ok) {
+        cardJson = (await namedRes.json().catch(() => null)) as { rulings_uri?: string; id?: string } | null;
+        if (cardJson) break;
+      } else if (namedRes.status === 429 || namedRes.status >= 500) {
+        lastNetworkError = new Error(`Errore Scryfall (${namedRes.status})`);
+      }
+    } catch (err) {
+      lastNetworkError = err instanceof Error ? err : new Error('Errore di rete verso Scryfall');
+    }
+  }
+
+  if (!cardJson) {
+    if (lastNetworkError) throw lastNetworkError;
+    return [];
+  }
+
+  const rawUri = cardJson?.rulings_uri || '';
+  const safeRulingsUri = rawUri.startsWith('https://api.scryfall.com/')
+    ? rawUri
+    : cardJson?.id && UUID_REGEX.test(cardJson.id)
+    ? `https://api.scryfall.com/cards/${cardJson.id}/rulings`
+    : '';
+  if (!safeRulingsUri) return [];
+
+  await delay(80);
+  const rRes = await fetch(safeRulingsUri, { signal: AbortSignal.timeout(10000) });
+  if (rRes.status === 404) return [];
+  if (!rRes.ok) {
+    throw new Error(`Errore Scryfall (${rRes.status})`);
+  }
+  const rJson = await rRes.json().catch(() => null);
+  const list = (Array.isArray(rJson?.data) ? (rJson.data as ScryfallRuling[]) : []).sort((a, b) =>
     (b.published_at || '').localeCompare(a.published_at || '')
   );
-  rulingsCache.set(cacheKey, list);
-  if (frontName) rulingsCache.set(frontName.toLowerCase(), list);
+  setRulingsCache(cacheKey, list);
+  if (fullName) setRulingsCache(fullName.toLowerCase(), list);
   return list;
 }
 
@@ -431,6 +939,7 @@ export interface ResolvedCardLookup {
   bySetNum: Map<string, ScryfallCard>;
   byNameSet: Map<string, ScryfallCard>;
   byName: Map<string, ScryfallCard>;
+  byFrontName?: Map<string, ScryfallCard>;
 }
 
 function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup): ResolvedCardLookup {
@@ -439,7 +948,9 @@ function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup):
     bySetNum: new Map(),
     byNameSet: new Map(),
     byName: new Map(),
+    byFrontName: new Map(),
   };
+  if (!lookup.byFrontName) lookup.byFrontName = new Map();
   for (const sc of cards) {
     lookup.byId.set(sc.id, sc);
     if (sc.set && sc.collector_number) {
@@ -449,12 +960,22 @@ function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup):
     const normFront = sc.name.includes('//') ? normalizeCardName(sc.name.split('//')[0]) : normFull;
     if (sc.set) {
       lookup.byNameSet.set(`${normFull}|${sc.set.toLowerCase()}`, sc);
-      lookup.byNameSet.set(`${normFront}|${sc.set.toLowerCase()}`, sc);
+      if (normFront !== normFull && !lookup.byNameSet.has(`${normFront}|${sc.set.toLowerCase()}`)) {
+        lookup.byNameSet.set(`${normFront}|${sc.set.toLowerCase()}`, sc);
+      }
     }
     if (!lookup.byName.has(normFull)) lookup.byName.set(normFull, sc);
-    if (!lookup.byName.has(normFront)) lookup.byName.set(normFront, sc);
+    if (normFront !== normFull && !lookup.byFrontName.has(normFront)) {
+      lookup.byFrontName.set(normFront, sc);
+    }
     if (sc.printed_name) {
-      lookup.byName.set(normalizeCardName(sc.printed_name), sc);
+      const pn = normalizeCardName(sc.printed_name);
+      if (!lookup.byName.has(pn)) lookup.byName.set(pn, sc);
+    }
+    const facePrinted = sc.card_faces?.[0]?.printed_name;
+    if (facePrinted) {
+      const fpn = normalizeCardName(facePrinted);
+      if (!lookup.byFrontName.has(fpn)) lookup.byFrontName.set(fpn, sc);
     }
   }
   return lookup;
@@ -475,7 +996,12 @@ export function findResolvedCard(entry: ResolvableEntry, lookup: ResolvedCardLoo
     const m = lookup.byNameSet.get(`${normFull}|${setLow}`) || lookup.byNameSet.get(`${normFront}|${setLow}`);
     if (m) return m;
   }
-  return lookup.byName.get(normFull) || lookup.byName.get(normFront);
+  return (
+    lookup.byName.get(normFull) ||
+    lookup.byName.get(normFront) ||
+    lookup.byFrontName?.get(normFull) ||
+    lookup.byFrontName?.get(normFront)
+  );
 }
 
 /**
@@ -497,11 +1023,17 @@ export async function resolveScryfallBatch(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ identifiers: chunk }),
+          signal: AbortSignal.timeout(15000),
         });
         if (res.status === 429 || res.status >= 500) {
-          const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
-          const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * attempts;
-          await delay(waitMs);
+          if (attempts < 4) {
+            const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+            const waitMs = Math.min(
+              10000,
+              Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * attempts
+            );
+            await delay(waitMs);
+          }
           continue;
         }
         if (res.ok) {
@@ -535,7 +1067,8 @@ export async function resolveScryfallEntriesBatch(
   const seen = new Set<string>();
 
   for (const e of entries) {
-    const cleanName = e.name.split('//')[0].trim();
+    // Keep full card name (including "Wear // Tear", "Fire // Ice") so Scryfall resolves Split cards accurately!
+    const fullName = e.name.trim();
     const setLow = e.setCode && e.setCode !== '???' ? e.setCode.toLowerCase() : '';
     const validUuid = e.scryfallId && UUID_REGEX.test(e.scryfallId) ? e.scryfallId : undefined;
     if (validUuid) {
@@ -550,17 +1083,17 @@ export async function resolveScryfallEntriesBatch(
         seen.add(k);
         identifiers.push({ set: setLow, collector_number: e.collectorNumber });
       }
-    } else if (setLow && cleanName) {
-      const k = `ns:${normalizeCardName(cleanName)}|${setLow}`;
+    } else if (setLow && fullName) {
+      const k = `ns:${normalizeCardName(fullName)}|${setLow}`;
       if (!seen.has(k)) {
         seen.add(k);
-        identifiers.push({ name: cleanName, set: setLow });
+        identifiers.push({ name: fullName, set: setLow });
       }
-    } else if (cleanName) {
-      const k = `n:${normalizeCardName(cleanName)}`;
+    } else if (fullName) {
+      const k = `n:${normalizeCardName(fullName)}`;
       if (!seen.has(k)) {
         seen.add(k);
-        identifiers.push({ name: cleanName });
+        identifiers.push({ name: fullName });
       }
     }
   }
@@ -568,11 +1101,15 @@ export async function resolveScryfallEntriesBatch(
   const pass1Cards = await resolveScryfallBatch(identifiers, onProgress);
   const lookup = indexResolvedCards(pass1Cards);
 
-  // Pass 2: retry missed printings by name only
+  // Pass 2: retry missed printings by full name AND front-face name (for DFCs where only front face is accepted)
   const missedNames = new Set<string>();
   for (const e of entries) {
     if (!findResolvedCard(e, lookup) && e.name.trim()) {
-      missedNames.add(e.name.split('//')[0].trim());
+      const full = e.name.trim();
+      missedNames.add(full);
+      if (full.includes('//')) {
+        missedNames.add(full.split('//')[0].trim());
+      }
     }
   }
   if (missedNames.size > 0) {
@@ -585,20 +1122,31 @@ export async function resolveScryfallEntriesBatch(
   const stillMissed: string[] = [];
   for (const e of entries) {
     if (!findResolvedCard(e, lookup) && e.name.trim()) {
-      const n = e.name.split('//')[0].trim();
+      const n = e.name.trim();
       if (!stillMissed.includes(n)) stillMissed.push(n);
     }
   }
-  if (stillMissed.length > 0 && stillMissed.length <= 15 && entries.length <= 200) {
+  if (stillMissed.length > 0 && stillMissed.length <= 15) {
     for (const localName of stillMissed) {
       try {
-        const res = await searchScryfall(`"${localName}"`, {
+        const res = await searchScryfall(`!"${escapeScryfallQuoted(localName)}"`, {
           unique: 'cards',
           includeMultilingual: true,
         });
-        if (res.data[0]) {
-          indexResolvedCards([res.data[0]], lookup);
-          lookup.byName.set(normalizeCardName(localName), res.data[0]);
+        const best = res.data[0];
+        if (best) {
+          indexResolvedCards([best], lookup);
+          lookup.byName.set(normalizeCardName(localName), best);
+        } else {
+          // Looser localized fallback only when exact printed/english match fails
+          const loose = await searchScryfall(`"${escapeScryfallQuoted(localName.split('//')[0].trim())}"`, {
+            unique: 'cards',
+            includeMultilingual: true,
+          });
+          if (loose.data[0]) {
+            indexResolvedCards([loose.data[0]], lookup);
+            lookup.byName.set(normalizeCardName(localName), loose.data[0]);
+          }
         }
         await delay(100);
       } catch {
@@ -637,30 +1185,51 @@ export async function syncAllVaultPrices(
 
   const lookup = await resolveScryfallEntriesBatch(allEntries, onProgress);
 
+  const isPrintingMatch = (
+    item: { scryfallId?: string; setCode?: string; collectorNumber?: string },
+    match: ScryfallCard
+  ): boolean => {
+    if (item.scryfallId && item.scryfallId === match.id) return true;
+    const itemSet = (item.setCode || '').trim().toUpperCase();
+    const matchSet = (match.set || '').trim().toUpperCase();
+    if (itemSet && itemSet !== '???' && matchSet && itemSet !== matchSet) {
+      return false;
+    }
+    const itemCn = (item.collectorNumber || '').trim().toLowerCase();
+    const matchCn = (match.collector_number || '').trim().toLowerCase();
+    if (itemSet && itemSet !== '???' && itemCn && matchCn && itemCn !== matchCn) {
+      return false;
+    }
+    return true;
+  };
+
   const nextCollection = collection.map((c) => {
     const match = findResolvedCard(c, lookup);
     if (!match) return c;
+    const exactPrinting = isPrintingMatch(c, match);
     const snap = extractPricesSnapshot(match);
-    const newPrice = computePriceFromSnapshot(snap, c.foil, priceSettings);
+    const hasSnap = Object.keys(snap).length > 0;
+    const newPrice = exactPrinting ? computePriceFromSnapshot(snap, c.foil, priceSettings) : 0;
+    const priceActuallyChanged = newPrice > 0 && Math.abs(newPrice - c.priceEur) >= 0.01;
     return {
       ...c,
-      scryfallId: match.id,
+      scryfallId: exactPrinting ? match.id : c.scryfallId,
       oracleId: match.oracle_id || c.oracleId,
-      printedName: c.printedName || match.printed_name || undefined,
+      printedName: c.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
       image: c.image || extractScryfallImage(match, 'normal'),
       imageBack: c.imageBack || extractScryfallBackImage(match),
       typeLine: c.typeLine || match.type_line,
       manaCost: c.manaCost || extractScryfallManaCost(match),
-      cmc: c.cmc ?? match.cmc,
-      colors: c.colors?.length ? c.colors : match.colors || [],
+      cmc: c.cmc && c.cmc > 0 ? c.cmc : match.cmc ?? c.cmc ?? 0,
+      colors: c.colors?.length ? c.colors : match.colors || match.card_faces?.[0]?.colors || [],
       colorIdentity: c.colorIdentity?.length ? c.colorIdentity : match.color_identity || [],
       oracleText: c.oracleText || extractScryfallOracleText(match),
       legalities: match.legalities || c.legalities,
-      cardmarketUrl: match.purchase_uris?.cardmarket || c.cardmarketUrl,
+      cardmarketUrl: exactPrinting ? match.purchase_uris?.cardmarket || c.cardmarketUrl : c.cardmarketUrl,
       edhrecUrl: match.related_uris?.edhrec || c.edhrecUrl,
-      pricesSnapshot: snap,
-      initialPrice: c.initialPrice && c.initialPrice > 0 ? c.initialPrice : c.priceEur || newPrice,
-      previousPriceEur: c.priceEur > 0 ? c.priceEur : c.previousPriceEur,
+      pricesSnapshot: exactPrinting && hasSnap ? snap : c.pricesSnapshot,
+      initialPrice: c.initialPrice !== undefined && Number.isFinite(c.initialPrice) ? c.initialPrice : c.priceEur || newPrice,
+      previousPriceEur: priceActuallyChanged && c.priceEur > 0 ? c.priceEur : c.previousPriceEur,
       priceEur: newPrice > 0 ? newPrice : c.priceEur,
       updatedAt: Date.now(),
     };
@@ -669,25 +1238,27 @@ export async function syncAllVaultPrices(
   const nextWishlist = wishlist.map((w) => {
     const match = findResolvedCard(w, lookup);
     if (!match) return w;
+    const exactPrinting = isPrintingMatch(w, match);
     const snap = extractPricesSnapshot(match);
-    const newPrice = computePriceFromSnapshot(snap, Boolean(w.foil), priceSettings);
+    const hasSnap = Object.keys(snap).length > 0;
+    const newPrice = exactPrinting ? computePriceFromSnapshot(snap, Boolean(w.foil), priceSettings) : 0;
     return {
       ...w,
-      scryfallId: match.id,
-      printedName: w.printedName || match.printed_name || undefined,
+      scryfallId: exactPrinting ? match.id : w.scryfallId,
+      printedName: w.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
       image: w.image || extractScryfallImage(match, 'normal'),
       imageBack: w.imageBack || extractScryfallBackImage(match),
       typeLine: w.typeLine || match.type_line,
       manaCost: w.manaCost || extractScryfallManaCost(match),
-      cmc: w.cmc ?? match.cmc,
-      colors: w.colors?.length ? w.colors : match.colors || [],
+      cmc: w.cmc && w.cmc > 0 ? w.cmc : match.cmc ?? w.cmc ?? 0,
+      colors: w.colors?.length ? w.colors : match.colors || match.card_faces?.[0]?.colors || [],
       colorIdentity: w.colorIdentity?.length ? w.colorIdentity : match.color_identity || [],
       oracleText: w.oracleText || extractScryfallOracleText(match),
       legalities: match.legalities || w.legalities,
-      cardmarketUrl: match.purchase_uris?.cardmarket || w.cardmarketUrl,
+      cardmarketUrl: exactPrinting ? match.purchase_uris?.cardmarket || w.cardmarketUrl : w.cardmarketUrl,
       edhrecUrl: match.related_uris?.edhrec || w.edhrecUrl,
-      pricesSnapshot: snap,
-      initialPrice: w.initialPrice && w.initialPrice > 0 ? w.initialPrice : w.priceEur || newPrice,
+      pricesSnapshot: exactPrinting && hasSnap ? snap : w.pricesSnapshot,
+      initialPrice: w.initialPrice !== undefined && Number.isFinite(w.initialPrice) ? w.initialPrice : w.priceEur || newPrice,
       priceEur: newPrice > 0 ? newPrice : w.priceEur,
     };
   });
@@ -695,28 +1266,29 @@ export async function syncAllVaultPrices(
   const hydrateDeckCard = (dc: DeckCard): DeckCard => {
     const match = findResolvedCard(dc, lookup);
     if (!match) return dc;
-    const newPrice = extractScryfallPriceEur(match, Boolean(dc.foil), priceSettings);
-    const newUsd = extractScryfallPriceUsd(match, Boolean(dc.foil));
+    const exactPrinting = isPrintingMatch(dc, match);
+    const newPrice = exactPrinting ? extractScryfallPriceEur(match, Boolean(dc.foil), priceSettings) : 0;
+    const newUsd = exactPrinting ? extractScryfallPriceUsd(match, Boolean(dc.foil)) : undefined;
     return {
       ...dc,
-      scryfallId: match.id,
-      printedName: dc.printedName || match.printed_name || undefined,
+      scryfallId: exactPrinting ? match.id : dc.scryfallId,
+      printedName: dc.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
       image: dc.image || extractScryfallImage(match, 'normal'),
       imageBack: dc.imageBack || extractScryfallBackImage(match),
       typeLine: dc.typeLine || match.type_line,
       manaCost: dc.manaCost || extractScryfallManaCost(match),
-      cmc: dc.cmc ?? match.cmc,
-      colors: dc.colors?.length ? dc.colors : match.colors || [],
+      cmc: dc.cmc && dc.cmc > 0 ? dc.cmc : match.cmc ?? dc.cmc ?? 0,
+      colors: dc.colors?.length ? dc.colors : match.colors || match.card_faces?.[0]?.colors || [],
       colorIdentity: dc.colorIdentity?.length ? dc.colorIdentity : match.color_identity || [],
       oracleText: dc.oracleText || extractScryfallOracleText(match),
       legalities: match.legalities || dc.legalities,
-      cardmarketUrl: match.purchase_uris?.cardmarket || dc.cardmarketUrl,
+      cardmarketUrl: exactPrinting ? match.purchase_uris?.cardmarket || dc.cardmarketUrl : dc.cardmarketUrl,
       edhrecUrl: match.related_uris?.edhrec || dc.edhrecUrl,
       priceEur: newPrice > 0 ? newPrice : dc.priceEur,
       priceUsd: newUsd ?? dc.priceUsd,
       edhrecRank: typeof match.edhrec_rank === 'number' ? match.edhrec_rank : dc.edhrecRank,
       reserved: typeof match.reserved === 'boolean' ? match.reserved : dc.reserved,
-      producedMana: Array.isArray(match.produced_mana) ? match.produced_mana : dc.producedMana,
+      producedMana: Array.isArray(match.produced_mana) ? match.produced_mana : dc.producedMana ?? [],
       layout: match.layout || dc.layout,
     };
   };
@@ -746,7 +1318,7 @@ let cachedSetsPromise: Promise<ScryfallSetInfo[]> | null = null;
 
 export async function fetchScryfallSets(): Promise<ScryfallSetInfo[]> {
   if (!cachedSetsPromise) {
-    cachedSetsPromise = fetch('https://api.scryfall.com/sets')
+    cachedSetsPromise = fetch('https://api.scryfall.com/sets', { signal: AbortSignal.timeout(12000) })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
@@ -780,7 +1352,9 @@ export async function fetchScryfallSets(): Promise<ScryfallSetInfo[]> {
 
 export async function fetchSingleSetCardCount(setCode: string): Promise<{ name: string; cardCount: number } | null> {
   try {
-    const res = await fetch(`https://api.scryfall.com/sets/${encodeURIComponent(setCode.toLowerCase())}`);
+    const res = await fetch(`https://api.scryfall.com/sets/${encodeURIComponent(setCode.toLowerCase())}`, {
+      signal: AbortSignal.timeout(10000),
+    });
     if (!res.ok) return null;
     const json = await res.json();
     return {
@@ -807,6 +1381,15 @@ export interface AnalyticsCardMetadata {
 }
 
 const analyticsMetaCache = new Map<string, AnalyticsCardMetadata>();
+const MAX_ANALYTICS_CACHE = 2000;
+
+function getAnalyticsCardKey(c: Pick<DeckCard, 'scryfallId' | 'setCode' | 'collectorNumber' | 'name'>): string {
+  if (c.scryfallId && UUID_REGEX.test(c.scryfallId)) return `id:${c.scryfallId}`;
+  const set = c.setCode && c.setCode !== '???' ? c.setCode.toLowerCase() : '';
+  if (set && c.collectorNumber) return `sc:${set}|${c.collectorNumber.toLowerCase()}`;
+  if (set) return `ns:${normalizeCardName(c.name)}|${set}`;
+  return `n:${normalizeCardName(c.name)}`;
+}
 
 /**
  * Fetches & caches Scryfall analytics metadata (edhrec_rank, prices.usd, reserved,
@@ -824,9 +1407,11 @@ export async function fetchMissingAnalyticsMetadata(
 
   const missing: DeckCard[] = [];
   for (const c of cards) {
-    const key = normalizeCardName(c.name);
+    const key = getAnalyticsCardKey(c);
+    const tl = (c.typeLine || '').toLowerCase();
+    const isBasicType = /\bbasic\b/.test(tl) && /\bland\b/.test(tl);
     const hasAll =
-      (typeof c.edhrecRank === 'number' || c.typeLine?.toLowerCase().includes('basic land')) &&
+      (typeof c.edhrecRank === 'number' || isBasicType) &&
       typeof c.priceUsd === 'number' &&
       Array.isArray(c.producedMana) &&
       typeof c.reserved === 'boolean';
@@ -840,7 +1425,7 @@ export async function fetchMissingAnalyticsMetadata(
     for (const c of missing) {
       const sc = findResolvedCard(c, lookup);
       if (!sc) continue;
-      const key = normalizeCardName(c.name);
+      const key = getAnalyticsCardKey(c);
       const meta: AnalyticsCardMetadata = {
         edhrecRank: typeof sc.edhrec_rank === 'number' ? sc.edhrec_rank : undefined,
         priceUsd: extractScryfallPriceUsd(sc, false),
@@ -854,9 +1439,11 @@ export async function fetchMissingAnalyticsMetadata(
         colorIdentity: sc.color_identity || [],
         oracleText: extractScryfallOracleText(sc),
       };
+      if (analyticsMetaCache.size >= MAX_ANALYTICS_CACHE) {
+        const firstKey = analyticsMetaCache.keys().next().value;
+        if (firstKey) analyticsMetaCache.delete(firstKey);
+      }
       analyticsMetaCache.set(key, meta);
-      const fullKey = normalizeCardName(sc.name);
-      if (fullKey !== key) analyticsMetaCache.set(fullKey, meta);
     }
   }
 
@@ -869,7 +1456,8 @@ export function applyAnalyticsMetadataToDeck(
 ): DeckRecord {
   if (!metaMap.size) return deck;
   const enrich = (c: DeckCard): DeckCard => {
-    const m = metaMap.get(normalizeCardName(c.name));
+    const m =
+      metaMap.get(getAnalyticsCardKey(c)) || metaMap.get(`n:${normalizeCardName(c.name)}`);
     if (!m) return c;
     return {
       ...c,
@@ -879,7 +1467,7 @@ export function applyAnalyticsMetadataToDeck(
       producedMana: c.producedMana ?? m.producedMana,
       layout: c.layout || m.layout,
       manaCost: c.manaCost || m.manaCost,
-      cmc: c.cmc ?? m.cmc,
+      cmc: c.cmc && c.cmc > 0 ? c.cmc : m.cmc ?? c.cmc,
       typeLine: c.typeLine || m.typeLine,
       colors: c.colors?.length ? c.colors : m.colors,
       colorIdentity: c.colorIdentity?.length ? c.colorIdentity : m.colorIdentity,

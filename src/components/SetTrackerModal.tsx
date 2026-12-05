@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Package, Search, Globe, Loader2 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
 import { fetchSingleSetCardCount } from '../lib/scryfall';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 interface SetTrackerModalProps {
   open: boolean;
@@ -11,12 +12,25 @@ interface SetTrackerModalProps {
 
 export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose }) => {
   const collection = useVaultStore((s) => s.collection);
+  const addToast = useVaultStore((s) => s.addToast);
   const [search, setSearch] = useState('');
   const [totalsBySet, setTotalsBySet] = useState<Record<string, { name: string; cardCount: number }>>({});
-  const [loadingSet, setLoadingSet] = useState<string | null>(null);
+  const [loadingSets, setLoadingSets] = useState<Set<string>>(() => new Set());
+  const mountedRef = useRef(true);
+  const { isMobileOrTablet } = useDeviceMode();
 
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setSearch('');
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -25,6 +39,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
   }, [open, onClose]);
 
   const setRows = useMemo(() => {
+    if (!open) return [];
     const map = new Map<
       string,
       {
@@ -53,7 +68,8 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
       }
       const entry = map.get(code)!;
       if (c.setName && entry.name === code) entry.name = c.setName;
-      entry.uniqueNames.add(normalizeCardName(c.name));
+      const cn = (c.collectorNumber || '').trim().toLowerCase();
+      entry.uniqueNames.add(cn ? `#${cn}` : normalizeCardName(c.name));
       const qty = c.qty || 1;
       entry.totalCopies += qty;
       entry.totalValue += (c.priceEur || 0) * qty;
@@ -66,40 +82,72 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
     return Array.from(map.values())
       .filter((s) => !q || s.code.toLowerCase().includes(q) || s.name.toLowerCase().includes(q))
       .sort((a, b) => b.uniqueNames.size - a.uniqueNames.size || b.totalValue - a.totalValue);
-  }, [collection, search]);
+  }, [open, collection, search]);
 
   if (!open) return null;
 
   const handleVerifySet = async (code: string) => {
-    setLoadingSet(code);
+    if (!code || code === '???' || loadingSets.has(code)) return;
+    setLoadingSets((prev) => {
+      const next = new Set(prev);
+      next.add(code);
+      return next;
+    });
     try {
       const info = await fetchSingleSetCardCount(code);
+      if (!mountedRef.current) return;
       if (info) {
         setTotalsBySet((prev) => ({ ...prev, [code]: info }));
+      } else {
+        addToast(`Set "${code}" non trovato su Scryfall o errore di rete.`, 'warning');
+      }
+    } catch {
+      if (mountedRef.current) {
+        addToast(`Errore verifica set "${code}" su Scryfall.`, 'error');
       }
     } finally {
-      setLoadingSet(null);
+      if (mountedRef.current) {
+        setLoadingSets((prev) => {
+          if (!prev.has(code)) return prev;
+          const next = new Set(prev);
+          next.delete(code);
+          return next;
+        });
+      }
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <div>
-            <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-              <Package className="w-5 h-5 text-indigo-400" /> Set Completion Tracker ({setRows.length} set)
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Set Completion Tracker"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="min-w-0">
+            <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2">
+              <Package className="w-5 h-5 text-indigo-400 shrink-0" /> Set Completion Tracker ({setRows.length} set)
             </h3>
             <p className="text-[11px] text-slate-400">
               Monitora il completamento di ogni espansione nella tua collezione.
             </p>
           </div>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            aria-label="Chiudi"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 border-b border-slate-800">
+        <div className="p-4 phone:p-3 border-b border-slate-800 shrink-0">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -112,7 +160,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
           </div>
         </div>
 
-        <div className="p-4 overflow-y-auto space-y-2.5">
+        <div className="p-4 phone:p-3 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto space-y-2.5">
           {setRows.map((s) => {
             const verified = totalsBySet[s.code];
             const uniqueCount = s.uniqueNames.size;
@@ -144,19 +192,21 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
 
                   <div className="flex items-center gap-3">
                     <span className="text-xs font-bold text-emerald-300">{formatEur(s.totalValue)}</span>
-                    <button
-                      type="button"
-                      disabled={loadingSet === s.code}
-                      onClick={() => handleVerifySet(s.code)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      {loadingSet === s.code ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <Globe className="w-3 h-3" />
-                      )}
-                      {verified ? 'Aggiorna %' : 'Verifica % Scryfall'}
-                    </button>
+                    {s.code !== '???' && (
+                      <button
+                        type="button"
+                        disabled={loadingSets.has(s.code)}
+                        onClick={() => handleVerifySet(s.code)}
+                        className="px-2.5 py-1.5 mobile-tablet:py-2 mobile-tablet:px-3 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-[11px] text-indigo-200 font-semibold flex items-center gap-1 cursor-pointer"
+                      >
+                        {loadingSets.has(s.code) ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Globe className="w-3 h-3" />
+                        )}
+                        {verified ? 'Aggiorna %' : 'Verifica % Scryfall'}
+                      </button>
+                    )}
                   </div>
                 </div>
 

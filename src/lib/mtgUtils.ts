@@ -18,12 +18,57 @@ export function formatEur(value: number | undefined | null): string {
   }).format(num);
 }
 
+export function sanitizeExternalUrl(url?: string | null): string | undefined {
+  const raw = (url || '').trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return undefined;
+}
+
 export function normalizeCardName(name: string): string {
   return (name || '')
     .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[’‘`´]/g, "'")
     .toLowerCase()
     .replace(/\s*\/\/\s*/g, ' // ')
     .replace(/\s+/g, ' ');
+}
+
+/**
+ * Punctuation- and diacritic-insensitive normalization for matching user search input
+ * against card names, printed names, sets, oracle text, tags, and notes.
+ */
+export function normalizeSearchText(text: string): string {
+  return (text || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[’‘`´']/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Matches a search query against a haystack using normalized substring OR all-words matching
+ * (so "atraxa praetors voice" matches "Atraxa, Praetors' Voice" and "sol ring cmm" matches Sol Ring [CMM]).
+ */
+export function matchesSearchQuery(haystack: string, query: string): boolean {
+  const normQ = normalizeSearchText(query);
+  if (!normQ) return true;
+  const normH = normalizeSearchText(haystack);
+  if (normH.includes(normQ)) return true;
+  const tokens = normQ.split(' ').filter(Boolean);
+  return tokens.length > 1 && tokens.every((t) => normH.includes(t));
 }
 
 const BASIC_LAND_NAMES = new Set([
@@ -44,6 +89,13 @@ const BASIC_LAND_NAMES = new Set([
   'palude',
   'montagna',
   'foresta',
+  'lande',
+  'pianura innevata',
+  'isola innevata',
+  'palude innevata',
+  'montagna innevata',
+  'foresta innevata',
+  'lande innevate',
 ]);
 
 export function isBasicLandName(name?: string): boolean {
@@ -106,9 +158,16 @@ export function parseColoredManaPips(manaCost?: string): Record<'W' | 'U' | 'B' 
       if (colorParts.length === 2) {
         counts[colorParts[0]] += 0.5;
         counts[colorParts[1]] += 0.5;
+      } else if (colorParts.length === 1 && parts.includes('C')) {
+        // Colorless hybrid {C/W}, {C/U}, etc.
+        counts[colorParts[0]] += 0.5;
+        counts.C += 0.5;
       } else if (colorParts.length === 1) {
         // Phyrexian {U/P} or 2/color {2/W}
         counts[colorParts[0]] += 1;
+      } else if (parts.includes('C')) {
+        // Colorless Phyrexian {C/P} or {2/C}
+        counts.C += 1;
       }
     }
   }
@@ -123,6 +182,12 @@ export function extractManaSymbols(manaCost?: string): string[] {
 
 export type StrategicRole = 'land' | 'ramp' | 'draw' | 'removal' | 'counter' | 'wipe' | 'threat';
 
+export type ExtendedStrategicRole =
+  | StrategicRole
+  | 'protection'
+  | 'tutor'
+  | 'recursion';
+
 export const ROLE_LABELS: Record<StrategicRole, { label: string; icon: string; color: string }> = {
   land: { label: 'Terre', icon: '🏔️', color: '#a3e635' },
   ramp: { label: 'Ramp / Mana', icon: '💎', color: '#10b981' },
@@ -133,35 +198,341 @@ export const ROLE_LABELS: Record<StrategicRole, { label: string; icon: string; c
   threat: { label: 'Minacce / Sinergie', icon: '⚔️', color: '#c084fc' },
 };
 
-export function inferCardStrategicRole(card: {
+export const EXTENDED_ROLE_LABELS: Record<
+  ExtendedStrategicRole,
+  { label: string; icon: string; color: string }
+> = {
+  ...ROLE_LABELS,
+  protection: { label: 'Protezione', icon: '✨', color: '#fbbf24' },
+  tutor: { label: 'Tutori', icon: '🔍', color: '#a78bfa' },
+  recursion: { label: 'Ricorsione', icon: '♻️', color: '#2dd4bf' },
+};
+
+function isModalDfcLandHeuristic(card: {
+  typeLine?: string;
+  oracleText?: string;
+  layout?: string;
+}): boolean {
+  if (card.layout && card.layout !== 'modal_dfc') return false;
+  const tl = (card.typeLine || '').toLowerCase();
+  if (!tl.includes('//')) return false;
+  const parts = tl.split('//');
+  const hasBackLand = parts.slice(1).some((p) => /\bland\b/.test(p));
+  if (!hasBackLand) return false;
+  if (card.layout === 'modal_dfc') return true;
+  const frontType = parts[0] || '';
+  const text = (card.oracleText || '').toLowerCase();
+  if (/\bbattle\b/.test(frontType) || /\btransform\b|\bcraft with\b|\bconvert\b/.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+const KNOWN_DRAW_NAMES = new Set([
+  'rhystic study',
+  'mystic remora',
+  'sylvan library',
+  'necropotence',
+  'the one ring',
+  'esper sentinel',
+  'phyrexian arena',
+  'black market connections',
+  'guardian project',
+  'the great henge',
+  'beast whisperer',
+  'consecrated sphinx',
+  'skullclamp',
+  'trouble in pairs',
+  "sensei's divining top",
+  'brainstorm',
+  'ponder',
+  'preordain',
+  'expressive iteration',
+  "jeska's will",
+]);
+
+const KNOWN_RAMP_NAMES = new Set([
+  'sol ring',
+  'arcane signet',
+  'fellwar stone',
+  'mana vault',
+  'mana crypt',
+  'chrome mox',
+  'mox diamond',
+  'mox amber',
+  'mox opal',
+  'lotus petal',
+  'smothering tithe',
+  'dockside extortionist',
+  'exploration',
+  'burgeoning',
+  'azusa, lost but seeking',
+  'dryad of the ilysian grove',
+  'oracle of mul daya',
+  'wayward swordtooth',
+  'cultivate',
+  "kodama's reach",
+  'three visits',
+  "nature's lore",
+  'farseek',
+  'rampant growth',
+  'skyshroud claim',
+  'chromatic lantern',
+  'thran dynamo',
+  'gilded lotus',
+  'hedron archive',
+  'mind stone',
+  'thought vessel',
+  'commander’s sphere',
+  "commander's sphere",
+  'dark ritual',
+  'cabal ritual',
+  "jeska's will",
+  'birds of paradise',
+  'delighted halfling',
+  'llanowar elves',
+  'elvish mystic',
+  'fyndhorn elves',
+  'bloom tender',
+  'faeburrow elder',
+  'emerald medallion',
+  'ruby medallion',
+  'sapphire medallion',
+  'jet medallion',
+  'pearl medallion',
+]);
+
+const KNOWN_PROTECTION_NAMES = new Set([
+  "teferi's protection",
+  'heroic intervention',
+  'flawless maneuver',
+  'deflecting swat',
+  'lightning greaves',
+  'swiftfoot boots',
+  'boros charm',
+  'clever concealment',
+  'akroma’s will',
+  "akroma's will",
+  'grand crescendo',
+  'and they shall know no fear',
+  'tamiyo’s safekeeping',
+  "tamiyo's safekeeping",
+  'tyvar’s stand',
+  "tyvar's stand",
+  'veil of summer',
+  'mother of runes',
+  'giver of runes',
+  'skrelv, defector mite',
+  'mithril coat',
+  'darksteel plate',
+]);
+
+/**
+ * Multi-role strategic classifier: a single card can cover multiple roles
+ * (e.g. Jeska's Will -> ramp + draw; Farewell -> wipe; Bala Ged Recovery -> land + recursion).
+ * Also honors explicit user custom groups when named with standard role keywords.
+ */
+export function inferCardStrategicRoles(card: {
+  name?: string;
   typeLine?: string;
   oracleText?: string;
   cmc?: number;
-}): StrategicRole {
-  if (isLandCard(card.typeLine)) return 'land';
+  layout?: string;
+  customGroup?: string;
+  customGroups?: string[];
+}): ExtendedStrategicRole[] {
+  const roles = new Set<ExtendedStrategicRole>();
+  const normName = normalizeCardName(card.name || '').split('//')[0].trim();
   const text = (card.oracleText || '').toLowerCase();
   const type = getPrimaryCardTypeLabel(card.typeLine);
   const cmc = Number(card.cmc || 0);
+  const frontIsLand = isLandCard(card.typeLine);
+  const isMdfcLand = !frontIsLand && isModalDfcLandHeuristic(card);
 
-  if (/(destroy|exile) all (creatures|nonland permanents|artifacts|enchantments|permanents)|each creature gets -\d+\/-\d+|deals \d+ damage to each creature/.test(text)) {
-    return 'wipe';
+  if (frontIsLand || isMdfcLand) {
+    roles.add('land');
   }
-  if (/counter target (spell|activated|triggered|noncreature|creature|instant|sorcery)/.test(text)) {
-    return 'counter';
+
+  // Respect user-defined custom groups as additional hints (prefix-friendly for Italian/English labels)
+  const groups = getCardCustomGroups(card);
+  for (const g of groups) {
+    const gl = g.toLowerCase();
+    // Only tag 'land' from custom groups if explicitly land/terre (NOT "Mana Base", which often holds mana rocks!)
+    if (/\b(land|lands|terre|terra)\b/.test(gl) && (frontIsLand || isMdfcLand || !card.typeLine)) {
+      roles.add('land');
+    }
+    if (/\b(ramp|mana|accel|tesor|treasure|rock)/.test(gl) && !frontIsLand) roles.add('ramp');
+    if (/\b(draw|pesc|card advantage|cantrip|impulse)/.test(gl)) roles.add('draw');
+    if (/\b(wipe|board ?wipe|wrath|sweeper|ira\b)/.test(gl)) roles.add('wipe');
+    if (/\b(counter|negate|stack)/.test(gl)) roles.add('counter');
+    if (/\b(removal|rimoz|interaction|interaz|spot)/.test(gl)) roles.add('removal');
+    if (/\b(protect|protez|shield|salvezza)/.test(gl)) roles.add('protection');
+    if (/\b(tutor|ricerca)/.test(gl)) roles.add('tutor');
+    if (/\b(recurs|ricors|reanim|cimitero|graveyard)/.test(gl)) roles.add('recursion');
   }
-  if (/(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker)|target creature gets -\d+\/-\d+|return target .* to its owner's hand/.test(text)) {
-    return 'removal';
+
+  // Pure front-face lands only get custom-group hints + land (keeps mana base counts clean)
+  if (frontIsLand) {
+    return Array.from(roles);
   }
+
+  // For MDFC lands, inspect ONLY front-face spell text for ramp/mana so the back land face never triggers false `ramp`!
+  const spellText = isMdfcLand ? text.split(/\n\s*(?:---|\/\/)\s*\n|\s*\/\/\s*/)[0] : text;
+
+  // 1. Board Wipes
   if (
-    (type === 'Artefatti' && /add \{/.test(text) && cmc <= 3) ||
-    /search your library for.*(basic |forest|plains|island|swamp|mountain|land).*onto the battlefield/.test(text) ||
-    /create .* treasure token/.test(text) ||
-    (/add \{[wubrgc]\}/.test(text) && cmc <= 2)
+    /(destroy|exile|return) all (creatures|nonland permanents|artifacts|enchantments|permanents|non-?[a-z]+ creatures)/.test(
+      text
+    ) ||
+    /(each|all) creatures? get[s]? -[x\d]+\/-[x\d]+/.test(text) ||
+    /deals (\d+|x) damage to each creature/.test(text) ||
+    /each player sacrifices (all|half|two|three|x|\d+) /.test(text) ||
+    /choose one or more —[^]*exile all/.test(text) ||
+    /overload/.test(text) && /(return|destroy|exile) target/.test(text)
   ) {
-    return 'ramp';
+    roles.add('wipe');
   }
-  if (/draw (two|three|four|five|x|\d+) cards|whenever .* draw a card|you may draw a card|draw cards equal/.test(text)) {
-    return 'draw';
+
+  // 2. Counterspells / Stack interaction
+  if (
+    /counter target (spell|activated|triggered|noncreature|creature|instant|sorcery|artifact|enchantment|ability)/.test(
+      text
+    ) ||
+    /exile target spell/.test(text) ||
+    /change the target(s)? of target spell/.test(text)
+  ) {
+    roles.add('counter');
+  }
+
+  // 3. Single-target Removal / Disruption
+  if (
+    /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(text) ||
+    /(destroy|exile) up to (one|two|three|\d+) target (creature|artifact|enchantment|permanent|nonland|planeswalker)/.test(
+      text
+    ) ||
+    /target creature gets -[x\d]+\/-[x\d]+/.test(text) ||
+    /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]* to its owner's hand/.test(text) ||
+    /shuffles? it into (its|their) owner's library/.test(text) ||
+    /put target [^.\n]* on (top|the bottom) of its owner's library/.test(text) ||
+    /target (opponent|player) sacrifices (a|an|two) (creature|permanent|nonland)/.test(text) ||
+    /each opponent sacrifices (a|an) (creature|permanent|nonland)/.test(text) ||
+    /deals (\d+|x) damage to (any target|target creature|target planeswalker|target creature or planeswalker)/.test(
+      text
+    ) ||
+    /fights target creature|deals damage equal to its power to target creature/.test(text) ||
+    (/enchant creature/.test(text) && /loses all abilities|can't attack or block/.test(text))
+  ) {
+    roles.add('removal');
+  }
+
+  // 4. Ramp / Mana acceleration (inspects front-face spellText on MDFC lands!)
+  const producesManaText =
+    /add \{|add (one|two|three|x|\d+) mana of any|any color in your commander|any color among|add an additional/.test(
+      spellText
+    );
+  const reducesSpellCost =
+    /(spells|creature spells|instant and sorcery spells|artifact spells|enchantment spells) you cast cost \{\d+\} less to cast/.test(
+      spellText
+    );
+  const extraLandDrop =
+    /you may play an additional land|play (an )?additional lands?/.test(spellText) ||
+    /put a(n)? (basic )?land card from your hand onto the battlefield/.test(spellText);
+  const landRampSearch =
+    /search your library for[^.\n]*(basic |forest|plains|island|swamp|mountain|land)[^.\n]*onto the battlefield/.test(
+      spellText
+    );
+  const treasureGen =
+    /create[^.\n]*treasure token/.test(spellText) &&
+    (/you create[^.\n]*treasure token/.test(spellText) ||
+      !/(?:its controller|that player|an? opponent|each opponent|opponents?|target player) (?:each )?creates?[^.\n]*treasure token/.test(
+        spellText
+      ));
+
+  if (
+    KNOWN_RAMP_NAMES.has(normName) ||
+    (type === 'Artefatti' && producesManaText && (cmc <= 4 || /add \{.\}\{.\}|three mana/.test(text))) ||
+    (producesManaText && cmc <= 3) ||
+    landRampSearch ||
+    extraLandDrop ||
+    treasureGen ||
+    reducesSpellCost
+  ) {
+    roles.add('ramp');
+  }
+
+  // 5. Card Draw / Card Advantage
+  const standardDraw =
+    /draw (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(text) ||
+    /whenever [^.\n]* draw a card/.test(text) ||
+    /at the beginning of [^.\n]* draw (a|two|\d+) card/.test(text) ||
+    /you may draw (a|two|three|x|\d+) card/.test(text) ||
+    /draw (a card|cards) (equal|for each)/.test(text) ||
+    /deals combat damage to a player[^.\n]*draw a card/.test(text);
+  const impulseDraw =
+    /exile the top (card|two|three|four|x|\d+)[^.\n]*of your library[^.\n]*(you may play|you may cast)/.test(
+      text
+    );
+  const cantripOrFilter =
+    (/look at the top (three|four|five|\d+) cards of your library/.test(text) &&
+      /put (one|two|up to two|any number)[^.\n]*into your hand/.test(text)) ||
+    (/reveal the top [^.\n]*put [^.\n]*into your hand/.test(text) && cmc <= 4);
+
+  if (KNOWN_DRAW_NAMES.has(normName) || standardDraw || impulseDraw || cantripOrFilter) {
+    roles.add('draw');
+  }
+
+  // 6. Protection / Defensive utility
+  if (
+    KNOWN_PROTECTION_NAMES.has(normName) ||
+    /gain(s)? (hexproof|indestructible|shroud|protection from)/.test(text) ||
+    /phases out/.test(text) ||
+    /prevent all (combat )?damage that would be dealt to/.test(text) ||
+    /(equipped|enchanted) creature has (hexproof|shroud|indestructible)/.test(text) ||
+    /can't be the target of spells or abilities your opponents control/.test(text)
+  ) {
+    roles.add('protection');
+  }
+
+  // 7. Non-land Tutors
+  if (
+    /search your library for (a|an|up to) /.test(text) &&
+    !/search your library for (?:a |an |up to [a-z0-9 ]+ )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)\b/.test(
+      text
+    )
+  ) {
+    roles.add('tutor');
+  }
+
+  // 8. Graveyard Recursion
+  if (
+    /return target [^.\n]*card from your graveyard to (your hand|the battlefield)/.test(text) ||
+    /return up to [^.\n]*from your graveyard to (your hand|the battlefield)/.test(text) ||
+    /you may cast [^.\n]*from your graveyard/.test(text)
+  ) {
+    roles.add('recursion');
+  }
+
+  if (roles.size === 0) {
+    roles.add('threat');
+  }
+
+  return Array.from(roles);
+}
+
+export function inferCardStrategicRole(card: {
+  name?: string;
+  typeLine?: string;
+  oracleText?: string;
+  cmc?: number;
+  layout?: string;
+  customGroup?: string;
+  customGroups?: string[];
+}): StrategicRole {
+  if (isLandCard(card.typeLine)) return 'land';
+  const roles = inferCardStrategicRoles(card);
+  const priority: StrategicRole[] = ['wipe', 'counter', 'removal', 'ramp', 'draw', 'threat'];
+  for (const p of priority) {
+    if (roles.includes(p)) return p;
   }
   return 'threat';
 }
@@ -186,12 +557,22 @@ export function buildCardmarketSearchUrl(cardName: string, setName?: string): st
   return setName ? `${base}&mode=gallery` : base;
 }
 
-export function buildEdhrecUrl(cardName: string): string {
-  const slug = cardName
-    .split('//')[0]
-    .trim()
+export function buildEdhrecUrl(cardName: string, layout?: string): string {
+  const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
+  const useBothHalves =
+    parts.length === 2 &&
+    (layout === 'split' ||
+      (!layout &&
+        parts[0].length <= 16 &&
+        parts[1].length <= 16 &&
+        !parts[0].includes(',') &&
+        !parts[1].includes(',')));
+  const raw = useBothHalves ? `${parts[0]} ${parts[1]}` : parts[0] || '';
+  const slug = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
-    .replace(/['’",.:!?]/g, '')
+    .replace(/['’‘",.:!?]/g, '')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '');
   return `https://edhrec.com/cards/${slug}`;
@@ -216,10 +597,13 @@ export function computePriceDelta(current: number, baseline?: number, qty = 1): 
 
 export function getFallbackCardSvg(title = 'Arcane Vault'): string {
   const safe = (title || 'MTG Card')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .slice(0, 32)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .slice(0, 32);
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="446" viewBox="0 0 320 446">
     <defs>
       <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -252,8 +636,8 @@ export function getCardImageUrl(card: {
   setCode?: string;
   collectorNumber?: string;
 }): string {
-  const raw = (card.image || '').trim();
-  if (raw && /^https?:\/\//i.test(raw)) return raw;
+  const safeImg = sanitizeExternalUrl(card.image);
+  if (safeImg) return safeImg;
   if (card.scryfallId && SCRYFALL_UUID_RE.test(card.scryfallId)) {
     return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=normal`;
   }
@@ -262,7 +646,7 @@ export function getCardImageUrl(card: {
   if (set && set !== '???' && cn) {
     return `https://api.scryfall.com/cards/${encodeURIComponent(set)}/${encodeURIComponent(cn)}?format=image&version=normal`;
   }
-  const cleanName = (card.name || '').split('//')[0].trim();
+  const cleanName = (card.name || '').trim();
   if (cleanName) {
     if (set && set !== '???') {
       return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(cleanName)}&set=${encodeURIComponent(set)}&format=image&version=normal`;
@@ -285,6 +669,7 @@ export function handleCardImgError(
     img.dataset.errStep = '0';
   }
   const step = Number(img.dataset.errStep || '0');
+  if (step >= 3) return;
   if (step === 0 && scryfallId && SCRYFALL_UUID_RE.test(scryfallId)) {
     const idUrl = `https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}?format=image&version=normal`;
     if (img.src !== idUrl) {
@@ -294,7 +679,7 @@ export function handleCardImgError(
     }
   }
   if (step <= 1 && cardName) {
-    const clean = cardName.split('//')[0].trim();
+    const clean = cardName.trim();
     const fuzzyUrl = `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}&format=image&version=normal`;
     if (img.src !== fuzzyUrl) {
       img.dataset.errStep = '2';
@@ -315,12 +700,14 @@ export function downloadTextFile(filename: string, content: string, mime = 'text
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function formatShortDate(ts?: number): string {
-  if (!ts) return '—';
-  return new Date(ts).toLocaleDateString('it-IT', {
+  if (!ts || !Number.isFinite(ts)) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('it-IT', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -332,8 +719,11 @@ export const CONDITION_OPTIONS: Array<{ value: CardCondition; label: string }> =
   { value: 'EX', label: 'EX — Excellent' },
   { value: 'GD', label: 'GD — Good' },
   { value: 'LP', label: 'LP — Light Played' },
+  { value: 'MP', label: 'MP — Moderately Played' },
   { value: 'PL', label: 'PL — Played' },
+  { value: 'HP', label: 'HP — Heavily Played' },
   { value: 'PO', label: 'PO — Poor' },
+  { value: 'DMG', label: 'DMG — Damaged' },
 ];
 
 export const LANGUAGE_OPTIONS = [
@@ -360,10 +750,13 @@ export const ACCENT_COLORS: Array<{ id: string; label: string; hex: string }> = 
   { id: 'rose', label: 'Rubino', hex: '#f43f5e' },
 ];
 
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
 export function resolveColorHex(token?: string): string {
   if (!token) return '#6366f1';
-  if (token.startsWith('#')) return token;
-  const found = ACCENT_COLORS.find((c) => c.id === token.toLowerCase());
+  const trimmed = token.trim();
+  if (SAFE_HEX_COLOR_RE.test(trimmed)) return trimmed;
+  const found = ACCENT_COLORS.find((c) => c.id === trimmed.toLowerCase());
   return found ? found.hex : '#6366f1';
 }
 

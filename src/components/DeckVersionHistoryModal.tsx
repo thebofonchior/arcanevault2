@@ -3,6 +3,7 @@ import { X, History, Copy, Trash2, RotateCcw } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckVersionSnapshot } from '../types/mtg';
 import { formatEur, formatShortDate, normalizeCardName } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import { ConfirmModal } from './ConfirmModal';
 
 interface DeckVersionHistoryModalProps {
@@ -68,30 +69,55 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
   const deleteDeckVersion = useVaultStore((s) => s.deleteDeckVersion);
   const addToast = useVaultStore((s) => s.addToast);
 
-  const versions = deck.versions || [];
+  const versions = useMemo(() => deck.versions || [], [deck.versions]);
   const [selectedId, setSelectedId] = useState<string>(versions[0]?.id || '');
   const [compareMode, setCompareMode] = useState<'current' | 'previous'>('current');
   const [verLabel, setVerLabel] = useState('');
   const [verNote, setVerNote] = useState('');
+  const [busy, setBusy] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<DeckVersionSnapshot | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<DeckVersionSnapshot | null>(null);
+  const { isMobileOrTablet } = useDeviceMode();
+
+  useEffect(() => {
+    if (!open) {
+      setVerLabel('');
+      setVerNote('');
+      setCompareMode('current');
+      return;
+    }
+    if (versions.length === 0) {
+      if (selectedId) setSelectedId('');
+    } else if (!versions.some((v) => v.id === selectedId)) {
+      setSelectedId(versions[0].id);
+    }
+  }, [open, versions, selectedId]);
 
   useEffect(() => {
     if (!open) return;
-    if (!selectedId && versions[0]) setSelectedId(versions[0].id);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !confirmRestore) onClose();
+      if (e.key === 'Escape' && !confirmRestore && !confirmDelete && !busy) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, versions, selectedId, confirmRestore, onClose]);
+  }, [open, confirmRestore, confirmDelete, busy, onClose]);
 
-  const currentMap = useMemo(() => flattenDeckZones(deck), [deck]);
+  const currentMap = useMemo(() => (open ? flattenDeckZones(deck) : new Map()), [open, deck]);
+  const versionDiffCounts = useMemo(() => {
+    if (!open) return new Map<string, number>();
+    const counts = new Map<string, number>();
+    for (const v of versions) {
+      counts.set(v.id, computeZoneDiff(currentMap, flattenDeckZones(v)).totalDiffs);
+    }
+    return counts;
+  }, [open, versions, currentMap]);
   const selectedIdx = versions.findIndex((v) => v.id === selectedId);
-  const selectedVer = selectedIdx >= 0 ? versions[selectedIdx] : versions[0] || null;
-  const previousVer = selectedIdx >= 0 ? versions[selectedIdx + 1] || null : null;
+  const effectiveIdx = selectedIdx >= 0 ? selectedIdx : versions.length > 0 ? 0 : -1;
+  const selectedVer = effectiveIdx >= 0 ? versions[effectiveIdx] : null;
+  const previousVer = effectiveIdx >= 0 ? versions[effectiveIdx + 1] || null : null;
 
   const activeDiff = useMemo(() => {
-    if (!selectedVer) return null;
+    if (!open || !selectedVer) return null;
     const selMap = flattenDeckZones(selectedVer);
     if (compareMode === 'current') {
       return computeZoneDiff(currentMap, selMap);
@@ -100,7 +126,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
       return computeZoneDiff(selMap, flattenDeckZones(previousVer));
     }
     return computeZoneDiff(selMap, new Map());
-  }, [selectedVer, previousVer, compareMode, currentMap]);
+  }, [open, selectedVer, previousVer, compareMode, currentMap]);
 
   if (!open) return null;
 
@@ -115,32 +141,59 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
       ...activeDiff.removed.map((r) => `- ${r.qty}x ${r.name} [${r.zone}]`),
       ...activeDiff.changed.map((c) => `~ ${c.name}: ${c.oldQty}x → ${c.newQty}x [${c.zone}]`),
     ];
-    await navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
-    addToast('Changelog copiato negli appunti!', 'success');
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      addToast('Changelog copiato negli appunti!', 'success');
+    } catch {
+      addToast('Impossibile copiare negli appunti.', 'warning');
+    }
   };
 
   return (
     <>
-      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-        <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col">
-          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-            <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-              <History className="w-5 h-5 text-indigo-400" /> Cronologia Versioni & Diff Viewer ({versions.length})
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Cronologia Versioni"
+        onClick={(e) => {
+          if (e.target === e.currentTarget && isMobileOrTablet && !busy) onClose();
+        }}
+        className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+      >
+        <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+          <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+            <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
+              <History className="w-5 h-5 text-indigo-400 shrink-0" /> Cronologia Versioni & Diff Viewer ({versions.length})
             </h3>
-            <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+            <button
+              type="button"
+              disabled={busy}
+              aria-label="Chiudi"
+              onClick={onClose}
+              className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
+            >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[300px_1fr] gap-5 flex-1">
+          <div className="p-5 phone:p-4 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto grid grid-cols-1 md:grid-cols-[300px_1fr] max-lg:grid-cols-1 gap-5 flex-1">
             {/* Left Column: Save Snapshot + List */}
             <div className="space-y-4">
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  await saveDeckVersion(deck.id, verLabel.trim() || undefined, verNote.trim());
-                  setVerLabel('');
-                  setVerNote('');
+                  if (busy) return;
+                  setBusy(true);
+                  try {
+                    await saveDeckVersion(deck.id, verLabel.trim() || undefined, verNote.trim());
+                    setVerLabel('');
+                    setVerNote('');
+                    setSelectedId('');
+                  } catch (err) {
+                    addToast((err as Error).message || 'Errore salvataggio versione.', 'error');
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2 text-xs"
               >
@@ -161,29 +214,39 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                 />
                 <button
                   type="submit"
-                  className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
+                  disabled={busy}
+                  className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
                 >
                   + Salva Nuova Versione
                 </button>
               </form>
 
-              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1 av-untrap-scroll">
                 {versions.map((v) => {
-                  const dNow = computeZoneDiff(currentMap, flattenDeckZones(v)).totalDiffs;
+                  const dNow = versionDiffCounts.get(v.id) ?? 0;
+                  const fallbackTotalCards =
+                    (v.commander ? 1 : 0) +
+                    (v.partnerCommander ? 1 : 0) +
+                    (v.mainboard || []).reduce((sum, c) => sum + (c.qty || 1), 0);
                   const isSel = selectedVer?.id === v.id;
                   return (
                     <div
                       key={v.id}
-                      onClick={() => setSelectedId(v.id)}
-                      className={`p-3 rounded-xl border transition cursor-pointer space-y-1 text-xs ${
+                      className={`p-3 rounded-xl border transition space-y-1 text-xs ${
                         isSel
                           ? 'bg-indigo-600/20 border-indigo-400'
                           : 'bg-slate-900/75 border-slate-800 hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-white">{v.label || `v${v.versionNumber}`}</span>
-                        <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedId(v.id)}
+                          className="font-bold text-white text-left flex-1 truncate hover:text-indigo-200 cursor-pointer"
+                        >
+                          {v.label || `v${v.versionNumber}`}
+                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                               dNow === 0
@@ -195,26 +258,31 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                           </span>
                           <button
                             type="button"
+                            aria-label="Elimina versione"
                             title="Elimina versione"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              deleteDeckVersion(deck.id, v.id);
-                            }}
-                            className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                            disabled={busy}
+                            onClick={() => setConfirmDelete(v)}
+                            className="p-1 mobile-tablet:p-2 text-slate-500 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
-                      <div className="text-[10px] text-slate-400 flex items-center justify-between">
-                        <span>
-                          {formatShortDate(v.createdAt)} • {v.summary?.totalCards || v.mainboard.length} carte
-                        </span>
-                        {v.totalValueEur !== undefined && (
-                          <span className="text-emerald-300 font-semibold">{formatEur(v.totalValueEur)}</span>
-                        )}
-                      </div>
-                      {v.note && <p className="text-[11px] text-slate-300 truncate">{v.note}</p>}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(v.id)}
+                        className="w-full text-left space-y-1 cursor-pointer"
+                      >
+                        <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                          <span>
+                            {formatShortDate(v.createdAt)} • {v.summary?.totalCards ?? fallbackTotalCards} carte
+                          </span>
+                          {v.totalValueEur !== undefined && (
+                            <span className="text-emerald-300 font-semibold">{formatEur(v.totalValueEur)}</span>
+                          )}
+                        </div>
+                        {v.note && <p className="text-[11px] text-slate-300 truncate">{v.note}</p>}
+                      </button>
                     </div>
                   );
                 })}
@@ -276,8 +344,9 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
 
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => setConfirmRestore(selectedVer)}
-                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-45 border border-amber-500/40 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" /> Ripristina
                       </button>
@@ -289,7 +358,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                       ✓ Nessuna differenza: questa versione coincide perfettamente!
                     </div>
                   ) : (
-                    <div className="space-y-4 text-xs max-h-[380px] overflow-y-auto pr-1">
+                    <div className="space-y-4 text-xs max-h-[380px] overflow-y-auto pr-1 av-untrap-scroll">
                       {activeDiff.added.length > 0 && (
                         <div className="space-y-1">
                           <div className="font-bold text-emerald-300">
@@ -298,12 +367,12 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                           {activeDiff.added.map((a) => (
                             <div
                               key={`${a.zone}_${a.name}`}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between"
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between gap-2"
                             >
-                              <span className="text-emerald-100">
+                              <span className="text-emerald-100 min-w-0 truncate">
                                 +{a.qty}x {a.name}
                               </span>
-                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-emerald-300">
+                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-emerald-300 shrink-0">
                                 {a.zone}
                               </span>
                             </div>
@@ -319,12 +388,12 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                           {activeDiff.removed.map((r) => (
                             <div
                               key={`${r.zone}_${r.name}`}
-                              className="px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/25 flex items-center justify-between"
+                              className="px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-2"
                             >
-                              <span className="text-rose-100">
+                              <span className="text-rose-100 min-w-0 truncate">
                                 -{r.qty}x {r.name}
                               </span>
-                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-rose-300">
+                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-rose-300 shrink-0">
                                 {r.zone}
                               </span>
                             </div>
@@ -340,12 +409,12 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                           {activeDiff.changed.map((c) => (
                             <div
                               key={`${c.zone}_${c.name}`}
-                              className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 flex items-center justify-between"
+                              className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2"
                             >
-                              <span className="text-amber-100">
+                              <span className="text-amber-100 min-w-0 truncate">
                                 {c.name}: {c.oldQty}x → {c.newQty}x
                               </span>
-                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-amber-300">
+                              <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] font-mono text-amber-300 shrink-0">
                                 {c.zone}
                               </span>
                             </div>
@@ -368,14 +437,43 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
       <ConfirmModal
         open={Boolean(confirmRestore)}
         title="Ripristina Versione Mazzo"
-        message={`Ripristinare la versione "${confirmRestore?.label || ''}"? La lista corrente verrà sovrascritta (consigliato salvare prima uno snapshot).`}
+        message={`Ripristinare la versione "${confirmRestore?.label || (confirmRestore ? `v${confirmRestore.versionNumber}` : '')}"? La lista corrente verrà sovrascritta (consigliato salvare prima uno snapshot).`}
         confirmLabel="Ripristina"
         danger={false}
         onConfirm={async () => {
-          if (confirmRestore) await restoreDeckVersion(deck.id, confirmRestore.id);
-          setConfirmRestore(null);
+          if (!confirmRestore || busy) return;
+          setBusy(true);
+          try {
+            await restoreDeckVersion(deck.id, confirmRestore.id);
+          } catch (err) {
+            addToast((err as Error).message || 'Errore ripristino versione.', 'error');
+          } finally {
+            setBusy(false);
+            setConfirmRestore(null);
+          }
         }}
         onCancel={() => setConfirmRestore(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(confirmDelete)}
+        title="Elimina Snapshot"
+        message={`Eliminare definitivamente la versione "${confirmDelete?.label || (confirmDelete ? `v${confirmDelete.versionNumber}` : '')}"?`}
+        confirmLabel="Elimina"
+        danger={true}
+        onConfirm={async () => {
+          if (!confirmDelete || busy) return;
+          setBusy(true);
+          try {
+            await deleteDeckVersion(deck.id, confirmDelete.id);
+          } catch (err) {
+            addToast((err as Error).message || 'Errore eliminazione versione.', 'error');
+          } finally {
+            setBusy(false);
+            setConfirmDelete(null);
+          }
+        }}
+        onCancel={() => setConfirmDelete(null)}
       />
     </>
   );

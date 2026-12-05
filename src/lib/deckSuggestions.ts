@@ -1,0 +1,802 @@
+import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/mtg';
+import { FORMAT_RULES, getDeckColorIdentity } from './analytics';
+import type { BalanceCategoryKey } from './deckBalance';
+import {
+  generateId,
+  inferCardStrategicRoles,
+  isBasicLandName,
+  isLandCard,
+  normalizeCardName,
+  parseColoredManaPips,
+  type ExtendedStrategicRole,
+} from './mtgUtils';
+import {
+  DEFAULT_PRICE_SETTINGS,
+  scryfallToDeckCard,
+  searchScryfall,
+  type ScryfallCard,
+} from './scryfall';
+
+export interface SuggestionNeed {
+  role: BalanceCategoryKey;
+  color?: 'W' | 'U' | 'B' | 'R' | 'G';
+}
+
+export interface SmartCardSuggestion {
+  id: string;
+  name: string;
+  source: 'vault' | 'scryfall';
+  deckCardPayload: Omit<DeckCard, 'id'>;
+  ownedQty: number;
+  priceEur: number;
+  cmc: number;
+  manaCost?: string;
+  typeLine?: string;
+  image?: string;
+  reason: string;
+  roles: ExtendedStrategicRole[];
+}
+
+const ROLE_TO_EXTENDED: Record<BalanceCategoryKey, ExtendedStrategicRole> = {
+  lands: 'land',
+  ramp: 'ramp',
+  draw: 'draw',
+  removal: 'removal',
+  wipe: 'wipe',
+  counter: 'counter',
+  protection: 'protection',
+};
+
+const COLOR_NAME_IT: Record<'W' | 'U' | 'B' | 'R' | 'G', string> = {
+  W: 'Bianco',
+  U: 'Blu',
+  B: 'Nero',
+  R: 'Rosso',
+  G: 'Verde',
+};
+
+function getCardColorIdentityLoose(card: {
+  colorIdentity?: string[];
+  colors?: string[];
+  manaCost?: string;
+}): string[] {
+  if (card.colorIdentity && card.colorIdentity.length > 0) {
+    return card.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c));
+  }
+  const set = new Set<string>();
+  for (const c of card.colors || []) {
+    if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
+  }
+  const pips = parseColoredManaPips(card.manaCost);
+  for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
+    if (pips[k] > 0) set.add(k);
+  }
+  return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
+}
+
+function cardProducesColorLoose(
+  card: Pick<CardRecord, 'name' | 'typeLine' | 'oracleText' | 'colorIdentity'>,
+  color: 'W' | 'U' | 'B' | 'R' | 'G'
+): boolean {
+  const text = (card.oracleText || '').toLowerCase();
+  const type = (card.typeLine || '').toLowerCase();
+  const norm = normalizeCardName(card.name);
+
+  if (
+    text.includes('add one mana of any color') ||
+    text.includes('any color in your commander') ||
+    norm === 'command tower' ||
+    norm === 'exotic orchard' ||
+    norm === 'city of brass' ||
+    norm === 'mana confluence' ||
+    norm === 'arcane signet' ||
+    norm === 'fellwar stone'
+  ) {
+    return true;
+  }
+
+  const basicByColor: Record<'W' | 'U' | 'B' | 'R' | 'G', RegExp> = {
+    W: /\bplains\b/,
+    U: /\bisland\b/,
+    B: /\bswamp\b/,
+    R: /\bmountain\b/,
+    G: /\bforest\b/,
+  };
+  const sym = color.toLowerCase();
+  if (new RegExp(`add[^.\\n]*\\{${sym}\\}`).test(text)) return true;
+  if (basicByColor[color].test(type)) return true;
+  // Detect fetchlands searching for a basic land or matching basic land type (e.g. Polluted Delta, Brokers Hideout, Evolving Wilds)
+  if (
+    /search your library for (?:a|an) /.test(text) &&
+    (/\bbasic land\b/.test(text) || basicByColor[color].test(text))
+  ) {
+    return true;
+  }
+  const hasLandRole = isLandCard(card.typeLine) || type.split('//').slice(1).some((p) => /\bland\b/.test(p));
+  if (hasLandRole && !text && (card.colorIdentity || []).includes(color)) return true;
+  return false;
+}
+
+function buildDeckCountsMap(deck: DeckRecord): Map<string, number> {
+  const map = new Map<string, number>();
+  const all = [
+    ...(deck.commander ? [deck.commander] : []),
+    ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+    ...deck.mainboard,
+    ...(deck.sideboard || []),
+  ];
+  for (const c of all) {
+    const k = normalizeCardName(c.name);
+    const qty = c.qty || 1;
+    map.set(k, (map.get(k) || 0) + qty);
+    if (k.includes('//')) {
+      const front = k.split('//')[0].trim();
+      if (front && front !== k) {
+        map.set(front, (map.get(front) || 0) + qty);
+      }
+    }
+  }
+  return map;
+}
+
+function isCardLegalAndOnColor(
+  card: {
+    name: string;
+    colorIdentity?: string[];
+    colors?: string[];
+    manaCost?: string;
+    legalities?: Record<string, string>;
+  },
+  deck: DeckRecord,
+  allowedColors: Set<string>,
+  enforceColorIdentity: boolean
+): boolean {
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  if (rule.scryfallKey && card.legalities) {
+    const st = card.legalities[rule.scryfallKey];
+    if (st === 'banned' || st === 'not_legal') return false;
+  }
+
+  if (enforceColorIdentity) {
+    const ci = getCardColorIdentityLoose(card);
+    for (const col of ci) {
+      if (!allowedColors.has(col)) return false;
+    }
+  } else if (allowedColors.size > 0) {
+    // For non-commander formats, prefer cards within the deck's existing colors (plus colorless)
+    const ci = getCardColorIdentityLoose(card);
+    for (const col of ci) {
+      if (!allowedColors.has(col)) return false;
+    }
+  }
+
+  return true;
+}
+
+export function getCardNameKeys(name: string): string[] {
+  const norm = normalizeCardName(name);
+  if (!norm) return [];
+  if (norm.includes('//')) {
+    const front = norm.split('//')[0].trim();
+    if (front && front !== norm) return [norm, front];
+  }
+  return [norm];
+}
+
+function buildExclusionSet(excludeNames?: Iterable<string>): Set<string> {
+  const set = new Set<string>();
+  if (!excludeNames) return set;
+  for (const raw of excludeNames) {
+    for (const k of getCardNameKeys(raw)) {
+      set.add(k);
+    }
+  }
+  return set;
+}
+
+function isExcludedName(name: string, excludeSet: Set<string>): boolean {
+  if (excludeSet.size === 0) return false;
+  return getCardNameKeys(name).some((k) => excludeSet.has(k));
+}
+
+/**
+ * Level 2 (Free / Instant): Finds cards already owned in the user's Vault collection
+ * that legally fit the deck's format & color identity and fill the requested role/color need.
+ */
+export function findVaultSuggestionsForNeed(
+  deck: DeckRecord,
+  collection: CardRecord[],
+  need: SuggestionNeed,
+  options?: {
+    limit?: number;
+    excludeNames?: Iterable<string>;
+    offset?: number;
+  }
+): SmartCardSuggestion[] {
+  const limit = options?.limit ?? 14;
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const excludeSet = buildExclusionSet(options?.excludeNames);
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const deckColors = getDeckColorIdentity(deck);
+  const allowedColors = new Set(deckColors);
+  const enforceColorIdentity = Boolean(
+    rule.requiresCommander && (deck.commander || deck.partnerCommander || deck.colorIdentity?.length)
+  );
+  const existingCounts = buildDeckCountsMap(deck);
+  const targetRole = ROLE_TO_EXTENDED[need.role];
+
+  // Deduplicate collection by normalized name (keep richest record + sum qty)
+  const uniqueVault = new Map<string, { card: CardRecord; totalQty: number }>();
+  for (const c of collection) {
+    const k = normalizeCardName(c.name);
+    const prev = uniqueVault.get(k);
+    if (!prev) {
+      uniqueVault.set(k, { card: c, totalQty: c.qty || 1 });
+    } else {
+      prev.totalQty += c.qty || 1;
+      if ((!prev.card.oracleText && c.oracleText) || (!prev.card.image && c.image)) {
+        prev.card = c;
+      }
+    }
+  }
+
+  const scored: Array<{ item: SmartCardSuggestion; score: number }> = [];
+
+  for (const [normName, { card, totalQty }] of uniqueVault) {
+    if (isExcludedName(card.name, excludeSet)) continue;
+    const frontNorm = normName.includes('//') ? normName.split('//')[0].trim() : normName;
+    const inDeck = Math.max(existingCounts.get(normName) || 0, existingCounts.get(frontNorm) || 0);
+    const basic = isBasicLandName(card.name);
+    const isRestricted = Boolean(
+      rule.scryfallKey && card.legalities?.[rule.scryfallKey] === 'restricted'
+    );
+    const maxAllowed = basic ? Infinity : isRestricted ? 1 : rule.maxCopies;
+    if (!basic && inDeck >= maxAllowed) continue;
+    if (basic && need.role !== 'lands') continue;
+    // Skip basics for general lands unless specifically looking for a color source
+    if (basic && !need.color) continue;
+
+    if (!isCardLegalAndOnColor(card, deck, allowedColors, enforceColorIdentity)) continue;
+
+    const roles = inferCardStrategicRoles(card);
+    let matches = false;
+    let reason = '';
+
+    if (need.color && need.role === 'lands') {
+      if (roles.includes('land') && cardProducesColorLoose(card, need.color)) {
+        matches = true;
+        reason = isLandCard(card.typeLine)
+          ? `Terra nel tuo Vault che produce mana ${COLOR_NAME_IT[need.color]}`
+          : `Terra MDFC nel tuo Vault che produce mana ${COLOR_NAME_IT[need.color]}`;
+      }
+    } else if (need.role === 'lands') {
+      if (roles.includes('land')) {
+        matches = true;
+        reason = isLandCard(card.typeLine)
+          ? 'Terra non-base già disponibile nel tuo Vault'
+          : 'Terra MDFC flessibile già nel tuo Vault';
+      }
+    } else if (roles.includes(targetRole)) {
+      matches = true;
+      reason = `Copre il ruolo richiesto ed è già nel tuo Vault (${totalQty}x)`;
+    }
+
+    if (!matches) continue;
+
+    const cmc = Number(card.cmc || 0);
+    const priceEur = Number(card.priceEur || 0);
+    const rarityBonus =
+      card.rarity === 'mythic' ? 12 : card.rarity === 'rare' ? 8 : card.rarity === 'uncommon' ? 4 : 1;
+    // Favor low-CMC, untapped lands, multi-role utility, and higher-value staples
+    let rankScore = rarityBonus + Math.min(25, priceEur * 1.4) + roles.length * 4;
+    if (need.role === 'lands') {
+      const entersTapped = /enters (the battlefield )?tapped/.test((card.oracleText || '').toLowerCase());
+      rankScore += entersTapped ? -6 : 14;
+      if (basic) rankScore -= 12;
+    } else {
+      rankScore += Math.max(0, 18 - cmc * 3.5);
+    }
+
+    const deckCardPayload: Omit<DeckCard, 'id'> = {
+      scryfallId: card.scryfallId,
+      name: card.name,
+      printedName: card.printedName,
+      setCode: card.setCode,
+      setName: card.setName,
+      collectorNumber: card.collectorNumber,
+      rarity: card.rarity,
+      typeLine: card.typeLine,
+      manaCost: card.manaCost,
+      cmc: card.cmc,
+      colors: card.colors,
+      colorIdentity: card.colorIdentity,
+      oracleText: card.oracleText,
+      image: card.image,
+      imageBack: card.imageBack,
+      priceEur: card.priceEur,
+      qty: 1,
+      foil: card.foil,
+      legalities: card.legalities,
+      cardmarketUrl: card.cardmarketUrl,
+      edhrecUrl: card.edhrecUrl,
+    };
+
+    scored.push({
+      score: rankScore,
+      item: {
+        id: `vault_${card.id}`,
+        name: card.name,
+        source: 'vault',
+        deckCardPayload,
+        ownedQty: totalQty,
+        priceEur,
+        cmc,
+        manaCost: card.manaCost,
+        typeLine: card.typeLine,
+        image: card.image,
+        reason,
+        roles,
+      },
+    });
+  }
+
+  const sorted = scored.sort(
+    (a, b) => b.score - a.score || a.item.cmc - b.item.cmc || a.item.name.localeCompare(b.item.name)
+  );
+  const sliced = Number.isFinite(limit) ? sorted.slice(offset, offset + limit) : sorted.slice(offset);
+  return sliced.map((s) => s.item);
+}
+
+// ============================================================
+// Level 2 (Free / Live): Scryfall EDHREC Staple Suggestions
+// ============================================================
+
+interface CachedScryfallSuggestionPage {
+  ts: number;
+  data: ScryfallCard[];
+  hasMore: boolean;
+  usedFallback: boolean;
+}
+
+const scryfallSuggestionCache = new Map<string, CachedScryfallSuggestionPage>();
+const MAX_SUGGESTION_CACHE = 80;
+const SUGGESTION_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function clearScryfallSuggestionCache(): void {
+  scryfallSuggestionCache.clear();
+}
+
+export function buildScryfallSuggestionQuery(
+  deck: DeckRecord,
+  need: SuggestionNeed,
+  budgetMaxEur?: number | null
+): { primary: string; fallback: string } {
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const deckColors = getDeckColorIdentity(deck);
+
+  const parts: string[] = ['game:paper'];
+  if (rule.scryfallKey) {
+    parts.push(`f:${rule.scryfallKey}`);
+  }
+  if (deckColors.length > 0) {
+    parts.push(`id<=${deckColors.join('').toLowerCase()}`);
+  } else if (rule.requiresCommander && (deck.commander || deck.partnerCommander)) {
+    parts.push('id=c');
+  }
+  if (budgetMaxEur !== undefined && budgetMaxEur !== null && Number.isFinite(budgetMaxEur) && budgetMaxEur > 0) {
+    parts.push(`eur<=${Math.round(budgetMaxEur * 100) / 100}`);
+  }
+
+  const base = parts.join(' ');
+
+  if (need.role === 'lands') {
+    if (need.color) {
+      const col = need.color.toLowerCase();
+      return {
+        primary: `${base} t:land -t:basic produces:${col}`,
+        fallback: `${base} t:land -t:basic o:"{${need.color}}"`,
+      };
+    }
+    return {
+      primary: `${base} t:land -t:basic`,
+      fallback: `${base} t:land`,
+    };
+  }
+
+  const otagMap: Record<Exclude<BalanceCategoryKey, 'lands'>, { otag: string; fallback: string }> = {
+    ramp: {
+      otag: 'otag:ramp -t:land mv<=4',
+      fallback: '-t:land mv<=3 (o:"add {" or o:"search your library for a basic land")',
+    },
+    draw: {
+      otag: 'otag:draw -t:land mv<=5',
+      fallback: '-t:land mv<=4 (o:"draw two cards" or o:"draw a card")',
+    },
+    removal: {
+      otag: 'otag:removal -t:land mv<=4',
+      fallback: '-t:land mv<=3 (o:"destroy target" or o:"exile target")',
+    },
+    wipe: {
+      otag: 'otag:board-wipe -t:land',
+      fallback: '-t:land (o:"destroy all creatures" or o:"exile all" or o:"each creature gets -")',
+    },
+    counter: {
+      otag: 'otag:counterspell -t:land mv<=4',
+      fallback: '-t:land mv<=3 o:"counter target"',
+    },
+    protection: {
+      otag: 'otag:protection -t:land mv<=4',
+      fallback: '-t:land mv<=3 (o:"hexproof" or o:"indestructible" or o:"phases out")',
+    },
+  };
+
+  const spec = otagMap[need.role];
+  return {
+    primary: `${base} ${spec.otag}`,
+    fallback: `${base} ${spec.fallback}`,
+  };
+}
+
+export interface ScryfallSuggestionPageResult {
+  suggestions: SmartCardSuggestion[];
+  page: number;
+  hasMore: boolean;
+}
+
+export async function fetchScryfallSuggestionPageForNeed(
+  deck: DeckRecord,
+  collection: CardRecord[],
+  need: SuggestionNeed,
+  options?: {
+    budgetMaxEur?: number | null;
+    priceSettings?: PriceSettings;
+    page?: number;
+    limit?: number;
+    excludeNames?: Iterable<string>;
+    signal?: AbortSignal;
+  }
+): Promise<ScryfallSuggestionPageResult> {
+  const page = Math.max(1, Math.floor(options?.page ?? 1));
+  const limit = options?.limit ?? Number.MAX_SAFE_INTEGER;
+  const excludeSet = buildExclusionSet(options?.excludeNames);
+  const priceSettings = options?.priceSettings || DEFAULT_PRICE_SETTINGS;
+  const { primary, fallback } = buildScryfallSuggestionQuery(deck, need, options?.budgetMaxEur);
+
+  const now = Date.now();
+  const cacheKey = `${primary}::p${page}`;
+  const page1Cache = scryfallSuggestionCache.get(`${primary}::p1`);
+  const preferFallback = Boolean(
+    page > 1 && page1Cache && now - page1Cache.ts < SUGGESTION_CACHE_TTL_MS && page1Cache.usedFallback
+  );
+
+  let rawCards: ScryfallCard[] = [];
+  let hasMore = false;
+  const cached = scryfallSuggestionCache.get(cacheKey);
+  if (cached && now - cached.ts < SUGGESTION_CACHE_TTL_MS) {
+    rawCards = cached.data;
+    hasMore = cached.hasMore;
+  } else {
+    let usedFallback = preferFallback;
+    if (!preferFallback) {
+      try {
+        const res = await searchScryfall(primary, {
+          page,
+          order: 'edhrec',
+          unique: 'cards',
+          signal: options?.signal,
+        });
+        rawCards = res.data || [];
+        hasMore = Boolean(res.has_more);
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        rawCards = [];
+        hasMore = false;
+      }
+    }
+    if (rawCards.length === 0 && !options?.signal?.aborted) {
+      usedFallback = true;
+      try {
+        const fbRes = await searchScryfall(fallback, {
+          page,
+          order: 'edhrec',
+          unique: 'cards',
+          signal: options?.signal,
+        });
+        rawCards = fbRes.data || [];
+        hasMore = Boolean(fbRes.has_more);
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        rawCards = [];
+        hasMore = false;
+      }
+    }
+    if (rawCards.length > 0) {
+      if (scryfallSuggestionCache.size >= MAX_SUGGESTION_CACHE) {
+        const oldest = scryfallSuggestionCache.keys().next().value;
+        if (oldest) scryfallSuggestionCache.delete(oldest);
+      }
+      scryfallSuggestionCache.set(cacheKey, { ts: now, data: rawCards, hasMore, usedFallback });
+    }
+  }
+
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const existingCounts = buildDeckCountsMap(deck);
+  const ownedMap = new Map<string, number>();
+  for (const c of collection) {
+    const k = normalizeCardName(c.name);
+    ownedMap.set(k, (ownedMap.get(k) || 0) + (c.qty || 1));
+  }
+
+  const out: SmartCardSuggestion[] = [];
+  for (const sc of rawCards) {
+    if (out.length >= limit) break;
+    if (isExcludedName(sc.name, excludeSet)) continue;
+    const norm = normalizeCardName(sc.name);
+    const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+    const inDeck = Math.max(existingCounts.get(norm) || 0, existingCounts.get(frontNorm) || 0);
+    const basic = isBasicLandName(sc.name);
+    const isRestricted = Boolean(
+      rule.scryfallKey && sc.legalities?.[rule.scryfallKey] === 'restricted'
+    );
+    const maxAllowed = basic ? Infinity : isRestricted ? 1 : rule.maxCopies;
+    if (!basic && inDeck >= maxAllowed) continue;
+    const payload = scryfallToDeckCard(sc, 1, priceSettings);
+    const ownedQty = ownedMap.get(norm) || 0;
+    const roles = inferCardStrategicRoles(payload);
+    const rankStr = sc.edhrec_rank ? `EDHREC #${sc.edhrec_rank.toLocaleString('it-IT')}` : 'Popolare su Scryfall';
+
+    out.push({
+      id: `sf_${sc.id}`,
+      name: sc.name,
+      source: 'scryfall',
+      deckCardPayload: payload,
+      ownedQty,
+      priceEur: payload.priceEur || 0,
+      cmc: payload.cmc || 0,
+      manaCost: payload.manaCost,
+      typeLine: payload.typeLine,
+      image: payload.image,
+      reason: need.color
+        ? `Fonte ${COLOR_NAME_IT[need.color]} consigliata (${rankStr})`
+        : `Staple consigliata (${rankStr})`,
+      roles,
+    });
+  }
+
+  return { suggestions: out, page, hasMore };
+}
+
+export async function fetchScryfallSuggestionsForNeed(
+  deck: DeckRecord,
+  collection: CardRecord[],
+  need: SuggestionNeed,
+  options?: {
+    budgetMaxEur?: number | null;
+    priceSettings?: PriceSettings;
+    limit?: number;
+    excludeNames?: Iterable<string>;
+    signal?: AbortSignal;
+  }
+): Promise<SmartCardSuggestion[]> {
+  const res = await fetchScryfallSuggestionPageForNeed(deck, collection, need, {
+    ...options,
+    page: 1,
+    limit: options?.limit ?? 12,
+  });
+  return res.suggestions;
+}
+
+// ============================================================
+// Slot Reconciliation, Per-Card Reroll & In-Deck Replacement
+// ============================================================
+
+/**
+ * Reconciles the currently displayed suggestion slot IDs against the live eligible pool:
+ * - Preserves surviving cards in their exact slot positions
+ * - Replaces dropped slots (e.g. card added to deck or dismissed) in-place with the next unused card
+ * - Tops up remaining slots up to `batchSize`
+ */
+export function reconcileVisibleSuggestionSlots(
+  currentVisibleIds: string[],
+  eligiblePool: SmartCardSuggestion[],
+  batchSize: number
+): SmartCardSuggestion[] {
+  const safeBatch = Math.max(1, Math.floor(batchSize));
+  const byId = new Map<string, SmartCardSuggestion>();
+  for (const s of eligiblePool) {
+    byId.set(s.id, s);
+  }
+
+  const usedIds = new Set<string>();
+  const usedNameKeys = new Set<string>();
+  const markUsed = (s: SmartCardSuggestion) => {
+    usedIds.add(s.id);
+    for (const k of getCardNameKeys(s.name)) usedNameKeys.add(k);
+  };
+  const isUsed = (s: SmartCardSuggestion) =>
+    usedIds.has(s.id) || getCardNameKeys(s.name).some((k) => usedNameKeys.has(k));
+
+  // Pass 1: preserve existing eligible slots at their original positions
+  const slots: Array<SmartCardSuggestion | null> = [];
+  for (const id of currentVisibleIds.slice(0, safeBatch)) {
+    const found = byId.get(id);
+    if (found && !isUsed(found)) {
+      slots.push(found);
+      markUsed(found);
+    } else {
+      slots.push(null);
+    }
+  }
+
+  // Pass 2: fill vacant slots in-place using unused pool candidates
+  let poolCursor = 0;
+  const pickNextUnused = (): SmartCardSuggestion | null => {
+    while (poolCursor < eligiblePool.length) {
+      const cand = eligiblePool[poolCursor++];
+      if (!isUsed(cand)) {
+        markUsed(cand);
+        return cand;
+      }
+    }
+    return null;
+  };
+
+  const resolved: SmartCardSuggestion[] = [];
+  for (const slot of slots) {
+    if (slot) {
+      resolved.push(slot);
+    } else {
+      const replacement = pickNextUnused();
+      if (replacement) resolved.push(replacement);
+    }
+  }
+
+  // Pass 3: top up to batchSize if we have fewer visible slots than batchSize
+  while (resolved.length < safeBatch) {
+    const next = pickNextUnused();
+    if (!next) break;
+    resolved.push(next);
+  }
+
+  return resolved;
+}
+
+/**
+ * Replaces a single visible suggestion slot in-place with the next unused candidate
+ * from `eligiblePoolAfterDismiss` (which should already exclude the dismissed card).
+ */
+export function replaceSingleSuggestionSlot(
+  currentVisibleIds: string[],
+  slotId: string,
+  eligiblePoolAfterDismiss: SmartCardSuggestion[],
+  batchSize: number
+): { nextVisibleIds: string[]; replacement: SmartCardSuggestion | null } {
+  const safeBatch = Math.max(1, Math.floor(batchSize));
+  const byId = new Map<string, SmartCardSuggestion>();
+  for (const s of eligiblePoolAfterDismiss) byId.set(s.id, s);
+
+  const trimmed = currentVisibleIds.slice(0, safeBatch);
+  const targetIdx = trimmed.indexOf(slotId);
+
+  const keptIds = new Set<string>();
+  const keptNameKeys = new Set<string>();
+  for (const id of trimmed) {
+    if (id === slotId) continue;
+    const item = byId.get(id);
+    if (item) {
+      keptIds.add(item.id);
+      for (const k of getCardNameKeys(item.name)) keptNameKeys.add(k);
+    }
+  }
+
+  const replacement =
+    eligiblePoolAfterDismiss.find(
+      (cand) =>
+        !keptIds.has(cand.id) && !getCardNameKeys(cand.name).some((k) => keptNameKeys.has(k))
+    ) || null;
+
+  if (targetIdx < 0) {
+    const reconciled = reconcileVisibleSuggestionSlots(trimmed, eligiblePoolAfterDismiss, safeBatch);
+    return { nextVisibleIds: reconciled.map((s) => s.id), replacement };
+  }
+
+  const next = [...trimmed];
+  if (replacement) {
+    next[targetIdx] = replacement.id;
+  } else {
+    next.splice(targetIdx, 1);
+  }
+  return { nextVisibleIds: next, replacement };
+}
+
+export interface DeckReplacementResult {
+  nextDeck: DeckRecord;
+  replacedCardName: string;
+  addedCardName: string;
+  movedToMaybeboard: boolean;
+}
+
+/**
+ * Atomically replaces 1 copy of `targetMainboardCardId` in `deck.mainboard` with 1 copy of
+ * `incomingCard`, optionally moving the replaced copy to `maybeboard` (default) or removing it.
+ */
+export function applyDeckCardReplacement(
+  deck: DeckRecord,
+  incomingCard: Omit<DeckCard, 'id'>,
+  targetMainboardCardId: string,
+  options?: { cutDestination?: 'maybeboard' | 'remove' }
+): DeckReplacementResult {
+  const targetIdx = deck.mainboard.findIndex((c) => c.id === targetMainboardCardId);
+  if (targetIdx < 0) {
+    throw new Error('Carta da sostituire non trovata nel Mainboard.');
+  }
+
+  const target = deck.mainboard[targetIdx];
+  const targetKeys = new Set(getCardNameKeys(target.name));
+  const incomingKeys = getCardNameKeys(incomingCard.name);
+  if (incomingKeys.some((k) => targetKeys.has(k))) {
+    throw new Error(`"${target.name}" è già la stessa carta proposta.`);
+  }
+
+  // Decrement 1 copy of the replaced card from mainboard
+  const nextMain =
+    (target.qty || 1) > 1
+      ? deck.mainboard.map((c, idx) => (idx === targetIdx ? { ...c, qty: (c.qty || 1) - 1 } : c))
+      : deck.mainboard.filter((_, idx) => idx !== targetIdx);
+
+  // Check format copy limit against the deck AFTER removing 1 copy of the target
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const isBasic = isBasicLandName(incomingCard.name);
+  if (!isBasic) {
+    const remainingCounts = buildDeckCountsMap({ ...deck, mainboard: nextMain });
+    const inDeck = Math.max(0, ...incomingKeys.map((k) => remainingCounts.get(k) || 0));
+    const isRestricted = Boolean(
+      rule.scryfallKey && incomingCard.legalities?.[rule.scryfallKey] === 'restricted'
+    );
+    const maxAllowed = isRestricted ? 1 : rule.maxCopies;
+    if (inDeck >= maxAllowed) {
+      throw new Error(`"${incomingCard.name}" è già al limite di copie (${maxAllowed}x) nel mazzo.`);
+    }
+  }
+
+  // Optionally move 1 copy of the replaced card to maybeboard (merging duplicates)
+  const moveToMaybe = (options?.cutDestination ?? 'maybeboard') !== 'remove';
+  const nextMaybe = [...deck.maybeboard];
+  if (moveToMaybe) {
+    const existingMaybeIdx = nextMaybe.findIndex((c) =>
+      getCardNameKeys(c.name).some((k) => targetKeys.has(k))
+    );
+    if (existingMaybeIdx >= 0) {
+      nextMaybe[existingMaybeIdx] = {
+        ...nextMaybe[existingMaybeIdx],
+        qty: (nextMaybe[existingMaybeIdx].qty || 1) + 1,
+      };
+    } else {
+      nextMaybe.push({ ...target, id: generateId('dc'), qty: 1 });
+    }
+  }
+
+  // Add 1 copy of the incoming card into mainboard (merging if another copy already exists)
+  const existingIncomingIdx = nextMain.findIndex((c) =>
+    getCardNameKeys(c.name).some((k) => incomingKeys.includes(k))
+  );
+  if (existingIncomingIdx >= 0) {
+    nextMain[existingIncomingIdx] = {
+      ...nextMain[existingIncomingIdx],
+      qty: (nextMain[existingIncomingIdx].qty || 1) + 1,
+    };
+  } else {
+    nextMain.push({ ...incomingCard, id: generateId('dc'), qty: 1 });
+  }
+
+  return {
+    nextDeck: {
+      ...deck,
+      mainboard: nextMain,
+      maybeboard: nextMaybe,
+    },
+    replacedCardName: target.name,
+    addedCardName: incomingCard.name,
+    movedToMaybeboard: moveToMaybe,
+  };
+}

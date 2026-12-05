@@ -21,8 +21,10 @@ import {
   Sparkles,
   Layers,
   Loader2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import type { Album, CardRecord } from '../types/mtg';
 import {
   CONDITION_OPTIONS,
@@ -30,19 +32,23 @@ import {
   buildCardmarketSearchUrl,
   computePriceDelta,
   formatEur,
+  generateId,
   getCardColorCategory,
   getCardImageUrl,
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  matchesSearchQuery,
   normalizeCardName,
   resolveColorHex,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallImage,
   extractScryfallPriceEur,
+  isAbortError,
   scryfallToCardBase,
-  searchScryfall,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import { CardDetailModal } from '../components/CardDetailModal';
@@ -60,6 +66,7 @@ export const CollectionPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const collection = useVaultStore((s) => s.collection);
   const albums = useVaultStore((s) => s.meta.albums);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const decks = useVaultStore((s) => s.decks);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const addCard = useVaultStore((s) => s.addCard);
@@ -68,7 +75,7 @@ export const CollectionPage: React.FC = () => {
   const moveCardsToAlbum = useVaultStore((s) => s.moveCardsToAlbum);
   const clearAlbumCards = useVaultStore((s) => s.clearAlbumCards);
   const deleteAlbum = useVaultStore((s) => s.deleteAlbum);
-  const addCardToDeck = useVaultStore((s) => s.addCardToDeck);
+  const saveDeck = useVaultStore((s) => s.saveDeck);
   const addToast = useVaultStore((s) => s.addToast);
 
   const [activeAlbum, setActiveAlbum] = useState<string>(searchParams.get('album') || 'ALL');
@@ -93,9 +100,15 @@ export const CollectionPage: React.FC = () => {
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeckId, setBulkDeckId] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [addingUnownedKey, setAddingUnownedKey] = useState<string | null>(null);
 
   // Modals
-  const [inspectCard, setInspectCard] = useState<CardRecord | null>(null);
+  const [inspectCardId, setInspectCardId] = useState<string | null>(null);
+  const inspectCard = useMemo(
+    () => (inspectCardId ? collection.find((c) => c.id === inspectCardId) || null : null),
+    [inspectCardId, collection]
+  );
   const [addOpen, setAddOpen] = useState(false);
   const [addPrefillQuery, setAddPrefillQuery] = useState('');
   const [addPrefillCard, setAddPrefillCard] = useState<ScryfallCard | null>(null);
@@ -111,23 +124,45 @@ export const CollectionPage: React.FC = () => {
 
   // Binder
   const [binderPage, setBinderPage] = useState(0);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const { isPhone, isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
-  // Inline Scryfall Unowned Catalog
-  const [unownedResults, setUnownedResults] = useState<ScryfallCard[]>([]);
+  // Inline Scryfall Catalog
+  const [catalogResults, setCatalogResults] = useState<ScryfallCard[]>([]);
   const [loadingUnowned, setLoadingUnowned] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [unownedTargetAlbum, setUnownedTargetAlbum] = useState(albums[0]?.id || 'album_main');
 
   useEffect(() => {
     const a = searchParams.get('album');
     const v = searchParams.get('view');
-    if (a) setActiveAlbum(a);
+    setActiveAlbum(a || 'ALL');
     if (v === 'binder') setViewMode('binder');
   }, [searchParams]);
 
   useEffect(() => {
-    if (activeAlbum !== 'ALL') setUnownedTargetAlbum(activeAlbum);
-    else if (albums[0]) setUnownedTargetAlbum(albums[0].id);
-  }, [activeAlbum, albums]);
+    if (metaHydrated && activeAlbum !== 'ALL' && !albums.some((x) => x.id === activeAlbum)) {
+      setActiveAlbum('ALL');
+    }
+  }, [metaHydrated, activeAlbum, albums]);
+
+  useEffect(() => {
+    if (bulkDeckId && !decks.some((d) => d.id === bulkDeckId)) {
+      setBulkDeckId('');
+    }
+  }, [bulkDeckId, decks]);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [activeAlbum]);
+
+  useEffect(() => {
+    if (activeAlbum !== 'ALL') {
+      setUnownedTargetAlbum(activeAlbum);
+    } else if (albums[0] && !albums.some((a) => a.id === unownedTargetAlbum)) {
+      setUnownedTargetAlbum(albums[0].id);
+    }
+  }, [activeAlbum, albums, unownedTargetAlbum]);
 
   const albumStatsById = useMemo(() => {
     const map = new Map<string, { unique: number; copies: number; val: number; previews: CardRecord[] }>();
@@ -154,10 +189,14 @@ export const CollectionPage: React.FC = () => {
   }, [collection]);
 
   const albumNameById = useMemo(() => new Map(albums.map((a) => [a.id, a.name])), [albums]);
-  const ownedNames = useMemo(
-    () => new Set(collection.map((c) => normalizeCardName(c.name))),
-    [collection]
-  );
+  const ownedQtyByName = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of collection) {
+      const k = normalizeCardName(c.name);
+      m.set(k, (m.get(k) || 0) + (c.qty || 1));
+    }
+    return m;
+  }, [collection]);
 
   // Dynamic filter options (Sets & Tags)
   const { setOptions, tagOptions } = useMemo(() => {
@@ -177,45 +216,66 @@ export const CollectionPage: React.FC = () => {
     };
   }, [collection]);
 
-  // Inline Scryfall search for unowned cards when search >= 2 chars
+  useEffect(() => {
+    if (setFilter !== 'ALL' && !setOptions.some((s) => s.code === setFilter)) {
+      setSetFilter('ALL');
+    }
+  }, [setFilter, setOptions]);
+
+  useEffect(() => {
+    if (tagFilter !== 'ALL' && !tagOptions.some(([t]) => t === tagFilter)) {
+      setTagFilter('ALL');
+    }
+  }, [tagFilter, tagOptions]);
+
+  // Inline Scryfall catalog search when search >= 2 chars (with AbortController, exact-match boost & fallbacks)
   useEffect(() => {
     if (search.trim().length < 2) {
-      setUnownedResults([]);
+      setCatalogResults([]);
+      setCatalogError(null);
+      setLoadingUnowned(false);
       return;
     }
     let alive = true;
+    const controller = new AbortController();
+    setLoadingUnowned(true);
+    setCatalogError(null);
     const timer = setTimeout(async () => {
-      setLoadingUnowned(true);
       try {
-        const res = await searchScryfall(`${search.trim()} game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(search, {
+          extraFilter: 'game:paper',
+          limit: 15,
           includeMultilingual: true,
+          signal: controller.signal,
         });
         if (alive) {
-          setUnownedResults(
-            res.data.filter((sc) => !ownedNames.has(normalizeCardName(sc.name))).slice(0, 15)
-          );
+          setCatalogResults(list);
         }
-      } catch {
-        if (alive) setUnownedResults([]);
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setCatalogResults([]);
+        setCatalogError((err as Error).message || 'Errore nella ricerca su Scryfall');
       } finally {
         if (alive) setLoadingUnowned(false);
       }
-    }, 450);
+    }, 350);
     return () => {
       alive = false;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [search, ownedNames]);
+  }, [search]);
+
+  const unownedResults = useMemo(() => catalogResults.slice(0, 15), [catalogResults]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return collection
       .filter((c) => {
         if (activeAlbum !== 'ALL' && c.albumId !== activeAlbum) return false;
         if (q) {
-          const hay = `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.typeLine || ''} ${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
-          if (!hay.includes(q)) return false;
+          const hay = `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.typeLine || ''} ${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`;
+          if (!matchesSearchQuery(hay, q)) return false;
         }
         if (colorFilter.length) {
           const cat = getCardColorCategory(c);
@@ -298,19 +358,72 @@ export const CollectionPage: React.FC = () => {
   const binderPageValue = binderCards.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
 
   useEffect(() => {
+    setBinderPage(0);
+  }, [
+    search,
+    activeAlbum,
+    colorFilter,
+    setFilter,
+    priceRange,
+    tagFilter,
+    condFilter,
+    rarityFilter,
+    typeFilter,
+    foilOnly,
+    sortBy,
+  ]);
+
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const visibleIds = new Set(filtered.map((c) => c.id));
+    let needsPrune = false;
+    for (const id of selectedIds) {
+      if (!visibleIds.has(id)) {
+        needsPrune = true;
+        break;
+      }
+    }
+    if (needsPrune) {
+      setSelectedIds((prev) => {
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (visibleIds.has(id)) next.add(id);
+        }
+        return next;
+      });
+    }
+  }, [filtered, selectedIds]);
+
+  useEffect(() => {
     if (viewMode !== 'binder') return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (inspectCard || addOpen || setTrackerOpen || duplicatesOpen || albumModalOpen) return;
-      if (e.key === 'ArrowRight') setBinderPage((p) => Math.min(binderTotalPages - 1, p + 1));
-      if (e.key === 'ArrowLeft') setBinderPage((p) => Math.max(0, p - 1));
+      if (inspectCard || addOpen || setTrackerOpen || duplicatesOpen || albumModalOpen || confirmState) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (e.key === 'ArrowRight') setBinderPage((p) => Math.min(binderTotalPages - 1, Math.min(p, binderTotalPages - 1) + 1));
+      if (e.key === 'ArrowLeft') setBinderPage((p) => Math.max(0, Math.min(p, binderTotalPages - 1) - 1));
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewMode, binderTotalPages, inspectCard, addOpen, setTrackerOpen, duplicatesOpen, albumModalOpen]);
+  }, [viewMode, binderTotalPages, inspectCard, addOpen, setTrackerOpen, duplicatesOpen, albumModalOpen, confirmState]);
 
   const activeAlbumObj = albums.find((a) => a.id === activeAlbum) || null;
+  const activeDropdownFilterCount =
+    (setFilter !== 'ALL' ? 1 : 0) +
+    (priceRange !== 'ALL' ? 1 : 0) +
+    (tagFilter !== 'ALL' ? 1 : 0) +
+    (typeFilter !== 'ALL' ? 1 : 0) +
+    (rarityFilter !== 'ALL' ? 1 : 0) +
+    (condFilter !== 'ALL' ? 1 : 0);
+
+  const binderSwipeHandlers = useHorizontalTouchSwipe({
+    enabled: viewMode === 'binder' && isMobileOrTablet,
+    onSwipeLeft: () =>
+      setBinderPage((p) => Math.min(binderTotalPages - 1, Math.min(p, binderTotalPages - 1) + 1)),
+    onSwipeRight: () =>
+      setBinderPage((p) => Math.max(0, Math.min(p, binderTotalPages - 1) - 1)),
+  });
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => {
@@ -336,13 +449,22 @@ export const CollectionPage: React.FC = () => {
   };
 
   const handleBulkAddToDeck = async () => {
+    if (bulkBusy) return;
     const targetId = bulkDeckId || decks[0]?.id;
     if (!targetId || !selectedIds.size) return;
+    const targetDeck = decks.find((d) => d.id === targetId);
+    if (!targetDeck) return;
     const chosen = collection.filter((c) => selectedIds.has(c.id));
+    if (!chosen.length) return;
+    const nextMain = [...targetDeck.mainboard];
     for (const c of chosen) {
-      await addCardToDeck(
-        targetId,
-        {
+      const norm = normalizeCardName(c.name);
+      const idx = nextMain.findIndex((x) => normalizeCardName(x.name) === norm);
+      if (idx >= 0) {
+        nextMain[idx] = { ...nextMain[idx], qty: (nextMain[idx].qty || 1) + 1 };
+      } else {
+        nextMain.push({
+          id: generateId('dc'),
           scryfallId: c.scryfallId,
           name: c.name,
           printedName: c.printedName,
@@ -362,24 +484,41 @@ export const CollectionPage: React.FC = () => {
           qty: 1,
           foil: c.foil,
           legalities: c.legalities,
-        },
-        'mainboard'
-      );
+          cardmarketUrl: c.cardmarketUrl,
+          edhrecUrl: c.edhrecUrl,
+        });
+      }
     }
-    const dName = decks.find((d) => d.id === targetId)?.name || 'mazzo';
-    addToast(`${chosen.length} carte aggiunte al mazzo "${dName}"!`, 'success');
+    setBulkBusy(true);
+    try {
+      await saveDeck({ ...targetDeck, mainboard: nextMain });
+      addToast(`${chosen.length} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta carte al mazzo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
   };
 
   const handleQuickAddUnowned = async (sc: ScryfallCard, isFoil: boolean) => {
-    const base = scryfallToCardBase(sc, isFoil, priceSettings);
-    await addCard({
-      ...base,
-      albumId: unownedTargetAlbum || albums[0]?.id || 'album_main',
-      condition: 'NM',
-      language: 'IT',
-      qty: 1,
-    });
-    addToast(`"${sc.name}"${isFoil ? ' (Foil)' : ''} aggiunta alla Collezione!`, 'success');
+    const busyKey = `${sc.id}:${isFoil ? '1' : '0'}`;
+    if (addingUnownedKey === busyKey) return;
+    setAddingUnownedKey(busyKey);
+    try {
+      const base = scryfallToCardBase(sc, isFoil, priceSettings);
+      await addCard({
+        ...base,
+        albumId: unownedTargetAlbum || albums[0]?.id || 'album_main',
+        condition: 'NM',
+        language: 'IT',
+        qty: 1,
+      });
+      addToast(`"${sc.name}"${isFoil ? ' (Foil)' : ''} aggiunta alla Collezione!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta carta alla Collezione.', 'error');
+    } finally {
+      setAddingUnownedKey((cur) => (cur === busyKey ? null : cur));
+    }
   };
 
   return (
@@ -395,7 +534,7 @@ export const CollectionPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 phone:w-full av-scroll-tabs">
             <button
               type="button"
               onClick={() => setSetTrackerOpen(true)}
@@ -508,7 +647,7 @@ export const CollectionPage: React.FC = () => {
                   setSearchParams({});
                   setBinderPage(0);
                 }}
-                className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer mobile-tablet:py-1.5"
               >
                 <ArrowLeft className="w-3.5 h-3.5" /> Tutti gli Album
               </button>
@@ -538,9 +677,16 @@ export const CollectionPage: React.FC = () => {
                     title: 'Svuota Carte Album',
                     message: `Vuoi eliminare tutte le carte presenti in "${activeAlbumObj.name}"? L'album rimarrà vuoto.`,
                     onConfirm: async () => {
-                      await clearAlbumCards(activeAlbumObj.id);
-                      addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
                       setConfirmState(null);
+                      setBulkBusy(true);
+                      try {
+                        await clearAlbumCards(activeAlbumObj.id);
+                        addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore svuotamento carte album.', 'error');
+                      } finally {
+                        setBulkBusy(false);
+                      }
                     },
                   })
                 }
@@ -556,10 +702,17 @@ export const CollectionPage: React.FC = () => {
                       title: 'Elimina Album',
                       message: `Eliminare l'album "${activeAlbumObj.name}"? Le sue carte verranno spostate automaticamente in un altro album.`,
                       onConfirm: async () => {
-                        await deleteAlbum(activeAlbumObj.id);
-                        setActiveAlbum('ALL');
-                        setSearchParams({});
                         setConfirmState(null);
+                        setBulkBusy(true);
+                        try {
+                          await deleteAlbum(activeAlbumObj.id);
+                          setActiveAlbum('ALL');
+                          setSearchParams({});
+                        } catch (err) {
+                          addToast((err as Error).message || 'Errore eliminazione album.', 'error');
+                        } finally {
+                          setBulkBusy(false);
+                        }
                       },
                     })
                   }
@@ -586,14 +739,19 @@ export const CollectionPage: React.FC = () => {
                 setSearch(e.target.value);
                 setBinderPage(0);
               }}
-              placeholder="Cerca nome, testo oracle, set, tag o note... (tasto /)"
+              placeholder={
+                isTouchDevice
+                  ? 'Cerca nome, testo oracle, set, tag o note...'
+                  : 'Cerca nome, testo oracle, set, tag o note... (tasto /)'
+              }
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-slate-900 border border-slate-700/80 text-xs text-white focus:outline-none focus:border-indigo-500"
             />
             {search && (
               <button
                 type="button"
+                aria-label="Cancella ricerca"
                 onClick={() => setSearch('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer av-hit-expand"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -601,7 +759,7 @@ export const CollectionPage: React.FC = () => {
           </div>
 
           {/* 7 SVG Mana Symbol Color Buttons (W U B R G C M) */}
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 av-scroll-tabs max-w-full">
             {(['W', 'U', 'B', 'R', 'G', 'C', 'M'] as const).map((col) => {
               const on = colorFilter.includes(col);
               return (
@@ -614,7 +772,7 @@ export const CollectionPage: React.FC = () => {
                     );
                     setBinderPage(0);
                   }}
-                  className={`p-1 rounded-lg border transition cursor-pointer ${
+                  className={`p-1 mobile-tablet:p-2 rounded-lg border transition cursor-pointer ${
                     on
                       ? 'bg-indigo-600/35 border-indigo-400 ring-1 ring-indigo-400'
                       : 'bg-slate-900 border-slate-800 opacity-75 hover:opacity-100'
@@ -626,6 +784,22 @@ export const CollectionPage: React.FC = () => {
             })}
           </div>
 
+          {isPhone && (
+            <button
+              type="button"
+              onClick={() => setMobileFiltersOpen((v) => !v)}
+              aria-expanded={mobileFiltersOpen}
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                mobileFiltersOpen || activeDropdownFilterCount > 0
+                  ? 'bg-indigo-600/25 border-indigo-400/60 text-indigo-100'
+                  : 'bg-slate-900 border-slate-700 text-slate-300'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Filtri{activeDropdownFilterCount > 0 ? ` (${activeDropdownFilterCount})` : ''}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={resetFilters}
@@ -635,7 +809,8 @@ export const CollectionPage: React.FC = () => {
           </button>
         </div>
 
-        {/* Full Dropdown Filters Row */}
+        {/* Full Dropdown Filters Row (collapsible on phone < 768px; always visible on tablet & PC) */}
+        {(!isPhone || mobileFiltersOpen) && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
           <select
             value={setFilter}
@@ -643,7 +818,7 @@ export const CollectionPage: React.FC = () => {
               setSetFilter(e.target.value);
               setBinderPage(0);
             }}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Tutte le Edizioni ({setOptions.length})</option>
             {setOptions.map((s) => (
@@ -659,7 +834,7 @@ export const CollectionPage: React.FC = () => {
               setPriceRange(e.target.value);
               setBinderPage(0);
             }}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Fascia Prezzo</option>
             <option value="bulk">Bulk (&lt; €1)</option>
@@ -675,7 +850,7 @@ export const CollectionPage: React.FC = () => {
               setTagFilter(e.target.value);
               setBinderPage(0);
             }}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Tutti i Tag ({tagOptions.length})</option>
             {tagOptions.map(([t, cnt]) => (
@@ -688,7 +863,7 @@ export const CollectionPage: React.FC = () => {
           <select
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value)}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Tutti i Tipi</option>
             <option value="Creature">Creature</option>
@@ -698,24 +873,28 @@ export const CollectionPage: React.FC = () => {
             <option value="Istantanei">Istantanei</option>
             <option value="Stregonerie">Stregonerie</option>
             <option value="Planeswalker">Planeswalker</option>
+            <option value="Battaglie">Battaglie</option>
+            <option value="Altro">Altro</option>
           </select>
 
           <select
             value={rarityFilter}
             onChange={(e) => setRarityFilter(e.target.value)}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Rarità</option>
             <option value="mythic">Mitica</option>
             <option value="rare">Rara</option>
             <option value="uncommon">Non Comune</option>
             <option value="common">Comune</option>
+            <option value="special">Speciale</option>
+            <option value="bonus">Bonus</option>
           </select>
 
           <select
             value={condFilter}
             onChange={(e) => setCondFilter(e.target.value)}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="ALL">Condizione</option>
             {CONDITION_OPTIONS.map((c) => (
@@ -728,7 +907,7 @@ export const CollectionPage: React.FC = () => {
           <select
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-            className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
           >
             <option value="price_desc">Prezzo ↓</option>
             <option value="price_asc">Prezzo ↑</option>
@@ -740,6 +919,7 @@ export const CollectionPage: React.FC = () => {
             <option value="added_desc">Più recenti</option>
           </select>
         </div>
+        )}
 
         {/* Mode & Bulk Toggle Row */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
@@ -747,7 +927,7 @@ export const CollectionPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setFoilOnly((v) => !v)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer ${
+              className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-lg text-xs border cursor-pointer ${
                 foilOnly
                   ? 'bg-fuchsia-500/20 border-fuchsia-400/50 text-fuchsia-200'
                   : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -761,7 +941,7 @@ export const CollectionPage: React.FC = () => {
                 setSelectMode((v) => !v);
                 setSelectedIds(new Set());
               }}
-              className={`px-2.5 py-1.5 rounded-lg text-xs border flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-lg text-xs border flex items-center gap-1 cursor-pointer ${
                 selectMode
                   ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
                   : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -771,11 +951,11 @@ export const CollectionPage: React.FC = () => {
             </button>
           </div>
 
-          <div className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800">
+          <div className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800 phone:w-full phone:grid phone:grid-cols-3">
             <button
               type="button"
               onClick={() => setViewMode('grid')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -784,7 +964,7 @@ export const CollectionPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setViewMode('table')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'table' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -793,49 +973,57 @@ export const CollectionPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setViewMode('binder')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'binder' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              <BookOpen className="w-3.5 h-3.5" /> Raccoglitore 3×3
+              <BookOpen className="w-3.5 h-3.5" /> <span className="phone:hidden">Raccoglitore 3×3</span><span className="hidden phone:inline">Binder</span>
             </button>
           </div>
         </div>
 
         {/* Always-Visible Bulk Bar when selectMode is ON */}
         {selectMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-950/70 border border-indigo-500/40 text-xs">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-950/70 border border-indigo-500/40 text-xs mobile-tablet:sticky mobile-tablet:top-16 mobile-tablet:z-30 mobile-tablet:backdrop-blur-md">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-bold text-indigo-100">{selectedIds.size} selezionate</span>
               <button
                 type="button"
                 onClick={() => setSelectedIds(new Set(filtered.map((c) => c.id)))}
-                className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 cursor-pointer"
+                className="px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 cursor-pointer"
               >
                 Seleziona visibili ({filtered.length})
               </button>
               <button
                 type="button"
                 onClick={() => setSelectedIds(new Set())}
-                className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer"
+                className="px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer"
               >
                 Deseleziona
               </button>
             </div>
 
             {selectedIds.size > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 max-w-full">
                 <select
-                  defaultValue=""
+                  value=""
+                  disabled={bulkBusy}
                   onChange={async (e) => {
                     const dest = e.target.value;
-                    if (!dest) return;
-                    await moveCardsToAlbum(Array.from(selectedIds), dest);
-                    addToast(`${selectedIds.size} carte spostate!`, 'success');
-                    setSelectedIds(new Set());
-                    e.target.value = '';
+                    if (!dest || bulkBusy) return;
+                    const ids = Array.from(selectedIds);
+                    setBulkBusy(true);
+                    try {
+                      await moveCardsToAlbum(ids, dest);
+                      addToast(`${ids.length} carte spostate!`, 'success');
+                      setSelectedIds(new Set());
+                    } catch (err) {
+                      addToast((err as Error).message || 'Errore spostamento carte.', 'error');
+                    } finally {
+                      setBulkBusy(false);
+                    }
                   }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50 min-w-0 max-w-full"
                 >
                   <option value="" disabled>
                     Sposta in album...
@@ -848,11 +1036,12 @@ export const CollectionPage: React.FC = () => {
                 </select>
 
                 {decks.length > 0 && (
-                  <div className="inline-flex items-center gap-1">
+                  <div className="inline-flex flex-wrap items-center gap-1 max-w-full">
                     <select
+                      disabled={bulkBusy}
                       value={bulkDeckId || decks[0].id}
                       onChange={(e) => setBulkDeckId(e.target.value)}
-                      className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                      className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50 min-w-0 max-w-full"
                     >
                       {decks.map((d) => (
                         <option key={d.id} value={d.id}>
@@ -862,8 +1051,9 @@ export const CollectionPage: React.FC = () => {
                     </select>
                     <button
                       type="button"
+                      disabled={bulkBusy}
                       onClick={handleBulkAddToDeck}
-                      className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1 cursor-pointer"
                     >
                       <Layers className="w-3 h-3" /> + Mazzo
                     </button>
@@ -872,19 +1062,28 @@ export const CollectionPage: React.FC = () => {
 
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() =>
                     setConfirmState({
                       title: 'Elimina Carte Selezionate',
                       message: `Sei sicuro di voler eliminare definitivamente ${selectedIds.size} carte dalla collezione?`,
                       onConfirm: async () => {
-                        await deleteCards(Array.from(selectedIds));
-                        addToast(`${selectedIds.size} carte eliminate`, 'info');
-                        setSelectedIds(new Set());
+                        const ids = Array.from(selectedIds);
                         setConfirmState(null);
+                        setBulkBusy(true);
+                        try {
+                          await deleteCards(ids);
+                          addToast(`${ids.length} carte eliminate`, 'info');
+                          setSelectedIds(new Set());
+                        } catch (err) {
+                          addToast((err as Error).message || 'Errore eliminazione carte.', 'error');
+                        } finally {
+                          setBulkBusy(false);
+                        }
                       },
                     })
                   }
-                  className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                  className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" /> Elimina
                 </button>
@@ -914,7 +1113,7 @@ export const CollectionPage: React.FC = () => {
                       setSelectMode(true);
                       toggleSelect(c.id);
                     } else {
-                      setInspectCard(c);
+                      setInspectCardId(c.id);
                     }
                   }}
                   className={`group rounded-2xl bg-slate-900/85 border transition p-2 cursor-pointer flex flex-col gap-1.5 ${
@@ -960,11 +1159,11 @@ export const CollectionPage: React.FC = () => {
                       <div className="flex items-center justify-between gap-1 mt-0.5">
                         <ManaCost cost={c.manaCost} size="xs" />
                         <a
-                          href={c.cardmarketUrl || buildCardmarketSearchUrl(c.name, c.setName)}
+                          href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
                           target="_blank"
                           rel="noreferrer"
                           onClick={(e) => e.stopPropagation()}
-                          className="text-[10px] text-blue-300 hover:underline flex items-center gap-0.5"
+                          className="text-[10px] text-blue-300 hover:underline flex items-center gap-0.5 av-hit-expand"
                         >
                           CM <ExternalLink className="w-2.5 h-2.5" />
                         </a>
@@ -996,7 +1195,7 @@ export const CollectionPage: React.FC = () => {
                           {(c.tags || []).slice(0, 3).map((t) => (
                             <span
                               key={t}
-                              className="px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-200 text-[9px]"
+                              className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-200 text-[9px]"
                             >
                               🏷️ {t}
                             </span>
@@ -1041,19 +1240,24 @@ export const CollectionPage: React.FC = () => {
         </>
       ) : viewMode === 'table' ? (
         <div className="space-y-3">
-        <div className="vault-panel rounded-2xl overflow-x-auto">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Tabella carte in collezione"
+          className="vault-panel rounded-2xl overflow-x-auto av-table-scroll"
+        >
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-800 text-slate-400 bg-slate-900/60">
               <tr>
                 {selectMode && <th className="p-3 w-8">✓</th>}
-                <th className="p-3">Carta</th>
-                <th className="p-3">Mana</th>
-                <th className="p-3">Set / Lingua</th>
-                <th className="p-3">Rarità</th>
-                <th className="p-3">Album</th>
+                <th className="p-3 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>
+                <th className="p-3 phone:hidden">Mana</th>
+                <th className="p-3 whitespace-nowrap">Set / Lingua</th>
+                <th className="p-3 phone:hidden">Rarità</th>
+                <th className="p-3 phone:hidden">Album</th>
                 <th className="p-3 text-center">Qty</th>
-                <th className="p-3 text-right">Prezzo</th>
-                <th className="p-3 text-right">Totale</th>
+                <th className="p-3 text-right whitespace-nowrap">Prezzo</th>
+                <th className="p-3 text-right whitespace-nowrap">Totale</th>
                 <th className="p-3 text-right">CM</th>
               </tr>
             </thead>
@@ -1064,49 +1268,63 @@ export const CollectionPage: React.FC = () => {
                 return (
                   <tr
                     key={c.id}
-                    onClick={() => (selectMode ? toggleSelect(c.id) : setInspectCard(c))}
+                    onClick={() => (selectMode ? toggleSelect(c.id) : setInspectCardId(c.id))}
                     className="hover:bg-white/5 cursor-pointer"
                   >
                     {selectMode && (
                       <td className="p-3">
-                        <input type="checkbox" checked={selectedIds.has(c.id)} readOnly />
+                        <input type="checkbox" checked={selectedIds.has(c.id)} readOnly className="mobile-tablet:w-4 mobile-tablet:h-4" />
                       </td>
                     )}
-                    <td className="p-3 font-semibold text-slate-100">
+                    <td className="p-3 font-semibold text-slate-100 av-sticky-col">
                       {c.printedName || c.name}{' '}
                       {c.foil ? <span className="text-fuchsia-300 text-[10px]">✨ FOIL</span> : null}
                     </td>
-                    <td className="p-3">
+                    <td className="p-3 phone:hidden">
                       <ManaCost cost={c.manaCost} size="xs" />
                     </td>
-                    <td className="p-3 font-mono text-slate-400">
+                    <td className="p-3 font-mono text-slate-400 whitespace-nowrap">
                       {c.setCode} · {c.condition} · {c.language || 'IT'}
                     </td>
-                    <td className={`p-3 font-semibold ${rar?.color || 'text-slate-400'}`}>
+                    <td className={`p-3 font-semibold phone:hidden ${rar?.color || 'text-slate-400'}`}>
                       {rar?.label || c.rarity || '—'}
                     </td>
-                    <td className="p-3 text-slate-400">{albumNameById.get(c.albumId) || '—'}</td>
+                    <td className="p-3 text-slate-400 phone:hidden">{albumNameById.get(c.albumId) || '—'}</td>
                     <td className="p-3 text-center" onClick={(e) => e.stopPropagation()}>
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => c.qty > 1 && updateCard({ ...c, qty: c.qty - 1 })}
-                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          disabled={c.qty <= 1}
+                          onClick={async () => {
+                            if (c.qty <= 1) return;
+                            try {
+                              await updateCard({ ...c, qty: c.qty - 1 });
+                            } catch (err) {
+                              addToast((err as Error).message || 'Errore aggiornamento quantità.', 'error');
+                            }
+                          }}
+                          className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
                         >
                           -
                         </button>
                         <span className="w-5 text-center font-bold">{c.qty}</span>
                         <button
                           type="button"
-                          onClick={() => updateCard({ ...c, qty: c.qty + 1 })}
-                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          onClick={async () => {
+                            try {
+                              await updateCard({ ...c, qty: Math.min(9999, (c.qty || 1) + 1) });
+                            } catch (err) {
+                              addToast((err as Error).message || 'Errore aggiornamento quantità.', 'error');
+                            }
+                          }}
+                          className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
                         >
                           +
                         </button>
                       </div>
                     </td>
-                    <td className="p-3 text-right text-slate-300">{formatEur(c.priceEur)}</td>
-                    <td className="p-3 text-right font-bold text-emerald-300">
+                    <td className="p-3 text-right text-slate-300 whitespace-nowrap">{formatEur(c.priceEur)}</td>
+                    <td className="p-3 text-right font-bold text-emerald-300 whitespace-nowrap">
                       {formatEur((c.priceEur || 0) * (c.qty || 1))}
                       {delta.hasDelta && (
                         <div className={`text-[10px] ${delta.diff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -1117,10 +1335,10 @@ export const CollectionPage: React.FC = () => {
                     </td>
                     <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <a
-                        href={c.cardmarketUrl || buildCardmarketSearchUrl(c.name, c.setName)}
+                        href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
                         target="_blank"
                         rel="noreferrer"
-                        className="text-blue-300 hover:underline inline-flex items-center gap-0.5"
+                        className="text-blue-300 hover:underline inline-flex items-center gap-0.5 mobile-tablet:px-2 mobile-tablet:py-1.5"
                       >
                         CM <ExternalLink className="w-3 h-3" />
                       </a>
@@ -1177,7 +1395,7 @@ export const CollectionPage: React.FC = () => {
               <button
                 type="button"
                 disabled={safeBinderPage === 0}
-                onClick={() => setBinderPage((p) => Math.max(0, p - 1))}
+                onClick={() => setBinderPage(Math.max(0, safeBinderPage - 1))}
                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1 cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" /> Prec.
@@ -1198,7 +1416,7 @@ export const CollectionPage: React.FC = () => {
               <button
                 type="button"
                 disabled={safeBinderPage >= binderTotalPages - 1}
-                onClick={() => setBinderPage((p) => Math.min(binderTotalPages - 1, p + 1))}
+                onClick={() => setBinderPage(Math.min(binderTotalPages - 1, safeBinderPage + 1))}
                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1 cursor-pointer"
               >
                 Succ. <ChevronRight className="w-4 h-4" />
@@ -1206,8 +1424,8 @@ export const CollectionPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Binder Sheet with Spine Rings */}
-          <div className="relative max-w-4xl mx-auto">
+          {/* Binder Sheet with Spine Rings (swipe left/right on touch to turn pages!) */}
+          <div className="relative max-w-4xl mx-auto" {...binderSwipeHandlers}>
             <div className="hidden md:flex flex-col justify-around absolute left-2 top-10 bottom-10 z-10 pointer-events-none">
               {[0, 1, 2].map((ring) => (
                 <div
@@ -1217,16 +1435,16 @@ export const CollectionPage: React.FC = () => {
               ))}
             </div>
 
-            <div className="binder-sheet rounded-3xl p-4 sm:p-6 md:pl-10">
-              <div className="grid grid-cols-3 gap-3 sm:gap-5">
+            <div className="binder-sheet rounded-3xl phone:rounded-2xl p-4 phone:p-2.5 sm:p-6 md:pl-10">
+              <div className="grid grid-cols-3 gap-3 phone:gap-1.5 sm:gap-5">
                 {Array.from({ length: 9 }).map((_, slotIdx) => {
                   const card = binderCards[slotIdx];
                   const isSel = card ? selectedIds.has(card.id) : false;
                   const delta = card ? computePriceDelta(card.priceEur, card.initialPrice, 1) : null;
                   return (
                     <div
-                      key={slotIdx}
-                      className={`binder-pocket rounded-2xl p-2 sm:p-2.5 flex flex-col justify-between aspect-[5/8] ${
+                      key={card ? card.id : `empty-${slotIdx}`}
+                      className={`binder-pocket rounded-2xl phone:rounded-xl p-2 phone:p-1 sm:p-2.5 flex flex-col justify-between aspect-[5/8] ${
                         isSel ? 'ring-2 ring-indigo-400 border-indigo-400' : ''
                       }`}
                     >
@@ -1237,25 +1455,26 @@ export const CollectionPage: React.FC = () => {
                               setSelectMode(true);
                               toggleSelect(card.id);
                             } else {
-                              setInspectCard(card);
+                              setInspectCardId(card.id);
                             }
                           }}
-                          className="w-full h-full flex flex-col gap-1.5 text-left group cursor-pointer"
+                          className="w-full h-full flex flex-col gap-1.5 phone:gap-1 text-left group cursor-pointer"
                         >
-                          <div className={`relative flex-1 rounded-xl overflow-hidden ${card.foil ? 'foil-shimmer' : ''}`}>
+                          <div className={`relative flex-1 rounded-xl phone:rounded-lg overflow-hidden ${card.foil ? 'foil-shimmer' : ''}`}>
                             <img
                               src={getCardImageUrl(card)}
                               alt={card.name}
                               onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
                               loading="lazy"
-                              className="w-full h-full object-cover rounded-xl group-hover:scale-[1.03] transition"
+                              className="w-full h-full object-cover rounded-xl phone:rounded-lg group-hover:scale-[1.03] transition"
                             />
-                            <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white">
+                            <span className="absolute top-1 left-1 px-1.5 phone:px-1 py-0.5 rounded bg-black/80 text-[10px] phone:text-[9px] font-bold text-white">
                               {card.qty}x
                             </span>
                             {card.foil && (
                               <span className="absolute top-1 right-1 px-1 py-0.5 rounded bg-fuchsia-600/85 text-[9px] font-bold text-white">
-                                ✨ FOIL
+                                <span className="phone:hidden">✨ FOIL</span>
+                                <span className="hidden phone:inline">✨</span>
                               </span>
                             )}
                             {selectMode && (
@@ -1305,41 +1524,44 @@ export const CollectionPage: React.FC = () => {
           </div>
 
           {/* Bottom Binder Pagination */}
-          <div className="flex items-center justify-center gap-3 text-xs">
+          <div className="flex flex-wrap items-center justify-center gap-3 phone:gap-2 text-xs">
             <button
               type="button"
               disabled={safeBinderPage === 0}
-              onClick={() => setBinderPage((p) => Math.max(0, p - 1))}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+              onClick={() => setBinderPage(Math.max(0, safeBinderPage - 1))}
+              className="px-3 py-1.5 mobile-tablet:py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
             >
-              ← Pagina Precedente
+              <span className="phone:hidden">← Pagina Precedente</span>
+              <span className="hidden phone:inline">← Prec.</span>
             </button>
             <span className="text-slate-400">
-              Pagina {safeBinderPage + 1} / {binderTotalPages} (tasti ← / →)
+              Pagina {safeBinderPage + 1} / {binderTotalPages}{' '}
+              {isTouchDevice ? '(scorri ← / →)' : '(tasti ← / →)'}
             </span>
             <button
               type="button"
               disabled={safeBinderPage >= binderTotalPages - 1}
-              onClick={() => setBinderPage((p) => Math.min(binderTotalPages - 1, p + 1))}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+              onClick={() => setBinderPage(Math.min(binderTotalPages - 1, safeBinderPage + 1))}
+              className="px-3 py-1.5 mobile-tablet:py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
             >
-              Pagina Successiva →
+              <span className="phone:hidden">Pagina Successiva →</span>
+              <span className="hidden phone:inline">Succ. →</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* 🌐 Inline Scryfall Unowned Catalog (when searching >= 2 chars) */}
+      {/* 🌐 Inline Scryfall Catalog (when searching >= 2 chars) */}
       {search.trim().length >= 2 && (
         <section className="vault-panel rounded-2xl p-5 space-y-3 border-indigo-500/25">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-base font-bold text-indigo-200 flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-indigo-400" /> Carte non in collezione (Catalogo MTG)
+                <Sparkles className="w-4 h-4 text-indigo-400" /> Catalogo MTG (Scryfall)
                 {loadingUnowned && <Loader2 className="w-4 h-4 animate-spin text-indigo-300" />}
               </h2>
               <p className="text-[11px] text-slate-400">
-                Risultati live Scryfall per &quot;{search}&quot; non ancora nel tuo Vault.
+                Risultati live Scryfall per &quot;{search}&quot; — clicca una carta per configurare edizione/foil o aggiungila subito.
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs">
@@ -1359,8 +1581,10 @@ export const CollectionPage: React.FC = () => {
           </div>
 
           {unownedResults.length > 0 ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-              {unownedResults.map((sc) => (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 max-lg:md:grid-cols-3 gap-3">
+              {unownedResults.map((sc) => {
+                const ownedQty = ownedQtyByName.get(normalizeCardName(sc.name)) || 0;
+                return (
                 <div
                   key={sc.id}
                   className="rounded-xl bg-slate-900/80 border border-slate-800 p-2 flex flex-col gap-1.5"
@@ -1380,8 +1604,13 @@ export const CollectionPage: React.FC = () => {
                       loading="lazy"
                       className="w-full aspect-[5/7] object-cover"
                     />
-                    <span className="absolute inset-x-0 bottom-0 py-1 bg-black/80 text-[10px] text-indigo-200 opacity-0 group-hover:opacity-100 transition text-center">
-                      ⚙ Clicca per configurare
+                    {ownedQty > 0 && (
+                      <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-emerald-600/90 text-[9px] font-bold text-white shadow">
+                        ✓ Vault ({ownedQty}x)
+                      </span>
+                    )}
+                    <span className="absolute inset-x-0 bottom-0 py-1 bg-black/80 text-[10px] text-indigo-200 opacity-0 group-hover:opacity-100 av-touch-reveal transition text-center">
+                      {isTouchDevice ? '⚙ Tocca per configurare' : '⚙ Clicca per configurare'}
                     </span>
                   </button>
                   <div className="text-xs font-semibold text-white truncate">
@@ -1396,25 +1625,32 @@ export const CollectionPage: React.FC = () => {
                   <div className="grid grid-cols-2 gap-1 pt-0.5">
                     <button
                       type="button"
+                      disabled={addingUnownedKey === `${sc.id}:0`}
                       onClick={() => handleQuickAddUnowned(sc, false)}
-                      className="py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-100 text-[10px] font-semibold cursor-pointer"
+                      className="py-1 mobile-tablet:py-2 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 disabled:opacity-50 text-indigo-100 text-[10px] font-semibold cursor-pointer"
                     >
                       + Aggiungi
                     </button>
                     <button
                       type="button"
+                      disabled={addingUnownedKey === `${sc.id}:1`}
                       onClick={() => handleQuickAddUnowned(sc, true)}
-                      className="py-1 rounded-lg bg-fuchsia-600/25 hover:bg-fuchsia-600/45 text-fuchsia-200 text-[10px] font-semibold cursor-pointer"
+                      className="py-1 mobile-tablet:py-2 rounded-lg bg-fuchsia-600/25 hover:bg-fuchsia-600/45 disabled:opacity-50 text-fuchsia-200 text-[10px] font-semibold cursor-pointer"
                     >
                       ✨ Foil
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             !loadingUnowned && (
-              <p className="text-xs text-slate-500">Nessun&apos;altra carta trovata su Scryfall.</p>
+              <p className={`text-xs ${catalogError ? 'text-rose-300' : 'text-slate-500'}`}>
+                {catalogError
+                  ? `Ricerca Scryfall temporaneamente non disponibile: ${catalogError}`
+                  : `Nessuna carta trovata su Scryfall per "${search}".`}
+              </p>
             )
           )}
         </section>
@@ -1426,15 +1662,15 @@ export const CollectionPage: React.FC = () => {
         return (
           <CardDetailModal
             card={inspectCard}
-            onClose={() => setInspectCard(null)}
+            onClose={() => setInspectCardId(null)}
             hasPrev={inspectIdx > 0}
             hasNext={inspectIdx >= 0 && inspectIdx < filtered.length - 1}
             positionLabel={inspectIdx >= 0 ? `${inspectIdx + 1} / ${filtered.length}` : undefined}
-            onPrev={() => inspectIdx > 0 && setInspectCard(filtered[inspectIdx - 1])}
+            onPrev={() => inspectIdx > 0 && setInspectCardId(filtered[inspectIdx - 1].id)}
             onNext={() =>
               inspectIdx >= 0 &&
               inspectIdx < filtered.length - 1 &&
-              setInspectCard(filtered[inspectIdx + 1])
+              setInspectCardId(filtered[inspectIdx + 1].id)
             }
             onAddAnotherEdition={(n) => {
               setAddPrefillCard(null);
@@ -1451,7 +1687,7 @@ export const CollectionPage: React.FC = () => {
           setAddPrefillCard(null);
           setAddPrefillQuery('');
         }}
-        defaultAlbumId={activeAlbum !== 'ALL' ? activeAlbum : undefined}
+        defaultAlbumId={addPrefillCard ? unownedTargetAlbum : activeAlbum !== 'ALL' ? activeAlbum : undefined}
         prefillQuery={addPrefillQuery}
         prefillCard={addPrefillCard}
       />

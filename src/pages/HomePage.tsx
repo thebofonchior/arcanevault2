@@ -25,6 +25,7 @@ import {
   handleCardImgError,
   normalizeCardName,
   resolveColorHex,
+  sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import {
   buildEdhrecCombosUrl,
@@ -36,11 +37,19 @@ import {
   type DailyCardItem,
   type DailyComboItem,
 } from '../lib/dailySuggestions';
-import { scryfallToCardBase, scryfallToWishlistBase } from '../lib/scryfall';
+import {
+  findResolvedCard,
+  resolveScryfallEntriesBatch,
+  scryfallToCardBase,
+  scryfallToWishlistBase,
+} from '../lib/scryfall';
+import { getDeckColorIdentity } from '../lib/analytics';
 import { ColorIdentityPips, ManaCost, OracleText } from '../components/ManaSymbol';
 import { CardDetailModal } from '../components/CardDetailModal';
 import { CardAddModal } from '../components/CardAddModal';
-import type { CardRecord } from '../types/mtg';
+import type { WishlistRecord } from '../types/mtg';
+import { generateId } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 export const HomePage: React.FC = () => {
   const collection = useVaultStore((s) => s.collection);
@@ -51,7 +60,11 @@ export const HomePage: React.FC = () => {
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const addCard = useVaultStore((s) => s.addCard);
   const addWishlistItem = useVaultStore((s) => s.addWishlistItem);
+  const addWishlistBulk = useVaultStore((s) => s.addWishlistBulk);
   const addToast = useVaultStore((s) => s.addToast);
+  const [addingComboBusy, setAddingComboBusy] = useState(false);
+  const { isMobileOrTablet } = useDeviceMode();
+  const [addingDailyBusy, setAddingDailyBusy] = useState(false);
 
   const [cardPool, setCardPool] = useState<DailyCardItem[]>([]);
   const [comboPool, setComboPool] = useState<DailyComboItem[]>([]);
@@ -60,17 +73,23 @@ export const HomePage: React.FC = () => {
   const [dailyCardFlipped, setDailyCardFlipped] = useState(false);
   const [activeCombo, setActiveCombo] = useState<DailyComboItem | null>(null);
   const [hydratingCombo, setHydratingCombo] = useState(false);
-  const [inspectCard, setInspectCard] = useState<CardRecord | null>(null);
+  const [inspectCardId, setInspectCardId] = useState<string | null>(null);
+  const inspectCard = useMemo(
+    () => (inspectCardId ? collection.find((c) => c.id === inspectCardId) || null : null),
+    [inspectCardId, collection]
+  );
   const [addModalQuery, setAddModalQuery] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
-    loadDailyCardPool().then((pool) => alive && setCardPool(pool));
+    loadDailyCardPool(priceSettings).then((pool) => alive && setCardPool(pool));
     loadDailyComboPool().then((pool) => alive && setComboPool(pool));
     return () => {
       alive = false;
     };
-  }, []);
+    // Re-load daily card pricing only when pricing source/rate changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceSettings.priceSource, priceSettings.usdToEurRate]);
 
   const dailyCard = useMemo(() => pickDailyCard(cardPool, cardOffset), [cardPool, cardOffset]);
   const rawCombo = useMemo(() => pickDailyCombo(comboPool, comboOffset), [comboPool, comboOffset]);
@@ -83,7 +102,7 @@ export const HomePage: React.FC = () => {
     let alive = true;
     setHydratingCombo(true);
     setActiveCombo(rawCombo);
-    hydrateComboImages(rawCombo)
+    hydrateComboImages(rawCombo, priceSettings)
       .then((hydrated) => {
         if (alive) setActiveCombo(hydrated);
       })
@@ -93,29 +112,52 @@ export const HomePage: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, [rawCombo]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawCombo, priceSettings.priceSource, priceSettings.usdToEurRate]);
 
   const ownedQtyByName = useMemo(() => {
     const m = new Map<string, number>();
     for (const c of collection) {
       const k = normalizeCardName(c.name);
-      m.set(k, (m.get(k) || 0) + (c.qty || 1));
+      const q = c.qty || 1;
+      m.set(k, (m.get(k) || 0) + q);
+      if (c.name.includes('//')) {
+        const front = normalizeCardName(c.name.split('//')[0]);
+        if (front && front !== k) {
+          m.set(front, (m.get(front) || 0) + q);
+        }
+      }
     }
     return m;
   }, [collection]);
+
+  const getOwnedQty = (cardName: string): number => {
+    const exact = ownedQtyByName.get(normalizeCardName(cardName)) || 0;
+    if (exact > 0) return exact;
+    if (cardName.includes('//')) {
+      return ownedQtyByName.get(normalizeCardName(cardName.split('//')[0])) || 0;
+    }
+    return 0;
+  };
 
   const stats = useMemo(() => {
     let totalValue = 0;
     let initialValue = 0;
     let totalCopies = 0;
     let foilCount = 0;
+    const uniqueNames = new Set<string>();
     for (const c of collection) {
       const q = c.qty || 1;
       totalCopies += q;
       if (c.foil) foilCount += q;
+      uniqueNames.add(normalizeCardName(c.name));
       const p = c.priceEur || 0;
       totalValue += p * q;
-      initialValue += (c.initialPrice && c.initialPrice > 0 ? c.initialPrice : p) * q;
+      const base =
+        c.initialPrice !== undefined && Number.isFinite(c.initialPrice) && c.initialPrice >= 0
+          ? c.initialPrice
+          : p;
+      initialValue += base * q;
     }
     const delta = totalValue - initialValue;
     const deltaPct = initialValue > 0 ? (delta / initialValue) * 100 : 0;
@@ -126,7 +168,7 @@ export const HomePage: React.FC = () => {
       .slice(0, 4);
     return {
       totalCopies,
-      uniqueCount: collection.length,
+      uniqueCount: uniqueNames.size,
       totalValue,
       delta,
       deltaPct,
@@ -148,13 +190,11 @@ export const HomePage: React.FC = () => {
     []
   );
 
-  const dailyOwnedQty = ownedQtyByName.get(normalizeCardName(dailyCard.name)) || 0;
+  const dailyOwnedQty = getOwnedQty(dailyCard.name);
 
   const comboStats = useMemo(() => {
     if (!activeCombo) return { ownedCount: 0, totalCount: 0, missing: [], totalEur: 0 };
-    const missing = activeCombo.cards.filter(
-      (cc) => (ownedQtyByName.get(normalizeCardName(cc.name)) || 0) === 0
-    );
+    const missing = activeCombo.cards.filter((cc) => getOwnedQty(cc.name) === 0);
     const totalEur = activeCombo.cards.reduce((s, cc) => s + (cc.priceEur || 0), 0);
     return {
       ownedCount: activeCombo.cards.length - missing.length,
@@ -162,87 +202,170 @@ export const HomePage: React.FC = () => {
       missing,
       totalEur,
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCombo, ownedQtyByName]);
 
+  const albumStatsMap = useMemo(() => {
+    const map = new Map<string, { copies: number; val: number }>();
+    for (const c of collection) {
+      const prev = map.get(c.albumId) || { copies: 0, val: 0 };
+      const q = c.qty || 1;
+      prev.copies += q;
+      prev.val += (c.priceEur || 0) * q;
+      map.set(c.albumId, prev);
+    }
+    return map;
+  }, [collection]);
+
+  const recentDecks = useMemo(
+    () =>
+      [...decks]
+        .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+        .slice(0, 6),
+    [decks]
+  );
+
   const handleQuickAddDaily = async (dest: 'collection' | 'wishlist') => {
-    const validUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dailyCard.id)
-      ? dailyCard.id
-      : undefined;
-    if (dest === 'collection') {
-      if (dailyCard.rawScryfall) {
-        const base = scryfallToCardBase(dailyCard.rawScryfall, false, priceSettings);
-        await addCard({
-          ...base,
-          condition: 'NM',
-          language: 'IT',
-          qty: 1,
-          albumId: albums[0]?.id || 'album_main',
-        });
-      } else {
-        await addCard({
-          scryfallId: validUuid,
-          name: dailyCard.name,
-          printedName: dailyCard.printedName,
-          setCode: dailyCard.setCode,
-          setName: dailyCard.setName,
-          typeLine: dailyCard.typeLine,
-          manaCost: dailyCard.manaCost,
-          oracleText: dailyCard.oracleText,
-          image: dailyCard.image,
-          imageBack: dailyCard.imageBack,
-          foil: false,
-          condition: 'NM',
-          language: 'IT',
-          qty: 1,
-          priceEur: dailyCard.priceEur,
-          initialPrice: dailyCard.priceEur,
-          albumId: albums[0]?.id || 'album_main',
-        });
+    if (addingDailyBusy) return;
+    setAddingDailyBusy(true);
+    try {
+      const validUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dailyCard.id)
+        ? dailyCard.id
+        : undefined;
+      let resolvedSc = dailyCard.rawScryfall;
+      // Hydrate full Scryfall metadata if rawScryfall was stripped by sessionStorage cache
+      if (!resolvedSc) {
+        try {
+          const lookup = await resolveScryfallEntriesBatch([
+            { scryfallId: validUuid, name: dailyCard.name, setCode: dailyCard.setCode },
+          ]);
+          resolvedSc = findResolvedCard({ scryfallId: validUuid, name: dailyCard.name, setCode: dailyCard.setCode }, lookup);
+        } catch {
+          // fallback to basic dailyCard fields
+        }
       }
-      addToast(`"${dailyCard.name}" aggiunta alla Collezione!`, 'success');
-    } else {
-      const wlId = wishlists[0]?.id || 'wish_main';
-      if (dailyCard.rawScryfall) {
-        await addWishlistItem(scryfallToWishlistBase(dailyCard.rawScryfall, wlId, 1, priceSettings));
+      if (dest === 'collection') {
+        if (resolvedSc) {
+          const base = scryfallToCardBase(resolvedSc, false, priceSettings);
+          await addCard({
+            ...base,
+            condition: 'NM',
+            language: 'IT',
+            qty: 1,
+            albumId: albums[0]?.id || 'album_main',
+          });
+        } else {
+          await addCard({
+            scryfallId: validUuid,
+            name: dailyCard.name,
+            printedName: dailyCard.printedName,
+            setCode: dailyCard.setCode,
+            setName: dailyCard.setName,
+            typeLine: dailyCard.typeLine,
+            manaCost: dailyCard.manaCost,
+            oracleText: dailyCard.oracleText,
+            image: dailyCard.image,
+            imageBack: dailyCard.imageBack,
+            foil: false,
+            condition: 'NM',
+            language: 'IT',
+            qty: 1,
+            priceEur: dailyCard.priceEur,
+            initialPrice: dailyCard.priceEur,
+            albumId: albums[0]?.id || 'album_main',
+          });
+        }
+        addToast(`"${dailyCard.name}" aggiunta alla Collezione!`, 'success');
       } else {
-        await addWishlistItem({
-          scryfallId: validUuid,
-          name: dailyCard.name,
-          printedName: dailyCard.printedName,
-          setCode: dailyCard.setCode,
-          setName: dailyCard.setName,
-          typeLine: dailyCard.typeLine,
-          manaCost: dailyCard.manaCost,
-          image: dailyCard.image,
-          imageBack: dailyCard.imageBack,
-          foil: false,
-          qty: 1,
-          priceEur: dailyCard.priceEur,
-          initialPrice: dailyCard.priceEur,
-          wishlistId: wlId,
-          priority: 'media',
-        });
+        const wlId = wishlists[0]?.id || 'wish_main';
+        if (resolvedSc) {
+          await addWishlistItem(scryfallToWishlistBase(resolvedSc, wlId, 1, priceSettings));
+        } else {
+          await addWishlistItem({
+            scryfallId: validUuid,
+            name: dailyCard.name,
+            printedName: dailyCard.printedName,
+            setCode: dailyCard.setCode,
+            setName: dailyCard.setName,
+            typeLine: dailyCard.typeLine,
+            manaCost: dailyCard.manaCost,
+            image: dailyCard.image,
+            imageBack: dailyCard.imageBack,
+            foil: false,
+            qty: 1,
+            priceEur: dailyCard.priceEur,
+            initialPrice: dailyCard.priceEur,
+            wishlistId: wlId,
+            priority: 'media',
+          });
+        }
+        addToast(`"${dailyCard.name}" aggiunta alla Wishlist!`, 'success');
       }
-      addToast(`"${dailyCard.name}" aggiunta alla Wishlist!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante l\'aggiunta della carta.', 'error');
+    } finally {
+      setAddingDailyBusy(false);
     }
   };
 
   const handleAddMissingComboToWishlist = async () => {
-    if (!comboStats.missing.length) return;
-    const targetWl = wishlists[0]?.id || 'wish_main';
-    for (const c of comboStats.missing) {
-      await addWishlistItem({
-        scryfallId: c.scryfallId,
-        name: c.name,
-        image: c.image,
-        qty: 1,
-        priceEur: c.priceEur || 0,
-        initialPrice: c.priceEur || 0,
-        wishlistId: targetWl,
-        priority: 'alta',
+    if (!comboStats.missing.length || addingComboBusy || hydratingCombo) return;
+    setAddingComboBusy(true);
+    try {
+      const existingWishNames = new Set(wishlist.map((w) => normalizeCardName(w.name)));
+      const toAdd = comboStats.missing.filter(
+        (c) => !existingWishNames.has(normalizeCardName(c.name))
+      );
+      if (toAdd.length === 0) {
+        addToast('Tutte le carte mancanti di questa combo sono già nella tua Wishlist!', 'info');
+        return;
+      }
+      const targetWl = wishlists[0]?.id || 'wish_main';
+      const now = Date.now();
+      let lookup: Awaited<ReturnType<typeof resolveScryfallEntriesBatch>> | null = null;
+      try {
+        lookup = await resolveScryfallEntriesBatch(
+          toAdd.map((c) => ({ scryfallId: c.scryfallId, name: c.name }))
+        );
+      } catch {
+        lookup = null;
+      }
+      const bulkItems: WishlistRecord[] = toAdd.map((c) => {
+        const sc = lookup ? findResolvedCard({ scryfallId: c.scryfallId, name: c.name }, lookup) : undefined;
+        if (sc) {
+          return {
+            ...scryfallToWishlistBase(sc, targetWl, 1, priceSettings),
+            id: generateId('wish'),
+            priority: 'alta',
+            addedAt: now,
+          };
+        }
+        return {
+          id: generateId('wish'),
+          scryfallId: c.scryfallId,
+          name: c.name,
+          image: c.image,
+          qty: 1,
+          priceEur: c.priceEur || 0,
+          initialPrice: c.priceEur || 0,
+          wishlistId: targetWl,
+          priority: 'alta',
+          addedAt: now,
+        };
       });
+      await addWishlistBulk(bulkItems);
+      const skipped = comboStats.missing.length - toAdd.length;
+      addToast(
+        skipped > 0
+          ? `${bulkItems.length} carte aggiunte alla Wishlist (${skipped} già presenti).`
+          : `${bulkItems.length} carte mancanti della combo aggiunte alla Wishlist!`,
+        'success'
+      );
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta carte mancanti alla Wishlist.', 'error');
+    } finally {
+      setAddingComboBusy(false);
     }
-    addToast(`${comboStats.missing.length} carte mancanti della combo aggiunte alla Wishlist!`, 'success');
   };
 
   return (
@@ -261,26 +384,26 @@ export const HomePage: React.FC = () => {
               <div className="flex flex-wrap gap-2">
                 <Link
                   to="/collection?view=binder"
-                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
                 >
                   <BookOpen className="w-3.5 h-3.5 text-amber-300" /> Raccoglitore 3×3
                 </Link>
                 <Link
                   to="/stats#trade"
-                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
                 >
                   <Scale className="w-3.5 h-3.5 text-emerald-300" /> Scambi
                 </Link>
                 <Link
                   to="/collection"
-                  className="px-3 py-1.5 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/35 border border-indigo-500/40 text-xs font-semibold text-indigo-200 flex items-center gap-1"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/35 border border-indigo-500/40 text-xs font-semibold text-indigo-200 flex items-center gap-1"
                 >
                   Apri Vault <ArrowRight className="w-3.5 h-3.5" />
                 </Link>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 phone:grid-cols-2 gap-3">
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
                 <div className="text-[11px] text-slate-400">Valore Collezione</div>
                 <div className="text-lg font-bold text-emerald-300 mt-1">{formatEur(stats.totalValue)}</div>
@@ -323,9 +446,9 @@ export const HomePage: React.FC = () => {
 
           {/* Top Value Cards (full vertical visual cards like v1) */}
           <section className="vault-panel rounded-2xl p-5 space-y-3.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="font-display text-base font-bold text-white">💎 Carte di Maggior Valore</h2>
-              <Link to="/collection" className="text-xs text-indigo-300 hover:underline">
+              <Link to="/collection" className="text-xs text-indigo-300 hover:underline mobile-tablet:py-1.5 mobile-tablet:px-2 shrink-0">
                 Vedi tutte →
               </Link>
             </div>
@@ -337,7 +460,7 @@ export const HomePage: React.FC = () => {
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => setInspectCard(c)}
+                      onClick={() => setInspectCardId(c.id)}
                       className="group text-left p-2 rounded-xl bg-slate-900/85 border border-slate-800 hover:border-indigo-500/50 transition flex flex-col gap-1.5 cursor-pointer"
                     >
                       <div className={`relative rounded-lg overflow-hidden ${c.foil ? 'foil-shimmer' : ''}`}>
@@ -376,7 +499,7 @@ export const HomePage: React.FC = () => {
               </div>
             ) : (
               <p className="text-xs text-slate-500 py-4 text-center">
-                Collezione vuota. Aggiungi carte con <strong>+ Carta</strong> o migra da Arcane Vault v1!
+                Collezione vuota. Aggiungi carte con <strong>+ Carta</strong> o importa un file CSV/JSON da <strong>Importa / Esporta</strong>!
               </p>
             )}
           </section>
@@ -384,17 +507,17 @@ export const HomePage: React.FC = () => {
           {/* Albums & Recent Decks (up to 6 decks with color pips + EUR value) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <section className="vault-panel rounded-2xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-bold text-white">📚 I tuoi Album</h2>
-                <Link to="/collection" className="text-[11px] text-indigo-300 hover:underline">
+                <Link to="/collection" className="text-[11px] text-indigo-300 hover:underline mobile-tablet:py-1.5 mobile-tablet:px-2 shrink-0">
                   Gestisci
                 </Link>
               </div>
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1 av-untrap-scroll">
                 {albums.map((a) => {
-                  const items = collection.filter((c) => c.albumId === a.id);
-                  const copies = items.reduce((s, c) => s + (c.qty || 1), 0);
-                  const val = items.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
+                  const st = albumStatsMap.get(a.id) || { copies: 0, val: 0 };
+                  const copies = st.copies;
+                  const val = st.val;
                   return (
                     <Link
                       key={a.id}
@@ -418,14 +541,14 @@ export const HomePage: React.FC = () => {
             </section>
 
             <section className="vault-panel rounded-2xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-bold text-white">🃏 Mazzi Recenti</h2>
-                <Link to="/decks" className="text-[11px] text-indigo-300 hover:underline">
+                <Link to="/decks" className="text-[11px] text-indigo-300 hover:underline mobile-tablet:py-1.5 mobile-tablet:px-2 shrink-0">
                   Tutti ({decks.length})
                 </Link>
               </div>
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                {decks.slice(0, 6).map((d) => {
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1 av-untrap-scroll">
+                {recentDecks.map((d) => {
                   const total =
                     (d.commander ? 1 : 0) +
                     (d.partnerCommander ? 1 : 0) +
@@ -434,14 +557,7 @@ export const HomePage: React.FC = () => {
                     (d.commander?.priceEur || 0) +
                     (d.partnerCommander?.priceEur || 0) +
                     [...d.mainboard, ...d.sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
-                  const ci = d.colorIdentity?.length
-                    ? d.colorIdentity
-                    : Array.from(
-                        new Set([
-                          ...(d.commander?.colorIdentity || []),
-                          ...(d.partnerCommander?.colorIdentity || []),
-                        ])
-                      );
+                  const ci = getDeckColorIdentity(d);
                   return (
                     <Link
                       key={d.id}
@@ -473,21 +589,21 @@ export const HomePage: React.FC = () => {
         <div className="space-y-5">
           {/* ✨ Carta del Giorno */}
           <section className="vault-panel rounded-2xl p-5 space-y-4 border-indigo-500/25">
-            <div className="flex items-center justify-between gap-2">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-indigo-300 text-xs font-bold uppercase tracking-wider">
-                  <Sparkles className="w-3.5 h-3.5" /> Carta del Giorno
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" /> Carta del Giorno
                 </div>
                 <p className="text-[11px] text-slate-400">
                   Pool EDHREC non-terre ({cardPool.length || 5} carte in rotazione)
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {cardOffset !== 0 && (
                   <button
                     type="button"
                     onClick={() => setCardOffset(0)}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" /> Oggi
                   </button>
@@ -495,7 +611,7 @@ export const HomePage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setCardOffset((o) => o + 1)}
-                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
                 >
                   <Shuffle className="w-3 h-3" /> Altra
                 </button>
@@ -520,12 +636,17 @@ export const HomePage: React.FC = () => {
                     onError={(e) => handleCardImgError(e, dailyCard.name, dailyCard.id)}
                     className="w-full aspect-[5/7] object-cover rounded-xl shadow-2xl border border-slate-700/80 group-hover:scale-[1.02] transition"
                   />
+                  {isMobileOrTablet && (
+                    <span className="absolute inset-x-1.5 bottom-1.5 py-0.5 rounded-md bg-black/80 text-[10px] font-semibold text-indigo-200 text-center">
+                      Tocca per aggiungere
+                    </span>
+                  )}
                 </button>
                 {dailyCard.imageBack && (
                   <button
                     type="button"
                     onClick={() => setDailyCardFlipped((f) => !f)}
-                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                    className="px-2 py-1 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCw className="w-3 h-3" /> Gira Carta
                   </button>
@@ -569,7 +690,7 @@ export const HomePage: React.FC = () => {
                 )}
 
                 {dailyCard.oracleText && (
-                  <div className="text-xs text-slate-300 bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 max-h-28 overflow-y-auto">
+                  <div className="text-xs text-slate-300 bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 max-h-28 overflow-y-auto av-untrap-scroll">
                     <OracleText text={dailyCard.oracleText} size="xs" />
                   </div>
                 )}
@@ -577,15 +698,17 @@ export const HomePage: React.FC = () => {
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
+                    disabled={addingDailyBusy}
                     onClick={() => handleQuickAddDaily('collection')}
-                    className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" /> Collezione
                   </button>
                   <button
                     type="button"
+                    disabled={addingDailyBusy}
                     onClick={() => handleQuickAddDaily('wishlist')}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 border border-amber-500/30 text-amber-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <Star className="w-3.5 h-3.5" /> Wishlist
                   </button>
@@ -593,7 +716,7 @@ export const HomePage: React.FC = () => {
                     href={buildEdhrecUrl(dailyCard.name)}
                     target="_blank"
                     rel="noreferrer"
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
                   >
                     EDHREC <ExternalLink className="w-3 h-3" />
                   </a>
@@ -601,7 +724,7 @@ export const HomePage: React.FC = () => {
                     href={buildCardmarketSearchUrl(dailyCard.name)}
                     target="_blank"
                     rel="noreferrer"
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
                   >
                     MKM <ExternalLink className="w-3 h-3" />
                   </a>
@@ -618,7 +741,7 @@ export const HomePage: React.FC = () => {
                   <div className="flex items-center gap-1.5 text-purple-300 text-xs font-bold uppercase tracking-wider">
                     <InfinityIcon className="w-4 h-4" /> Combo del Giorno
                   </div>
-                  <h3 className="font-display text-sm sm:text-base font-bold text-white mt-0.5 truncate">
+                  <h3 className="font-display text-sm sm:text-base font-bold text-white mt-0.5 truncate mobile-tablet:whitespace-normal mobile-tablet:line-clamp-2">
                     {activeCombo.cards.map((c) => c.name).join(' + ')}
                   </h3>
                   <div className="flex flex-wrap items-center gap-2 mt-1">
@@ -637,7 +760,7 @@ export const HomePage: React.FC = () => {
                         Stima: {formatEur(comboStats.totalEur)}
                       </span>
                     )}
-                    {activeCombo.popularity && (
+                    {typeof activeCombo.popularity === 'number' && activeCombo.popularity > 0 && (
                       <span className="text-[10px] text-slate-400">
                         in {activeCombo.popularity.toLocaleString('it-IT')} mazzi
                       </span>
@@ -649,7 +772,7 @@ export const HomePage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setComboOffset(0)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 cursor-pointer"
+                      className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" /> Oggi
                     </button>
@@ -657,7 +780,7 @@ export const HomePage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setComboOffset((o) => o + 1)}
-                    className="px-2.5 py-1.5 rounded-lg bg-purple-600/25 hover:bg-purple-600/40 border border-purple-500/40 text-purple-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-purple-600/25 hover:bg-purple-600/40 border border-purple-500/40 text-purple-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <Shuffle className="w-3 h-3" /> Altra
                   </button>
@@ -666,14 +789,16 @@ export const HomePage: React.FC = () => {
 
               {/* Combo cards strip with per-card price & owned qty */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {activeCombo.cards.map((cc) => {
-                  const ownedQty = ownedQtyByName.get(normalizeCardName(cc.name)) || 0;
+                {activeCombo.cards.map((cc, idx) => {
+                  const ownedQty = getOwnedQty(cc.name);
                   return (
-                    <div
-                      key={cc.name}
-                      className="rounded-xl bg-slate-900/80 border border-slate-800 p-2 flex flex-col gap-1.5"
+                    <button
+                      key={`${cc.name}-${idx}`}
+                      type="button"
+                      onClick={() => setAddModalQuery(cc.name)}
+                      className="rounded-xl bg-slate-900/80 border border-slate-800 hover:border-purple-500/40 p-2 flex flex-col gap-1.5 text-left cursor-pointer transition"
                     >
-                      <div className="relative">
+                      <div className="relative w-full">
                         <img
                           src={cc.image || getFallbackCardSvg(cc.name)}
                           alt={cc.name}
@@ -692,21 +817,21 @@ export const HomePage: React.FC = () => {
                           {ownedQty > 0 ? `✓ ${ownedQty}x` : 'Manca'}
                         </span>
                       </div>
-                      <div className="text-[11px] font-semibold text-slate-100 truncate" title={cc.name}>
+                      <div className="text-[11px] font-semibold text-slate-100 truncate mobile-tablet:whitespace-normal mobile-tablet:line-clamp-2 w-full" title={cc.name}>
                         {cc.name}
                       </div>
                       {cc.priceEur !== undefined && cc.priceEur > 0 && (
                         <div className="text-[10px] text-emerald-300 font-bold">{formatEur(cc.priceEur)}</div>
                       )}
-                    </div>
+                    </button>
                   );
                 })}
               </div>
 
               <div className="flex flex-wrap gap-1.5">
-                {activeCombo.results.map((r) => (
+                {activeCombo.results.map((r, idx) => (
                   <span
-                    key={r}
+                    key={`${r}-${idx}`}
                     className="px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-400/30 text-purple-200 text-[11px] font-medium"
                   >
                     ⚡ {r}
@@ -717,9 +842,9 @@ export const HomePage: React.FC = () => {
               {(activeCombo.prerequisites || activeCombo.manaNeeded) && (
                 <div className="p-2.5 rounded-xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-300 space-y-1">
                   {activeCombo.manaNeeded && (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <strong className="text-slate-400">Mana richiesto:</strong>
-                      <ManaCost cost={activeCombo.manaNeeded} size="xs" />
+                      <OracleText text={activeCombo.manaNeeded} size="xs" />
                     </div>
                   )}
                   {activeCombo.prerequisites && (
@@ -731,7 +856,7 @@ export const HomePage: React.FC = () => {
               )}
 
               {activeCombo.steps && (
-                <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300 leading-relaxed max-h-36 overflow-y-auto whitespace-pre-line">
+                <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300 leading-relaxed max-h-36 overflow-y-auto whitespace-pre-line av-untrap-scroll">
                   {activeCombo.steps}
                 </div>
               )}
@@ -740,8 +865,9 @@ export const HomePage: React.FC = () => {
                 {comboStats.missing.length > 0 ? (
                   <button
                     type="button"
+                    disabled={addingComboBusy || hydratingCombo}
                     onClick={handleAddMissingComboToWishlist}
-                    className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="px-3 py-1.5 mobile-tablet:py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Star className="w-3.5 h-3.5" /> + {comboStats.missing.length} Mancanti in Wishlist
                   </button>
@@ -756,16 +882,16 @@ export const HomePage: React.FC = () => {
                     href={buildEdhrecCombosUrl(activeCombo.identity)}
                     target="_blank"
                     rel="noreferrer"
-                    className="text-indigo-300 hover:underline flex items-center gap-1"
+                    className="text-indigo-300 hover:underline flex items-center gap-1 mobile-tablet:py-1.5 mobile-tablet:px-1"
                   >
                     EDHREC Combos <ExternalLink className="w-3 h-3" />
                   </a>
-                  {activeCombo.url && (
+                  {sanitizeExternalUrl(activeCombo.url) && (
                     <a
-                      href={activeCombo.url}
+                      href={sanitizeExternalUrl(activeCombo.url)!}
                       target="_blank"
                       rel="noreferrer"
-                      className="text-purple-300 hover:underline flex items-center gap-1"
+                      className="text-purple-300 hover:underline flex items-center gap-1 mobile-tablet:py-1.5 mobile-tablet:px-1"
                     >
                       Spellbook <ExternalLink className="w-3 h-3" />
                     </a>
@@ -779,7 +905,7 @@ export const HomePage: React.FC = () => {
 
       <CardDetailModal
         card={inspectCard}
-        onClose={() => setInspectCard(null)}
+        onClose={() => setInspectCardId(null)}
         onAddAnotherEdition={(n) => setAddModalQuery(n)}
       />
       <CardAddModal

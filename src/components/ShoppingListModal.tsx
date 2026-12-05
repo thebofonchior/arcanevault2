@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { X, ShoppingCart, Copy, Download } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { downloadTextFile, formatEur, isBasicLandName, normalizeCardName } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 interface ShoppingListModalProps {
   open: boolean;
@@ -21,23 +22,41 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
   const [scope, setScope] = useState(initialDeckId);
   const [formatMode, setFormatMode] = useState<'cardmarket' | 'detailed'>('cardmarket');
   const [excludeBasics, setExcludeBasics] = useState(true);
+  const { isMobileOrTablet } = useDeviceMode();
 
   useEffect(() => {
     if (!open) return;
     setScope(initialDeckId);
+  }, [open, initialDeckId]);
+
+  useEffect(() => {
+    if (scope !== 'ALL' && !decks.some((d) => d.id === scope)) {
+      setScope('ALL');
+    }
+  }, [scope, decks]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, initialDeckId, onClose]);
+  }, [open, onClose]);
 
   // Properly aggregates total needed across Commander + Mainboard + Sideboard BEFORE subtracting owned copies!
   const missingItems = useMemo(() => {
+    if (!open) return [];
     const ownedMap = new Map<string, number>();
+    const ownedFrontMap = new Map<string, number>();
     for (const c of collection) {
       const k = normalizeCardName(c.name);
-      ownedMap.set(k, (ownedMap.get(k) || 0) + (c.qty || 1));
+      const q = c.qty || 1;
+      ownedMap.set(k, (ownedMap.get(k) || 0) + q);
+      if (k.includes('//')) {
+        const front = k.split('//')[0].trim();
+        ownedFrontMap.set(front, (ownedFrontMap.get(front) || 0) + q);
+      }
     }
 
     const targetDecks = scope === 'ALL' ? decks : decks.filter((d) => d.id === scope);
@@ -72,7 +91,11 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
 
     const out: Array<{ name: string; setCode?: string; missingQty: number; totalEur: number }> = [];
     for (const [k, entry] of neededMap) {
-      const owned = ownedMap.get(k) || 0;
+      const front = k.includes('//') ? k.split('//')[0].trim() : k;
+      const owned =
+        ownedMap.get(k) ??
+        (k.includes('//') ? ownedMap.get(front) : ownedFrontMap.get(front)) ??
+        0;
       const miss = Math.max(0, entry.qty - owned);
       if (miss > 0) {
         out.push({
@@ -84,7 +107,7 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
       }
     }
     return out.sort((a, b) => b.totalEur - a.totalEur || a.name.localeCompare(b.name));
-  }, [decks, collection, scope, excludeBasics]);
+  }, [open, decks, collection, scope, excludeBasics]);
 
   if (!open) return null;
 
@@ -98,13 +121,26 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
     .join('\n');
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <ShoppingCart className="w-5 h-5 text-amber-400" /> Lista Cardmarket Wants ({missingItems.length})
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Lista Cardmarket Wants"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 av-modal-panel">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+            <ShoppingCart className="w-5 h-5 text-amber-400 shrink-0" /> Lista Cardmarket Wants ({missingItems.length})
           </h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi"
+            className="text-slate-400 hover:text-white cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -133,13 +169,13 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
           </select>
         </div>
 
-        <div className="flex items-center justify-between text-xs">
-          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer mobile-tablet:py-1">
             <input
               type="checkbox"
               checked={excludeBasics}
               onChange={(e) => setExcludeBasics(e.target.checked)}
-              className="accent-indigo-500"
+              className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
             />
             Escludi terre base
           </label>
@@ -152,10 +188,10 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
           readOnly
           rows={11}
           value={textOutput || '✓ Hai già tutte le carte necessarie in collezione!'}
-          className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
+          className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 phone:max-h-[42dvh]"
         />
 
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <button
             type="button"
             disabled={!missingItems.length}
@@ -168,8 +204,12 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
             type="button"
             disabled={!missingItems.length}
             onClick={async () => {
-              await navigator.clipboard.writeText(textOutput).catch(() => {});
-              addToast('Lista Cardmarket Wants copiata negli appunti!', 'success');
+              try {
+                await navigator.clipboard.writeText(textOutput);
+                addToast('Lista Cardmarket Wants copiata negli appunti!', 'success');
+              } catch {
+                addToast('Impossibile copiare negli appunti: seleziona il testo o usa Scarica .TXT.', 'warning');
+              }
             }}
             className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >

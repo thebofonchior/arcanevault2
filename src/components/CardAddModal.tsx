@@ -5,9 +5,10 @@ import {
   extractScryfallImage,
   extractScryfallPriceEur,
   fetchCardPrintings,
+  isAbortError,
   scryfallToCardBase,
   scryfallToWishlistBase,
-  searchScryfall,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import {
@@ -18,6 +19,7 @@ import {
   handleCardImgError,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import type { CardCondition } from '../types/mtg';
 import { ManaCost } from './ManaSymbol';
 
@@ -51,11 +53,13 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [query, setQuery] = useState(prefillQuery);
   const [results, setResults] = useState<ScryfallCard[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<ScryfallCard | null>(null);
   const [printings, setPrintings] = useState<ScryfallCard[]>([]);
   const [loadingPrints, setLoadingPrints] = useState(false);
   const [flipped, setFlipped] = useState(false);
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   const [target, setTarget] = useState<'collection' | 'wishlist'>(defaultTarget);
   const [albumId, setAlbumId] = useState(defaultAlbumId || albums[0]?.id || 'album_main');
@@ -78,50 +82,99 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [mCmc, setMCmc] = useState('2');
   const [mPrice, setMPrice] = useState('0.00');
 
+  const resetCardOptions = () => {
+    setFoil(false);
+    setCondition('NM');
+    setLanguage('IT');
+    setQty(1);
+    setTagsRaw('');
+    setTargetPrice('');
+  };
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      printReqIdRef.current++;
+      return;
+    }
     setTarget(defaultTarget);
     if (defaultAlbumId) setAlbumId(defaultAlbumId);
     else if (!albums.some((a) => a.id === albumId) && albums[0]) setAlbumId(albums[0].id);
     if (defaultWishlistId) setWishlistId(defaultWishlistId);
     else if (!wishlists.some((w) => w.id === wishlistId) && wishlists[0]) setWishlistId(wishlists[0].id);
     setFlipped(false);
+    resetCardOptions();
+    setMName('');
+    setMType('Creature');
+    setMSet('');
+    setMRarity('rare');
+    setMCmc('2');
+    setMPrice('0.00');
     if (prefillCard) {
       setEntryMode('scryfall');
+      setQuery('');
+      setResults([]);
       handleSelectCard(prefillCard);
     } else if (prefillQuery) {
       setEntryMode('scryfall');
       setSelected(null);
+      setPrintings([]);
       setQuery(prefillQuery);
     } else {
+      setEntryMode('scryfall');
       setSelected(null);
+      setPrintings([]);
       setQuery('');
       setResults([]);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, defaultTarget, defaultAlbumId, defaultWishlistId, prefillQuery, prefillCard]);
+
+  // Keep albumId / wishlistId valid if store containers load or change while modal is open
+  useEffect(() => {
+    if (albums.length && !albums.some((a) => a.id === albumId)) {
+      setAlbumId(albums[0].id);
+    }
+  }, [albums, albumId]);
+
+  useEffect(() => {
+    if (wishlists.length && !wishlists.some((w) => w.id === wishlistId)) {
+      setWishlistId(wishlists[0].id);
+    }
+  }, [wishlists, wishlistId]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, defaultTarget, defaultAlbumId, defaultWishlistId, prefillQuery, prefillCard]);
+  }, [open, saving, onClose]);
 
   useEffect(() => {
     if (!open || entryMode !== 'scryfall' || query.trim().length < 2) {
       setResults([]);
+      setSearchError(null);
+      setSearching(false);
       return;
     }
     let alive = true;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       setSearching(true);
+      setSearchError(null);
       try {
-        const res = await searchScryfall(`${query.trim()} game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(query, {
+          extraFilter: 'game:paper',
+          limit: 12,
           includeMultilingual: true,
+          signal: controller.signal,
         });
-        if (alive) setResults(res.data.slice(0, 12));
-      } catch {
-        if (alive) setResults([]);
+        if (alive) setResults(list);
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setResults([]);
+        setSearchError((err as Error).message || 'Errore nella ricerca su Scryfall');
       } finally {
         if (alive) setSearching(false);
       }
@@ -129,19 +182,28 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     return () => {
       alive = false;
       clearTimeout(timer);
+      controller.abort();
     };
   }, [query, open, entryMode]);
 
   const handleSelectCard = async (card: ScryfallCard) => {
     const reqId = ++printReqIdRef.current;
+    resetCardOptions();
     setSelected(card);
+    setPrintings([card]);
     setFlipped(false);
-    setCustomPrice(String(extractScryfallPriceEur(card, foil, priceSettings).toFixed(2)));
+    setCustomPrice(String(extractScryfallPriceEur(card, false, priceSettings).toFixed(2)));
     setLoadingPrints(true);
     try {
       const prints = await fetchCardPrintings(card.name);
       if (printReqIdRef.current === reqId) {
-        setPrintings(prints.length ? prints : [card]);
+        if (prints.length) {
+          // Ensure currently selected (possibly localized) printing is always present in <select>
+          const hasSelected = prints.some((p) => p.id === card.id);
+          setPrintings(hasSelected ? prints : [card, ...prints]);
+        } else {
+          setPrintings([card]);
+        }
       }
     } catch {
       if (printReqIdRef.current === reqId) {
@@ -158,11 +220,13 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     if (selected) {
       setCustomPrice(String(extractScryfallPriceEur(selected, foil, priceSettings).toFixed(2)));
     }
-  }, [foil, selected, priceSettings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [foil, selected, priceSettings.priceSource, priceSettings.usdToEurRate]);
 
   if (!open) return null;
 
   const handleConfirmAdd = async () => {
+    if (saving) return;
     setSaving(true);
     try {
       const tags = tagsRaw
@@ -175,14 +239,17 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           addToast('Inserisci il nome della carta.', 'warning');
           return;
         }
-        const priceVal = parseFloat(mPrice.replace(',', '.')) || 0;
+        const priceVal = Math.max(0, parseFloat(mPrice.replace(',', '.')) || 0);
+        const cmcVal = Math.max(0, Number(mCmc) || 0);
+        const targetVal = parseFloat(targetPrice.replace(',', '.'));
+        const safeTarget = Number.isFinite(targetVal) && targetVal > 0 ? targetVal : undefined;
         if (target === 'collection') {
           await addCard({
             name: mName.trim(),
             setCode: (mSet.trim() || 'CUST').toUpperCase(),
             typeLine: mType,
             rarity: mRarity,
-            cmc: Number(mCmc) || 0,
+            cmc: cmcVal,
             foil,
             condition,
             language,
@@ -199,22 +266,22 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
             setCode: (mSet.trim() || 'CUST').toUpperCase(),
             typeLine: mType,
             rarity: mRarity,
-            cmc: Number(mCmc) || 0,
+            cmc: cmcVal,
             foil,
             condition,
             language,
             qty: Math.max(1, qty),
             priceEur: priceVal,
             initialPrice: priceVal,
-            targetPriceEur: parseFloat(targetPrice.replace(',', '.')) || undefined,
+            targetPriceEur: safeTarget,
+            tags,
             wishlistId: wishlistId || wishlists[0]?.id || 'wish_main',
             priority: 'media',
           });
           addToast(`Aggiunta ${qty}x ${mName.trim()} alla Wishlist!`, 'success');
         }
         setMName('');
-        setTagsRaw('');
-        setQty(1);
+        resetCardOptions();
         onClose();
         return;
       }
@@ -245,6 +312,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           Math.max(1, qty),
           priceSettings
         );
+        const parsedTarget = parseFloat(targetPrice.replace(',', '.'));
+        const safeTarget = Number.isFinite(parsedTarget) && parsedTarget > 0 ? parsedTarget : undefined;
         await addWishlistItem({
           ...base,
           foil,
@@ -252,16 +321,14 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           language,
           priceEur: priceVal,
           initialPrice: priceVal,
-          targetPriceEur: parseFloat(targetPrice.replace(',', '.')) || undefined,
+          targetPriceEur: safeTarget,
           tags,
         });
         addToast(`Aggiunta ${qty}x ${selected.name} alla Wishlist`, 'success');
       }
       setSelected(null);
       setQuery('');
-      setTagsRaw('');
-      setTargetPrice('');
-      setQty(1);
+      resetCardOptions();
       onClose();
     } catch (err) {
       addToast((err as Error).message || 'Errore durante il salvataggio della carta.', 'error');
@@ -279,23 +346,33 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       : '';
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-indigo-400" />
-            <h2 className="font-display text-lg font-bold text-white">Aggiungi Carta</h2>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Aggiungi Carta"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div className="flex items-center justify-between px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-5 h-5 text-indigo-400 shrink-0" />
+            <h2 className="font-display text-lg phone:text-base font-bold text-white">Aggiungi Carta</h2>
           </div>
           <button
             type="button"
+            disabled={saving}
+            aria-label="Chiudi"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-5 overflow-y-auto space-y-4">
+        <div className="p-5 phone:p-4 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto space-y-4">
           {/* Mode + Destination row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
@@ -419,22 +496,33 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  autoFocus
+                  autoFocus={!isTouchDevice}
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    if (selected) {
+                      printReqIdRef.current++;
+                      setSelected(null);
+                      setPrintings([]);
+                    }
+                  }}
                   placeholder="Cerca in Italiano o Inglese (es. Fulmine, Rhystic Study, Anello Solare...)"
                   className="w-full pl-10 pr-10 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500"
                 />
                 {query && (
                   <button
                     type="button"
+                    aria-label="Cancella ricerca"
                     onClick={() => {
+                      printReqIdRef.current++;
                       setQuery('');
                       setResults([]);
+                      setSelected(null);
+                      setPrintings([]);
                     }}
-                    className="absolute right-9 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    className="absolute right-9 mobile-tablet:right-10 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer av-hit-expand mobile-tablet:p-1.5"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                   </button>
                 )}
                 {searching && (
@@ -443,7 +531,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
               </div>
 
               {!selected ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1 av-untrap-scroll">
                   {results.map((c) => (
                     <button
                       key={c.id}
@@ -462,7 +550,13 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                         {c.printed_name || c.name}
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <ManaCost cost={c.mana_cost || c.card_faces?.[0]?.mana_cost} size="xs" />
+                        <ManaCost
+                          cost={
+                            c.mana_cost ||
+                            c.card_faces?.map((f) => f.mana_cost).filter(Boolean).join(' // ')
+                          }
+                          size="xs"
+                        />
                         <span className="text-emerald-400 font-semibold">
                           {formatEur(extractScryfallPriceEur(c, false, priceSettings))}
                         </span>
@@ -470,8 +564,10 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                     </button>
                   ))}
                   {!searching && query.trim().length >= 2 && results.length === 0 && (
-                    <div className="col-span-full py-10 text-center text-sm text-slate-500">
-                      Nessuna carta trovata per &quot;{query}&quot;.
+                    <div className={`col-span-full py-10 text-center text-sm ${searchError ? 'text-rose-300' : 'text-slate-500'}`}>
+                      {searchError
+                        ? `Ricerca Scryfall temporaneamente non disponibile: ${searchError}`
+                        : `Nessuna carta trovata per "${query}".`}
                     </div>
                   )}
                   {query.trim().length < 2 && (
@@ -483,7 +579,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-[200px_1fr] gap-5 pt-1">
                   <div className="flex flex-col items-center gap-2">
-                    <div className={`w-full max-w-[200px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
+                    <div className={`w-full max-w-[200px] phone:max-w-[145px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
                       <img
                         src={shownImg}
                         alt={selected.name}
@@ -503,7 +599,11 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => setSelected(null)}
+                        onClick={() => {
+                          printReqIdRef.current++;
+                          setSelected(null);
+                          setPrintings([]);
+                        }}
                         className="text-xs text-indigo-300 hover:underline cursor-pointer"
                       >
                         ← Cambia carta
@@ -519,7 +619,12 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                         </h3>
                         <p className="text-xs text-slate-400">{selected.type_line}</p>
                       </div>
-                      <ManaCost cost={selected.mana_cost || selected.card_faces?.[0]?.mana_cost} />
+                      <ManaCost
+                        cost={
+                          selected.mana_cost ||
+                          selected.card_faces?.map((f) => f.mana_cost).filter(Boolean).join(' // ')
+                        }
+                      />
                     </div>
 
                     {/* Full printings with release year */}
@@ -551,7 +656,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                       </select>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-xs text-slate-400 mb-1">Prezzo (€)</label>
                         <input
@@ -563,20 +668,6 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                           className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
                         />
                       </div>
-                      {target === 'wishlist' && (
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Prezzo Target Offerta (€)</label>
-                          <input
-                            type="number"
-                            step="0.50"
-                            min="0"
-                            value={targetPrice}
-                            onChange={(e) => setTargetPrice(e.target.value)}
-                            placeholder="Es. 20.00"
-                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
-                          />
-                        </div>
-                      )}
                     </div>
                   </div>
                 </div>
@@ -674,7 +765,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className={`grid grid-cols-1 ${target === 'wishlist' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
                 {target === 'collection' ? (
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">Album</label>
@@ -691,20 +782,34 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                     </select>
                   </div>
                 ) : (
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Wishlist</label>
-                    <select
-                      value={wishlistId}
-                      onChange={(e) => setWishlistId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
-                    >
-                      {wishlists.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.icon || '⭐'} {w.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Wishlist</label>
+                      <select
+                        value={wishlistId}
+                        onChange={(e) => setWishlistId(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                      >
+                        {wishlists.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.icon || '⭐'} {w.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-amber-300 mb-1">Prezzo Target Offerta (€)</label>
+                      <input
+                        type="number"
+                        step="0.50"
+                        min="0"
+                        value={targetPrice}
+                        onChange={(e) => setTargetPrice(e.target.value)}
+                        placeholder="Es. 20.00"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-xs text-white"
+                      />
+                    </div>
+                  </>
                 )}
 
                 <div>
@@ -719,11 +824,12 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                 </div>
               </div>
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex flex-wrap justify-end gap-2 pt-2 av-modal-footer">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={onClose}
-                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer disabled:opacity-40"
                 >
                   Annulla
                 </button>

@@ -7,45 +7,71 @@ import {
   isLandCard,
   normalizeCardName,
   parseColoredManaPips,
+  sanitizeExternalUrl,
 } from './mtgUtils';
 
 // ============================================================
-// Hypergeometric Math
+// Hypergeometric Math (memoized O(1) log-factorial lookup)
 // ============================================================
 
+const LOG_FACT_CACHE: number[] = [0, 0];
+const MAX_FACTORIAL_N = 10000;
+
 function logFactorial(n: number): number {
-  let s = 0;
-  for (let i = 2; i <= n; i++) s += Math.log(i);
-  return s;
+  if (!Number.isFinite(n)) return 0;
+  const safeN = Math.max(0, Math.min(MAX_FACTORIAL_N, Math.floor(n)));
+  for (let i = LOG_FACT_CACHE.length; i <= safeN; i++) {
+    LOG_FACT_CACHE[i] = LOG_FACT_CACHE[i - 1] + Math.log(i);
+  }
+  return LOG_FACT_CACHE[safeN];
 }
 
 function logChoose(n: number, k: number): number {
-  if (k < 0 || k > n) return -Infinity;
-  return logFactorial(n) - logFactorial(k) - logFactorial(n - k);
+  if (!Number.isFinite(n) || !Number.isFinite(k)) return -Infinity;
+  const sn = Math.min(MAX_FACTORIAL_N, Math.floor(n));
+  const sk = Math.floor(k);
+  if (sk < 0 || sk > sn) return -Infinity;
+  return logFactorial(sn) - logFactorial(sk) - logFactorial(sn - sk);
 }
 
 export function hypergeomExact(N: number, K: number, n: number, k: number): number {
-  if (N <= 0 || n < 0 || K < 0 || k < 0 || k > n || k > K || n - k > N - K) return 0;
-  const logP = logChoose(K, k) + logChoose(N - K, n - k) - logChoose(N, n);
+  if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
+  const sN = Math.min(MAX_FACTORIAL_N, Math.floor(N));
+  const sK = Math.min(sN, Math.floor(K));
+  const sn = Math.min(sN, Math.floor(n));
+  const sk = Math.floor(k);
+  if (sN <= 0 || sn < 0 || sK < 0 || sk < 0 || sk > sn || sk > sK || sn - sk > sN - sK) return 0;
+  const logP = logChoose(sK, sk) + logChoose(sN - sK, sn - sk) - logChoose(sN, sn);
   return Math.max(0, Math.min(1, Math.exp(logP)));
 }
 
 export function hypergeomAtLeast(N: number, K: number, n: number, k: number): number {
-  if (k <= 0) return 1;
-  if (K < k || n < k || N <= 0) return 0;
+  if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
+  const minK = Math.ceil(k);
+  if (minK <= 0) return 1;
+  const sN = Math.floor(N);
+  const sK = Math.floor(K);
+  const sn = Math.floor(n);
+  if (sK < minK || sn < minK || sN <= 0) return 0;
   let sum = 0;
-  const maxK = Math.min(K, n);
-  for (let i = k; i <= maxK; i++) {
-    sum += hypergeomExact(N, K, n, i);
+  const maxK = Math.min(sK, sn);
+  for (let i = minK; i <= maxK; i++) {
+    sum += hypergeomExact(sN, sK, sn, i);
   }
   return Math.max(0, Math.min(1, sum));
 }
 
 export function hypergeomAtMost(N: number, K: number, n: number, k: number): number {
-  if (k < 0) return 0;
+  if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
+  const maxK = Math.floor(k);
+  if (maxK < 0) return 0;
+  const sN = Math.floor(N);
+  const sK = Math.floor(K);
+  const sn = Math.floor(n);
+  if (sN <= 0 || sn < 0 || sK < 0) return 0;
   let sum = 0;
-  for (let i = 0; i <= Math.min(k, K, n); i++) {
-    sum += hypergeomExact(N, K, n, i);
+  for (let i = 0; i <= Math.min(maxK, sK, sn); i++) {
+    sum += hypergeomExact(sN, sK, sn, i);
   }
   return Math.max(0, Math.min(1, sum));
 }
@@ -65,7 +91,7 @@ export interface FormatRuleSpec {
 
 export const FORMAT_RULES: Record<DeckFormat, FormatRuleSpec> = {
   Commander: { minMain: 100, exactMain: 100, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'commander' },
-  Brawl: { minMain: 60, exactMain: 60, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'brawl' },
+  Brawl: { minMain: 60, exactMain: 60, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'standardbrawl' },
   Oathbreaker: { minMain: 60, exactMain: 60, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'oathbreaker' },
   Standard: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'standard' },
   Modern: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'modern' },
@@ -76,28 +102,98 @@ export const FORMAT_RULES: Record<DeckFormat, FormatRuleSpec> = {
   Casual: { minMain: 40, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: '' },
 };
 
+function extractSingleCardColorIdentity(card: DeckCard): string[] {
+  if (card.colorIdentity && card.colorIdentity.length) {
+    return ['W', 'U', 'B', 'R', 'G'].filter((c) => card.colorIdentity!.includes(c));
+  }
+  const s = new Set<string>();
+  for (const c of card.colors || []) {
+    if (['W', 'U', 'B', 'R', 'G'].includes(c)) s.add(c);
+  }
+  const pips = parseColoredManaPips(card.manaCost);
+  for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
+    if (pips[k] > 0) s.add(k);
+  }
+  // Parse colored mana symbols in oracle rules text (ignoring reminder text in parentheses like Extort)
+  if (card.oracleText) {
+    const noReminder = card.oracleText.replace(/\([^)]*\)/g, '');
+    const oraclePips = parseColoredManaPips(noReminder);
+    for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
+      if (oraclePips[k] > 0) s.add(k);
+    }
+  }
+  // Basic land subtypes grant color identity (Rule 903.5d)
+  const tl = (card.typeLine || '').toLowerCase();
+  if (/\bplains\b/.test(tl)) s.add('W');
+  if (/\bisland\b/.test(tl)) s.add('U');
+  if (/\bswamp\b/.test(tl)) s.add('B');
+  if (/\bmountain\b/.test(tl)) s.add('R');
+  if (/\bforest\b/.test(tl)) s.add('G');
+  return ['W', 'U', 'B', 'R', 'G'].filter((x) => s.has(x));
+}
+
 export function getDeckColorIdentity(deck: DeckRecord): string[] {
   if (deck.commander || deck.partnerCommander) {
     const s = new Set<string>();
-    for (const c of [...(deck.commander?.colorIdentity || []), ...(deck.partnerCommander?.colorIdentity || [])]) {
-      if (['W', 'U', 'B', 'R', 'G'].includes(c)) s.add(c);
+    const cmds = [
+      ...(deck.commander ? [deck.commander] : []),
+      ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+    ];
+    for (const cmd of cmds) {
+      for (const c of extractSingleCardColorIdentity(cmd)) {
+        s.add(c);
+      }
     }
-    if (s.size > 0 || deck.commander) return ['W', 'U', 'B', 'R', 'G'].filter((x) => s.has(x));
+    return ['W', 'U', 'B', 'R', 'G'].filter((x) => s.has(x));
   }
-  if (deck.colorIdentity && deck.colorIdentity.length) return deck.colorIdentity;
+  if (deck.colorIdentity && deck.colorIdentity.length) {
+    return ['W', 'U', 'B', 'R', 'G'].filter((x) => deck.colorIdentity!.includes(x));
+  }
   const derived = new Set<string>();
   for (const c of deck.mainboard) {
-    for (const col of c.colorIdentity || c.colors || []) {
-      if (['W', 'U', 'B', 'R', 'G'].includes(col)) derived.add(col);
+    for (const col of extractSingleCardColorIdentity(c)) {
+      derived.add(col);
     }
   }
   return ['W', 'U', 'B', 'R', 'G'].filter((x) => derived.has(x));
+}
+
+const UNLIMITED_COPIES_NAMES = new Set([
+  'relentless rats',
+  'rat colony',
+  'shadowborn apostle',
+  'persistent petitioners',
+  "dragon's approach",
+  'slime against humanity',
+  'hare apparent',
+  'tempest hawk',
+  'cid, timeless artificer',
+]);
+
+function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleText'>, formatDefault: number): number {
+  if (isBasicLandName(card.name)) return Infinity;
+  const norm = normalizeCardName(card.name);
+  if (UNLIMITED_COPIES_NAMES.has(norm)) return Infinity;
+  if (norm === 'seven dwarves') return 7;
+  if (norm === 'nazgul') return 9;
+  const text = (card.oracleText || '').toLowerCase();
+  if (/a deck can have any number of cards named/.test(text)) return Infinity;
+  const upToMatch = text.match(/a deck can have up to (seven|nine|\d+) cards named/);
+  if (upToMatch) {
+    const w = upToMatch[1];
+    if (w === 'seven') return 7;
+    if (w === 'nine') return 9;
+    const parsed = parseInt(w, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return formatDefault;
 }
 
 export interface CardLegalityIssue {
   colorViolation: boolean;
   banned: boolean;
   notLegal: boolean;
+  restricted?: boolean;
   tooManyCopies: boolean;
 }
 
@@ -105,15 +201,9 @@ export function getCardLegalityIssues(card: DeckCard, deck: DeckRecord): CardLeg
   const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   let colorViolation = false;
 
-  if (rule.requiresCommander && (deck.commander || deck.colorIdentity?.length)) {
+  if (rule.requiresCommander && (deck.commander || deck.partnerCommander || deck.colorIdentity?.length)) {
     const allowed = new Set(getDeckColorIdentity(deck));
-    const cardCi = card.colorIdentity?.length
-      ? card.colorIdentity
-      : card.colors?.length
-      ? card.colors
-      : Object.entries(parseColoredManaPips(card.manaCost))
-          .filter(([k, v]) => k !== 'C' && v > 0)
-          .map(([k]) => k);
+    const cardCi = extractSingleCardColorIdentity(card);
     for (const c of cardCi) {
       if (['W', 'U', 'B', 'R', 'G'].includes(c) && !allowed.has(c)) {
         colorViolation = true;
@@ -124,14 +214,18 @@ export function getCardLegalityIssues(card: DeckCard, deck: DeckRecord): CardLeg
 
   let banned = false;
   let notLegal = false;
+  let restricted = false;
   if (rule.scryfallKey && card.legalities) {
     const st = card.legalities[rule.scryfallKey];
     if (st === 'banned') banned = true;
     else if (st === 'not_legal') notLegal = true;
+    else if (st === 'restricted') restricted = true;
   }
 
-  const tooManyCopies = !isBasicLandName(card.name) && (card.qty || 1) > rule.maxCopies;
-  return { colorViolation, banned, notLegal, tooManyCopies };
+  const maxAllowed = restricted ? 1 : getCardMaxCopiesOverride(card, rule.maxCopies);
+  const safeQty = Math.max(1, Math.round(Number(card.qty) || 1));
+  const tooManyCopies = safeQty > maxAllowed;
+  return { colorViolation, banned, notLegal, restricted, tooManyCopies };
 }
 
 export interface DeckValidationResult {
@@ -145,9 +239,10 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
 
+  const safeQtyOf = (c: DeckCard) => Math.max(1, Math.round(Number(c.qty) || 1));
   const cmdCount = (deck.commander ? 1 : 0) + (deck.partnerCommander ? 1 : 0);
-  const mainCount = deck.mainboard.reduce((s, c) => s + (c.qty || 1), 0) + cmdCount;
-  const sideCount = deck.sideboard.reduce((s, c) => s + (c.qty || 1), 0);
+  const mainCount = (deck.mainboard || []).reduce((s, c) => s + safeQtyOf(c), 0) + cmdCount;
+  const sideCount = (deck.sideboard || []).reduce((s, c) => s + safeQtyOf(c), 0);
 
   if (rule.requiresCommander && cmdCount === 0) {
     errors.push(`Manca il Comandante (richiesto in formato ${deck.format}).`);
@@ -161,32 +256,53 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     warnings.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
   }
 
-  const copyCounts = new Map<string, { name: string; qty: number }>();
+  const copyCounts = new Map<string, { name: string; qty: number; maxAllowed: number; restricted: boolean }>();
   const allPlayed = [
     ...(deck.commander ? [deck.commander] : []),
     ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-    ...deck.mainboard,
-    ...deck.sideboard,
+    ...(deck.mainboard || []),
+    ...(deck.sideboard || []),
   ];
+
+  // Build front-face canonical map so DFC full names ("Fable // Reflection") and front-face names ("Fable") share copy counts
+  const frontFaceToFull = new Map<string, string>();
+  for (const c of allPlayed) {
+    const full = normalizeCardName(c.name);
+    if (full.includes('//') && c.layout !== 'split') {
+      const front = full.split('//')[0].trim();
+      if (front && !frontFaceToFull.has(front)) frontFaceToFull.set(front, full);
+    }
+  }
 
   let colorOffenders = 0;
   let bannedCount = 0;
   let notLegalCount = 0;
 
   for (const c of allPlayed) {
-    const k = normalizeCardName(c.name);
-    if (!copyCounts.has(k)) copyCounts.set(k, { name: c.name, qty: 0 });
-    copyCounts.get(k)!.qty += c.qty || 1;
-
+    const rawNorm = normalizeCardName(c.name);
+    const k = frontFaceToFull.get(rawNorm) || rawNorm;
     const issue = getCardLegalityIssues(c, deck);
+    const cardMax = issue.restricted ? 1 : getCardMaxCopiesOverride(c, rule.maxCopies);
+    if (!copyCounts.has(k)) {
+      copyCounts.set(k, { name: c.name, qty: 0, maxAllowed: cardMax, restricted: Boolean(issue.restricted) });
+    }
+    const entry = copyCounts.get(k)!;
+    entry.qty += safeQtyOf(c);
+    entry.maxAllowed = Math.min(entry.maxAllowed, cardMax);
+    if (issue.restricted) entry.restricted = true;
+
     if (issue.colorViolation) colorOffenders++;
     if (issue.banned) bannedCount++;
     if (issue.notLegal) notLegalCount++;
   }
 
   for (const entry of copyCounts.values()) {
-    if (!isBasicLandName(entry.name) && entry.qty > rule.maxCopies) {
-      errors.push(`Troppe copie di "${entry.name}" (${entry.qty}x, max ${rule.maxCopies}x in ${deck.format}).`);
+    if (entry.qty > entry.maxAllowed) {
+      if (entry.restricted) {
+        errors.push(`"${entry.name}" è LIMITATA (max 1x) in formato ${deck.format} (trovate ${entry.qty}x).`);
+      } else {
+        errors.push(`Troppe copie di "${entry.name}" (${entry.qty}x, max ${entry.maxAllowed}x in ${deck.format}).`);
+      }
     }
   }
   if (colorOffenders > 0) {
@@ -196,7 +312,7 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     errors.push(`${bannedCount} carte sono BANDITE in formato ${deck.format}.`);
   }
   if (notLegalCount > 0) {
-    warnings.push(`${notLegalCount} carte risultano non legali in formato ${deck.format}.`);
+    errors.push(`${notLegalCount} carte risultano non legali in formato ${deck.format}.`);
   }
 
   return { valid: errors.length === 0, errors, warnings };
@@ -316,10 +432,10 @@ const EDHPL_CARD_OVERRIDES: Record<string, EdhplCardOverride> = {
 
 function getEdhplOverride(cardName: string): EdhplCardOverride | undefined {
   const full = normalizeCardName(cardName);
-  if (EDHPL_CARD_OVERRIDES[full]) return EDHPL_CARD_OVERRIDES[full];
+  if (Object.hasOwn(EDHPL_CARD_OVERRIDES, full)) return EDHPL_CARD_OVERRIDES[full];
   if (full.includes('//')) {
     const front = normalizeCardName(full.split('//')[0]);
-    if (EDHPL_CARD_OVERRIDES[front]) return EDHPL_CARD_OVERRIDES[front];
+    if (Object.hasOwn(EDHPL_CARD_OVERRIDES, front)) return EDHPL_CARD_OVERRIDES[front];
   }
   return undefined;
 }
@@ -339,10 +455,22 @@ export function scoreOnCurve(value: number, curve: number[], weight = 1): number
 }
 
 function isMdfcLandCard(card: DeckCard): boolean {
+  // Transforming DFCs (e.g. Ojer Axonil // Temple of Power, Growing Rites // Itlimoc, Search for Azcanta)
+  // are NOT playable as lands from hand — only true modal_dfc cards are MDFC lands!
+  if (card.layout && card.layout !== 'modal_dfc') return false;
   const tl = (card.typeLine || '').toLowerCase();
   if (!tl.includes('//')) return false;
   const parts = tl.split('//');
-  return parts.some((p) => /\bland\b/.test(p));
+  const hasBackLand = parts.slice(1).some((p) => /\bland\b/.test(p));
+  if (!hasBackLand) return false;
+  if (card.layout === 'modal_dfc') return true;
+  // Fallback heuristic when Scryfall layout is unhydrated: exclude cards with transform/craft/battle text
+  const frontType = parts[0] || '';
+  const text = (card.oracleText || '').toLowerCase();
+  if (/\bbattle\b/.test(frontType) || /\btransform\b|\bcraft with\b|\bconvert\b/.test(text)) {
+    return false;
+  }
+  return true;
 }
 
 function isLandOrMdfcLand(card: DeckCard): boolean {
@@ -480,21 +608,59 @@ export function computeInteractiveFloodScrew(
 
 function getCardProducedColors(
   c: DeckCard,
-  deckColors: Set<string>
+  deckColors: Set<string>,
+  hasExplicitIdentity = false
 ): Array<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> {
   const ov = getEdhplOverride(c.name);
   if (ov?.producer) {
+    if (deckColors.size > 0 || hasExplicitIdentity) {
+      return ov.producer.filter((col) => col === 'C' || deckColors.has(col));
+    }
     return ov.producer;
   }
 
-  // Prefer official Scryfall produced_mana when present
+  const extractFetchedLandColors = (
+    landText: string
+  ): Array<'W' | 'U' | 'B' | 'R' | 'G'> => {
+    const searchMatch = landText.match(/search your library for (?:a|an) ([^.\n]+)/);
+    if (!searchMatch) return [];
+    const clause = searchMatch[1];
+    const allowColor = (col: 'W' | 'U' | 'B' | 'R' | 'G') =>
+      !(deckColors.size > 0 || hasExplicitIdentity) || deckColors.has(col);
+    const specific: Array<'W' | 'U' | 'B' | 'R' | 'G'> = [];
+    if (/\bplains\b/.test(clause) && allowColor('W')) specific.push('W');
+    if (/\bisland\b/.test(clause) && allowColor('U')) specific.push('U');
+    if (/\bswamp\b/.test(clause) && allowColor('B')) specific.push('B');
+    if (/\bmountain\b/.test(clause) && allowColor('R')) specific.push('R');
+    if (/\bforest\b/.test(clause) && allowColor('G')) specific.push('G');
+    if (specific.length > 0) return specific;
+    if (/\bbasic land\b/.test(clause)) {
+      if (hasExplicitIdentity && deckColors.size === 0) return [];
+      const cols = (['W', 'U', 'B', 'R', 'G'] as const).filter(
+        (col) => deckColors.size === 0 || deckColors.has(col)
+      );
+      return cols.length ? [...cols] : ['W', 'U', 'B', 'R', 'G'];
+    }
+    return [];
+  };
+
+  // Prefer official Scryfall produced_mana when present, filtered by deck identity so rainbow sources
+  // (Command Tower, Arcane Signet, Birds of Paradise) never inflate off-color percentages!
   if (Array.isArray(c.producedMana)) {
     const valid = c.producedMana.filter((x): x is 'W' | 'U' | 'B' | 'R' | 'G' | 'C' =>
       ['W', 'U', 'B', 'R', 'G', 'C'].includes(x)
     );
-    if (valid.length > 0) return valid;
-    // If Scryfall explicitly returned [], only fall through for lands with missing/special text
-    if (!isLandOrMdfcLand(c)) return [];
+    const filteredValid =
+      deckColors.size > 0 || hasExplicitIdentity
+        ? valid.filter((col) => col === 'C' || deckColors.has(col))
+        : valid;
+    const landText = (c.oracleText || '').toLowerCase();
+    // Augment fetchlands (Capenna fetches with [], MH3 Landscapes / Panoramas with ['C']) with their fetched basic colors!
+    const fetchedColors = isLandOrMdfcLand(c) ? extractFetchedLandColors(landText) : [];
+    if (fetchedColors.length > 0) {
+      return Array.from(new Set([...filteredValid, ...fetchedColors]));
+    }
+    return filteredValid;
   }
 
   const text = (c.oracleText || '').toLowerCase();
@@ -524,34 +690,39 @@ function getCardProducedColors(
     norm === 'birds of paradise' ||
     norm === 'chromatic lantern'
   ) {
+    if (hasExplicitIdentity && deckColors.size === 0) return [];
     const cols = (['W', 'U', 'B', 'R', 'G'] as const).filter(
       (col) => deckColors.size === 0 || deckColors.has(col)
     );
     return cols.length ? [...cols] : ['W', 'U', 'B', 'R', 'G'];
   }
 
-  // Generic basic-land fetchers without explicit producedMana
-  if (land && /search your library for a basic land/.test(text)) {
-    const cols = (['W', 'U', 'B', 'R', 'G'] as const).filter(
-      (col) => deckColors.size === 0 || deckColors.has(col)
-    );
-    return cols.length ? [...cols] : ['W', 'U', 'B', 'R', 'G'];
+  // Fetchlands (basic land or typed fetches like Capenna / Mirage fetches / MH3 Landscapes / Panoramas)
+  if (land) {
+    const fetchedColors = extractFetchedLandColors(text);
+    if (fetchedColors.length > 0) {
+      const outSet = new Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>(fetchedColors);
+      if (/add[^.\n]*\{c\}/.test(text)) outSet.add('C');
+      return Array.from(outSet);
+    }
   }
 
   const out: Array<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> = [];
-  const checks: Array<['W' | 'U' | 'B' | 'R' | 'G', RegExp, string]> = [
-    ['W', /add[^.\n]*\{w\}|\bplains\b/, 'W'],
-    ['U', /add[^.\n]*\{u\}|\bisland\b/, 'U'],
-    ['B', /add[^.\n]*\{b\}|\bswamp\b/, 'B'],
-    ['R', /add[^.\n]*\{r\}|\bmountain\b/, 'R'],
-    ['G', /add[^.\n]*\{g\}|\bforest\b/, 'G'],
+  const checks: Array<['W' | 'U' | 'B' | 'R' | 'G', RegExp, RegExp, string]> = [
+    ['W', /add[^.\n]*\{w\}/, /\bplains\b/, 'W'],
+    ['U', /add[^.\n]*\{u\}/, /\bisland\b/, 'U'],
+    ['B', /add[^.\n]*\{b\}/, /\bswamp\b/, 'B'],
+    ['R', /add[^.\n]*\{r\}/, /\bmountain\b/, 'R'],
+    ['G', /add[^.\n]*\{g\}/, /\bforest\b/, 'G'],
   ];
-  for (const [k, rx, ciKey] of checks) {
-    if (rx.test(text) || rx.test(type) || (land && ci.includes(ciKey))) {
+  for (const [k, textRx, typeRx, ciKey] of checks) {
+    if (textRx.test(text) || typeRx.test(type) || (land && !text && ci.includes(ciKey))) {
       out.push(k);
     }
   }
-  if ((out.length === 0 && land) || /add[^.\n]*\{c\}/.test(text)) {
+  const hasExplicitColorlessAdd = /add[^.\n]*\{c\}/.test(text);
+  // Only default unhydrated lands (no oracle text) to {C}; lands with oracle text that never add mana (Maze of Ith, Dark Depths) produce nothing
+  if (hasExplicitColorlessAdd || (out.length === 0 && land && !text)) {
     out.push('C');
   }
   return out;
@@ -560,24 +731,28 @@ function getCardProducedColors(
 function estimateManaColorSources(
   cards: DeckCard[],
   includeNonLandRamp: boolean,
-  deckColors: Set<string>
+  deckColors: Set<string>,
+  hasExplicitIdentity = false
 ): {
   sources: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
   producerCardTotal: number;
   nonLandProducers: number;
+  cardProducedMap: Map<DeckCard, Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>>;
 } {
   const sources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
   let producerCardTotal = 0;
   let nonLandProducers = 0;
+  const cardProducedMap = new Map<DeckCard, Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>>();
 
   for (const c of cards) {
     const qty = c.qty || 1;
     const land = isLandOrMdfcLand(c);
     if (!land && !includeNonLandRamp) continue;
 
-    const produced = getCardProducedColors(c, deckColors);
+    const produced = getCardProducedColors(c, deckColors, hasExplicitIdentity);
     if (produced.length === 0) continue;
 
+    cardProducedMap.set(c, new Set(produced));
     if (!land) nonLandProducers += qty;
     producerCardTotal += qty;
 
@@ -586,7 +761,7 @@ function estimateManaColorSources(
     }
   }
 
-  return { sources, producerCardTotal, nonLandProducers };
+  return { sources, producerCardTotal, nonLandProducers, cardProducedMap };
 }
 
 /** Fallback EDHREC rank estimate when Scryfall metadata hasn't been synced yet */
@@ -652,34 +827,103 @@ function estimateCardImpact(c: DeckCard, isCommander = false): number {
   return Math.round(Math.max(0.1, impact) * 100) / 100;
 }
 
+function computeManaCostMv(manaHalf: string): number {
+  const matches = manaHalf.match(/\{([^}]+)\}/g) || [];
+  let mv = 0;
+  for (const token of matches) {
+    const inner = token.slice(1, -1).toUpperCase();
+    if (/^\d+$/.test(inner)) {
+      mv += parseInt(inner, 10);
+    } else if (inner === 'X' || inner === 'Y' || inner === 'Z') {
+      mv += 0;
+    } else if (inner.includes('/')) {
+      const parts = inner.split('/');
+      const numPart = parts.find((p) => /^\d+$/.test(p));
+      mv += numPart ? parseInt(numPart, 10) : 1;
+    } else {
+      mv += 1;
+    }
+  }
+  return mv;
+}
+
 function getEffectiveCmc(c: DeckCard): number {
   if (isLandOrMdfcLand(c)) return 0;
   const ov = getEdhplOverride(c.name);
   if (ov?.cmc !== undefined) return ov.cmc;
-  return Math.max(0, Math.round(Number(c.cmc || 0)));
+  // For Split cards (e.g. Wear // Tear), Scryfall's `cmc` is the sum of both halves,
+  // while players cast the cheaper half on curve.
+  if (c.layout === 'split' && c.manaCost && c.manaCost.includes('//')) {
+    const halves = c.manaCost.split('//').map((h) => h.trim()).filter(Boolean);
+    if (halves.length === 2) {
+      return Math.min(computeManaCostMv(halves[0]), computeManaCostMv(halves[1]));
+    }
+  }
+  const n = Number(c.cmc ?? 0);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function parseFrontFaceManaPips(manaCost?: string): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
+function getPrimarySpellManaCost(c: Pick<DeckCard, 'manaCost' | 'layout'>): string {
+  const manaCost = c.manaCost || '';
+  if (!manaCost.includes('//')) return manaCost;
+  const halves = manaCost.split('//').map((h) => h.trim()).filter(Boolean);
+  if (halves.length === 2 && c.layout === 'split') {
+    return computeManaCostMv(halves[0]) <= computeManaCostMv(halves[1]) ? halves[0] : halves[1];
+  }
+  return halves[0] || manaCost;
+}
+
+function parseFrontFaceManaPips(
+  manaCost?: string,
+  layout?: string
+): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
   if (!manaCost) return { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
-  const front = manaCost.includes('//') ? manaCost.split('//')[0] : manaCost;
-  return parseColoredManaPips(front);
+  const primary = getPrimarySpellManaCost({ manaCost, layout });
+  return parseColoredManaPips(primary);
 }
 
-/** Extract distinct hybrid pairs like ['W', 'U'] from the front face mana cost for accurate playability */
-function parseHybridPairs(manaCost?: string): Array<['W' | 'U' | 'B' | 'R' | 'G', 'W' | 'U' | 'B' | 'R' | 'G']> {
-  if (!manaCost) return [];
+/** Extract strict (non-Phyrexian, non-twobrid) colored & {C} pips + non-Phyrexian hybrid pairs for castability math */
+function parseCastabilityRequirements(manaCost?: string): {
+  strictPips: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
+  hybridGroups: Map<string, { c1: 'W' | 'U' | 'B' | 'R' | 'G' | 'C'; c2: 'W' | 'U' | 'B' | 'R' | 'G' | 'C'; count: number }>;
+  requiredLandsCmcReduction: number;
+} {
+  const strictPips = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+  const hybridGroups = new Map<string, { c1: 'W' | 'U' | 'B' | 'R' | 'G' | 'C'; c2: 'W' | 'U' | 'B' | 'R' | 'G' | 'C'; count: number }>();
+  let requiredLandsCmcReduction = 0;
+  if (!manaCost) return { strictPips, hybridGroups, requiredLandsCmcReduction };
+
   const front = manaCost.includes('//') ? manaCost.split('//')[0] : manaCost;
   const matches = front.match(/\{([^}]+)\}/g) || [];
-  const pairs: Array<['W' | 'U' | 'B' | 'R' | 'G', 'W' | 'U' | 'B' | 'R' | 'G']> = [];
   for (const token of matches) {
     const inner = token.slice(1, -1).toUpperCase();
-    if (!inner.includes('/')) continue;
-    const cols = inner
-      .split('/')
-      .filter((p): p is 'W' | 'U' | 'B' | 'R' | 'G' => ['W', 'U', 'B', 'R', 'G'].includes(p));
-    if (cols.length === 2) pairs.push([cols[0], cols[1]]);
+    if (inner === 'W' || inner === 'U' || inner === 'B' || inner === 'R' || inner === 'G' || inner === 'C') {
+      strictPips[inner] += 1;
+      continue;
+    }
+    if (inner.includes('/')) {
+      const parts = inner.split('/');
+      // Phyrexian mana ({B/P}, {G/U/P}, {C/P}) can always be paid with 2 life -> no colored source required
+      if (parts.includes('P')) {
+        requiredLandsCmcReduction += 1;
+        continue;
+      }
+      // Twobrid ({2/W}) can be paid with generic {2} -> no strict colored pip required
+      if (parts.includes('2')) continue;
+      const cols = parts.filter((p): p is 'W' | 'U' | 'B' | 'R' | 'G' | 'C' =>
+        ['W', 'U', 'B', 'R', 'G', 'C'].includes(p)
+      );
+      if (cols.length === 2) {
+        const sorted = [cols[0], cols[1]].sort() as ['W' | 'U' | 'B' | 'R' | 'G' | 'C', 'W' | 'U' | 'B' | 'R' | 'G' | 'C'];
+        const key = `${sorted[0]}/${sorted[1]}`;
+        const prev = hybridGroups.get(key);
+        if (prev) prev.count += 1;
+        else hybridGroups.set(key, { c1: sorted[0], c2: sorted[1], count: 1 });
+      }
+    }
   }
-  return pairs;
+  return { strictPips, hybridGroups, requiredLandsCmcReduction };
 }
 
 function recommendedSourcesForPips(pips: number, turn: number, deckSize: number): number {
@@ -786,13 +1030,14 @@ export function computeDeckPlayabilityReport(
       impactByExactCmc.set(cmc, (impactByExactCmc.get(cmc) || 0) + imp * qty);
       impactCmcBucketMap.set(bucket, (impactCmcBucketMap.get(bucket) || 0) + imp * qty);
 
-      const pips = parseFrontFaceManaPips(c.manaCost);
+      const pips = parseFrontFaceManaPips(c.manaCost, c.layout);
       const hasPips = Object.values(pips).some((v) => v > 0);
       if (hasPips) {
         for (const k of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
           pipCounts[k] += pips[k] * qty;
         }
-      } else if (c.colors?.length) {
+      } else if (!c.manaCost && c.colors?.length) {
+        // Only fall back to c.colors when manaCost is absent (so {0} spells like Rograkh don't add phantom pips!)
         for (const col of c.colors) {
           if (col in pipCounts) pipCounts[col as keyof typeof pipCounts] += qty;
         }
@@ -810,10 +1055,12 @@ export function computeDeckPlayabilityReport(
   const totalImpact = nonLandImpact + landImpact;
   const hasFullScryfallMeta = nonBasicCount === 0 || metaHydratedCount / nonBasicCount >= 0.7;
 
-  const { sources: landSources, producerCardTotal, nonLandProducers } = estimateManaColorSources(
+  const hasExplicitIdentity = Boolean(deck.commander || deck.partnerCommander || deck.colorIdentity?.length);
+  const { sources: landSources, nonLandProducers, cardProducedMap } = estimateManaColorSources(
     main,
     includeNonLandRamp,
-    deckColorSet
+    deckColorSet,
+    hasExplicitIdentity
   );
   const effectiveManaSources = Math.round((totalLandsInLibrary + (includeNonLandRamp ? nonLandProducers : 0)) * 10) / 10;
 
@@ -860,13 +1107,23 @@ export function computeDeckPlayabilityReport(
     ...main.map((card) => ({ card, isCmd: false })),
   ];
 
+  const producerMeta = Array.from(cardProducedMap.entries()).map(([prodCard, prodSet]) => ({
+    card: prodCard,
+    isLand: isLandOrMdfcLand(prodCard),
+    cmc: getEffectiveCmc(prodCard),
+    qty: prodCard.qty || 1,
+    prodSet,
+  }));
+
   for (const { card: c, isCmd } of evalCards) {
     const land = isLandOrMdfcLand(c);
     const cmc = getEffectiveCmc(c);
     const turnTarget = Math.max(1, cmc);
-    const cardsSeen = Math.min(N, baseHand + cmc);
-    const pips = parseFrontFaceManaPips(c.manaCost);
-    const hybridPairs = parseHybridPairs(c.manaCost);
+    const cardsSeen = Math.min(N, baseHand + turnTarget);
+    const primaryCost = getPrimarySpellManaCost(c);
+    const pips = parseFrontFaceManaPips(c.manaCost, c.layout);
+    const { strictPips, hybridGroups, requiredLandsCmcReduction } = parseCastabilityRequirements(primaryCost);
+    const effectiveManaNeeded = Math.max(0, cmc - requiredLandsCmcReduction);
     const imp = estimateCardImpact(c, isCmd);
 
     let combined = 100;
@@ -886,36 +1143,68 @@ export function computeDeckPlayabilityReport(
     };
 
     if (!land) {
-      if (cmc === 0) {
+      if (
+        effectiveManaNeeded === 0 &&
+        ((getEdhplOverride(c.name)?.cmc === 0) ||
+          (hybridGroups.size === 0 && Object.values(strictPips).every((v) => v === 0)))
+      ) {
         combined = 100;
       } else {
-        // Compound probability matching edhpowerlevel.com:
-        // P(>= cmc lands in cardsSeen) * prod_c P(>= strictPips[c] producers in cardsSeen)
-        const landProb = hypergeomAtLeast(N, Klands, cardsSeen, cmc);
-        let colorProb = 1;
-
-        // Subtract hybrid halves before checking strict colored pips so {W/U} isn't required to have BOTH W and U
-        const strictPips = { ...pips };
-        for (const [c1, c2] of hybridPairs) {
-          strictPips[c1] = Math.max(0, strictPips[c1] - 0.5);
-          strictPips[c2] = Math.max(0, strictPips[c2] - 0.5);
-          const unionSources = Math.min(N, Math.round(landSources[c1] + landSources[c2]));
-          colorProb *= hypergeomAtLeast(N, unionSources, cardsSeen, 1);
+        // Exclude non-land producers that cost >= turnTarget AND exclude this card itself from helping cast itself!
+        let eligibleNonLandProducers = 0;
+        const eligibleColorSources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+        const eligibleEntries: Array<{ qty: number; prodSet: Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> }> = [];
+        for (const pm of producerMeta) {
+          if (!pm.isLand && pm.cmc >= turnTarget) continue;
+          const availQty = !isCmd && pm.card === c ? Math.max(0, pm.qty - 1) : pm.qty;
+          if (availQty <= 0) continue;
+          if (!pm.isLand) eligibleNonLandProducers += availQty;
+          eligibleEntries.push({ qty: availQty, prodSet: pm.prodSet });
+          for (const col of pm.prodSet) {
+            eligibleColorSources[col] += availQty;
+          }
         }
 
-        for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
+        // Correlated castability: colored mana sources ARE mana sources (never square landProb * colorProb on mono-color pips!)
+        const totalManaK = Math.min(N, Math.round(totalLandsInLibrary + (includeNonLandRamp ? eligibleNonLandProducers : 0)));
+        const landProb =
+          effectiveManaNeeded > 0 ? hypergeomAtLeast(N, totalManaK, cardsSeen, effectiveManaNeeded) : 1;
+
+        const colorProbs: number[] = [];
+        for (const { c1, c2, count } of hybridGroups.values()) {
+          // Exact union count without double-counting dual/rainbow lands
+          let unionSources = 0;
+          for (const entry of eligibleEntries) {
+            if (entry.prodSet.has(c1) || entry.prodSet.has(c2)) {
+              unionSources += entry.qty;
+            }
+          }
+          colorProbs.push(hypergeomAtLeast(N, Math.min(N, unionSources), cardsSeen, count));
+        }
+
+        for (const col of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
           const req = Math.round(strictPips[col]);
           if (req > 0) {
             const pCol = hypergeomAtLeast(
               N,
-              Math.min(N, Math.round(landSources[col])),
+              Math.min(N, Math.round(eligibleColorSources[col])),
               cardsSeen,
               req
             );
-            colorProb *= pCol;
+            colorProbs.push(pCol);
           }
         }
-        combined = Math.round(landProb * colorProb * 1000) / 10;
+
+        let rawProb = landProb;
+        if (colorProbs.length === 1) {
+          // Single color requirement is a strict subset of having enough mana sources -> exact Fréchet upper bound min(landProb, pCol)
+          rawProb = Math.min(landProb, colorProbs[0]);
+        } else if (colorProbs.length > 1) {
+          // Multi-color requirement: combine distinct colors without double-counting the shared total-mana condition
+          const multiColorProb = colorProbs.reduce((acc, p) => acc * p, 1);
+          rawProb = Math.min(landProb, multiColorProb);
+        }
+        combined = Math.round(Math.max(0, Math.min(1, rawProb)) * 1000) / 10;
       }
 
       probSum += combined * (c.qty || 1);
@@ -959,12 +1248,18 @@ export function computeDeckPlayabilityReport(
   // Exact EDHPowerLevel derived metrics: Efficiency -> Score -> Power Level
   const gCurve = (avgCmc + tippingPointCmc) / 2;
   const effRatioRaw = (EDHPL_CMC_CEILING - gCurve) / (EDHPL_CMC_CEILING - EDHPL_CMC_FLOOR);
-  const effRatioClamped = Math.max(0, Math.min(1.15, effRatioRaw));
-  const efficiencyScore = Math.round(Math.max(0, Math.min(10, effRatioRaw * 10)) * 100) / 100;
+  const effRatioClamped = Math.max(0, Math.min(1, effRatioRaw));
+  const efficiencyScore =
+    totalNonLands === 0
+      ? 0
+      : Math.round(Math.max(0, Math.min(10, effRatioRaw * 10)) * 100) / 100;
   const efficiencyMultiplier =
-    Math.round(
-      (EDHPL_EFFICIENCY_MIN + (EDHPL_EFFICIENCY_MAX - EDHPL_EFFICIENCY_MIN) * effRatioClamped) * 1000
-    ) / 1000;
+    totalNonLands === 0
+      ? 1
+      : Math.round(
+          (EDHPL_EFFICIENCY_MIN + (EDHPL_EFFICIENCY_MAX - EDHPL_EFFICIENCY_MIN) * effRatioClamped) *
+            1000
+        ) / 1000;
 
   const edhScore = Math.max(0, Math.round(totalImpact * efficiencyMultiplier));
   const powerScore =
@@ -1010,21 +1305,24 @@ export function computeDeckPlayabilityReport(
     }))
     .sort((a, b) => b.count - a.count);
 
-  // % of Mana Symbols vs % of Producers (matching edhpowerlevel.com: only show colors with pips > 0!)
-  const totalColoredPips = Math.max(1, pipCounts.W + pipCounts.U + pipCounts.B + pipCounts.R + pipCounts.G);
-  const safeProducerTotal = Math.max(1, producerCardTotal);
-  const pipVsSourcePct = (['W', 'U', 'B', 'R', 'G'] as const)
-    .filter((k) => pipCounts[k] > 0)
+  // % of Mana Symbols vs % of Producers (normalized across active colors so off-color rainbow entries never distort ratios!)
+  const activeColors = (['W', 'U', 'B', 'R', 'G'] as const).filter((k) => pipCounts[k] > 0);
+  const totalColoredPips = Math.max(1, activeColors.reduce((s, k) => s + pipCounts[k], 0));
+  const totalColoredSources = Math.max(
+    1,
+    activeColors.reduce((s, k) => s + landSources[k], 0)
+  );
+  const pipVsSourcePct = activeColors
     .map((k) => {
       const pipPct = (pipCounts[k] / totalColoredPips) * 100;
-      const sourcePct = (landSources[k] / safeProducerTotal) * 100;
+      const sourcePct = (landSources[k] / totalColoredSources) * 100;
       return {
         colorKey: k,
         pipPct,
         sourcePct,
         pipCount: Math.round(pipCounts[k] * 10) / 10,
         sourceCount: Math.round(landSources[k]),
-        lowProducers: pipPct > sourcePct,
+        lowProducers: pipPct - sourcePct > 3,
       };
     });
 
@@ -1130,9 +1428,9 @@ const MASS_LAND_DENIAL = new Set(
     'ruination', 'blood moon', 'magus of the moon', 'back to basics', 'winter orb', 'static orb',
     'stasis', 'sunder', 'wake of destruction', 'boil', 'boiling seas', 'choke', 'global ruin',
     'impending disaster', 'devastation', 'epicenter', 'fall of the thran', 'keldon firebombers',
-    'tectonic break', 'thoughts of ruin', 'worldfire', 'cataclysm', 'mycosynth lattice',
-    'contamination', 'hall of gemstone', 'harbinger of the seas', 'hissing miasma', 'price of glory',
-    'strip mine', 'wasteland', 'crucible of worlds', 'vorinclex, voice of hunger', 'jin-gitaxias, core augur',
+    'tectonic break', 'thoughts of ruin', 'worldfire', 'cataclysm',
+    'contamination', 'hall of gemstone', 'harbinger of the seas', 'price of glory',
+    'vorinclex, voice of hunger', 'boom // bust', 'desolation angel', 'death cloud', 'pox',
   ].map(normalizeCardName)
 );
 
@@ -1179,7 +1477,6 @@ const FAST_MANA_AND_FREE_SPELLS = new Set(
 const KNOWN_TWO_CARD_COMBOS: Array<[string, string, string, 'cedh' | 'early' | 'late']> = [
   ["thassa's oracle", 'demonic consultation', 'Vittoria istantanea a mazzo vuoto', 'cedh'],
   ["thassa's oracle", 'tainted pact', 'Vittoria istantanea a mazzo vuoto', 'cedh'],
-  ['underworld breach', "lion's eye diamond", 'Mana & storm infinito dal cimitero', 'cedh'],
   ['witherbloom apprentice', 'chain of smog', 'Drain infinito a costo 4', 'cedh'],
   ['food chain', 'squee, the immortal', 'Mana infinito per creature', 'cedh'],
   ['food chain', 'misthollow griffin', 'Mana infinito per creature', 'cedh'],
@@ -1197,7 +1494,6 @@ const KNOWN_TWO_CARD_COMBOS: Array<[string, string, string, 'cedh' | 'early' | '
   ['niv-mizzet, parun', 'ophidian eye', 'Pesca e danni pari al mazzo', 'late'],
   ['basalt monolith', 'rings of brighthearth', 'Mana incolore infinito', 'late'],
   ['mikaeus, the unhallowed', 'triskelion', 'Danni infiniti', 'late'],
-  ['mikaeus, the unhallowed', 'walking ballista', 'Danni infiniti', 'late'],
   ['deadeye navigator', 'peregrine drake', 'Mana e flicker infiniti', 'late'],
   ['mindcrank', 'duskmantle guildmage', 'Macina e danni infiniti', 'early'],
   ['time sieve', 'thopter assembly', 'Turni extra infiniti', 'late'],
@@ -1209,20 +1505,29 @@ const KNOWN_TWO_CARD_COMBOS: Array<[string, string, string, 'cedh' | 'early' | '
 
 let liveGameChangers: Set<string> | null = null;
 let gcFetchPromise: Promise<Set<string>> | null = null;
+let gcFetchGen = 0;
 
 export async function fetchOfficialGameChangers(forceRefresh = false): Promise<Set<string>> {
   if (liveGameChangers && !forceRefresh) return liveGameChangers;
   if (!gcFetchPromise || forceRefresh) {
+    const myGen = ++gcFetchGen;
     gcFetchPromise = (async () => {
       try {
-        const names = new Set<string>(FALLBACK_GAME_CHANGERS);
+        const names = new Set<string>();
         let url: string | null = 'https://api.scryfall.com/cards/search?q=is%3Agamechanger';
-        while (url) {
-          const res: Response = await fetch(url);
-          if (!res.ok) break;
+        let fetchedAtLeastOnePage = false;
+        let pages = 0;
+        while (url && pages < 10) {
+          pages++;
+          if (!url.startsWith('https://api.scryfall.com/')) break;
+          const res: Response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+          if (!res.ok) {
+            throw new Error(`Scryfall GC HTTP ${res.status}`);
+          }
           const json: { data?: Array<{ name?: string }>; has_more?: boolean; next_page?: string } =
             await res.json();
           if (Array.isArray(json.data)) {
+            fetchedAtLeastOnePage = true;
             for (const c of json.data) {
               if (c.name) {
                 names.add(normalizeCardName(c.name));
@@ -1230,17 +1535,48 @@ export async function fetchOfficialGameChangers(forceRefresh = false): Promise<S
               }
             }
           }
-          url = json.has_more && json.next_page ? json.next_page : null;
+          url =
+            json.has_more && typeof json.next_page === 'string' && json.next_page.startsWith('https://api.scryfall.com/')
+              ? json.next_page
+              : null;
+          if (url) await new Promise((r) => setTimeout(r, 85));
         }
-        liveGameChangers = names;
-        return names;
+        if (fetchedAtLeastOnePage && names.size > 0) {
+          if (gcFetchGen === myGen) liveGameChangers = names;
+          return names;
+        }
+        if (gcFetchGen === myGen) gcFetchPromise = null;
+        return FALLBACK_GAME_CHANGERS;
       } catch {
-        gcFetchPromise = null;
+        if (gcFetchGen === myGen) gcFetchPromise = null;
         return FALLBACK_GAME_CHANGERS;
       }
     })();
   }
   return gcFetchPromise;
+}
+
+export interface LiveBracketComboInput {
+  cards: Array<{ name: string }>;
+  requiresCount?: number;
+  results: string[];
+  bracketTag?: string;
+  bracketInfo?: {
+    code: 'E' | 'C' | 'O' | 'P' | 'S' | 'R' | 'B';
+    tagName: string;
+    allowedLabel: string;
+  };
+  url?: string;
+}
+
+export interface CommanderBracketComboEntry {
+  cards: [string, string];
+  description: string;
+  tier: 'banned' | 'cedh' | 'early' | 'late' | 'casual';
+  bracketLabel?: string;
+  bracketTagName?: string;
+  url?: string;
+  source?: 'spellbook' | 'local';
 }
 
 export interface CommanderBracketReport {
@@ -1256,14 +1592,15 @@ export interface CommanderBracketReport {
   extraTurnCards: string[];
   tutors: string[];
   fastManaAndFree: string[];
-  twoCardCombos: Array<{ cards: [string, string]; description: string; tier: 'cedh' | 'early' | 'late' }>;
+  twoCardCombos: CommanderBracketComboEntry[];
   isLiveGcSynced: boolean;
   gcDatabaseCount: number;
 }
 
 export function evaluateCommanderBracket(
   deck: DeckRecord,
-  gcSet: Set<string> = liveGameChangers || FALLBACK_GAME_CHANGERS
+  gcSet: Set<string> = liveGameChangers || FALLBACK_GAME_CHANGERS,
+  liveCombos?: LiveBracketComboInput[]
 ): CommanderBracketReport {
   const allCards: DeckCard[] = [
     ...(deck.commander ? [deck.commander] : []),
@@ -1285,10 +1622,12 @@ export function evaluateCommanderBracket(
   const extraTurnCards: string[] = [];
   const tutors: string[] = [];
   const fastManaAndFree: string[] = [];
+  const bannedCards: string[] = [];
 
   for (const [norm, card] of uniqueCardsByNorm) {
     const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
     const text = (card.oracleText || '').toLowerCase();
+    if (card.legalities?.commander === 'banned') bannedCards.push(card.name);
     if (gcSet.has(norm) || gcSet.has(frontNorm)) gameChangers.push(card.name);
 
     // MLD: curated list + oracle regex fallback
@@ -1309,12 +1648,17 @@ export function evaluateCommanderBracket(
       extraTurnCards.push(card.name);
     }
 
-    // Non-Land Tutors: curated list + oracle regex fallback
-    if (
-      FAST_TUTORS.has(norm) ||
-      FAST_TUTORS.has(frontNorm) ||
-      (/search your library for (a|an|up to) /.test(text) && !/search your library for (a |up to .*)?(basic )?(forest|plains|island|swamp|mountain|land)/.test(text))
-    ) {
+    // Non-Land Tutors: check per-clause so a modal card with both a land-search mode and a non-land tutor mode isn't falsely skipped
+    const hasNonLandTutorClause = text
+      .split(/(?:\r?\n|\.(?:\s+|$)|•)/)
+      .some(
+        (clause) =>
+          /search your library for (?:a|an|up to) /.test(clause) &&
+          !/search your library for (?:a |an |up to [a-z0-9 ]+ )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)\b/.test(
+            clause
+          )
+      );
+    if (FAST_TUTORS.has(norm) || FAST_TUTORS.has(frontNorm) || hasNonLandTutorClause) {
       tutors.push(card.name);
     }
 
@@ -1323,24 +1667,97 @@ export function evaluateCommanderBracket(
     }
   }
 
-  const twoCardCombos: CommanderBracketReport['twoCardCombos'] = [];
+  const tierRank: Record<CommanderBracketComboEntry['tier'], number> = {
+    banned: 5,
+    cedh: 4,
+    early: 3,
+    late: 2,
+    casual: 1,
+  };
+
+  const twoCardMap = new Map<string, CommanderBracketComboEntry>();
   for (const [a, b, desc, tier] of KNOWN_TWO_CARD_COMBOS) {
     if (nameMap.has(a) && nameMap.has(b)) {
-      twoCardCombos.push({
+      const pairKey = [a, b].sort().join('|');
+      twoCardMap.set(pairKey, {
         cards: [nameMap.get(a)!.name, nameMap.get(b)!.name],
         description: desc,
         tier,
+        bracketLabel: tier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5',
+        bracketTagName: tier === 'late' ? 'Spicy' : 'Ruthless',
+        source: 'local',
       });
     }
   }
 
+  let hasBracket2LiveCombo = false;
+  if (Array.isArray(liveCombos)) {
+    for (const lc of liveCombos) {
+      if (!Array.isArray(lc.cards) || lc.cards.length !== 2 || (lc.requiresCount ?? 0) > 0) continue;
+      const nA = normalizeCardName(lc.cards[0].name);
+      const nB = normalizeCardName(lc.cards[1].name);
+      if (!nA || !nB) continue;
+      const pairKey = [nA, nB].sort().join('|');
+
+      const code = lc.bracketInfo?.code || String(lc.bracketTag || '').trim().toUpperCase();
+      let liveTier: CommanderBracketComboEntry['tier'] = 'late';
+      if (code === 'B') liveTier = 'banned';
+      else if (code === 'R') liveTier = 'early';
+      else if (code === 'S' || code === 'P') liveTier = 'late';
+      else if (code === 'E' || code === 'C' || code === 'O') {
+        liveTier = 'casual';
+        if (code === 'C' || code === 'O') hasBracket2LiveCombo = true;
+      }
+
+      const existing = twoCardMap.get(pairKey);
+      const localOutranksLive = Boolean(existing && tierRank[existing.tier] > tierRank[liveTier]);
+      const finalTier = localOutranksLive ? existing!.tier : liveTier;
+      const desc =
+        (lc.results || []).filter(Boolean).slice(0, 3).join(' • ') ||
+        existing?.description ||
+        'Interazione / Loop';
+
+      const finalBracketLabel =
+        finalTier === 'banned'
+          ? 'Non legale'
+          : finalTier === 'cedh'
+          ? 'Bracket 4–5'
+          : localOutranksLive
+          ? existing!.bracketLabel || (finalTier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5')
+          : lc.bracketInfo?.allowedLabel ||
+            (finalTier === 'casual' ? 'Bracket 1–5' : finalTier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5');
+
+      const finalBracketTagName = localOutranksLive
+        ? existing!.bracketTagName
+        : lc.bracketInfo?.tagName || existing?.bracketTagName;
+
+      twoCardMap.set(pairKey, {
+        cards: [lc.cards[0].name, lc.cards[1].name],
+        description: desc,
+        tier: finalTier,
+        bracketLabel: finalBracketLabel,
+        bracketTagName: finalBracketTagName,
+        url: sanitizeExternalUrl(lc.url) || sanitizeExternalUrl(existing?.url),
+        source: 'spellbook',
+      });
+    }
+  }
+
+  const twoCardCombos: CommanderBracketComboEntry[] = Array.from(twoCardMap.values()).sort(
+    (a, b) => tierRank[b.tier] - tierRank[a.tier] || a.cards[0].localeCompare(b.cards[0])
+  );
+
+  const hasBannedCombo = twoCardCombos.some((c) => c.tier === 'banned');
+  const hasBannedCards = bannedCards.length > 0;
   const hasCedhCombo = twoCardCombos.some((c) => c.tier === 'cedh');
   const hasEarlyCombo = twoCardCombos.some((c) => c.tier === 'early' || c.tier === 'cedh');
-  const nonLands = allCards.filter((c) => !isLandCard(c.typeLine));
+  const lateTwoCardCombos = twoCardCombos.filter((c) => c.tier === 'late');
+  const hasLateCombo = lateTwoCardCombos.length > 0;
+  const nonLands = allCards.filter((c) => !isLandOrMdfcLand(c));
+  const nonLandTotalQty = nonLands.reduce((s, c) => s + Math.max(1, c.qty || 1), 0);
   const avgCmc =
-    nonLands.length > 0
-      ? nonLands.reduce((s, c) => s + Number(c.cmc || 0) * (c.qty || 1), 0) /
-        nonLands.reduce((s, c) => s + (c.qty || 1), 0)
+    nonLandTotalQty > 0
+      ? nonLands.reduce((s, c) => s + getEffectiveCmc(c) * Math.max(1, c.qty || 1), 0) / nonLandTotalQty
       : 3;
 
   const reasons: string[] = [];
@@ -1352,18 +1769,42 @@ export function evaluateCommanderBracket(
     (gameChangers.length >= 8 && fastManaAndFree.length >= 6 && avgCmc <= 2.3)
   ) {
     bracket = 5;
+    if (hasBannedCards) {
+      reasons.push(`Contiene carte BANNATE in Commander (${bannedCards.slice(0, 5).join(', ')}).`);
+      downgradeTips.push(`Rimuovi le carte bannate (${bannedCards.slice(0, 5).join(', ')}) per rendere il mazzo legale.`);
+    }
+    if (hasBannedCombo) {
+      reasons.push('Contiene almeno una combo con carta BANNATA in Commander (non legale nei Bracket ufficiali).');
+      downgradeTips.push('Rimuovi le carte bannate per rendere il mazzo legale in Commander.');
+    }
     reasons.push(
-      `${gameChangers.length} Game Changers + ${fastManaAndFree.length} Fast Mana/Free Spells + combo cEDH e curva ultra-bassa (${avgCmc.toFixed(2)}).`
+      hasCedhCombo
+        ? `${gameChangers.length} Game Changers + ${fastManaAndFree.length} Fast Mana/Free Spells + combo cEDH e curva ultra-bassa (${avgCmc.toFixed(2)}).`
+        : `${gameChangers.length} Game Changers + ${fastManaAndFree.length} Fast Mana/Free Spells e curva ultra-bassa (${avgCmc.toFixed(2)}).`
     );
-    downgradeTips.push('Rimuovi le combo di chiusura turno 2–4 (es. Thassa’s Oracle) per scendere a Bracket 4.');
+    downgradeTips.push(
+      hasCedhCombo
+        ? 'Rimuovi le combo di chiusura turno 2–4 (es. Thassa’s Oracle) per scendere a Bracket 4.'
+        : 'Riduci Fast Mana e Game Changers per scendere a Bracket 4.'
+    );
   } else if (
     gameChangers.length >= 4 ||
     mldCards.length > 0 ||
     extraTurnCards.length >= 2 ||
     hasEarlyCombo ||
+    hasBannedCombo ||
+    hasBannedCards ||
     tutors.length >= 5
   ) {
     bracket = 4;
+    if (hasBannedCards) {
+      reasons.push(`Contiene carte BANNATE in Commander (${bannedCards.slice(0, 5).join(', ')}).`);
+      downgradeTips.push(`Rimuovi le carte bannate (${bannedCards.slice(0, 5).join(', ')}) per rendere il mazzo legale.`);
+    }
+    if (hasBannedCombo) {
+      reasons.push('Contiene almeno una combo con carta BANNATA in Commander (non legale nei Bracket ufficiali).');
+      downgradeTips.push('Rimuovi le carte bannate per rendere il mazzo legale in Commander.');
+    }
     if (gameChangers.length >= 4) {
       reasons.push(`${gameChangers.length} Game Changers (limite Bracket 3: max 3).`);
       downgradeTips.push(`Taglia almeno ${gameChangers.length - 3} Game Changer (${gameChangers.slice(3).join(', ')}) per rientrare in Bracket 3.`);
@@ -1377,7 +1818,8 @@ export function evaluateCommanderBracket(
       downgradeTips.push('Mantieni al massimo 1 carta di turno extra per scendere a Bracket 3.');
     }
     if (hasEarlyCombo) {
-      reasons.push('Contiene combo a 2 carte veloci (early-game).');
+      const earlyCount = twoCardCombos.filter((c) => c.tier === 'early' || c.tier === 'cedh').length;
+      reasons.push(`Contiene ${earlyCount} combo a 2 carte veloci (early-game / Ruthless).`);
       downgradeTips.push('Separa almeno un pezzo delle combo a 2 carte veloci per scendere a Bracket 3.');
     }
     if (tutors.length >= 5) {
@@ -1386,7 +1828,7 @@ export function evaluateCommanderBracket(
     }
   } else if (
     gameChangers.length >= 1 ||
-    twoCardCombos.length > 0 ||
+    hasLateCombo ||
     tutors.length >= 2 ||
     extraTurnCards.length >= 1 ||
     fastManaAndFree.length >= 4
@@ -1396,19 +1838,33 @@ export function evaluateCommanderBracket(
       reasons.push(`${gameChangers.length} Game Changer (entro il limite di 3 per Bracket 3).`);
       downgradeTips.push(`Togli ${gameChangers.join(', ')} per scendere a Bracket 2 (Core/Precon).`);
     }
-    if (twoCardCombos.length > 0) {
-      reasons.push(`${twoCardCombos.length} combo a 2 carte da late-game.`);
+    if (hasLateCombo) {
+      reasons.push(`${lateTwoCardCombos.length} combo a 2 carte da late-game (Powerful / Spicy).`);
       downgradeTips.push('Rimuovi le combo a 2 carte per giocare comodamente a tavoli Bracket 2.');
     }
     if (tutors.length >= 2) reasons.push(`${tutors.length} tutori non-terra presenti.`);
     if (extraTurnCards.length >= 1) reasons.push(`${extraTurnCards.length} carta turno extra senza catene.`);
     if (fastManaAndFree.length >= 4) reasons.push(`${fastManaAndFree.length} carte Fast Mana / Free Spells.`);
-  } else if (avgCmc >= 3.6 && tutors.length === 0 && fastManaAndFree.length <= 1 && nonLands.length >= 10) {
+  } else if (
+    !hasBracket2LiveCombo &&
+    avgCmc >= 3.6 &&
+    tutors.length === 0 &&
+    fastManaAndFree.length <= 1 &&
+    nonLands.length >= 10
+  ) {
     bracket = 1;
-    reasons.push('Nessun Game Changer, nessun tutore veloce, nessuna combo a 2 carte e curva tematica rilassata.');
+    reasons.push(
+      twoCardCombos.length > 0
+        ? 'Nessun Game Changer, nessun tutore veloce e curva tematica rilassata (solo interazioni casual).'
+        : 'Nessun Game Changer, nessun tutore veloce, nessuna combo a 2 carte e curva tematica rilassata.'
+    );
   } else {
     bracket = 2;
-    reasons.push('Nessun Game Changer, niente MLD né combo a 2 carte: livello Core / Precon moderno.');
+    reasons.push(
+      twoCardCombos.length > 0
+        ? 'Nessun Game Changer né MLD (solo interazioni casual): livello Core / Precon moderno.'
+        : 'Nessun Game Changer, niente MLD né combo a 2 carte: livello Core / Precon moderno.'
+    );
   }
 
   const metaByBracket: Record<

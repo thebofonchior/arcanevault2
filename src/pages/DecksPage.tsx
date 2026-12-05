@@ -16,6 +16,7 @@ import {
   ArrowLeft,
   Crown,
   Search,
+  Wand2,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { DeckCard, DeckFolder, DeckFormat } from '../types/mtg';
@@ -25,21 +26,35 @@ import {
   generateId,
   getFallbackCardSvg,
   handleCardImgError,
+  matchesSearchQuery,
+  normalizeCardName,
   resolveColorHex,
 } from '../lib/mtgUtils';
-import { evaluateCommanderBracket, getDeckColorIdentity } from '../lib/analytics';
+import {
+  evaluateCommanderBracket,
+  fetchOfficialGameChangers,
+  getDeckColorIdentity,
+  type LiveBracketComboInput,
+} from '../lib/analytics';
+import {
+  findDeckCombosSpellbook,
+  getCachedLiveCombosForBracket,
+  getDeckComboSignature,
+} from '../lib/spellbookCombos';
 import { parseImportContentAuto } from '../lib/parsers';
 import {
   findResolvedCard,
+  isAbortError,
   resolveScryfallEntriesBatch,
   scryfallToDeckCard,
-  searchScryfall,
+  searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
 import { ColorIdentityPips, ManaPip } from '../components/ManaSymbol';
 import { DeckCompareModal } from '../components/DeckCompareModal';
 import { ShoppingListModal } from '../components/ShoppingListModal';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 const FORMATS: DeckFormat[] = [
   'Commander',
@@ -71,6 +86,68 @@ export const DecksPage: React.FC = () => {
   const [activeFolder, setActiveFolder] = useState<string>('ALL');
   const [dragDeckId, setDragDeckId] = useState<string | null>(null);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+  const [gcSet, setGcSet] = useState<Set<string> | undefined>(undefined);
+  const [liveCombosBySig, setLiveCombosBySig] = useState<Record<string, LiveBracketComboInput[]>>({});
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+
+  useEffect(() => {
+    fetchOfficialGameChangers().then((s) => setGcSet(s));
+  }, []);
+
+  const commanderDeckSigs = useMemo(
+    () =>
+      decks
+        .filter((d) => d.format === 'Commander' && (d.commander || d.mainboard.length > 0))
+        .map((d) => getDeckComboSignature(d))
+        .join(';;'),
+    [decks]
+  );
+
+  useEffect(() => {
+    const commanderDecks = decks.filter(
+      (d) => d.format === 'Commander' && (d.commander || d.mainboard.length > 0)
+    );
+    if (commanderDecks.length === 0) return;
+
+    // 1. Hydrate immediately from memory / localStorage cache
+    const cachedUpdates: Record<string, LiveBracketComboInput[]> = {};
+    const toScan: typeof commanderDecks = [];
+    for (const d of commanderDecks) {
+      const sig = getDeckComboSignature(d);
+      const cached = getCachedLiveCombosForBracket(d);
+      if (cached !== undefined) {
+        cachedUpdates[sig] = cached;
+      } else {
+        toScan.push(d);
+      }
+    }
+    if (Object.keys(cachedUpdates).length > 0) {
+      setLiveCombosBySig((prev) => ({ ...prev, ...cachedUpdates }));
+    }
+    if (toScan.length === 0) return;
+
+    // 2. Scan uncached Commander decks cleanly in background
+    let alive = true;
+    (async () => {
+      for (const d of toScan) {
+        if (!alive) break;
+        try {
+          const res = await findDeckCombosSpellbook(d, false);
+          if (alive && res.source === 'spellbook-live') {
+            const sig = getDeckComboSignature(d);
+            setLiveCombosBySig((prev) => ({ ...prev, [sig]: res.included }));
+          }
+        } catch {
+          // ignore individual deck scan failure
+        }
+      }
+    })();
+
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commanderDeckSigs]);
 
   // Modals
   const [newModal, setNewModal] = useState(false);
@@ -89,6 +166,7 @@ export const DecksPage: React.FC = () => {
   const [fDesc, setFDesc] = useState('');
   const [fColor, setFColor] = useState('#a855f7');
   const [fDeckIds, setFDeckIds] = useState<string[]>([]);
+  const [savingFolder, setSavingFolder] = useState(false);
 
   // New Deck + Integrated Commander Picker + Optional Import Form
   const [name, setName] = useState('');
@@ -104,23 +182,58 @@ export const DecksPage: React.FC = () => {
   const [initialListFilename, setInitialListFilename] = useState('');
   const [creating, setCreating] = useState(false);
 
-  // Live Commander search (is:commander multilingual)
+  useEffect(() => {
+    if (activeFolder !== 'ALL' && activeFolder !== 'UNFILED' && !folders.some((f) => f.id === activeFolder)) {
+      setActiveFolder('ALL');
+    }
+  }, [activeFolder, folders]);
+
+  useEffect(() => {
+    if (!newModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !creating) setNewModal(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [newModal, creating]);
+
+  useEffect(() => {
+    if (!folderModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !savingFolder) setFolderModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [folderModalOpen, savingFolder]);
+
+  // Live Commander search (format-aware multilingual)
   useEffect(() => {
     if (!newModal || cmdQuery.trim().length < 2) {
       setCmdResults([]);
+      setCmdLoading(false);
       return;
     }
     let alive = true;
+    const controller = new AbortController();
+    const extraFilter =
+      format === 'Oathbreaker'
+        ? 't:planeswalker game:paper'
+        : format === 'Brawl'
+        ? 'is:brawler game:paper'
+        : 'is:commander game:paper';
     const t = setTimeout(async () => {
       setCmdLoading(true);
       try {
-        const res = await searchScryfall(`${cmdQuery.trim()} is:commander game:paper`, {
-          order: 'edhrec',
+        const list = await searchCardsByName(cmdQuery, {
+          extraFilter,
+          limit: 8,
           includeMultilingual: true,
+          signal: controller.signal,
         });
-        if (alive) setCmdResults(res.data.slice(0, 8));
-      } catch {
-        if (alive) setCmdResults([]);
+        if (alive) setCmdResults(list);
+      } catch (err) {
+        if (!alive || isAbortError(err)) return;
+        setCmdResults([]);
       } finally {
         if (alive) setCmdLoading(false);
       }
@@ -128,17 +241,18 @@ export const DecksPage: React.FC = () => {
     return () => {
       alive = false;
       clearTimeout(t);
+      controller.abort();
     };
-  }, [cmdQuery, newModal]);
+  }, [cmdQuery, newModal, format]);
 
   const ownedCommanderMatches = useMemo(() => {
     if (cmdQuery.trim().length < 2) return [];
-    const q = cmdQuery.trim().toLowerCase();
+    const q = cmdQuery.trim();
     return collection
       .filter(
         (c) =>
           (c.typeLine || '').toLowerCase().includes('legendary') &&
-          `${c.name} ${c.printedName || ''}`.toLowerCase().includes(q)
+          matchesSearchQuery(`${c.name} ${c.printedName || ''}`, q)
       )
       .slice(0, 4);
   }, [collection, cmdQuery]);
@@ -150,6 +264,42 @@ export const DecksPage: React.FC = () => {
       return d.folderId === activeFolder;
     });
   }, [decks, activeFolder]);
+
+  const deckSummaries = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        totalCards: number;
+        totalPrice: number;
+        bracket: ReturnType<typeof evaluateCommanderBracket> | null;
+        ci: string[];
+        cover?: string;
+      }
+    >();
+    for (const d of decks) {
+      const totalCards =
+        (d.commander ? 1 : 0) +
+        (d.partnerCommander ? 1 : 0) +
+        d.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
+      const totalPrice =
+        (d.commander?.priceEur || 0) +
+        (d.partnerCommander?.priceEur || 0) +
+        [...d.mainboard, ...d.sideboard].reduce(
+          (s, c) => s + (c.priceEur || 0) * (c.qty || 1),
+          0
+        );
+      const deckSig = d.format === 'Commander' ? getDeckComboSignature(d) : '';
+      const deckLiveCombos = deckSig
+        ? liveCombosBySig[deckSig] ?? getCachedLiveCombosForBracket(d)
+        : undefined;
+      const bracket =
+        d.format === 'Commander' ? evaluateCommanderBracket(d, gcSet, deckLiveCombos) : null;
+      const ci = getDeckColorIdentity(d);
+      const cover = d.coverImage || d.commander?.image || d.mainboard[0]?.image;
+      map.set(d.id, { totalCards, totalPrice, bracket, ci, cover });
+    }
+    return map;
+  }, [decks, gcSet, liveCombosBySig]);
 
   const unfiledCount = useMemo(() => decks.filter((d) => !d.folderId).length, [decks]);
   const activeFolderObj = folders.find((f) => f.id === activeFolder) || null;
@@ -178,30 +328,47 @@ export const DecksPage: React.FC = () => {
 
   const handleSaveFolder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fName.trim()) return;
-    if (editingFolder) {
-      await updateDeckFolder(
-        { ...editingFolder, name: fName.trim(), description: fDesc.trim(), color: fColor },
-        fDeckIds
-      );
-      addToast(`Cartella "${fName.trim()}" aggiornata!`, 'success');
-    } else {
-      const created = await addDeckFolder({
-        name: fName.trim(),
-        description: fDesc.trim(),
-        color: fColor,
-      });
-      if (fDeckIds.length) {
-        await updateDeckFolder(created, fDeckIds);
+    if (!fName.trim() || savingFolder) return;
+    setSavingFolder(true);
+    try {
+      if (editingFolder) {
+        await updateDeckFolder(
+          { ...editingFolder, name: fName.trim(), description: fDesc.trim(), color: fColor },
+          fDeckIds
+        );
+        addToast(`Cartella "${fName.trim()}" aggiornata!`, 'success');
+      } else {
+        const created = await addDeckFolder({
+          name: fName.trim(),
+          description: fDesc.trim(),
+          color: fColor,
+        });
+        if (fDeckIds.length) {
+          await updateDeckFolder(created, fDeckIds);
+        }
+        addToast(`Cartella "${created.name}" creata!`, 'success');
       }
-      addToast(`Cartella "${created.name}" creata!`, 'success');
+      setFolderModalOpen(false);
+    } catch (err) {
+      addToast((err as Error).message || 'Errore salvataggio cartella mazzi.', 'error');
+    } finally {
+      setSavingFolder(false);
     }
-    setFolderModalOpen(false);
   };
 
   const pickCommanderCard = (dc: DeckCard) => {
-    if (pickedCommanders.length >= 2) {
-      addToast('Massimo 2 Comandanti (Comandante + Partner).', 'warning');
+    const maxCmd = format === 'Commander' ? 2 : 1;
+    if (pickedCommanders.length >= maxCmd) {
+      addToast(
+        maxCmd === 2
+          ? 'Massimo 2 Comandanti (Comandante + Partner).'
+          : `Il formato ${format} supporta 1 solo Comandante.`,
+        'warning'
+      );
+      return;
+    }
+    if (pickedCommanders.some((c) => normalizeCardName(c.name) === normalizeCardName(dc.name))) {
+      addToast(`"${dc.name}" è già selezionato come Comandante.`, 'warning');
       return;
     }
     const next = [...pickedCommanders, { ...dc, qty: 1, isCommander: true }];
@@ -217,10 +384,12 @@ export const DecksPage: React.FC = () => {
 
   const handleCreateDeck = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     setCreating(true);
     try {
-      let commander: DeckCard | null = pickedCommanders[0] || null;
-      let partnerCommander: DeckCard | null = pickedCommanders[1] || null;
+      const supportsCommander = format === 'Commander' || format === 'Brawl' || format === 'Oathbreaker';
+      let commander: DeckCard | null = supportsCommander ? pickedCommanders[0] || null : null;
+      let partnerCommander: DeckCard | null = format === 'Commander' ? pickedCommanders[1] || null : null;
       const mainboard: DeckCard[] = [];
       const sideboard: DeckCard[] = [];
       const maybeboard: DeckCard[] = [];
@@ -230,6 +399,24 @@ export const DecksPage: React.FC = () => {
         const parsed = parseImportContentAuto(initialListText, initialListFilename);
         if (parsed.entries.length > 0) {
           const lookup = await resolveScryfallEntriesBatch(parsed.entries);
+          const pushOrMerge = (list: DeckCard[], card: DeckCard) => {
+            const key = normalizeCardName(card.name);
+            const idx = list.findIndex((c) => normalizeCardName(c.name) === key);
+            if (idx >= 0) {
+              const mergedGroups = Array.from(
+                new Set([...(list[idx].customGroups || []), ...(card.customGroups || [])])
+              );
+              list[idx] = {
+                ...list[idx],
+                qty: (list[idx].qty || 1) + (card.qty || 1),
+                customGroups: mergedGroups.length ? mergedGroups : list[idx].customGroups,
+                customGroup: mergedGroups[0] || list[idx].customGroup,
+              };
+            } else {
+              list.push(card);
+            }
+          };
+
           for (const p of parsed.entries) {
             const sc = findResolvedCard(p, lookup);
             const item: DeckCard = sc
@@ -238,6 +425,7 @@ export const DecksPage: React.FC = () => {
                   id: generateId('dc'),
                   foil: p.foil,
                   customGroups: p.customGroups,
+                  customGroup: p.customGroups?.[0],
                 }
               : {
                   id: generateId('dc'),
@@ -246,25 +434,40 @@ export const DecksPage: React.FC = () => {
                   qty: p.qty,
                   foil: p.foil,
                   customGroups: p.customGroups,
+                  customGroup: p.customGroups?.[0],
                 };
             p.customGroups?.forEach((g) => groupSet.add(g));
 
             if (p.zone === 'commander') {
-              if (!commander) commander = { ...item, qty: 1, isCommander: true };
-              else if (!partnerCommander) partnerCommander = { ...item, qty: 1, isCommander: true };
-              else mainboard.push(item);
+              if (!supportsCommander) {
+                pushOrMerge(mainboard, item);
+              } else {
+                const normItem = normalizeCardName(item.name);
+                const samePrimary = commander && normalizeCardName(commander.name) === normItem;
+                const samePartner =
+                  partnerCommander && normalizeCardName(partnerCommander.name) === normItem;
+                if (samePrimary || samePartner) {
+                  // Already picked via modal or duplicate line in list — avoid promoting to Partner
+                } else if (!commander) {
+                  commander = { ...item, qty: 1, isCommander: true };
+                } else if (format === 'Commander' && !partnerCommander) {
+                  partnerCommander = { ...item, qty: 1, isCommander: true };
+                } else {
+                  pushOrMerge(mainboard, item);
+                }
+              }
             } else if (p.zone === 'sideboard') {
-              sideboard.push(item);
+              pushOrMerge(sideboard, item);
             } else if (p.zone === 'maybeboard') {
-              maybeboard.push(item);
+              pushOrMerge(maybeboard, item);
             } else {
-              mainboard.push(item);
+              pushOrMerge(mainboard, item);
             }
           }
         }
       }
 
-      const finalName = name.trim() || commander?.name || 'Nuovo Mazzo';
+      const finalName = (name.trim() || commander?.name || 'Nuovo Mazzo').slice(0, 150);
       const created = await createDeck({
         name: finalName,
         format,
@@ -300,8 +503,12 @@ export const DecksPage: React.FC = () => {
     const deck = decks.find((d) => d.id === dragDeckId);
     setDragDeckId(null);
     if (!deck || deck.folderId === targetFolderId) return;
-    await saveDeck({ ...deck, folderId: targetFolderId });
-    addToast(`"${deck.name}" spostato!`, 'success');
+    try {
+      await saveDeck({ ...deck, folderId: targetFolderId });
+      addToast(`"${deck.name}" spostato!`, 'success');
+    } catch (err) {
+      addToast((err as Error).message || 'Errore spostamento mazzo nella cartella.', 'error');
+    }
   };
 
   return (
@@ -314,10 +521,12 @@ export const DecksPage: React.FC = () => {
               <Layers className="w-6 h-6 text-indigo-400" /> I tuoi Mazzi
             </h1>
             <p className="text-xs text-slate-400">
-              Trascina i mazzi sulle cartelle per organizzarli, confronta liste o genera la lista Cardmarket consolidata.
+              {isTouchDevice
+                ? 'Organizza i mazzi nelle cartelle, confronta liste o genera la lista Cardmarket consolidata.'
+                : 'Trascina i mazzi sulle cartelle per organizzarli, confronta liste o genera la lista Cardmarket consolidata.'}
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 phone:w-full av-scroll-tabs">
             {decks.length >= 2 && (
               <button
                 type="button"
@@ -341,6 +550,12 @@ export const DecksPage: React.FC = () => {
             >
               <FolderPlus className="w-3.5 h-3.5 text-purple-300" /> Nuova Cartella
             </button>
+            <Link
+              to="/decks/ai-builder"
+              className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow shadow-indigo-500/25"
+            >
+              <Wand2 className="w-4 h-4" /> Crea Guidato (AI)
+            </Link>
             <button
               type="button"
               onClick={() => openNewDeckModal()}
@@ -429,13 +644,14 @@ export const DecksPage: React.FC = () => {
                     </div>
                     <button
                       type="button"
+                      aria-label={`Modifica cartella ${f.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         openFolderModal(f);
                       }}
-                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                      className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
                     >
-                      <Edit3 className="w-3.5 h-3.5" />
+                      <Edit3 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                     </button>
                   </div>
                 </div>
@@ -454,7 +670,7 @@ export const DecksPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setActiveFolder('ALL')}
-                className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer mobile-tablet:py-1.5"
               >
                 <ArrowLeft className="w-3.5 h-3.5" /> Tutte le Cartelle
               </button>
@@ -463,18 +679,18 @@ export const DecksPage: React.FC = () => {
                 <div className="text-xs text-slate-400">{activeFolderObj.description}</div>
               )}
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => openNewDeckModal(activeFolderObj.id)}
-                className="px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+                className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
               >
                 + Nuovo Mazzo qui
               </button>
               <button
                 type="button"
                 onClick={() => openFolderModal(activeFolderObj)}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-200 text-xs cursor-pointer"
+                className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 text-slate-200 text-xs cursor-pointer"
               >
                 ✎ Modifica
               </button>
@@ -485,13 +701,18 @@ export const DecksPage: React.FC = () => {
                     title: 'Elimina Cartella',
                     message: `Eliminare la cartella "${activeFolderObj.name}"? I mazzi al suo interno resteranno intatti (senza cartella).`,
                     onConfirm: async () => {
-                      await deleteDeckFolder(activeFolderObj.id);
-                      setActiveFolder('ALL');
-                      setConfirmState(null);
+                      try {
+                        await deleteDeckFolder(activeFolderObj.id);
+                        setActiveFolder('ALL');
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore eliminazione cartella.', 'error');
+                      } finally {
+                        setConfirmState(null);
+                      }
                     },
                   })
                 }
-                className="px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs cursor-pointer"
+                className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs cursor-pointer"
               >
                 ✕ Elimina
               </button>
@@ -515,17 +736,8 @@ export const DecksPage: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredDecks.map((d) => {
-            const totalCards =
-              (d.commander ? 1 : 0) +
-              (d.partnerCommander ? 1 : 0) +
-              d.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
-            const totalPrice =
-              (d.commander?.priceEur || 0) +
-              (d.partnerCommander?.priceEur || 0) +
-              [...d.mainboard, ...d.sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
-            const bracket = d.format === 'Commander' ? evaluateCommanderBracket(d) : null;
-            const ci = getDeckColorIdentity(d);
-            const cover = d.coverImage || d.commander?.image || d.mainboard[0]?.image;
+            const summary = deckSummaries.get(d.id)!;
+            const { totalCards, totalPrice, bracket, ci, cover } = summary;
 
             return (
               <div
@@ -553,6 +765,7 @@ export const DecksPage: React.FC = () => {
                       </span>
                       {bracket && (
                         <span
+                          title={bracket.title}
                           className="px-2 py-0.5 rounded-md bg-black/75 border text-[10px] font-bold flex items-center gap-1"
                           style={{ borderColor: bracket.accentColor, color: bracket.accentColor }}
                         >
@@ -587,7 +800,7 @@ export const DecksPage: React.FC = () => {
                     <p className="text-[11px] text-slate-400 line-clamp-2">{d.description}</p>
                   )}
 
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-3 text-slate-400">
                       <span>
                         <strong className="text-slate-100">{totalCards}</strong> carte
@@ -595,12 +808,19 @@ export const DecksPage: React.FC = () => {
                       <span className="text-emerald-300 font-bold">{formatEur(totalPrice)}</span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 mobile-tablet:gap-2">
                       {folders.length > 0 && (
                         <select
+                          aria-label={`Cartella per ${d.name}`}
                           value={d.folderId || ''}
-                          onChange={(e) => saveDeck({ ...d, folderId: e.target.value || undefined })}
-                          className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-slate-300 max-w-[110px]"
+                          onChange={async (e) => {
+                            try {
+                              await saveDeck({ ...d, folderId: e.target.value || undefined });
+                            } catch (err) {
+                              addToast((err as Error).message || 'Errore spostamento mazzo.', 'error');
+                            }
+                          }}
+                          className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-slate-300 max-w-[110px] mobile-tablet:max-w-[140px]"
                         >
                           <option value="">Senza cartella</option>
                           {folders.map((f) => (
@@ -612,25 +832,31 @@ export const DecksPage: React.FC = () => {
                       )}
                       <Link
                         to={`/decks/${d.id}`}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 font-semibold"
+                        className="px-3 py-1.5 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 font-semibold"
                       >
                         Apri
                       </Link>
                       <button
                         type="button"
+                        aria-label={`Elimina mazzo ${d.name}`}
                         onClick={() =>
                           setConfirmState({
                             title: 'Elimina Mazzo',
                             message: `Sei sicuro di voler eliminare definitivamente il mazzo "${d.name}"?`,
                             onConfirm: async () => {
-                              await deleteDeck(d.id);
-                              setConfirmState(null);
+                              try {
+                                await deleteDeck(d.id);
+                              } catch (err) {
+                                addToast((err as Error).message || 'Errore eliminazione mazzo.', 'error');
+                              } finally {
+                                setConfirmState(null);
+                              }
                             },
                           })
                         }
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                        className="p-1.5 mobile-tablet:p-2.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                       </button>
                     </div>
                   </div>
@@ -643,14 +869,28 @@ export const DecksPage: React.FC = () => {
 
       {/* New Deck + Commander Picker + Initial Import Modal */}
       {newModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Nuovo Mazzo / Importa Lista"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && isMobileOrTablet && !creating) setNewModal(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
+        >
           <form
             onSubmit={handleCreateDeck}
-            className="vault-panel w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl p-5 space-y-4"
+            className="vault-panel w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl p-5 space-y-4 av-modal-panel"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <h2 className="font-display text-lg font-bold text-white">Nuovo Mazzo / Importa Lista</h2>
-              <button type="button" onClick={() => setNewModal(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={creating}
+                onClick={() => setNewModal(false)}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -660,19 +900,38 @@ export const DecksPage: React.FC = () => {
                 <label className="block text-slate-400 mb-1">Nome Mazzo</label>
                 <input
                   type="text"
-                  autoFocus
+                  autoFocus={!isTouchDevice}
+                  maxLength={150}
+                  disabled={creating}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Es. Atraxa Proliferate"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 />
               </div>
               <div>
                 <label className="block text-slate-400 mb-1">Formato</label>
                 <select
+                  disabled={creating}
                   value={format}
-                  onChange={(e) => setFormat(e.target.value as DeckFormat)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  onChange={(e) => {
+                    const nextFmt = e.target.value as DeckFormat;
+                    setFormat(nextFmt);
+                    let nextCmds = pickedCommanders;
+                    if (!['Commander', 'Brawl', 'Oathbreaker'].includes(nextFmt)) {
+                      nextCmds = [];
+                    } else if (nextFmt !== 'Commander' && pickedCommanders.length > 1) {
+                      nextCmds = pickedCommanders.slice(0, 1);
+                    }
+                    if (nextCmds !== pickedCommanders) {
+                      setPickedCommanders(nextCmds);
+                      const nextColors = Array.from(
+                        new Set(nextCmds.flatMap((c) => c.colorIdentity || c.colors || []))
+                      ).filter((x) => ['W', 'U', 'B', 'R', 'G'].includes(x));
+                      setColorIdentity(nextColors);
+                    }
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
                   {FORMATS.map((f) => (
                     <option key={f} value={f}>
@@ -722,8 +981,16 @@ export const DecksPage: React.FC = () => {
                         </span>
                         <button
                           type="button"
-                          onClick={() => setPickedCommanders((prev) => prev.filter((x) => x.id !== cmd.id))}
-                          className="text-amber-300 hover:text-white cursor-pointer"
+                          aria-label={`Rimuovi comandante ${cmd.name}`}
+                          onClick={() => {
+                            const nextCmds = pickedCommanders.filter((x) => x.id !== cmd.id);
+                            setPickedCommanders(nextCmds);
+                            const nextColors = Array.from(
+                              new Set(nextCmds.flatMap((c) => c.colorIdentity || c.colors || []))
+                            );
+                            setColorIdentity(nextColors);
+                          }}
+                          className="text-amber-300 hover:text-white cursor-pointer av-hit-expand mobile-tablet:p-1"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -757,7 +1024,11 @@ export const DecksPage: React.FC = () => {
                             id: generateId('cmd'),
                             scryfallId: c.scryfallId,
                             name: c.name,
+                            printedName: c.printedName,
                             setCode: c.setCode,
+                            setName: c.setName,
+                            collectorNumber: c.collectorNumber,
+                            rarity: c.rarity,
                             typeLine: c.typeLine,
                             manaCost: c.manaCost,
                             cmc: c.cmc,
@@ -767,6 +1038,9 @@ export const DecksPage: React.FC = () => {
                             image: c.image,
                             imageBack: c.imageBack,
                             priceEur: c.priceEur,
+                            legalities: c.legalities,
+                            cardmarketUrl: c.cardmarketUrl,
+                            edhrecUrl: c.edhrecUrl,
                             qty: 1,
                             isCommander: true,
                           })
@@ -815,7 +1089,7 @@ export const DecksPage: React.FC = () => {
                         prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
                       )
                     }
-                    className={`p-1 rounded-lg border cursor-pointer ${
+                    className={`p-1 mobile-tablet:p-2 rounded-lg border cursor-pointer ${
                       on ? 'bg-indigo-600/35 border-indigo-400' : 'bg-slate-900 border-slate-800 opacity-60'
                     }`}
                   >
@@ -843,14 +1117,20 @@ export const DecksPage: React.FC = () => {
               </label>
               <input
                 type="file"
-                accept=".txt,.csv,.dec,.mwdeck"
+                accept=".txt,.csv,.dec,.mwdeck,text/plain,text/csv"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = '';
                   if (!file) return;
+                  if (file.size > 5 * 1024 * 1024) {
+                    addToast('File troppo grande (massimo 5 MB).', 'warning');
+                    return;
+                  }
                   setInitialListFilename(file.name);
                   if (!name) setName(file.name.replace(/\.(txt|csv|dec|mwdeck)$/i, ''));
                   const r = new FileReader();
                   r.onload = () => setInitialListText(String(r.result || ''));
+                  r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
                   r.readAsText(file);
                 }}
                 className="block w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200"
@@ -864,18 +1144,19 @@ export const DecksPage: React.FC = () => {
               />
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
               <button
                 type="button"
+                disabled={creating}
                 onClick={() => setNewModal(false)}
-                className="px-4 py-2 rounded-xl bg-slate-800 text-xs text-slate-300 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs text-slate-300 disabled:opacity-40 cursor-pointer"
               >
                 Annulla
               </button>
               <button
                 type="submit"
                 disabled={creating}
-                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 {creating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {creating ? 'Creazione & Risoluzione Scryfall...' : 'Crea Mazzo'}
@@ -887,13 +1168,27 @@ export const DecksPage: React.FC = () => {
 
       {/* Create / Edit Folder Modal with Multi-Deck Picker */}
       {folderModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleSaveFolder} className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingFolder ? 'Modifica Cartella Mazzi' : 'Nuova Cartella Mazzi'}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && isMobileOrTablet && !savingFolder) setFolderModalOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <form onSubmit={handleSaveFolder} className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <h3 className="font-display text-lg font-bold text-white">
                 {editingFolder ? 'Modifica Cartella Mazzi' : 'Nuova Cartella Mazzi'}
               </h3>
-              <button type="button" onClick={() => setFolderModalOpen(false)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={savingFolder}
+                onClick={() => setFolderModalOpen(false)}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -903,7 +1198,7 @@ export const DecksPage: React.FC = () => {
               <input
                 type="text"
                 required
-                autoFocus
+                autoFocus={!isTouchDevice}
                 value={fName}
                 onChange={(e) => setFName(e.target.value)}
                 placeholder="Es. Commander Bracket 3"
@@ -929,7 +1224,7 @@ export const DecksPage: React.FC = () => {
                     key={c.id}
                     type="button"
                     onClick={() => setFColor(c.hex)}
-                    className={`px-2.5 py-1 rounded-lg border flex items-center gap-1 cursor-pointer ${
+                    className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg border flex items-center gap-1 cursor-pointer ${
                       fColor === c.hex ? 'border-white text-white bg-white/10' : 'border-slate-700 text-slate-400'
                     }`}
                   >
@@ -947,10 +1242,11 @@ export const DecksPage: React.FC = () => {
                   {decks.map((d) => {
                     const checked = fDeckIds.includes(d.id);
                     return (
-                      <label key={d.id} className="flex items-center gap-2 p-1 rounded hover:bg-white/5 cursor-pointer">
+                      <label key={d.id} className="flex items-center gap-2 p-1 mobile-tablet:p-2 rounded hover:bg-white/5 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={checked}
+                          className="mobile-tablet:w-4 mobile-tablet:h-4"
                           onChange={() =>
                             setFDeckIds((prev) =>
                               prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
@@ -965,19 +1261,21 @@ export const DecksPage: React.FC = () => {
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
               <button
                 type="button"
+                disabled={savingFolder}
                 onClick={() => setFolderModalOpen(false)}
-                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"
               >
                 Annulla
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold cursor-pointer"
+                disabled={savingFolder}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold cursor-pointer"
               >
-                Salva Cartella
+                {savingFolder ? 'Salvataggio...' : 'Salva Cartella'}
               </button>
             </div>
           </form>

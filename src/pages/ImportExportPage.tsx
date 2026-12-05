@@ -1,12 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
-  CloudDownload,
   Upload,
   Download,
-  CheckCircle2,
   Loader2,
-  ShieldCheck,
   FileJson,
   FileSpreadsheet,
   FolderUp,
@@ -14,8 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { LEGACY_V1_DEFAULT_VAULT_ID } from '../lib/firebase';
-import { migrateLegacyV1VaultToUser } from '../lib/firestoreVault';
+import { validateBackupPayload } from '../lib/firestoreVault';
 import {
   SAMPLE_COLLECTION_CSV,
   exportCollectionToCsv,
@@ -30,10 +26,11 @@ import {
 import { downloadTextFile, generateId } from '../lib/mtgUtils';
 import type { CardRecord, WishlistRecord } from '../types/mtg';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { useDeviceMode } from '../lib/useDeviceMode';
+
+const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
 
 export const ImportExportPage: React.FC = () => {
-  const user = useVaultStore((s) => s.user);
-  const isDemo = useVaultStore((s) => s.isDemo);
   const meta = useVaultStore((s) => s.meta);
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
@@ -45,15 +42,11 @@ export const ImportExportPage: React.FC = () => {
   const loadDemoDataIntoVault = useVaultStore((s) => s.loadDemoDataIntoVault);
   const addToast = useVaultStore((s) => s.addToast);
 
-  // Legacy v1 Migration
-  const [legacyVaultId, setLegacyVaultId] = useState(LEGACY_V1_DEFAULT_VAULT_ID);
-  const [migrating, setMigrating] = useState(false);
-  const [migResult, setMigResult] = useState<string | null>(null);
-
   // Bulk CSV/TXT Import (Destination: Collection OR Wishlist + Drag & Drop + Visual Progress!)
   const [importDest, setImportDest] = useState<'collection' | 'wishlist'>('collection');
   const [targetAlbum, setTargetAlbum] = useState(meta.albums[0]?.id || 'album_main');
   const [targetWishlist, setTargetWishlist] = useState(meta.wishlists[0]?.id || 'wish_main');
+  const { isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
     if (!meta.albums.some((a) => a.id === targetAlbum) && meta.albums[0]) {
@@ -70,6 +63,8 @@ export const ImportExportPage: React.FC = () => {
   const [fileName, setFileName] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [restoringJson, setRestoringJson] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
 
@@ -86,34 +81,24 @@ export const ImportExportPage: React.FC = () => {
     return parseImportContentAuto(bulkText, fileName);
   }, [bulkText, fileName]);
 
-  const handleMigrateV1 = async () => {
-    if (!user) {
-      addToast('Accedi con il tuo account Firebase (non Demo) per migrare i dati dal vecchio Arcane Vault v1.', 'warning');
-      return;
-    }
-    setMigrating(true);
-    setMigResult(null);
-    try {
-      const res = await migrateLegacyV1VaultToUser(user.uid, legacyVaultId, meta);
-      const summary = `Migrazione completata! Importate ${res.cardsCount} carte, ${res.wishlistCount} wishlist, ${res.decksCount} mazzi e ${res.albumsCount} album nel tuo account personale.`;
-      setMigResult(summary);
-      addToast(summary, 'success');
-    } catch (err) {
-      addToast((err as Error).message || 'Errore durante la migrazione da v1', 'error');
-    } finally {
-      setMigrating(false);
-    }
-  };
+  const anyBusy = importing || restoringJson || actionBusy;
 
   const readFileIntoImport = (file: File) => {
+    if (anyBusy) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      addToast('File troppo grande (massimo 10 MB).', 'warning');
+      return;
+    }
     setFileName(file.name);
     const r = new FileReader();
     r.onload = () => setBulkText(String(r.result || ''));
+    r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
     r.readAsText(file);
   };
 
   const handleBulkImport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (anyBusy) return;
     if (!parsedPreview || !parsedPreview.entries.length) {
       addToast('Nessuna carta riconosciuta nel testo o file.', 'warning');
       return;
@@ -137,6 +122,7 @@ export const ImportExportPage: React.FC = () => {
       if (importDest === 'collection') {
         const records: CardRecord[] = parsedPreview.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
+          const tags = p.customGroups?.length ? p.customGroups : undefined;
           if (sc) {
             const base = scryfallToCardBase(sc, Boolean(p.foil), meta.priceSettings);
             const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
@@ -149,11 +135,13 @@ export const ImportExportPage: React.FC = () => {
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
               albumId: targetAlbum || meta.albums[0]?.id || 'album_main',
+              ...(tags ? { tags } : {}),
               addedAt: Date.now(),
             };
           }
           return {
             id: generateId('card'),
+            scryfallId: p.scryfallId,
             name: p.name,
             setCode: p.setCode || '???',
             collectorNumber: p.collectorNumber,
@@ -164,6 +152,7 @@ export const ImportExportPage: React.FC = () => {
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
             albumId: targetAlbum || meta.albums[0]?.id || 'album_main',
+            ...(tags ? { tags } : {}),
             addedAt: Date.now(),
           };
         });
@@ -173,8 +162,9 @@ export const ImportExportPage: React.FC = () => {
         const wlId = targetWishlist || meta.wishlists[0]?.id || 'wish_main';
         const items: WishlistRecord[] = parsedPreview.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
+          const tags = p.customGroups?.length ? p.customGroups : undefined;
           if (sc) {
-            const base = scryfallToWishlistBase(sc, wlId, p.qty, meta.priceSettings);
+            const base = scryfallToWishlistBase(sc, wlId, p.qty, meta.priceSettings, Boolean(p.foil));
             const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
             return {
               ...base,
@@ -184,13 +174,16 @@ export const ImportExportPage: React.FC = () => {
               language: p.language || 'IT',
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+              ...(tags ? { tags } : {}),
               addedAt: Date.now(),
             };
           }
           return {
             id: generateId('wish'),
+            scryfallId: p.scryfallId,
             name: p.name,
             setCode: p.setCode,
+            collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
             language: p.language || 'IT',
@@ -199,6 +192,7 @@ export const ImportExportPage: React.FC = () => {
             initialPrice: p.priceEur || 0,
             wishlistId: wlId,
             priority: 'media',
+            ...(tags ? { tags } : {}),
             addedAt: Date.now(),
           };
         });
@@ -219,25 +213,46 @@ export const ImportExportPage: React.FC = () => {
   };
 
   const handleJsonRestoreFile = (file: File) => {
+    if (anyBusy) return;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      addToast('File backup JSON troppo grande (massimo 10 MB).', 'warning');
+      return;
+    }
     const r = new FileReader();
+    r.onerror = () => addToast('Errore lettura file backup JSON.', 'error');
     r.onload = () => {
       try {
-        const parsed = JSON.parse(String(r.result || '{}')) as Record<string, unknown>;
+        const parsed = JSON.parse(String(r.result || '')) as Record<string, unknown>;
+        const validation = validateBackupPayload(parsed);
+        if (!validation.valid) {
+          addToast(validation.reason || 'File JSON non riconosciuto come backup Arcane Vault.', 'error');
+          return;
+        }
+        const colCnt = Array.isArray(parsed.collection) ? parsed.collection.length : 0;
+        const wishCnt = Array.isArray(parsed.wishlist) ? parsed.wishlist.length : 0;
+        const deckCnt = Array.isArray(parsed.decks) ? parsed.decks.length : 0;
         setConfirmState({
           title: 'Ripristina Backup JSON',
-          message: `Vuoi ripristinare il backup "${file.name}"? I dati attuali del tuo Vault verranno sostituiti con quelli del file JSON (supporta sia backup v1 che v2).`,
+          message: `Ripristinare "${file.name}" (${colCnt} carte, ${wishCnt} wishlist, ${deckCnt} mazzi)? I dati attuali del tuo Vault verranno sostituiti con quelli del file JSON.`,
           danger: true,
           onConfirm: async () => {
             setConfirmState(null);
-            const res = await restoreJsonBackup(parsed);
-            addToast(
-              `Backup ripristinato! ${res.cards} carte, ${res.wishlist} wishlist, ${res.decks} mazzi.`,
-              'success'
-            );
+            setRestoringJson(true);
+            try {
+              const res = await restoreJsonBackup(parsed);
+              addToast(
+                `Backup ripristinato! ${res.cards} carte, ${res.wishlist} wishlist, ${res.decks} mazzi.`,
+                'success'
+              );
+            } catch (err) {
+              addToast((err as Error).message || 'Errore durante il ripristino del backup JSON.', 'error');
+            } finally {
+              setRestoringJson(false);
+            }
           },
         });
       } catch {
-        addToast('File JSON non valido.', 'error');
+        addToast('File JSON non valido o corrotto.', 'error');
       }
     };
     r.readAsText(file);
@@ -273,74 +288,24 @@ export const ImportExportPage: React.FC = () => {
     <div className="space-y-6">
       <div className="vault-panel rounded-2xl p-5">
         <h1 className="font-display text-xl sm:text-2xl font-bold text-white flex items-center gap-2">
-          <ArrowLeftRight className="w-6 h-6 text-indigo-400" /> Importa, Esporta & Migrazione v1
+          <ArrowLeftRight className="w-6 h-6 text-indigo-400" /> Importa, Esporta &amp; Backup
         </h1>
         <p className="text-xs text-slate-400 mt-1">
-          Importa collezioni o wishlist da CSV/TXT con drag &amp; drop, ripristina backup JSON v1/v2 o migra dal cloud v1 in 1 clic.
+          Importa collezioni o wishlist da CSV/TXT con drag &amp; drop, esporta in CSV o ripristina backup JSON v1/v2.
         </p>
       </div>
-
-      {/* 1-Click Legacy v1 Migration Banner */}
-      <section className="vault-panel rounded-2xl p-5 border-indigo-500/40 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="font-display text-lg font-bold text-indigo-200 flex items-center gap-2">
-              <CloudDownload className="w-5 h-5 text-indigo-400" /> Migra dal vecchio Arcane Vault v1
-            </h2>
-            <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-              Copia automaticamente tutte le carte (anche archivi v1 chunkati), album, wishlist, storico valori e mazzi da{' '}
-              <code className="text-indigo-300">archivio_principale</code> nel tuo nuovo archivio privato 2.0 senza modificare il vecchio v1.
-            </p>
-          </div>
-          {meta.migratedFromV1 && (
-            <span className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" /> Già migrato
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            type="text"
-            value={legacyVaultId}
-            onChange={(e) => setLegacyVaultId(e.target.value)}
-            placeholder="ID Archivio v1 (default: archivio_principale)"
-            className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white w-64"
-          />
-          <button
-            type="button"
-            disabled={migrating || isDemo}
-            onClick={handleMigrateV1}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            {migrating ? <Loader2 className="w-4 h-4 animate-spin" /> : <CloudDownload className="w-4 h-4" />}
-            {migrating ? 'Migrazione in corso...' : 'Avvia Migrazione 1-Clic'}
-          </button>
-          {isDemo && (
-            <span className="text-[11px] text-amber-300">
-              Accedi con Email o Google per migrare i tuoi dati reali da Firestore.
-            </span>
-          )}
-        </div>
-
-        {migResult && (
-          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-200">
-            {migResult}
-          </div>
-        )}
-      </section>
 
       {/* Bulk CSV/TXT Import & Backup/Restore */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <form onSubmit={handleBulkImport} className="vault-panel rounded-2xl p-5 space-y-4 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-white flex items-center gap-2">
-              <Upload className="w-4 h-4 text-emerald-400" /> Importazione Massiva (CSV / TXT)
+              <Upload className="w-4 h-4 text-emerald-400 shrink-0" /> Importazione Massiva (CSV / TXT)
             </h2>
             <button
               type="button"
               onClick={() => downloadTextFile('esempio-arcane-vault.csv', SAMPLE_COLLECTION_CSV, 'text/csv')}
-              className="text-[11px] text-indigo-300 hover:underline cursor-pointer"
+              className="text-[11px] text-indigo-300 hover:underline cursor-pointer mobile-tablet:py-1.5 mobile-tablet:px-2"
             >
               ↓ Scarica CSV di esempio
             </button>
@@ -351,9 +316,10 @@ export const ImportExportPage: React.FC = () => {
             <div>
               <label className="block text-slate-400 mb-1">Destinazione</label>
               <select
+                disabled={anyBusy}
                 value={importDest}
                 onChange={(e) => setImportDest(e.target.value as typeof importDest)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
               >
                 <option value="collection">📚 Collezione (Album)</option>
                 <option value="wishlist">⭐ Wishlist</option>
@@ -366,9 +332,10 @@ export const ImportExportPage: React.FC = () => {
               </label>
               {importDest === 'collection' ? (
                 <select
+                  disabled={anyBusy}
                   value={targetAlbum}
                   onChange={(e) => setTargetAlbum(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
                   {meta.albums.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -378,9 +345,10 @@ export const ImportExportPage: React.FC = () => {
                 </select>
               ) : (
                 <select
+                  disabled={anyBusy}
                   value={targetWishlist}
                   onChange={(e) => setTargetWishlist(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
                   {meta.wishlists.map((w) => (
                     <option key={w.id} value={w.id}>
@@ -396,30 +364,41 @@ export const ImportExportPage: React.FC = () => {
           <label
             onDragOver={(e) => {
               e.preventDefault();
-              setDragOver(true);
+              if (!anyBusy) setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
+              if (anyBusy) return;
               const f = e.dataTransfer.files?.[0];
               if (f) readFileIntoImport(f);
             }}
-            className={`block p-5 rounded-2xl border-2 border-dashed text-center cursor-pointer transition ${
-              dragOver
-                ? 'border-indigo-400 bg-indigo-500/15'
-                : 'border-slate-700 hover:border-indigo-500/60 bg-slate-900/60'
+            className={`block p-5 rounded-2xl border-2 border-dashed text-center transition ${
+              anyBusy
+                ? 'border-slate-800 bg-slate-900/40 opacity-50 pointer-events-none'
+                : dragOver
+                ? 'border-indigo-400 bg-indigo-500/15 cursor-pointer'
+                : 'border-slate-700 hover:border-indigo-500/60 bg-slate-900/60 cursor-pointer'
             }`}
           >
             <input
               type="file"
-              accept=".csv,.txt,.dec"
-              onChange={(e) => e.target.files?.[0] && readFileIntoImport(e.target.files[0])}
+              accept=".csv,.txt,.dec,text/csv,text/plain"
+              disabled={anyBusy}
+              onChange={(e) => {
+                if (e.target.files?.[0]) readFileIntoImport(e.target.files[0]);
+                e.target.value = '';
+              }}
               className="hidden"
             />
             <FolderUp className="w-6 h-6 text-indigo-300 mx-auto mb-1.5" />
             <div className="font-semibold text-slate-200">
-              {fileName ? `📄 ${fileName}` : 'Trascina qui un file .CSV / .TXT oppure clicca per selezionarlo'}
+              {fileName
+                ? `📄 ${fileName}`
+                : isTouchDevice
+                ? 'Tocca qui per scegliere un file .CSV / .TXT dal dispositivo'
+                : 'Trascina qui un file .CSV / .TXT oppure clicca per selezionarlo'}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">
               Compatibile con ManaBox, Moxfield, Cardmarket, TCGplayer, Dragon Shield, Archidekt
@@ -428,10 +407,11 @@ export const ImportExportPage: React.FC = () => {
 
           <textarea
             rows={6}
+            disabled={anyBusy}
             value={bulkText}
             onChange={(e) => setBulkText(e.target.value)}
             placeholder={`Oppure incolla qui CSV o lista carte...\nEs:\n1 Atraxa, Praetors' Voice (2XM)\n2 Sol Ring (CMM) *F*`}
-            className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100"
+            className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100 disabled:opacity-50"
           />
 
           {/* Pre-Import Preview Box */}
@@ -456,9 +436,9 @@ export const ImportExportPage: React.FC = () => {
           {/* Visual Progress Bar */}
           {importing && (
             <div className="space-y-1">
-              <div className="flex justify-between text-[11px] text-indigo-200">
-                <span>{progressLabel}</span>
-                <span>{progressPct}%</span>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-indigo-200">
+                <span className="min-w-0 truncate">{progressLabel}</span>
+                <span className="shrink-0 font-mono">{progressPct}%</span>
               </div>
               <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
                 <div
@@ -471,8 +451,8 @@ export const ImportExportPage: React.FC = () => {
 
           <button
             type="submit"
-            disabled={importing || !parsedPreview?.entries.length}
-            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+            disabled={anyBusy || !parsedPreview?.entries.length}
+            className="px-4 py-2.5 phone:w-full phone:justify-center rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             {importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
             {importing
@@ -481,7 +461,7 @@ export const ImportExportPage: React.FC = () => {
           </button>
         </form>
 
-        {/* Right Column: Export, JSON Backup Restore, Danger Zone & Firebase Checklist */}
+        {/* Right Column: Export, JSON Backup Restore & Danger Zone */}
         <div className="space-y-5">
           <section className="vault-panel rounded-2xl p-5 space-y-3">
             <h2 className="font-display text-base font-bold text-white flex items-center gap-2">
@@ -501,10 +481,15 @@ export const ImportExportPage: React.FC = () => {
                 </div>
               </button>
 
-              <label className="p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-indigo-500/40 text-left space-y-1 cursor-pointer block">
+              <label
+                className={`p-3.5 rounded-xl bg-slate-900 border border-indigo-500/40 text-left space-y-1 block ${
+                  anyBusy ? 'opacity-50 pointer-events-none' : 'hover:bg-slate-800 cursor-pointer'
+                }`}
+              >
                 <input
                   type="file"
-                  accept=".json"
+                  accept=".json,application/json"
+                  disabled={anyBusy}
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) handleJsonRestoreFile(f);
@@ -513,7 +498,8 @@ export const ImportExportPage: React.FC = () => {
                   className="hidden"
                 />
                 <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                  <FolderUp className="w-4 h-4" /> Ripristina da JSON
+                  {restoringJson ? <Loader2 className="w-4 h-4 animate-spin" /> : <FolderUp className="w-4 h-4" />}
+                  {restoringJson ? 'Ripristino in corso...' : 'Ripristina da JSON'}
                 </div>
                 <div className="text-[11px] text-slate-400">
                   Importa backup JSON v1 o v2 completo
@@ -538,9 +524,10 @@ export const ImportExportPage: React.FC = () => {
           {/* Demo & Danger Zone */}
           <section className="vault-panel rounded-2xl p-5 space-y-3 border-rose-500/20">
             <h2 className="font-display text-sm font-bold text-slate-200">Strumenti Rapidi &amp; Reset</h2>
-            <div className="flex flex-wrap gap-2 text-xs">
+            <div className="flex flex-wrap gap-2 mobile-tablet:gap-3 text-xs">
               <button
                 type="button"
+                disabled={anyBusy}
                 onClick={() =>
                   setConfirmState({
                     title: 'Carica Dati Demo',
@@ -548,17 +535,25 @@ export const ImportExportPage: React.FC = () => {
                     danger: false,
                     onConfirm: async () => {
                       setConfirmState(null);
-                      await loadDemoDataIntoVault();
+                      setActionBusy(true);
+                      try {
+                        await loadDemoDataIntoVault();
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore caricamento dati demo.', 'error');
+                      } finally {
+                        setActionBusy(false);
+                      }
                     },
                   })
                 }
-                className="px-3.5 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 disabled:opacity-50 border border-indigo-500/35 text-indigo-200 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" /> Carica Dati Demo
               </button>
 
               <button
                 type="button"
+                disabled={anyBusy}
                 onClick={() =>
                   setConfirmState({
                     title: 'Svuota Intera Collezione',
@@ -566,33 +561,23 @@ export const ImportExportPage: React.FC = () => {
                     danger: true,
                     onConfirm: async () => {
                       setConfirmState(null);
-                      await clearAllCollection();
-                      addToast('Collezione svuotata.', 'info');
+                      setActionBusy(true);
+                      try {
+                        await clearAllCollection();
+                        addToast('Collezione svuotata.', 'info');
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore svuotamento collezione.', 'error');
+                      } finally {
+                        setActionBusy(false);
+                      }
                     },
                   })
                 }
-                className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 border border-rose-500/35 text-rose-300 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Svuota Collezione
               </button>
             </div>
-          </section>
-
-          <section className="vault-panel rounded-2xl p-5 space-y-2.5 border-emerald-500/20">
-            <h2 className="font-display text-sm font-bold text-emerald-300 flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4" /> Checklist Firebase Multi-Utente
-            </h2>
-            <ol className="text-xs text-slate-300 space-y-1.5 list-decimal pl-4 leading-relaxed">
-              <li>
-                Su <strong>Firebase Console → Authentication → Sign-in method</strong> abilita <strong>Email/Password</strong> e <strong>Google</strong>.
-              </li>
-              <li>
-                Su <strong>Firestore Database → Rules</strong> pubblica il file <code className="text-indigo-300">firestore.rules</code> del progetto v2.
-              </li>
-              <li>
-                Per pubblicare online gratuitamente su Firebase Hosting: <code className="text-emerald-300">npx.cmd firebase-tools deploy</code>.
-              </li>
-            </ol>
           </section>
         </div>
       </div>

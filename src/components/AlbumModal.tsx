@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
 import type { Album, CardRecord } from '../types/mtg';
 import { useVaultStore } from '../store/useVaultStore';
 import { ACCENT_COLORS, generateId, resolveColorHex } from '../lib/mtgUtils';
 import { parseImportContentAuto } from '../lib/parsers';
 import { findResolvedCard, resolveScryfallEntriesBatch, scryfallToCardBase } from '../lib/scryfall';
+import { useDeviceMode } from '../lib/useDeviceMode';
+
+const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
 
 interface AlbumModalProps {
   open: boolean;
@@ -28,9 +31,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   const [importFileName, setImportFileName] = useState('');
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState('');
+  const createdAlbumIdRef = useRef<string | null>(null);
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
     if (!open) return;
+    createdAlbumIdRef.current = null;
     setName(editAlbum?.name || '');
     setDescription(editAlbum?.description || '');
     setColor(resolveColorHex(editAlbum?.color || '#6366f1'));
@@ -38,23 +44,33 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     setImportText('');
     setImportFileName('');
     setProgress('');
+  }, [open, editAlbum?.id]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, editAlbum, onClose]);
+  }, [open, saving, onClose]);
+
+  const parsedPreview = useMemo(
+    () => (open && importText.trim() ? parseImportContentAuto(importText, importFileName) : null),
+    [open, importText, importFileName]
+  );
 
   if (!open) return null;
 
-  const parsedPreview = importText.trim() ? parseImportContentAuto(importText, importFileName) : null;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (saving || !name.trim()) return;
     setSaving(true);
     try {
       let targetId: string;
+      const existingCreated = !editAlbum && createdAlbumIdRef.current
+        ? useVaultStore.getState().meta.albums.find((a) => a.id === createdAlbumIdRef.current)
+        : undefined;
       if (editAlbum) {
         await updateAlbum({
           ...editAlbum,
@@ -63,6 +79,14 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           color,
         });
         targetId = editAlbum.id;
+      } else if (existingCreated) {
+        await updateAlbum({
+          ...existingCreated,
+          name: name.trim(),
+          description: description.trim(),
+          color,
+        });
+        targetId = existingCreated.id;
       } else {
         const created = await addAlbum({
           name: name.trim(),
@@ -71,6 +95,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           icon: '📚',
         });
         targetId = created.id;
+        createdAlbumIdRef.current = created.id;
       }
 
       if (importMode === 'text' && parsedPreview && parsedPreview.entries.length > 0) {
@@ -131,14 +156,28 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <form onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <BookOpen className="w-5 h-5 text-indigo-400" />
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={editAlbum ? 'Modifica Album' : 'Nuovo Album'}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+    >
+      <form onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4 av-modal-panel">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+            <BookOpen className="w-5 h-5 text-indigo-400 shrink-0" />
             {editAlbum ? 'Modifica Album' : 'Nuovo Album'}
           </h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            disabled={saving}
+            aria-label="Chiudi"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer av-modal-close shrink-0"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -149,11 +188,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             <input
               type="text"
               required
-              autoFocus
+              autoFocus={!isTouchDevice}
+              disabled={saving}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Es. Raccoglitore Commander Foil"
-              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white disabled:opacity-50"
             />
           </div>
 
@@ -161,10 +201,11 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             <label className="block text-slate-400 mb-1">Descrizione (opzionale)</label>
             <input
               type="text"
+              disabled={saving}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Es. Staple blu/nero, terre fetch e shock..."
-              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50"
             />
           </div>
 
@@ -175,8 +216,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
                 <button
                   key={c.id}
                   type="button"
+                  disabled={saving}
                   onClick={() => setColor(c.hex)}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
                     color === c.hex ? 'border-white text-white bg-white/10' : 'border-slate-700 text-slate-400'
                   }`}
                 >
@@ -189,14 +231,15 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
 
           {/* Optional inline import into album */}
           <div className="pt-2 border-t border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-slate-300 font-semibold flex items-center gap-1.5">
-                <Upload className="w-3.5 h-3.5 text-emerald-400" /> Importa carte subito in questo album
+                <Upload className="w-3.5 h-3.5 text-emerald-400 shrink-0" /> Importa carte subito in questo album
               </span>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setImportMode((m) => (m === 'none' ? 'text' : 'none'))}
-                className="text-indigo-300 hover:underline cursor-pointer"
+                className="text-indigo-300 hover:underline cursor-pointer disabled:opacity-50 mobile-tablet:py-1.5 mobile-tablet:px-2"
               >
                 {importMode === 'none' ? '+ Carica CSV / TXT' : 'Nascondi import'}
               </button>
@@ -206,24 +249,32 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
               <div className="space-y-2">
                 <input
                   type="file"
-                  accept=".csv,.txt"
+                  accept=".csv,.txt,text/csv,text/plain"
+                  disabled={saving}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
+                    e.target.value = '';
                     if (!file) return;
+                    if (file.size > MAX_IMPORT_FILE_BYTES) {
+                      addToast('File troppo grande (massimo 5 MB).', 'warning');
+                      return;
+                    }
                     setImportFileName(file.name);
                     if (!name) setName(file.name.replace(/\.(csv|txt)$/i, ''));
                     const r = new FileReader();
                     r.onload = () => setImportText(String(r.result || ''));
+                    r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
                     r.readAsText(file);
                   }}
-                  className="block w-full text-xs text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200"
+                  className="block w-full text-xs text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200 disabled:opacity-50"
                 />
                 <textarea
                   rows={5}
+                  disabled={saving}
                   value={importText}
                   onChange={(e) => setImportText(e.target.value)}
                   placeholder="Incolla CSV ManaBox/Moxfield o lista TXT..."
-                  className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                  className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white disabled:opacity-50"
                 />
                 {parsedPreview && (
                   <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200">
@@ -238,11 +289,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           </div>
         </div>
 
-        <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+        <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer disabled:opacity-40"
           >
             Annulla
           </button>

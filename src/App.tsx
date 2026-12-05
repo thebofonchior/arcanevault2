@@ -1,31 +1,96 @@
-import React, { useEffect } from 'react';
+import React, { Component, Suspense, lazy, useEffect, type ErrorInfo, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { onAuthStateChanged } from 'firebase/auth';
-import { Loader2, Sparkles } from 'lucide-react';
+import { AlertTriangle, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { auth } from './lib/firebase';
 import { useVaultStore } from './store/useVaultStore';
 import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
-import { HomePage } from './pages/HomePage';
-import { CollectionPage } from './pages/CollectionPage';
-import { DecksPage } from './pages/DecksPage';
-import { DeckDetailPage } from './pages/DeckDetailPage';
-import { SearchPage } from './pages/SearchPage';
-import { WishlistPage } from './pages/WishlistPage';
-import { CompanionPage } from './pages/CompanionPage';
-import { StatsPage } from './pages/StatsPage';
-import { ImportExportPage } from './pages/ImportExportPage';
-import { PublicDeckSharePage } from './pages/PublicDeckSharePage';
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 1000 * 60 * 5,
-      retry: 1,
-    },
-  },
-});
+const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
+const CollectionPage = lazy(() =>
+  import('./pages/CollectionPage').then((m) => ({ default: m.CollectionPage }))
+);
+const DecksPage = lazy(() => import('./pages/DecksPage').then((m) => ({ default: m.DecksPage })));
+const AiDeckBuilderPage = lazy(() =>
+  import('./pages/AiDeckBuilderPage').then((m) => ({ default: m.AiDeckBuilderPage }))
+);
+const DeckDetailPage = lazy(() =>
+  import('./pages/DeckDetailPage').then((m) => ({ default: m.DeckDetailPage }))
+);
+const SearchPage = lazy(() =>
+  import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))
+);
+const WishlistPage = lazy(() =>
+  import('./pages/WishlistPage').then((m) => ({ default: m.WishlistPage }))
+);
+const CompanionPage = lazy(() =>
+  import('./pages/CompanionPage').then((m) => ({ default: m.CompanionPage }))
+);
+const StatsPage = lazy(() => import('./pages/StatsPage').then((m) => ({ default: m.StatsPage })));
+const ImportExportPage = lazy(() =>
+  import('./pages/ImportExportPage').then((m) => ({ default: m.ImportExportPage }))
+);
+const PublicDeckSharePage = lazy(() =>
+  import('./pages/PublicDeckSharePage').then((m) => ({ default: m.PublicDeckSharePage }))
+);
+const AdminMonitorPage = lazy(() =>
+  import('./pages/AdminMonitorPage').then((m) => ({ default: m.AdminMonitorPage }))
+);
+
+const PageLoader: React.FC = () => (
+  <div className="min-h-[45vh] flex items-center justify-center gap-2 text-xs text-slate-400">
+    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+    Caricamento sezione...
+  </div>
+);
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): { hasError: boolean; message: string } {
+    return {
+      hasError: true,
+      message: error?.message || 'Si è verificato un errore imprevisto.',
+    };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Handled gracefully by fallback UI
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex items-center justify-center p-6 text-slate-200">
+          <div className="max-w-md w-full vault-panel rounded-2xl p-6 text-center space-y-4 border border-rose-500/30">
+            <div className="mx-auto w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
+              <AlertTriangle className="w-6 h-6 text-rose-400" />
+            </div>
+            <h1 className="font-display text-xl font-bold text-white">Qualcosa è andato storto</h1>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Si è verificato un errore di caricamento o rendering. Ricarica la pagina per ripristinare Arcane Vault.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Ricarica Applicazione
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const ProtectedShell: React.FC = () => {
   const authReady = useVaultStore((s) => s.authReady);
@@ -34,7 +99,7 @@ const ProtectedShell: React.FC = () => {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#0a0b10] flex flex-col items-center justify-center gap-3 text-slate-300">
+      <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex flex-col items-center justify-center gap-3 text-slate-300">
         <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center">
           <Sparkles className="w-6 h-6 text-indigo-300" />
         </div>
@@ -53,6 +118,39 @@ const ProtectedShell: React.FC = () => {
   return <Layout />;
 };
 
+const GlobalToastStack: React.FC = () => {
+  const toasts = useVaultStore((s) => s.toasts);
+  const removeToast = useVaultStore((s) => s.removeToast);
+
+  if (!toasts.length) return null;
+
+  return (
+    <div
+      className="fixed bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print"
+      aria-live="polite"
+    >
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          role="status"
+          onClick={() => removeToast(t.id)}
+          className={`px-4 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md cursor-pointer transition ${
+            t.type === 'success'
+              ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
+              : t.type === 'error'
+              ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
+              : t.type === 'warning'
+              ? 'bg-amber-950/90 border-amber-500/40 text-amber-100'
+              : 'bg-slate-900/95 border-indigo-500/40 text-slate-100'
+          }`}
+        >
+          {t.message}
+        </div>
+      ))}
+    </div>
+  );
+};
+
 export const App: React.FC = () => {
   const setAuthUser = useVaultStore((s) => s.setAuthUser);
 
@@ -60,32 +158,40 @@ export const App: React.FC = () => {
     const unsub = onAuthStateChanged(auth, (u) => {
       setAuthUser(u);
     });
-    return () => unsub();
+    return () => {
+      unsub();
+      useVaultStore.getState()._unsubscribeVault?.();
+    };
   }, [setAuthUser]);
 
   return (
-    <QueryClientProvider client={queryClient}>
+    <AppErrorBoundary>
       <BrowserRouter>
-        <Routes>
-          {/* Public shared deck route (no login required) */}
-          <Route path="/share/:shareId" element={<PublicDeckSharePage />} />
+        <Suspense fallback={<PageLoader />}>
+          <Routes>
+            {/* Public shared deck route (no login required) */}
+            <Route path="/share/:shareId" element={<PublicDeckSharePage />} />
 
-          {/* Authenticated / Demo App */}
-          <Route element={<ProtectedShell />}>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/collection" element={<CollectionPage />} />
-            <Route path="/decks" element={<DecksPage />} />
-            <Route path="/decks/:deckId" element={<DeckDetailPage />} />
-            <Route path="/search" element={<SearchPage />} />
-            <Route path="/wishlist" element={<WishlistPage />} />
-            <Route path="/companion" element={<CompanionPage />} />
-            <Route path="/stats" element={<StatsPage />} />
-            <Route path="/import-export" element={<ImportExportPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
+            {/* Authenticated / Demo App */}
+            <Route element={<ProtectedShell />}>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/collection" element={<CollectionPage />} />
+              <Route path="/decks" element={<DecksPage />} />
+              <Route path="/decks/ai-builder" element={<AiDeckBuilderPage />} />
+              <Route path="/decks/:deckId" element={<DeckDetailPage />} />
+              <Route path="/search" element={<SearchPage />} />
+              <Route path="/wishlist" element={<WishlistPage />} />
+              <Route path="/companion" element={<CompanionPage />} />
+              <Route path="/stats" element={<StatsPage />} />
+              <Route path="/import-export" element={<ImportExportPage />} />
+              <Route path="/admin" element={<AdminMonitorPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Route>
+          </Routes>
+        </Suspense>
+        <GlobalToastStack />
       </BrowserRouter>
-    </QueryClientProvider>
+    </AppErrorBoundary>
   );
 };
 

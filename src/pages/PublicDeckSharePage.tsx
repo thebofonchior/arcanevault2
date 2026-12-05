@@ -1,18 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Sparkles, Trophy, Copy, Layers, ArrowLeft, Loader2 } from 'lucide-react';
+import { Sparkles, Trophy, Copy, Layers, ArrowLeft, Loader2, Crown, X, RotateCw } from 'lucide-react';
 import { fetchPublicDeck } from '../lib/firestoreVault';
-import type { PublicDeckShare } from '../types/mtg';
+import type { DeckCard, PublicDeckShare } from '../types/mtg';
 import { computeDeckPlayabilityReport, evaluateCommanderBracket } from '../lib/analytics';
-import { formatEur, getFallbackCardSvg, getPrimaryCardTypeLabel } from '../lib/mtgUtils';
+import { formatEur, generateId, getCardImageUrl, getFallbackCardSvg, getPrimaryCardTypeLabel, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
-import { ManaCost } from '../components/ManaSymbol';
+import { ManaCost, OracleText } from '../components/ManaSymbol';
 import { StackedBarChart } from '../components/SvgCharts';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 export const PublicDeckSharePage: React.FC = () => {
   const { shareId } = useParams<{ shareId: string }>();
   const navigate = useNavigate();
+  const { isMobileOrTablet } = useDeviceMode();
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
   const createDeck = useVaultStore((s) => s.createDeck);
@@ -22,9 +24,23 @@ export const PublicDeckSharePage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [copiedTxt, setCopiedTxt] = useState(false);
+  const [cloning, setCloning] = useState(false);
+  const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
+  const [previewFlipped, setPreviewFlipped] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!shareId) return;
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!shareId) {
+      setLoading(false);
+      setNotFound(true);
+      return;
+    }
     let alive = true;
     setLoading(true);
     setNotFound(false);
@@ -32,7 +48,7 @@ export const PublicDeckSharePage: React.FC = () => {
     fetchPublicDeck(shareId)
       .then((res) => {
         if (!alive) return;
-        if (!res) setNotFound(true);
+        if (!res || !res.deck) setNotFound(true);
         else setShare(res);
       })
       .catch(() => {
@@ -51,7 +67,7 @@ export const PublicDeckSharePage: React.FC = () => {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#0a0b10] flex items-center justify-center text-slate-300 gap-2">
+      <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex items-center justify-center text-slate-300 gap-2">
         <Loader2 className="w-5 h-5 animate-spin text-indigo-400" /> Caricamento mazzo condiviso...
       </div>
     );
@@ -59,10 +75,10 @@ export const PublicDeckSharePage: React.FC = () => {
 
   if (notFound || !share || !report || !bracket) {
     return (
-      <div className="min-h-screen bg-[#0a0b10] flex flex-col items-center justify-center p-6 text-center space-y-4">
+      <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex flex-col items-center justify-center p-6 text-center space-y-4">
         <h1 className="font-display text-2xl font-bold text-white">Mazzo non trovato o privato</h1>
         <p className="text-sm text-slate-400">Il proprietario potrebbe aver disattivato la condivisione pubblica.</p>
-        <Link to="/" className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold">
+        <Link to="/" className="px-4 py-2 mobile-tablet:py-2.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold">
           Vai ad Arcane Vault 2.0
         </Link>
       </div>
@@ -70,8 +86,15 @@ export const PublicDeckSharePage: React.FC = () => {
   }
 
   const { deck } = share;
-  const grouped = new Map<string, typeof deck.mainboard>();
-  for (const c of deck.mainboard) {
+  const mainboard = Array.isArray(deck.mainboard) ? deck.mainboard : [];
+  const sideboard = Array.isArray(deck.sideboard) ? deck.sideboard : [];
+  const commanders = [
+    ...(deck.commander ? [deck.commander] : []),
+    ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+  ];
+
+  const grouped = new Map<string, typeof mainboard>();
+  for (const c of mainboard) {
     const t = getPrimaryCardTypeLabel(c.typeLine);
     if (!grouped.has(t)) grouped.set(t, []);
     grouped.get(t)!.push(c);
@@ -80,67 +103,109 @@ export const PublicDeckSharePage: React.FC = () => {
   const totalPrice =
     (deck.commander?.priceEur || 0) +
     (deck.partnerCommander?.priceEur || 0) +
-    [...(deck.mainboard || []), ...(deck.sideboard || [])].reduce(
+    [...mainboard, ...sideboard].reduce(
       (s, c) => s + (c.priceEur || 0) * (c.qty || 1),
       0
     );
 
+  const sanitizeClonedCard = (c: typeof mainboard[number], isCmd = false) => {
+    const cloned = structuredClone(c);
+    return {
+      ...cloned,
+      id: generateId(isCmd ? 'cmd' : 'dc'),
+      qty: Math.max(1, Math.min(999, Math.round(Number(cloned.qty) || 1))),
+      image: sanitizeExternalUrl(cloned.image),
+      imageBack: sanitizeExternalUrl(cloned.imageBack),
+      cardmarketUrl: sanitizeExternalUrl(cloned.cardmarketUrl),
+      edhrecUrl: sanitizeExternalUrl(cloned.edhrecUrl),
+    };
+  };
+
   const handleClone = async () => {
-    const cloned = await createDeck({
-      name: `${deck.name} (Copia)`,
-      format: deck.format,
-      description: deck.description,
-      coverImage: deck.coverImage,
-      commander: deck.commander,
-      partnerCommander: deck.partnerCommander,
-      mainboard: deck.mainboard,
-      sideboard: deck.sideboard,
-      maybeboard: deck.maybeboard,
-      customGroups: deck.customGroups,
-    });
-    addToast(`Mazzo "${cloned.name}" clonato nel tuo Vault!`, 'success');
-    navigate(`/decks/${cloned.id}`);
+    if (cloning) return;
+    setCloning(true);
+    try {
+      const baseName = (deck.name || 'Mazzo Condiviso').trim().slice(0, 142).trim() || 'Mazzo';
+      const cloned = await createDeck({
+        name: `${baseName} (Copia)`,
+        format: deck.format,
+        description: deck.description,
+        coverImage: sanitizeExternalUrl(deck.coverImage),
+        colorIdentity: deck.colorIdentity ? [...deck.colorIdentity] : undefined,
+        commander: deck.commander ? sanitizeClonedCard(deck.commander, true) : null,
+        partnerCommander: deck.partnerCommander ? sanitizeClonedCard(deck.partnerCommander, true) : null,
+        mainboard: mainboard.map((c) => sanitizeClonedCard(c, false)),
+        sideboard: sideboard.map((c) => sanitizeClonedCard(c, false)),
+        maybeboard: [],
+        customGroups: deck.customGroups ? structuredClone(deck.customGroups) : [],
+      });
+      addToast(`Mazzo "${cloned.name}" clonato nel tuo Vault!`, 'success');
+      navigate(`/decks/${cloned.id}`);
+    } catch (err) {
+      addToast((err as Error).message || 'Errore durante la clonazione del mazzo.', 'error');
+    } finally {
+      setCloning(false);
+    }
+  };
+
+  const openPreviewOnTouch = (card: DeckCard) => {
+    if (!isMobileOrTablet) return;
+    setPreviewCard(card);
+    setPreviewFlipped(false);
   };
 
   return (
-    <div className="min-h-screen bg-[#0a0b10] text-slate-100 p-4 sm:p-6">
+    <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] text-slate-100 p-4 sm:p-6">
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Top bar */}
-        <div className="flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-2 text-indigo-300 hover:text-white text-xs font-semibold">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Link to="/" className="flex items-center gap-2 text-indigo-300 hover:text-white text-xs font-semibold mobile-tablet:py-1.5">
             <ArrowLeft className="w-4 h-4" />
             <Sparkles className="w-4 h-4" /> Arcane Vault 2.0
           </Link>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={async () => {
-                await navigator.clipboard.writeText(exportDeckToTxt(deck)).catch(() => {});
-                setCopiedTxt(true);
-                setTimeout(() => setCopiedTxt(false), 2200);
-                addToast('Lista copiata!', 'success');
+                try {
+                  await navigator.clipboard.writeText(exportDeckToTxt(deck));
+                  setCopiedTxt(true);
+                  if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+                  copyTimerRef.current = window.setTimeout(() => setCopiedTxt(false), 2200);
+                  addToast('Lista copiata!', 'success');
+                } catch {
+                  addToast('Impossibile copiare negli appunti su questo browser.', 'warning');
+                }
               }}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" /> {copiedTxt ? 'Copiato ✓' : 'Copia TXT'}
             </button>
             {(user || isDemo) && (
               <button
                 type="button"
+                disabled={cloning}
                 onClick={handleClone}
-                className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
-                <Layers className="w-3.5 h-3.5" /> Clona nel mio Vault
+                <Layers className="w-3.5 h-3.5" /> {cloning ? 'Clonazione...' : 'Clona nel mio Vault'}
               </button>
             )}
           </div>
         </div>
 
         {/* Hero */}
-        <div className="vault-panel rounded-2xl p-6 grid grid-cols-1 md:grid-cols-[180px_1fr_260px] gap-6 items-center">
+        <div className="vault-panel rounded-2xl p-6 phone:p-4 grid grid-cols-1 md:grid-cols-[180px_1fr_260px] max-lg:md:grid-cols-[160px_1fr] gap-6 items-center">
           <img
-            src={deck.coverImage || deck.commander?.image || getFallbackCardSvg(deck.name)}
+            src={sanitizeExternalUrl(deck.coverImage) || sanitizeExternalUrl(deck.commander?.image) || getFallbackCardSvg(deck.name)}
             alt={deck.name}
+            onError={(e) =>
+              handleCardImgError(
+                e,
+                deck.commander?.name || mainboard[0]?.name || deck.name,
+                deck.commander?.scryfallId || mainboard[0]?.scryfallId
+              )
+            }
             className="w-40 mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
           />
           <div className="space-y-2">
@@ -148,6 +213,18 @@ export const PublicDeckSharePage: React.FC = () => {
               Condiviso da <strong className="text-slate-200">{share.ownerName}</strong>
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">{deck.name}</h1>
+            {commanders.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-amber-200">
+                <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                {commanders.map((cmd, idx) => (
+                  <span key={cmd.id || idx} className="inline-flex items-center gap-1 font-semibold">
+                    {idx > 0 && <span className="text-slate-500">+</span>}
+                    {cmd.name}
+                    <ManaCost cost={cmd.manaCost} size="xs" />
+                  </span>
+                ))}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 text-xs font-semibold">
                 {deck.format}
@@ -165,7 +242,7 @@ export const PublicDeckSharePage: React.FC = () => {
             {deck.description && <p className="text-xs text-slate-300 pt-1">{deck.description}</p>}
           </div>
 
-          <div>
+          <div className="max-lg:md:col-span-2">
             <div className="text-[11px] text-slate-400 mb-1 font-semibold">Curva Mana (CMC {report.avgCmc.toFixed(2)})</div>
             <StackedBarChart
               height={130}
@@ -180,6 +257,34 @@ export const PublicDeckSharePage: React.FC = () => {
 
         {/* Grouped Decklist */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {commanders.length > 0 && (
+            <div className="vault-panel rounded-2xl p-4 space-y-2 border-amber-500/35">
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
+                <h2 className="font-display text-sm font-bold text-amber-300 flex items-center gap-1.5">
+                  <Crown className="w-3.5 h-3.5" /> Comandante
+                </h2>
+                <span className="text-xs text-slate-400">{commanders.length}</span>
+              </div>
+              <div className="divide-y divide-slate-800/60 text-xs">
+                {commanders.map((c, idx) => (
+                  <div
+                    key={`${c.id || c.name}_${idx}`}
+                    onClick={() => openPreviewOnTouch(c)}
+                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
+                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
+                    }`}
+                  >
+                    <span className="truncate">
+                      <strong className="text-amber-300 mr-1.5">1x</strong>
+                      <span className="text-white font-semibold">{c.name}</span>
+                    </span>
+                    <ManaCost cost={c.manaCost} size="xs" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {Array.from(grouped.entries()).map(([type, cards]) => (
             <div key={type} className="vault-panel rounded-2xl p-4 space-y-2">
               <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
@@ -189,8 +294,14 @@ export const PublicDeckSharePage: React.FC = () => {
                 </span>
               </div>
               <div className="divide-y divide-slate-800/60 text-xs">
-                {cards.map((c) => (
-                  <div key={c.id} className="py-1.5 flex items-center justify-between gap-2">
+                {cards.map((c, idx) => (
+                  <div
+                    key={`${c.id || c.name}_${idx}`}
+                    onClick={() => openPreviewOnTouch(c)}
+                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
+                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
+                    }`}
+                  >
                     <span className="truncate">
                       <strong className="text-slate-300 mr-1.5">{c.qty}x</strong>
                       <span className="text-slate-100">{c.name}</span>
@@ -201,8 +312,95 @@ export const PublicDeckSharePage: React.FC = () => {
               </div>
             </div>
           ))}
+
+          {sideboard.length > 0 && (
+            <div className="vault-panel rounded-2xl p-4 space-y-2 border-sky-500/30">
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
+                <h2 className="font-display text-sm font-bold text-sky-300">Sideboard</h2>
+                <span className="text-xs text-slate-400">
+                  {sideboard.reduce((s, c) => s + (c.qty || 1), 0)}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-800/60 text-xs">
+                {sideboard.map((c, idx) => (
+                  <div
+                    key={`${c.id || c.name}_${idx}`}
+                    onClick={() => openPreviewOnTouch(c)}
+                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
+                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
+                    }`}
+                  >
+                    <span className="truncate">
+                      <strong className="text-slate-300 mr-1.5">{c.qty}x</strong>
+                      <span className="text-slate-100">{c.name}</span>
+                    </span>
+                    <ManaCost cost={c.manaCost} size="xs" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Touch Quick Card Preview Modal (mobile/tablet only) */}
+      {previewCard && isMobileOrTablet && (() => {
+        const backUrl = sanitizeExternalUrl(previewCard.imageBack);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Anteprima ${previewCard.name}`}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPreviewCard(null);
+            }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+          >
+            <div className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                <h3 className="font-display text-base font-bold text-white truncate">
+                  {previewCard.name}
+                </h3>
+                <button
+                  type="button"
+                  aria-label="Chiudi"
+                  onClick={() => setPreviewCard(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer av-modal-close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <img
+                src={previewFlipped && backUrl ? backUrl : getCardImageUrl(previewCard)}
+                alt={previewCard.name}
+                onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
+                className="w-full max-w-[260px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{previewCard.typeLine}</span>
+                <ManaCost cost={previewCard.manaCost} size="xs" />
+              </div>
+              {previewCard.priceEur ? (
+                <div className="text-right text-emerald-300 font-bold">{formatEur(previewCard.priceEur)}</div>
+              ) : null}
+              {previewCard.oracleText && (
+                <div className="p-2.5 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300">
+                  <OracleText text={previewCard.oracleText} size="xs" />
+                </div>
+              )}
+              {backUrl && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewFlipped((f) => !f)}
+                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCw className="w-4 h-4" /> Gira Carta
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

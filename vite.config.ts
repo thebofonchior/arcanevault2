@@ -19,8 +19,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          firebase: ['firebase/app', 'firebase/auth', 'firebase/firestore'],
-          vendor: ['react', 'react-dom', 'react-router-dom', '@tanstack/react-query', 'zustand', 'lucide-react']
+          'firebase-auth': ['firebase/app', 'firebase/auth'],
+          'firebase-firestore': ['firebase/firestore'],
+          vendor: ['react', 'react-dom', 'react-router-dom', 'zustand', 'lucide-react']
         }
       }
     }

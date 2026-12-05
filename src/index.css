@@ -1,5 +1,22 @@
 @import "tailwindcss";
 
+/* Custom responsive + touch variants: NEVER match a PC/laptop (>= 1024px) with mouse/trackpad */
+@custom-variant mobile-tablet {
+  @media (max-width: 1023.98px), (pointer: coarse) and (hover: none) {
+    @slot;
+  }
+}
+@custom-variant phone {
+  @media (max-width: 767.98px) {
+    @slot;
+  }
+}
+@custom-variant touch-device {
+  @media (pointer: coarse) and (hover: none) {
+    @slot;
+  }
+}
+
 @theme {
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-display: 'Cinzel', Georgia, serif;
@@ -41,6 +58,31 @@
   background: linear-gradient(180deg, rgba(23, 26, 38, 0.92) 0%, rgba(15, 17, 26, 0.96) 100%);
   border: 1px solid rgba(148, 163, 184, 0.14);
   box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.65);
+}
+
+/* Native top-layer modal dialog */
+dialog.vault-modal {
+  padding: 0;
+  margin: auto;
+  border-radius: 1rem;
+  color: inherit;
+  width: min(95vw, 56rem);
+  max-width: min(95vw, 56rem);
+  max-height: 92vh;
+  overflow: hidden;
+}
+dialog.vault-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.vault-modal:modal {
+  overscroll-behavior: contain;
+}
+dialog.vault-modal::backdrop {
+  background-color: rgba(2, 6, 23, 0.82);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 /* Foil rainbow sheen */
@@ -85,6 +127,15 @@
   .no-print {
     display: none !important;
   }
+  .proxy-print-overlay {
+    position: static !important;
+    inset: auto !important;
+    overflow: visible !important;
+    background: #fff !important;
+    padding: 0 !important;
+    height: auto !important;
+    max-height: none !important;
+  }
   .proxy-grid-print {
     display: grid !important;
     grid-template-columns: repeat(3, 63mm) !important;
@@ -96,5 +147,369 @@
     height: 88mm !important;
     page-break-inside: avoid;
     break-inside: avoid;
+  }
+}
+
+/* ============================================================================
+   MOBILE, TABLET & TOUCH-ONLY OPTIMIZATIONS
+   Desktop PC (>= 1024px with mouse/trackpad) is completely unaffected.
+   ============================================================================ */
+
+@property --av-fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --av-fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --av-drawer-backdrop {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+
+@keyframes av-reveal-fade-start {
+  to {
+    --av-fade-start: var(--av-fade-size);
+  }
+}
+
+@keyframes av-hide-fade-end {
+  from {
+    --av-fade-end: var(--av-fade-size);
+  }
+}
+
+@keyframes av-fade-drawer-backdrop {
+  0% {
+    --av-drawer-backdrop: 0;
+  }
+  100% {
+    --av-drawer-backdrop: 1;
+  }
+}
+
+/* Native top-layer swipe-to-dismiss navigation drawer (only mounted/opened on mobile/tablet < 1024px) */
+dialog.av-drawer {
+  --av-drawer-width: min(20.5rem, 84dvw, 100dvw - 24px);
+  --av-drawer-backdrop: 0;
+  inset: 0;
+  width: 100dvw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+  color: inherit;
+}
+
+dialog.av-drawer[open] {
+  display: block;
+}
+
+dialog.av-drawer::backdrop {
+  background: rgb(2 6 23);
+  opacity: calc(var(--av-drawer-backdrop) * 0.74);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.av-drawer-scroller {
+  position: relative;
+  display: grid;
+  grid-template-columns: 100% var(--av-drawer-width);
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: none;
+  scrollbar-width: none;
+  scroll-snap-type: x mandatory;
+}
+
+.av-drawer-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .av-drawer-scroller {
+    scroll-behavior: smooth;
+  }
+}
+
+.av-drawer-spacer {
+  scroll-snap-align: start;
+}
+
+.av-drawer-sheet {
+  display: flex;
+  flex-direction: column;
+  height: 100svh;
+  max-height: 100dvh;
+  background: linear-gradient(180deg, rgba(16, 19, 30, 0.99) 0%, rgba(10, 11, 16, 0.99) 100%);
+  border-left: 1px solid rgba(148, 163, 184, 0.16);
+  box-shadow: -16px 0 40px -12px rgba(0, 0, 0, 0.8);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-snap-align: end;
+  scrollbar-width: none;
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+  padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+  padding-left: 0.75rem;
+}
+
+.av-drawer-sheet::-webkit-scrollbar {
+  display: none;
+}
+
+@supports (animation-timeline: scroll()) {
+  dialog.av-drawer {
+    timeline-scope: --av-drawer-fade;
+    animation: av-fade-drawer-backdrop linear both;
+    animation-timeline: --av-drawer-fade;
+  }
+
+  .av-drawer-scroller {
+    scroll-timeline: --av-drawer-fade x;
+  }
+}
+
+/* Narrow viewports (< 1024px) OR touch-primary devices (phones & tablets incl. landscape iPad Pro) */
+@media (max-width: 1023.98px), (pointer: coarse) and (hover: none) {
+  /* Safe-area utility classes (never affect desktop PC >= 1024px with mouse/trackpad) */
+  .av-safe-top {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  .av-safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .av-safe-x {
+    padding-left: calc(0.75rem + env(safe-area-inset-left, 0px));
+    padding-right: calc(0.75rem + env(safe-area-inset-right, 0px));
+  }
+  @media (min-width: 640px) {
+    .av-safe-x {
+      padding-left: calc(1.25rem + env(safe-area-inset-left, 0px));
+      padding-right: calc(1.25rem + env(safe-area-inset-right, 0px));
+    }
+  }
+  .av-safe-all {
+    padding-top: max(1rem, env(safe-area-inset-top, 0px));
+    padding-right: max(1rem, env(safe-area-inset-right, 0px));
+    padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+    padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  }
+
+  html {
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: rgba(99, 102, 241, 0.22);
+    scroll-padding-top: calc(4.5rem + env(safe-area-inset-top, 0px));
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea,
+  summary,
+  [role='button'],
+  label {
+    touch-action: manipulation;
+  }
+
+  dialog.vault-modal {
+    max-height: 92dvh;
+  }
+
+  .av-modal-backdrop {
+    overscroll-behavior: contain;
+    padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+  }
+
+  .av-modal-panel {
+    max-height: min(92dvh, calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))) !important;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .av-modal-shell {
+    max-height: min(92dvh, calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))) !important;
+    overscroll-behavior: contain;
+  }
+
+  .av-modal-close {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 0.75rem;
+    margin: -0.45rem -0.45rem -0.45rem 0;
+  }
+
+  .av-modal-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 10;
+    background-color: rgba(15, 17, 26, 0.97);
+    backdrop-filter: blur(8px);
+  }
+
+  /* Single-row touch-scrollable tab strips and pill toolbars */
+  .av-scroll-tabs {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: inline proximity;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    scroll-padding-inline: 1.5rem;
+  }
+
+  .av-scroll-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .av-scroll-tabs > * {
+    flex-shrink: 0;
+    scroll-snap-align: start;
+  }
+
+  @supports (animation-timeline: scroll()) {
+    .av-scroll-tabs {
+      --av-fade-size: 1.75rem;
+      mask:
+        linear-gradient(black, black) no-clip subtract,
+        linear-gradient(to right, black, transparent) 0 0 / var(--av-fade-start) 100% no-repeat no-clip,
+        linear-gradient(to right, transparent, black) 100% 0 / var(--av-fade-end) 100% no-repeat no-clip;
+      animation: av-reveal-fade-start linear both, av-hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--av-fade-size), calc(100% - var(--av-fade-size)) 100%;
+    }
+  }
+
+  /* Touch-sized interactive controls */
+  .av-touch-btn {
+    min-height: 40px;
+    min-width: 40px;
+  }
+
+  .av-stepper-btn {
+    min-width: 34px !important;
+    min-height: 34px !important;
+    font-size: 0.9rem !important;
+  }
+
+  .av-hit-expand {
+    position: relative;
+  }
+
+  .av-hit-expand::after {
+    content: '';
+    position: absolute;
+    inset: -7px;
+  }
+
+  /* Release rigid nested scroll boxes that trap vertical touch scrolling */
+  .av-untrap-scroll {
+    max-height: none !important;
+    overflow-y: visible !important;
+  }
+
+  /* Responsive tables: smooth horizontal swipe + anchored first column */
+  .av-table-scroll {
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .av-sticky-col {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background-color: #131622;
+    box-shadow: 6px 0 12px -8px rgba(0, 0, 0, 0.75);
+  }
+
+  thead .av-sticky-col {
+    z-index: 3;
+    background-color: #101420;
+  }
+
+  .av-touch-reveal {
+    opacity: 1 !important;
+  }
+}
+
+/* Compact viewports (< 1024px): reserve space for the fixed bottom navigation bar (WCAG 2.4.11) */
+@media (max-width: 1023.98px) {
+  html {
+    scroll-padding-bottom: calc(5.25rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Phone viewports (< 768px): transform modals into ergonomic full-width bottom sheets */
+@media (max-width: 767.98px) {
+  .av-modal-backdrop {
+    align-items: flex-end !important;
+    padding: 0 !important;
+  }
+
+  .av-modal-panel,
+  .av-modal-shell {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: 93dvh !important;
+    border-bottom-left-radius: 0 !important;
+    border-bottom-right-radius: 0 !important;
+    border-left-width: 0 !important;
+    border-right-width: 0 !important;
+    border-bottom-width: 0 !important;
+  }
+
+  .av-modal-panel {
+    padding-bottom: max(1.25rem, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .av-modal-footer {
+    padding-bottom: max(0.875rem, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  dialog.vault-modal {
+    width: 100%;
+    max-width: 100%;
+    max-height: 93dvh;
+    margin: auto 0 0 0;
+    border-radius: 1.25rem 1.25rem 0 0;
+    border-left-width: 0;
+    border-right-width: 0;
+    border-bottom-width: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/* Touch-primary devices (phones & tablets incl. landscape iPad): 44px targets & no iOS Safari input auto-zoom */
+@media (pointer: coarse) and (hover: none) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not(.text-base):not(.text-lg):not(.text-xl):not(.text-2xl):not(.text-3xl),
+  select:not(.text-base):not(.text-lg):not(.text-xl),
+  textarea:not(.text-base):not(.text-lg):not(.text-xl) {
+    font-size: 16px;
+  }
+
+  .av-touch-btn {
+    min-height: 44px;
+    min-width: 44px;
   }
 }

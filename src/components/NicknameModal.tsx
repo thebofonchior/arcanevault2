@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Sparkles, User, X, Check } from 'lucide-react';
+import { useDeviceMode } from '../lib/useDeviceMode';
 
 interface NicknameModalProps {
   open: boolean;
@@ -19,26 +20,30 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
   const [value, setValue] = useState(initialName);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
     if (open) {
       setValue(initialName);
       setError(null);
     }
-  }, [open, initialName]);
+    // Intentionally reset draft only when modal opens (not when background snapshots update initialName)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     if (!open || isFirstLogin || !onClose) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, isFirstLogin, onClose]);
+  }, [open, isFirstLogin, saving, onClose]);
 
   if (!open) return null;
 
   const submitNickname = async (rawName: string) => {
+    if (saving) return;
     const clean = rawName.trim();
     if (clean.length < 2) {
       setError('Inserisci un nickname di almeno 2 caratteri.');
@@ -66,15 +71,23 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="vault-panel w-full max-w-md rounded-2xl p-6 space-y-5 shadow-2xl border-indigo-500/35">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="nickname-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && isMobileOrTablet && !isFirstLogin && !saving) onClose?.();
+      }}
+      className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+    >
+      <div className="vault-panel w-full max-w-md rounded-2xl p-6 space-y-5 shadow-2xl border-indigo-500/35 av-modal-panel">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-2xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shrink-0">
               <Sparkles className="w-5 h-5 text-indigo-300" />
             </div>
             <div>
-              <h2 className="font-display text-lg font-bold text-white">
+              <h2 id="nickname-modal-title" className="font-display text-lg font-bold text-white">
                 {isFirstLogin ? 'Benvenuto su Arcane Vault 2.0!' : 'Modifica Nickname'}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
@@ -88,10 +101,12 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
           {!isFirstLogin && onClose && (
             <button
               type="button"
+              disabled={saving}
+              aria-label="Chiudi"
               onClick={onClose}
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-40 cursor-pointer av-modal-close shrink-0"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4 mobile-tablet:w-5 mobile-tablet:h-5" />
             </button>
           )}
         </div>
@@ -105,7 +120,7 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
               <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                autoFocus
+                autoFocus={!isTouchDevice}
                 maxLength={30}
                 value={value}
                 onChange={(e) => {
@@ -116,19 +131,19 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
                 className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700 focus:border-indigo-500 focus:outline-none text-sm text-white"
               />
             </div>
-            <div className="flex items-center justify-between mt-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px]">
               {error ? (
                 <span className="text-rose-300">{error}</span>
               ) : (
                 <span className="text-slate-500">Potrai cambiarlo quando vuoi cliccando sul nome in alto.</span>
               )}
-              <span className="font-mono text-slate-500">{value.trim().length}/30</span>
+              <span className="font-mono text-slate-500 shrink-0">{value.trim().length}/30</span>
             </div>
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
             {isFirstLogin ? (
-              initialName.trim().length >= 2 && (
+              initialName.trim().length >= 2 && initialName.trim().length <= 30 && (
                 <button
                   type="button"
                   disabled={saving}

@@ -1,15 +1,25 @@
-import React, { useState } from 'react';
-import { RefreshCw, AlertTriangle, Lightbulb, ScrollText } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, AlertTriangle, Lightbulb, ScrollText, Loader2, ExternalLink } from 'lucide-react';
 import type { DeckRecord } from '../types/mtg';
 import {
   evaluateCommanderBracket,
   fetchOfficialGameChangers,
 } from '../lib/analytics';
+import {
+  findDeckCombosSpellbook,
+  getCachedLiveCombosForBracket,
+  getDeckComboSignature,
+  type DeckComboScanResult,
+} from '../lib/spellbookCombos';
+import { sanitizeExternalUrl } from '../lib/mtgUtils';
 
 interface DeckBracketTabProps {
   deck: DeckRecord;
   gcSet: Set<string> | undefined;
   onRefreshGc: (nextSet: Set<string>) => void;
+  comboScan?: DeckComboScanResult | null;
+  comboLoading?: boolean;
+  onRefreshCombos?: (nextScan: DeckComboScanResult) => void;
   onOpenCombos?: () => void;
 }
 
@@ -25,18 +35,84 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
   deck,
   gcSet,
   onRefreshGc,
+  comboScan: externalComboScan,
+  comboLoading: externalComboLoading,
+  onRefreshCombos,
   onOpenCombos,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
-  const report = evaluateCommanderBracket(deck, gcSet);
+  const [localComboScan, setLocalComboScan] = useState<DeckComboScanResult | null>(null);
+  const [localComboLoading, setLocalComboLoading] = useState(false);
+
+  const usesExternalScan = externalComboScan !== undefined || externalComboLoading !== undefined;
+  const comboScan = usesExternalScan ? externalComboScan ?? null : localComboScan;
+  const comboLoading = usesExternalScan ? Boolean(externalComboLoading) : localComboLoading;
+
+  const deckComboSig = useMemo(() => getDeckComboSignature(deck), [deck]);
+
+  useEffect(() => {
+    if (usesExternalScan) return;
+    let alive = true;
+    setLocalComboLoading(true);
+    findDeckCombosSpellbook(deck, false)
+      .then((res) => {
+        if (alive) setLocalComboScan(res);
+      })
+      .catch(() => {
+        if (alive) setLocalComboScan(null);
+      })
+      .finally(() => {
+        if (alive) setLocalComboLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckComboSig, usesExternalScan]);
+
+  const report = useMemo(
+    () =>
+      evaluateCommanderBracket(
+        deck,
+        gcSet,
+        comboScan?.included ?? getCachedLiveCombosForBracket(deck)
+      ),
+    [deck, gcSet, comboScan]
+  );
+
+  const extraMultiCardCombosCount = useMemo(() => {
+    const included = comboScan?.included || [];
+    return included.filter((c) => c.cards.length !== 2 || (c.requiresCount ?? 0) > 0).length;
+  }, [comboScan]);
+
+  const mountedRef = useRef(true);
+  const deckIdRef = useRef(deck.id);
+  deckIdRef.current = deck.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleForceRefresh = async () => {
+    if (refreshing) return;
+    const startDeckId = deck.id;
     setRefreshing(true);
     try {
-      const next = await fetchOfficialGameChangers(true);
-      onRefreshGc(next);
+      const [nextGc, nextScan] = await Promise.all([
+        fetchOfficialGameChangers(true),
+        findDeckCombosSpellbook(deck, true),
+      ]);
+      if (!mountedRef.current || deckIdRef.current !== startDeckId) return;
+      onRefreshGc(nextGc);
+      if (onRefreshCombos) onRefreshCombos(nextScan);
+      else setLocalComboScan(nextScan);
+    } catch {
+      // Non-fatal: retain current cached Bracket evaluation
     } finally {
-      setRefreshing(false);
+      if (mountedRef.current) setRefreshing(false);
     }
   };
 
@@ -73,7 +149,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
             </div>
           </div>
 
-          <div className="text-right space-y-1.5 text-xs">
+          <div className="text-right phone:text-left space-y-1.5 text-xs">
             <div className="text-slate-400">
               Database Game Changers:{' '}
               <strong className={report.isLiveGcSynced ? 'text-emerald-300' : 'text-amber-300'}>
@@ -82,26 +158,40 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
                   : `Fallback (${report.gcDatabaseCount} carte)`}
               </strong>
             </div>
+            <div className="text-slate-400">
+              Database Combo:{' '}
+              {comboLoading ? (
+                <strong className="text-purple-300 inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" /> Scansione Spellbook...
+                </strong>
+              ) : comboScan?.source === 'spellbook-live' ? (
+                <strong className="text-emerald-300">✓ Live Commander Spellbook</strong>
+              ) : comboScan?.source === 'local-fallback' ? (
+                <strong className="text-amber-300">Fallback locale</strong>
+              ) : (
+                <strong className="text-slate-300">Database locale (premi Aggiorna)</strong>
+              )}
+            </div>
             <button
               type="button"
-              disabled={refreshing}
+              disabled={refreshing || comboLoading}
               onClick={handleForceRefresh}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              Aggiorna Lista Game Changers
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing || comboLoading ? 'animate-spin' : ''}`} />
+              Aggiorna Game Changers &amp; Combo
             </button>
           </div>
         </div>
 
         {/* Visual 1 -> 5 Scale Bar */}
-        <div className="grid grid-cols-5 gap-2 pt-2">
+        <div className="grid grid-cols-5 phone:flex phone:overflow-x-auto phone:gap-2 phone:pb-1 av-scroll-tabs gap-2 pt-2">
           {BRACKET_SCALE.map((item) => {
             const active = item.b === report.bracket;
             return (
               <div
                 key={item.b}
-                className={`p-2.5 rounded-xl border text-center transition ${
+                className={`p-2.5 phone:min-w-[105px] rounded-xl border text-center transition ${
                   active ? 'bg-black/60 scale-[1.03] shadow-lg' : 'bg-slate-900/50 border-slate-800 opacity-55'
                 }`}
                 style={active ? { borderColor: item.color } : undefined}
@@ -232,45 +322,100 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
         </div>
 
         <div className="vault-panel rounded-2xl p-4 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold text-purple-300 uppercase">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-purple-300 uppercase flex items-center gap-1.5">
               ♾️ Combo a 2 Carte ({report.twoCardCombos.length})
+              {comboLoading && <Loader2 className="w-3 h-3 animate-spin text-purple-400" />}
             </h3>
             {onOpenCombos && (
               <button
                 type="button"
                 onClick={onOpenCombos}
-                className="text-[11px] text-purple-300 hover:underline font-semibold cursor-pointer"
+                className="text-[11px] text-purple-300 hover:underline font-semibold cursor-pointer mobile-tablet:py-1.5 mobile-tablet:px-1"
               >
-                Scansiona 35.000+ combo →
+                Vedi tutte su Spellbook →
               </button>
             )}
           </div>
-          <div className="space-y-1.5">
-            {report.twoCardCombos.length ? (
+          <p className="text-[11px] text-slate-500">
+            {comboLoading
+              ? 'Scansione automatica su Commander Spellbook (35.000+ combo)...'
+              : comboScan?.source === 'spellbook-live'
+              ? 'Rilevate automaticamente tramite Commander Spellbook'
+              : comboScan?.source === 'local-fallback'
+              ? 'Rilevate tramite database locale (Spellbook non raggiungibile)'
+              : 'Database locale integrato (premi "Aggiorna" per interrogare Commander Spellbook)'}
+          </p>
+          <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5 av-untrap-scroll">
+            {comboLoading && report.twoCardCombos.length === 0 ? (
+              <div className="py-3 flex items-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-400" />
+                Ricerca combo a 2 carte in corso...
+              </div>
+            ) : report.twoCardCombos.length ? (
               report.twoCardCombos.map((cb, idx) => (
-                <div key={idx} className="p-2 rounded-lg bg-purple-500/15 text-xs text-purple-100 space-y-0.5">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-semibold">{cb.cards.join(' + ')}</span>
+                <div key={idx} className="p-2 rounded-lg bg-purple-500/15 border border-purple-500/20 text-xs text-purple-100 space-y-0.5">
+                  <div className="flex items-start justify-between gap-1.5">
+                    {sanitizeExternalUrl(cb.url) ? (
+                      <a
+                        href={sanitizeExternalUrl(cb.url)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold hover:text-white inline-flex items-center gap-1 leading-snug"
+                      >
+                        {cb.cards.join(' + ')}
+                        <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-70" />
+                      </a>
+                    ) : (
+                      <span className="font-semibold leading-snug">{cb.cards.join(' + ')}</span>
+                    )}
                     <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                        cb.tier === 'cedh'
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                        cb.tier === 'banned'
+                          ? 'bg-red-600 text-white'
+                          : cb.tier === 'cedh'
                           ? 'bg-rose-600 text-white'
                           : cb.tier === 'early'
                           ? 'bg-orange-500 text-white'
-                          : 'bg-amber-500/30 text-amber-200'
+                          : cb.tier === 'late'
+                          ? 'bg-amber-500/30 text-amber-200'
+                          : 'bg-sky-500/25 text-sky-200'
                       }`}
                     >
-                      {cb.tier === 'cedh' ? 'cEDH' : cb.tier === 'early' ? 'Veloce' : 'Late-Game'}
+                      {cb.tier === 'banned'
+                        ? 'Bannata · Non legale'
+                        : cb.tier === 'cedh'
+                        ? 'cEDH · B4–5'
+                        : cb.tier === 'early'
+                        ? `Veloce · ${cb.bracketLabel || 'B4–5'}`
+                        : cb.tier === 'late'
+                        ? `Late-Game · ${cb.bracketLabel || 'B3–5'}`
+                        : cb.bracketLabel || 'B1–5'}
                     </span>
                   </div>
                   <div className="text-[10px] text-purple-300">{cb.description}</div>
                 </div>
               ))
             ) : (
-              <span className="text-xs text-slate-500">Nessuna combo a 2 carte nota</span>
+              <span className="text-xs text-slate-500">Nessuna combo a 2 carte rilevata</span>
             )}
           </div>
+          {!comboLoading && extraMultiCardCombosCount > 0 && (
+            <div className="pt-1 border-t border-slate-800/80 text-[11px] text-slate-400 flex items-center justify-between gap-2">
+              <span>
+                + <strong className="text-purple-200">{extraMultiCardCombosCount}</strong> combo da 3+ carte nel mazzo
+              </span>
+              {onOpenCombos && (
+                <button
+                  type="button"
+                  onClick={onOpenCombos}
+                  className="text-indigo-300 hover:underline font-semibold cursor-pointer"
+                >
+                  Apri tab Combo
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -279,22 +424,22 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
         <h3 className="font-display text-sm font-bold text-white flex items-center gap-2">
           <ScrollText className="w-4 h-4 text-indigo-400" /> Guida Rapida ai 5 Commander Bracket (Rule 0)
         </h3>
-        <div className="overflow-x-auto">
+        <div tabIndex={0} role="region" aria-label="Guida Commander Bracket Rule 0" className="overflow-x-auto av-table-scroll">
           <table className="w-full text-xs text-left">
             <thead className="border-b border-slate-800 text-slate-400">
               <tr>
-                <th className="py-2 pr-3">Bracket</th>
-                <th className="py-2 px-3">Ritmo</th>
-                <th className="py-2 pl-3">Linee Guida Principali</th>
+                <th className="py-2 pr-3 whitespace-nowrap">Bracket</th>
+                <th className="py-2 px-3 whitespace-nowrap">Ritmo</th>
+                <th className="py-2 pl-3 mobile-tablet:min-w-[260px]">Linee Guida Principali</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {BRACKET_SCALE.map((row) => (
                 <tr key={row.b} className={row.b === report.bracket ? 'bg-white/5' : ''}>
-                  <td className="py-2 pr-3 font-bold" style={{ color: row.color }}>
+                  <td className="py-2 pr-3 font-bold whitespace-nowrap" style={{ color: row.color }}>
                     B{row.b} — {row.name}
                   </td>
-                  <td className="py-2 px-3 text-slate-300 font-mono">{row.pace}</td>
+                  <td className="py-2 px-3 text-slate-300 font-mono whitespace-nowrap">{row.pace}</td>
                   <td className="py-2 pl-3 text-slate-300">{row.rules}</td>
                 </tr>
               ))}
