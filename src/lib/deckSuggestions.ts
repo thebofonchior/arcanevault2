@@ -1,5 +1,5 @@
 import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/mtg';
-import { FORMAT_RULES, getDeckColorIdentity } from './analytics';
+import { FORMAT_RULES, getDeckColorIdentity, getMaxAllowedCopiesForCard } from './analytics';
 import type { BalanceCategoryKey, DeckBalanceReport } from './deckBalance';
 import {
   buildSynergyScryfallClauses,
@@ -64,7 +64,7 @@ const COLOR_NAME_IT: Record<'W' | 'U' | 'B' | 'R' | 'G', string> = {
   G: 'Verde',
 };
 
-function getCardColorIdentityLoose(card: {
+export function getCardColorIdentityLoose(card: {
   colorIdentity?: string[];
   colors?: string[];
   manaCost?: string;
@@ -284,10 +284,7 @@ export function findVaultSuggestionsForNeed(
     const frontNorm = normName.includes('//') ? normName.split('//')[0].trim() : normName;
     const inDeck = Math.max(existingCounts.get(normName) || 0, existingCounts.get(frontNorm) || 0);
     const basic = isBasicLandName(card.name);
-    const isRestricted = Boolean(
-      rule.scryfallKey && card.legalities?.[rule.scryfallKey] === 'restricted'
-    );
-    const maxAllowed = basic ? Infinity : isRestricted ? 1 : rule.maxCopies;
+    const maxAllowed = getMaxAllowedCopiesForCard(card, deck.format);
     if (!basic && inDeck >= maxAllowed) continue;
     if (basic && need.role !== 'lands') continue;
     // Skip basics for general lands unless specifically looking for a color source
@@ -602,7 +599,6 @@ export async function fetchScryfallSuggestionPageForNeed(
     }
   }
 
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const existingCounts = buildDeckCountsMap(deck);
   const ownedMap = new Map<string, number>();
   for (const c of collection) {
@@ -612,47 +608,87 @@ export async function fetchScryfallSuggestionPageForNeed(
     }
   }
 
-  const out: SmartCardSuggestion[] = [];
-  for (const sc of rawCards) {
-    if (out.length >= limit) break;
-    if (isExcludedName(sc.name, excludeSet)) continue;
-    const norm = normalizeCardName(sc.name);
-    const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-    const inDeck = Math.max(existingCounts.get(norm) || 0, existingCounts.get(frontNorm) || 0);
-    const basic = isBasicLandName(sc.name);
-    const isRestricted = Boolean(
-      rule.scryfallKey && sc.legalities?.[rule.scryfallKey] === 'restricted'
-    );
-    const maxAllowed = basic ? Infinity : isRestricted ? 1 : rule.maxCopies;
-    if (!basic && inDeck >= maxAllowed) continue;
-    const payload = scryfallToDeckCard(sc, 1, priceSettings);
-    const ownedQty = Math.max(ownedMap.get(norm) || 0, ownedMap.get(frontNorm) || 0);
-    const roles = inferCardStrategicRoles(payload);
-    const synMatch = scoreCardSynergyWithProfile(payload, synergyProfile);
-    const rankStr = sc.edhrec_rank ? `EDHREC #${sc.edhrec_rank.toLocaleString('it-IT')}` : 'Popolare su Scryfall';
-    const baseReason = need.color
-      ? `Fonte ${COLOR_NAME_IT[need.color]} consigliata (${rankStr})`
-      : `Staple consigliata (${rankStr})`;
+  const filterRawCardsToSuggestions = (cards: ScryfallCard[]): SmartCardSuggestion[] => {
+    const list: SmartCardSuggestion[] = [];
+    for (const sc of cards) {
+      if (list.length >= limit) break;
+      if (isExcludedName(sc.name, excludeSet)) continue;
+      const norm = normalizeCardName(sc.name);
+      const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+      const inDeck = Math.max(existingCounts.get(norm) || 0, existingCounts.get(frontNorm) || 0);
+      const basic = isBasicLandName(sc.name);
+      const payload = scryfallToDeckCard(sc, 1, priceSettings);
+      const maxAllowed = getMaxAllowedCopiesForCard(payload, deck.format);
+      if (!basic && inDeck >= maxAllowed) continue;
+      const ownedQty = Math.max(ownedMap.get(norm) || 0, ownedMap.get(frontNorm) || 0);
+      const roles = inferCardStrategicRoles(payload);
+      const synMatch = scoreCardSynergyWithProfile(payload, synergyProfile);
+      const rankStr = sc.edhrec_rank
+        ? `EDHREC #${sc.edhrec_rank.toLocaleString('it-IT')}`
+        : 'Popolare su Scryfall';
+      const baseReason = need.color
+        ? `Fonte ${COLOR_NAME_IT[need.color]} consigliata (${rankStr})`
+        : `Staple consigliata (${rankStr})`;
 
-    out.push({
-      id: `sf_${sc.id}`,
-      name: sc.name,
-      source: 'scryfall',
-      deckCardPayload: payload,
-      ownedQty,
-      priceEur: payload.priceEur || 0,
-      cmc: payload.cmc || 0,
-      manaCost: payload.manaCost,
-      typeLine: payload.typeLine,
-      image: payload.image,
-      reason:
-        synMatch.matchedLabels.length > 0
-          ? `Sinergia ${synMatch.matchedLabels.join(' · ')} (${rankStr})`
-          : baseReason,
-      roles,
-      synergyTags: synMatch.matchedLabels.length > 0 ? synMatch.matchedLabels : undefined,
-      synergyScore: synMatch.score > 0 ? synMatch.score : undefined,
-    });
+      list.push({
+        id: `sf_${sc.id}`,
+        name: sc.name,
+        source: 'scryfall',
+        deckCardPayload: payload,
+        ownedQty,
+        priceEur: payload.priceEur || 0,
+        cmc: payload.cmc || 0,
+        manaCost: payload.manaCost,
+        typeLine: payload.typeLine,
+        image: payload.image,
+        reason:
+          synMatch.matchedLabels.length > 0
+            ? `Sinergia ${synMatch.matchedLabels.join(' · ')} (${rankStr})`
+            : baseReason,
+        roles,
+        synergyTags: synMatch.matchedLabels.length > 0 ? synMatch.matchedLabels : undefined,
+        synergyScore: synMatch.score > 0 ? synMatch.score : undefined,
+      });
+    }
+    return list;
+  };
+
+  let out = filterRawCardsToSuggestions(rawCards);
+
+  // If primary/synergy query returned cards that were ALL already in deck or excluded, fall back to broader staples
+  if (
+    out.length === 0 &&
+    !preferFallback &&
+    !options?.signal?.aborted &&
+    effectiveFallback !== effectivePrimary
+  ) {
+    try {
+      const fbRes = await searchScryfall(effectiveFallback, {
+        page,
+        order: 'edhrec',
+        unique: 'cards',
+        signal: options?.signal,
+      });
+      const fbOut = filterRawCardsToSuggestions(fbRes.data || []);
+      if (fbOut.length > 0) {
+        out = fbOut;
+        hasMore = Boolean(fbRes.has_more);
+      } else if (effectiveFallback !== fallback && !options?.signal?.aborted) {
+        const fbRes2 = await searchScryfall(fallback, {
+          page,
+          order: 'edhrec',
+          unique: 'cards',
+          signal: options?.signal,
+        });
+        const fbOut2 = filterRawCardsToSuggestions(fbRes2.data || []);
+        if (fbOut2.length > 0) {
+          out = fbOut2;
+          hasMore = Boolean(fbRes2.has_more);
+        }
+      }
+    } catch (err) {
+      if (options?.signal?.aborted) throw err;
+    }
   }
 
   if (synergyMode && out.length > 1) {
@@ -841,15 +877,11 @@ export function applyDeckCardReplacement(
       : deck.mainboard.filter((_, idx) => idx !== targetIdx);
 
   // Check format copy limit against the deck AFTER removing 1 copy of the target
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const isBasic = isBasicLandName(incomingCard.name);
   if (!isBasic) {
     const remainingCounts = buildDeckCountsMap({ ...deck, mainboard: nextMain });
     const inDeck = Math.max(0, ...incomingKeys.map((k) => remainingCounts.get(k) || 0));
-    const isRestricted = Boolean(
-      rule.scryfallKey && incomingCard.legalities?.[rule.scryfallKey] === 'restricted'
-    );
-    const maxAllowed = isRestricted ? 1 : rule.maxCopies;
+    const maxAllowed = getMaxAllowedCopiesForCard(incomingCard, deck.format);
     if (inDeck >= maxAllowed) {
       throw new Error(`"${incomingCard.name}" è già al limite di copie (${maxAllowed}x) nel mazzo.`);
     }
@@ -902,7 +934,9 @@ export interface DeckSlotStatus {
   targetCount: number;
   isExactFormat: boolean;
   freeSlots: number;
-  /** True only when the deck has reached or exceeded its format target size and has mainboard cards to swap */
+  overLimitCount: number;
+  missingCommander: boolean;
+  /** True only when the deck has reached or exceeded its format target size (accounting for missing commander slot) and has mainboard cards to swap */
   canOfferSwap: boolean;
 }
 
@@ -914,18 +948,25 @@ export function getDeckSlotStatus(deck: DeckRecord): DeckSlotStatus {
   const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const targetCount = rule.exactMain ?? rule.minMain;
   const cmdCount = (deck.commander ? 1 : 0) + (deck.partnerCommander ? 1 : 0);
+  const missingCommander = Boolean(rule.requiresCommander && cmdCount === 0);
   const mainCount = (deck.mainboard || []).reduce(
     (sum, c) => sum + Math.max(1, Math.round(Number(c.qty) || 1)),
     0
   );
   const currentCount = cmdCount + mainCount;
-  const freeSlots = Math.max(0, targetCount - currentCount);
+  const reservedCommanderSlots = missingCommander ? 1 : 0;
+  const freeSlots = Math.max(0, targetCount - currentCount - reservedCommanderSlots);
+  const overLimitCount = Math.max(0, currentCount - targetCount);
   return {
     currentCount,
     targetCount,
     isExactFormat: Boolean(rule.exactMain),
     freeSlots,
-    canOfferSwap: currentCount >= targetCount && (deck.mainboard?.length ?? 0) > 0,
+    overLimitCount,
+    missingCommander,
+    canOfferSwap:
+      (currentCount >= targetCount || (missingCommander && mainCount >= targetCount - 1)) &&
+      (deck.mainboard?.length ?? 0) > 0,
   };
 }
 

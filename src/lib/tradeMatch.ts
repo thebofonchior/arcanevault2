@@ -1,4 +1,4 @@
-import { normalizeCardName, sanitizeHttpsUrl } from './mtgUtils';
+import { normalizeCardName, sanitizeScryfallImageUrl } from './mtgUtils';
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
   FriendBundleData,
@@ -113,6 +113,72 @@ export function parseInviteCodeFromSearch(search: string): string | null {
   }
 }
 
+const PENDING_INVITE_TTL_MS = 30 * 60 * 1000;
+
+export function readPendingFriendInvite(): string | null {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const ss = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY);
+      if (ss && isValidFriendCode(ss)) return normalizeFriendCode(ss);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(PENDING_INVITE_STORAGE_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { code?: string; savedAt?: number };
+          if (parsed?.savedAt && Date.now() - parsed.savedAt > PENDING_INVITE_TTL_MS) {
+            try {
+              localStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+            } catch {
+              // ignore
+            }
+            return null;
+          }
+          if (parsed?.code && isValidFriendCode(parsed.code)) {
+            return normalizeFriendCode(parsed.code);
+          }
+        } catch {
+          if (isValidFriendCode(raw)) return normalizeFriendCode(raw);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function clearPendingFriendInvite(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/** Resolves a valid Trade Binder album ID, falling back gracefully if a custom album was deleted */
+export function resolveEffectiveTradeBinderAlbumId(
+  albums: Album[],
+  tradeBinderAlbumId = 'album_trades'
+): { albumId: string; albumName: string } {
+  const targetAlbum =
+    albums.find((a) => a.id === tradeBinderAlbumId) ||
+    albums.find((a) => a.id === 'album_trades') ||
+    albums[0];
+  const albumId = targetAlbum?.id || 'album_trades';
+  const albumName = (targetAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
+  return { albumId, albumName };
+}
+
 function estimatePayloadBytes(obj: unknown): number {
   try {
     return utf8Encoder.encode(JSON.stringify(obj)).byteLength;
@@ -137,11 +203,10 @@ export function buildTradeBinderPayload(
   albums: Album[],
   tradeBinderAlbumId = 'album_trades'
 ): FriendTradeBinderPayload {
-  const targetAlbum =
-    albums.find((a) => a.id === tradeBinderAlbumId) ||
-    albums.find((a) => a.id === 'album_trades');
-  const effectiveAlbumId = targetAlbum?.id || tradeBinderAlbumId || 'album_trades';
-  const albumName = (targetAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
+  const { albumId: effectiveAlbumId, albumName } = resolveEffectiveTradeBinderAlbumId(
+    albums,
+    tradeBinderAlbumId
+  );
 
   const matching = collection
     .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
@@ -156,6 +221,8 @@ export function buildTradeBinderPayload(
       truncated = true;
       break;
     }
+    const safeImg = sanitizeScryfallImageUrl(c.image);
+    const safeCondition = (typeof c.condition === 'string' ? c.condition.trim().slice(0, 16) : '') || 'NM';
     const entry: FriendSharedCard = {
       id: String(c.id || '').slice(0, 128),
       ...(c.scryfallId ? { scryfallId: String(c.scryfallId).slice(0, 64) } : {}),
@@ -167,9 +234,9 @@ export function buildTradeBinderPayload(
       ...(c.collectorNumber ? { collectorNumber: String(c.collectorNumber).trim().slice(0, 30) } : {}),
       ...(c.rarity ? { rarity: String(c.rarity).trim().slice(0, 30) } : {}),
       ...(c.typeLine ? { typeLine: String(c.typeLine).trim().slice(0, 160) } : {}),
-      ...(sanitizeHttpsUrl(c.image) ? { image: sanitizeHttpsUrl(c.image)!.slice(0, 600) } : {}),
+      ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
       foil: Boolean(c.foil),
-      condition: c.condition || 'NM',
+      condition: safeCondition as FriendSharedCard['condition'],
       ...(c.language ? { language: String(c.language).trim().toUpperCase().slice(0, 16) } : {}),
       qty: Math.max(1, Math.min(9999, Math.round(Number(c.qty) || 1))),
       priceEur: clampPrice(c.priceEur),
@@ -224,6 +291,8 @@ export function buildWishlistSharePayload(
       w.priority === 'alta' || w.priority === 'media' || w.priority === 'bassa'
         ? w.priority
         : 'media';
+    const safeImg = sanitizeScryfallImageUrl(w.image);
+    const safeCondition = (typeof w.condition === 'string' ? w.condition.trim().slice(0, 16) : '') || 'NM';
     const entry: FriendSharedWishlistItem = {
       id: String(w.id || '').slice(0, 128),
       ...(w.scryfallId ? { scryfallId: String(w.scryfallId).slice(0, 64) } : {}),
@@ -233,9 +302,9 @@ export function buildWishlistSharePayload(
       ...(w.setName ? { setName: String(w.setName).trim().slice(0, 120) } : {}),
       ...(w.rarity ? { rarity: String(w.rarity).trim().slice(0, 30) } : {}),
       ...(w.typeLine ? { typeLine: String(w.typeLine).trim().slice(0, 160) } : {}),
-      ...(sanitizeHttpsUrl(w.image) ? { image: sanitizeHttpsUrl(w.image)!.slice(0, 600) } : {}),
+      ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
       ...(w.foil !== undefined ? { foil: Boolean(w.foil) } : {}),
-      condition: w.condition || 'NM',
+      condition: safeCondition as FriendSharedWishlistItem['condition'],
       ...(w.language ? { language: String(w.language).trim().toUpperCase().slice(0, 16) } : {}),
       qty: Math.max(1, Math.min(9999, Math.round(Number(w.qty) || 1))),
       priceEur: clampPrice(w.priceEur),
@@ -264,38 +333,51 @@ export function isDeckVisibleToFriends(deck: DeckRecord): boolean {
   return Boolean(deck.shareWithFriends || deck.isPublic);
 }
 
+/** Decks eligible for friend sharing (respects Firestore 300 main / 100 side limits so index & docs always match) */
+export function selectEligibleFriendSharedDecks(decks: DeckRecord[]): DeckRecord[] {
+  return decks
+    .filter(
+      (d) =>
+        isDeckVisibleToFriends(d) &&
+        (d.mainboard || []).length <= 300 &&
+        (d.sideboard || []).length <= 100
+    )
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, MAX_SHARED_DECKS_IN_INDEX);
+}
+
 export function buildDecksIndexPayload(
   ownerUid: string,
   decks: DeckRecord[]
 ): FriendDecksIndexPayload {
-  const sharedDecks = decks
-    .filter(isDeckVisibleToFriends)
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-    .slice(0, MAX_SHARED_DECKS_IN_INDEX);
+  const sharedDecks = selectEligibleFriendSharedDecks(decks);
 
   const summaries: FriendSharedDeckSummary[] = sharedDecks.map((d) => {
     const cmdCount = (d.commander ? 1 : 0) + (d.partnerCommander ? 1 : 0);
-    const mainCount = (d.mainboard || []).reduce((s, c) => s + (c.qty || 1), 0);
-    const totalCards = cmdCount + mainCount;
+    const mainCount = (d.mainboard || []).reduce((s, c) => s + Math.max(1, Math.round(Number(c.qty) || 1)), 0);
+    const totalCards = Math.round(cmdCount + mainCount);
     const estimatedValueEur = clampPrice(
       (d.commander?.priceEur || 0) +
         (d.partnerCommander?.priceEur || 0) +
         [...(d.mainboard || []), ...(d.sideboard || [])].reduce(
-          (s, c) => s + (c.priceEur || 0) * (c.qty || 1),
+          (s, c) => s + (c.priceEur || 0) * Math.max(1, Math.round(Number(c.qty) || 1)),
           0
         )
     );
-    const safeCover = sanitizeHttpsUrl(d.coverImage || d.commander?.image || d.mainboard?.[0]?.image);
-    const safeCmdImg = sanitizeHttpsUrl(d.commander?.image);
+    const safeCover = sanitizeScryfallImageUrl(d.coverImage || d.commander?.image || d.mainboard?.[0]?.image);
+    const safeCmdImg = sanitizeScryfallImageUrl(d.commander?.image);
+    const dedupColors = Array.isArray(d.colorIdentity)
+      ? Array.from(new Set(d.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c)))).slice(0, 5)
+      : undefined;
+    const rawUpdated = Number(d.updatedAt);
+    const safeUpdatedAt = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? rawUpdated : Date.now();
     return {
       id: String(d.id).slice(0, 128),
       name: (d.name || 'Mazzo').trim().slice(0, 150) || 'Mazzo',
       format: d.format || 'Commander',
       ...(d.description ? { description: String(d.description).trim().slice(0, 400) } : {}),
       ...(safeCover ? { coverImage: safeCover.slice(0, 600) } : {}),
-      ...(Array.isArray(d.colorIdentity)
-        ? { colorIdentity: d.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c)).slice(0, 5) }
-        : {}),
+      ...(dedupColors ? { colorIdentity: dedupColors } : {}),
       ...(d.commander?.name ? { commanderName: String(d.commander.name).slice(0, 200) } : {}),
       ...(safeCmdImg ? { commanderImage: safeCmdImg.slice(0, 600) } : {}),
       ...(d.partnerCommander?.name ? { partnerCommanderName: String(d.partnerCommander.name).slice(0, 200) } : {}),
@@ -303,7 +385,7 @@ export function buildDecksIndexPayload(
       estimatedValueEur,
       isPublic: Boolean(d.isPublic),
       ...(d.isPublic && d.shareId ? { shareId: String(d.shareId).slice(0, 64) } : {}),
-      updatedAt: Number(d.updatedAt) || Date.now(),
+      updatedAt: safeUpdatedAt,
     };
   });
 
@@ -352,106 +434,128 @@ export function computeFriendTradeMatches(params: {
     friendWishlist,
   } = params;
 
-  // 1. Cards friend has in Trade Binder that match my Wishlist
-  const myWishByKey = new Map<string, WishlistRecord>();
+  // 1. Cards friend has in Trade Binder that match my Wishlist (summing wantedQty across wishlists)
+  const myWishByKey = new Map<string, { wish: WishlistRecord; totalWantedQty: number }>();
   for (const w of myWishlist) {
+    const qty = Math.max(1, Math.round(Number(w.qty) || 1));
     for (const k of getCardNameKeys(w.name)) {
       const existing = myWishByKey.get(k);
-      if (!existing || priorityRank(w.priority) < priorityRank(existing.priority)) {
-        myWishByKey.set(k, w);
+      if (!existing) {
+        myWishByKey.set(k, { wish: w, totalWantedQty: qty });
+      } else {
+        existing.totalWantedQty += qty;
+        if (priorityRank(w.priority) < priorityRank(existing.wish.priority)) {
+          existing.wish = w;
+        }
       }
     }
   }
 
-  const friendHasForMe: TradeMatchItem[] = [];
-  const seenFriendHas = new Set<string>();
+  const friendHasByDedup = new Map<string, TradeMatchItem>();
   for (const fc of friendTradeBinder || []) {
     if ((fc.qty || 0) <= 0) continue;
-    let matchedWish: WishlistRecord | undefined;
+    let matchedEntry: { wish: WishlistRecord; totalWantedQty: number } | undefined;
     let matchedKey = '';
     for (const k of getCardNameKeys(fc.name)) {
       const candidate = myWishByKey.get(k);
       if (candidate) {
-        matchedWish = candidate;
+        matchedEntry = candidate;
         matchedKey = k;
         break;
       }
     }
-    if (!matchedWish) continue;
-    const dedupKey = `${matchedKey}|${fc.setCode || ''}|${fc.foil ? '1' : '0'}|${fc.condition || ''}`;
-    if (seenFriendHas.has(dedupKey)) continue;
-    seenFriendHas.add(dedupKey);
+    if (!matchedEntry) continue;
+    const { wish: matchedWish, totalWantedQty } = matchedEntry;
+    const dedupKey = `${matchedKey}|${(fc.setCode || '').toUpperCase()}|${fc.collectorNumber || ''}|${fc.foil ? '1' : '0'}|${fc.condition || ''}|${(fc.language || '').toUpperCase()}`;
+    const existingItem = friendHasByDedup.get(dedupKey);
+    if (existingItem) {
+      existingItem.availableQty += Math.max(1, Math.round(Number(fc.qty) || 1));
+      continue;
+    }
 
     const sameSet = !matchedWish.setCode || !fc.setCode || matchedWish.setCode.toUpperCase() === fc.setCode.toUpperCase();
     const sameFoil = matchedWish.foil === undefined || Boolean(matchedWish.foil) === Boolean(fc.foil);
-    friendHasForMe.push({
+    friendHasByDedup.set(dedupKey, {
       normalizedName: matchedKey,
       cardName: fc.name,
       printedName: fc.printedName || matchedWish.printedName,
       image: fc.image || matchedWish.image,
       setCode: fc.setCode,
       setName: fc.setName,
+      collectorNumber: fc.collectorNumber,
       foil: fc.foil,
       condition: fc.condition,
       language: fc.language,
-      availableQty: fc.qty,
-      wantedQty: matchedWish.qty || 1,
+      availableQty: Math.max(1, Math.round(Number(fc.qty) || 1)),
+      wantedQty: totalWantedQty,
       priceEur: fc.priceEur || matchedWish.priceEur || 0,
       priority: matchedWish.priority,
       targetPriceEur: matchedWish.targetPriceEur,
       exactPrintMatch: Boolean(sameSet && sameFoil && matchedWish.setCode),
     });
   }
+  const friendHasForMe: TradeMatchItem[] = Array.from(friendHasByDedup.values());
 
-  // 2. Cards I have in my Trade Binder that match friend's Wishlist
-  const friendWishByKey = new Map<string, FriendSharedWishlistItem>();
+  // 2. Cards I have in my Trade Binder that match friend's Wishlist (summing wantedQty across duplicate rows)
+  const friendWishByKey = new Map<string, { wish: FriendSharedWishlistItem; totalWantedQty: number }>();
   for (const fw of friendWishlist || []) {
+    const qty = Math.max(1, Math.round(Number(fw.qty) || 1));
     for (const k of getCardNameKeys(fw.name)) {
       const existing = friendWishByKey.get(k);
-      if (!existing || priorityRank(fw.priority) < priorityRank(existing.priority)) {
-        friendWishByKey.set(k, fw);
+      if (!existing) {
+        friendWishByKey.set(k, { wish: fw, totalWantedQty: qty });
+      } else {
+        existing.totalWantedQty += qty;
+        if (priorityRank(fw.priority) < priorityRank(existing.wish.priority)) {
+          existing.wish = fw;
+        }
       }
     }
   }
 
-  const iHaveForFriend: TradeMatchItem[] = [];
-  const seenIHave = new Set<string>();
+  const iHaveByDedup = new Map<string, TradeMatchItem>();
   for (const mc of myTradeBinder) {
     if ((mc.qty || 0) <= 0) continue;
-    let matchedWish: FriendSharedWishlistItem | undefined;
+    let matchedEntry: { wish: FriendSharedWishlistItem; totalWantedQty: number } | undefined;
     let matchedKey = '';
     for (const k of getCardNameKeys(mc.name)) {
       const candidate = friendWishByKey.get(k);
       if (candidate) {
-        matchedWish = candidate;
+        matchedEntry = candidate;
         matchedKey = k;
         break;
       }
     }
-    if (!matchedWish) continue;
-    const dedupKey = `${matchedKey}|${mc.setCode || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}`;
-    if (seenIHave.has(dedupKey)) continue;
-    seenIHave.add(dedupKey);
+    if (!matchedEntry) continue;
+    const { wish: matchedWish, totalWantedQty } = matchedEntry;
+    const dedupKey = `${matchedKey}|${(mc.setCode || '').toUpperCase()}|${mc.collectorNumber || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}|${(mc.language || '').toUpperCase()}`;
+    const existingItem = iHaveByDedup.get(dedupKey);
+    if (existingItem) {
+      existingItem.availableQty += Math.max(1, Math.round(Number(mc.qty) || 1));
+      continue;
+    }
 
     const sameSet = !matchedWish.setCode || !mc.setCode || matchedWish.setCode.toUpperCase() === mc.setCode.toUpperCase();
     const sameFoil = matchedWish.foil === undefined || Boolean(matchedWish.foil) === Boolean(mc.foil);
-    iHaveForFriend.push({
+    iHaveByDedup.set(dedupKey, {
       normalizedName: matchedKey,
       cardName: mc.name,
       printedName: mc.printedName || matchedWish.printedName,
       image: mc.image || matchedWish.image,
       setCode: mc.setCode,
       setName: mc.setName,
+      collectorNumber: mc.collectorNumber,
       foil: mc.foil,
       condition: mc.condition,
       language: mc.language,
-      availableQty: mc.qty,
-      wantedQty: matchedWish.qty || 1,
+      availableQty: Math.max(1, Math.round(Number(mc.qty) || 1)),
+      wantedQty: totalWantedQty,
       priceEur: mc.priceEur || matchedWish.priceEur || 0,
       priority: matchedWish.priority,
       exactPrintMatch: Boolean(sameSet && sameFoil && matchedWish.setCode),
     });
   }
+  const iHaveForFriend: TradeMatchItem[] = Array.from(iHaveByDedup.values());
 
   const sortMatches = (a: TradeMatchItem, b: TradeMatchItem) =>
     priorityRank(a.priority) - priorityRank(b.priority) ||
@@ -461,14 +565,8 @@ export function computeFriendTradeMatches(params: {
   friendHasForMe.sort(sortMatches);
   iHaveForFriend.sort(sortMatches);
 
-  const totalValueFriendHasEur = friendHasForMe.reduce(
-    (sum, m) => sum + m.priceEur * Math.min(m.availableQty, m.wantedQty),
-    0
-  );
-  const totalValueIHaveEur = iHaveForFriend.reduce(
-    (sum, m) => sum + m.priceEur * Math.min(m.availableQty, m.wantedQty),
-    0
-  );
+  const totalValueFriendHasEur = computeCappedTradeMatchesTotalEur(friendHasForMe);
+  const totalValueIHaveEur = computeCappedTradeMatchesTotalEur(iHaveForFriend);
 
   return {
     friendUid,
@@ -515,32 +613,59 @@ export function computeAllTradeMatches(params: {
   return results;
 }
 
+/** Caps counted copies per normalized card name to `wantedQty` across multiple printings so EUR total never overcounts */
+export function computeCappedTradeMatchesTotalEur(items: TradeMatchItem[]): number {
+  const remainingNeed = new Map<string, number>();
+  let total = 0;
+  for (const m of items) {
+    const need = remainingNeed.has(m.normalizedName)
+      ? remainingNeed.get(m.normalizedName)!
+      : Math.max(0, m.wantedQty);
+    if (need <= 0) continue;
+    const take = Math.min(Math.max(0, m.availableQty), need);
+    total += (m.priceEur || 0) * take;
+    remainingNeed.set(m.normalizedName, need - take);
+  }
+  return Math.round(total * 100) / 100;
+}
+
 /** Deterministic lightweight fingerprint used to debounce automatic snapshot sync */
 export function computeTradeBinderFingerprint(
   collection: CardRecord[],
   albums: Album[],
   tradeBinderAlbumId: string
 ): string {
-  const albumName = albums.find((a) => a.id === tradeBinderAlbumId)?.name || 'Trade Binder';
+  const { albumId: effectiveAlbumId, albumName } = resolveEffectiveTradeBinderAlbumId(
+    albums,
+    tradeBinderAlbumId
+  );
   const parts = collection
-    .filter((c) => c.albumId === tradeBinderAlbumId && (c.qty || 0) > 0)
-    .map((c) => `${c.id}:${c.name}:${c.setCode}:${c.qty}:${c.foil ? 1 : 0}:${c.condition}:${Math.round((c.priceEur || 0) * 100)}`)
+    .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
+    .map(
+      (c) =>
+        `${c.id}:${c.name}:${c.printedName || ''}:${c.setCode}:${c.collectorNumber || ''}:${c.language || ''}:${c.qty}:${c.foil ? 1 : 0}:${c.condition}:${Math.round((c.priceEur || 0) * 100)}:${c.image || ''}`
+    )
     .sort();
-  return `${tradeBinderAlbumId}|${albumName}|${parts.join('|')}`;
+  return `${effectiveAlbumId}|${albumName}|${parts.join('|')}`;
 }
 
 export function computeWishlistFingerprint(wishlist: WishlistRecord[]): string {
   const parts = wishlist
     .filter((w) => (w.qty || 0) > 0)
-    .map((w) => `${w.id}:${w.name}:${w.setCode || ''}:${w.qty}:${w.foil ? 1 : 0}:${w.priority || 'media'}:${Math.round((w.priceEur || 0) * 100)}`)
+    .map(
+      (w) =>
+        `${w.id}:${w.name}:${w.printedName || ''}:${w.setCode || ''}:${w.condition || ''}:${w.language || ''}:${w.qty}:${w.foil ? 1 : 0}:${w.priority || 'media'}:${Math.round((w.priceEur || 0) * 100)}:${w.image || ''}`
+    )
     .sort();
   return parts.join('|');
 }
 
 export function computeSharedDecksFingerprint(decks: DeckRecord[], ownerName: string): string {
-  const parts = decks
-    .filter(isDeckVisibleToFriends)
-    .map((d) => `${d.id}:${d.name}:${d.format}:${d.updatedAt}:${d.isPublic ? 1 : 0}:${d.shareWithFriends ? 1 : 0}:${d.mainboard.length}:${d.sideboard.length}`)
+  const parts = selectEligibleFriendSharedDecks(decks)
+    .map(
+      (d) =>
+        `${d.id}:${d.name}:${d.format}:${d.updatedAt}:${d.isPublic ? 1 : 0}:${d.shareWithFriends ? 1 : 0}:${d.mainboard.length}:${d.sideboard.length}`
+    )
     .sort();
   return `${ownerName}|${parts.join('|')}`;
 }

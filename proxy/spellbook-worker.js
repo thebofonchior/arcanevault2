@@ -180,9 +180,30 @@ function logWorkerEvent(level, event, details = {}) {
   }
 }
 
+// Plain-data synchronous isolate reservation map (never holds active I/O Promises across requests)
+const persistentKvInflightMap = new Map();
+
+function combineAbortSignals(timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeoutSignal, externalSignal]);
+  }
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (externalSignal.aborted || timeoutSignal.aborted) {
+    ctrl.abort();
+    return ctrl.signal;
+  }
+  externalSignal.addEventListener('abort', onAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onAbort, { once: true });
+  return ctrl.signal;
+}
+
 /**
  * Uses Cloudflare KV (`env.RATE_LIMIT_KV`) ONLY for persistent daily quotas (1 write/request),
- * while short-window burst limiters run in-memory to avoid saturating the Workers KV Free daily write cap.
+ * reinforced with a synchronous per-isolate reservation floor so concurrent bursts cannot
+ * slip past the quota during async KV read-modify-write windows.
  */
 async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
   const kv = env?.RATE_LIMIT_KV;
@@ -191,17 +212,43 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
     const slot = Math.floor(now / windowMs);
     const kvKey = `rl:${bucketKey}:${slot}`;
     const slotResetMs = (slot + 1) * windowMs;
+
+    if (persistentKvInflightMap.size > 5000) {
+      for (const [k, v] of persistentKvInflightMap.entries()) {
+        if (!v || v.slotResetMs <= now) persistentKvInflightMap.delete(k);
+      }
+    }
+
+    let localEntry = persistentKvInflightMap.get(kvKey);
+    if (!localEntry || localEntry.slotResetMs <= now) {
+      localEntry = { count: 0, slotResetMs };
+      persistentKvInflightMap.set(kvKey, localEntry);
+    }
+
+    // Synchronous atomic check + reservation before yielding to KV I/O
+    if (localEntry.count >= limit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
+      };
+    }
+    localEntry.count += 1;
+    const reservedCount = localEntry.count;
+
     try {
       const raw = await kv.get(kvKey);
-      const current = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
-      if (current >= limit) {
+      const kvCurrent = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+      if (kvCurrent >= limit) {
+        localEntry.count = Math.max(localEntry.count, kvCurrent);
         return {
           allowed: false,
           remaining: 0,
           retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
         };
       }
-      const next = current + 1;
+      const next = Math.max(kvCurrent + 1, reservedCount);
+      localEntry.count = Math.max(localEntry.count, next);
       const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
       await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
       return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0 };
@@ -210,7 +257,12 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
         bucket: bucketKey,
         reason: err instanceof Error ? err.message : String(err),
       });
-      // Fail over to in-memory limiter if KV experiences transient errors
+      // Local synchronous reservation already accounted for this request
+      return {
+        allowed: true,
+        remaining: Math.max(0, limit - reservedCount),
+        retryAfterSec: 0,
+      };
     }
   }
   return checkInMemoryRateLimit(bucketKey, limit, windowMs);
@@ -584,12 +636,23 @@ function normalizeCardNameWorker(name) {
 }
 
 function stripCardLineFormatting(raw) {
-  return clampStr(raw, 220)
+  return clampStr(raw, 260)
     .replace(/^\d+\s*[xX×]?\s+/, '')
+    .replace(/\s+—\s+[\s\S]*$/, '')
     .replace(/\s*\[[^\]]*\]\s*$/g, '')
     .replace(/\s*\((?:CMC|MV|\{|€)[^)]*\)\s*$/i, '')
-    .replace(/\s+—\s+.*$/, '')
+    .replace(/\s*\[[^\]]*\]\s*$/g, '')
     .trim();
+}
+
+function addNormWithFrontFace(set, rawName) {
+  const n = normalizeCardNameWorker(rawName);
+  if (!n) return;
+  set.add(n);
+  if (n.includes('//')) {
+    const front = n.split('//')[0].trim();
+    if (front) set.add(front);
+  }
 }
 
 function parseDeckCardsMeta(cardsRaw) {
@@ -602,7 +665,7 @@ function parseDeckCardsMeta(cardsRaw) {
     return { names, qtyByNorm, canonicalByNorm, formattedLines };
   }
 
-  for (const item of cardsRaw.slice(0, 120)) {
+  for (const item of cardsRaw.slice(0, 180)) {
     if (typeof item === 'string') {
       const line = clampStr(item, 220);
       if (!line) continue;
@@ -708,13 +771,27 @@ function extractScryfallCardCompact(sc) {
   };
 }
 
+function hasBalancedParentheses(str) {
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === '(') depth += 1;
+    else if (str[i] === ')') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
 function buildSafeScryfallQuery(rawQuery, format, colors, budgetMaxEur, isColorlessCommander) {
-  // Strip any model-supplied format/color/game overrides so Worker guardrails always win
-  const cleaned = clampStr(rawQuery, 180)
-    .replace(/\b(?:game|f|format|legal|id|identity|ci)[=:<>!]+[^\s)]+/gi, ' ')
-    .replace(/\beur[<>]=?[^\s)]+/gi, ' ')
+  // Strip any model-supplied format/color/game/price overrides (including negated filters) so Worker guardrails always win
+  let cleaned = clampStr(rawQuery, 180)
+    .replace(/-?\b(?:game|f|format|legal|banned|restricted|id|identity|ci|color|c|usd|eur)[=:<>!]+[^\s)]+/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (cleaned && !hasBalancedParentheses(cleaned)) {
+    cleaned = cleaned.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
 
   const parts = ['game:paper'];
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[format] || '';
@@ -731,7 +808,8 @@ function buildSafeScryfallQuery(rawQuery, format, colors, budgetMaxEur, isColorl
   return parts.join(' ');
 }
 
-async function fetchScryfallSearchWorker(query, limit = 14) {
+async function fetchScryfallSearchWorker(query, limit = 14, signal) {
+  if (signal?.aborted) return [];
   try {
     const url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&order=edhrec&unique=cards`;
     const res = await fetch(url, {
@@ -740,7 +818,7 @@ async function fetchScryfallSearchWorker(query, limit = 14) {
         Accept: 'application/json',
         'User-Agent': 'ArcaneVault/2.0',
       },
-      signal: AbortSignal.timeout(SCRYFALL_WORKER_TIMEOUT_MS),
+      signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
     });
     if (!res.ok) return [];
     const ct = (res.headers.get('Content-Type') || '').toLowerCase();
@@ -759,7 +837,8 @@ async function fetchScryfallSearchWorker(query, limit = 14) {
   }
 }
 
-async function resolveScryfallBatchWorker(names) {
+async function resolveScryfallBatchWorker(names, signal) {
+  if (signal?.aborted) return { ok: false, byNorm: new Map() };
   const unique = [];
   const seen = new Set();
   for (const raw of names) {
@@ -785,7 +864,7 @@ async function resolveScryfallBatchWorker(names) {
         'User-Agent': 'ArcaneVault/2.0',
       },
       body: JSON.stringify({ identifiers: unique }),
-      signal: AbortSignal.timeout(SCRYFALL_WORKER_TIMEOUT_MS),
+      signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
     });
     if (!res.ok) {
       return { ok: false, byNorm: new Map() };
@@ -815,14 +894,17 @@ async function resolveScryfallBatchWorker(names) {
   }
 }
 
-function validateSwapsServerSide(swaps, ctx, scLookup) {
+function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = []) {
   const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(ctx.format);
   const maxCopies = isSingleton ? 1 : 4;
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
   const allowedColors = new Set(ctx.colorIdentity);
   const enforceColorIdentity = Boolean(isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0));
   const enforceDeckColors = enforceColorIdentity || ctx.colorIdentity.length > 0;
-  const lockedNorms = new Set(ctx.lockedCards.map(normalizeCardNameWorker));
+  const lockedNorms = new Set();
+  for (const n of ctx.lockedCards || []) addNormWithFrontFace(lockedNorms, n);
+  const excludedAddNorms = new Set();
+  for (const n of extraExcludedAddNames || []) addNormWithFrontFace(excludedAddNorms, stripCardLineFormatting(n));
   const comboProtectedNorms = new Set();
   const isBracketDowngrade =
     ctx.goal === 'bracket' &&
@@ -830,7 +912,7 @@ function validateSwapsServerSide(swaps, ctx, scLookup) {
     ctx.currentBracket &&
     ctx.targetBracket < ctx.currentBracket;
   if (!isBracketDowngrade && Array.isArray(ctx.includedComboCards)) {
-    for (const n of ctx.includedComboCards) comboProtectedNorms.add(normalizeCardNameWorker(n));
+    for (const n of ctx.includedComboCards) addNormWithFrontFace(comboProtectedNorms, n);
   }
 
   const existingGcSet = new Set((ctx.existingGameChangers || []).map(normalizeCardNameWorker));
@@ -888,8 +970,11 @@ function validateSwapsServerSide(swaps, ctx, scLookup) {
       }
     }
 
-    // 3. Duplicate add or already in deck
+    // 3. Duplicate add, excluded add, or already in deck
     const isBasicAdd = BASIC_LAND_NAMES_WORKER.has(addNorm) || BASIC_LAND_NAMES_WORKER.has(addFront);
+    if (excludedAddNorms.has(addNorm) || excludedAddNorms.has(addFront)) {
+      reasons.push(`"${rawAdd}" è tra le carte escluse/già scartate`);
+    }
     if (!isBasicAdd && (usedAddNorms.has(addNorm) || usedAddNorms.has(addFront))) {
       reasons.push(`"${rawAdd}" è proposta più volte negli swap`);
     }
@@ -903,7 +988,7 @@ function validateSwapsServerSide(swaps, ctx, scLookup) {
 
     // 4. Vault-only goal check
     const ownedInVault = ctx.vaultByNorm.has(addNorm) || ctx.vaultByNorm.has(addFront);
-    if (ctx.goal === 'vault_only' && ctx.vaultByNorm.size > 0 && !isBasicAdd && !ownedInVault) {
+    if (ctx.goal === 'vault_only' && !isBasicAdd && !ownedInVault) {
       reasons.push(`Obiettivo "Solo dal Vault": "${rawAdd}" non è nel Vault fornito`);
     }
 
@@ -916,6 +1001,13 @@ function validateSwapsServerSide(swaps, ctx, scLookup) {
       } else {
         const resNorm = normalizeCardNameWorker(resolvedCard.name);
         const resFront = resNorm.includes('//') ? resNorm.split('//')[0].trim() : resNorm;
+        if (
+          (excludedAddNorms.has(resNorm) || excludedAddNorms.has(resFront)) &&
+          !excludedAddNorms.has(addNorm) &&
+          !excludedAddNorms.has(addFront)
+        ) {
+          reasons.push(`"${resolvedCard.name}" è tra le carte escluse/già scartate`);
+        }
         const resInDeck = Math.max(
           ctx.allDeckQtyByNorm.get(resNorm) || 0,
           ctx.allDeckQtyByNorm.get(resFront) || 0
@@ -999,7 +1091,7 @@ function validateSwapsServerSide(swaps, ctx, scLookup) {
 
 function buildSwapItemSchema(cutEnum) {
   const cutProp =
-    Array.isArray(cutEnum) && cutEnum.length > 0 && cutEnum.length <= 125
+    Array.isArray(cutEnum) && cutEnum.length > 0 && cutEnum.length <= 190
       ? { type: 'string', enum: cutEnum }
       : { type: 'string' };
 
@@ -1139,11 +1231,15 @@ function sanitizeDeckReviewContext(payload) {
   const parsedMain = parseDeckCardsMeta(deckInfo.cards);
   const commanderStr = deckInfo.commander ? clampStr(deckInfo.commander, 720) : null;
   const partnerStr = deckInfo.partnerCommander ? clampStr(deckInfo.partnerCommander, 560) : null;
+  const explicitCommanderName = deckInfo.commanderName ? clampStr(deckInfo.commanderName, 140) : '';
+  const explicitPartnerName = deckInfo.partnerCommanderName ? clampStr(deckInfo.partnerCommanderName, 140) : '';
 
-  // Build full deck qty map (including commanders) so verifier never recommends adding the commander
+  // Build full deck qty map (including commanders) so verifier never recommends adding an existing commander
   const allDeckQtyByNorm = new Map(parsedMain.qtyByNorm);
-  for (const rawCmd of [commanderStr, partnerStr]) {
-    if (!rawCmd) continue;
+  for (const rawCmd of [
+    explicitCommanderName || (commanderStr ? stripCardLineFormatting(commanderStr) : ''),
+    explicitPartnerName || (partnerStr ? stripCardLineFormatting(partnerStr) : ''),
+  ]) {
     const cmdName = stripCardLineFormatting(rawCmd);
     if (!cmdName) continue;
     const n = normalizeCardNameWorker(cmdName);
@@ -1160,8 +1256,19 @@ function sanitizeDeckReviewContext(payload) {
       : [];
   const vaultByNorm = extractVaultNamesMap(vaultList);
 
-  const lockedSet = new Set(lockedCards.map(normalizeCardNameWorker));
-  const cutCandidatesPool = parsedMain.names.filter((n) => !lockedSet.has(normalizeCardNameWorker(n)));
+  const lockedSet = new Set();
+  for (const lc of lockedCards) addNormWithFrontFace(lockedSet, lc);
+  // Keep lockedCards restricted to cards present in the deck to prevent prompt injection via arbitrary strings
+  const safeLockedCards = lockedCards.filter((lc) => {
+    const n = normalizeCardNameWorker(lc);
+    const front = n.includes('//') ? n.split('//')[0].trim() : n;
+    return allDeckQtyByNorm.has(n) || allDeckQtyByNorm.has(front);
+  });
+  const cutCandidatesPool = parsedMain.names.filter((n) => {
+    const norm = normalizeCardNameWorker(n);
+    const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+    return !lockedSet.has(norm) && !lockedSet.has(front);
+  });
   const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(format);
   const minDeckTarget = format === 'Commander' ? 100 : format === 'Casual' ? 40 : 60;
   const totalMainCards = Number.isFinite(Number(deckInfo.totalMainCards))
@@ -1172,7 +1279,7 @@ function sanitizeDeckReviewContext(payload) {
       ? totalMainCards < minDeckTarget
         ? ['', ...cutCandidatesPool]
         : [...cutCandidatesPool, '']
-      : [];
+      : [''];
 
   const safeCategories = Array.isArray(payload.balanceSummary?.categories)
     ? payload.balanceSummary.categories.slice(0, 12).map((c) => ({
@@ -1262,7 +1369,7 @@ function sanitizeDeckReviewContext(payload) {
     hasCommander: Boolean(commanderStr || partnerStr),
     archetype,
     userNotes,
-    lockedCards,
+    lockedCards: safeLockedCards,
     commanderStr,
     partnerStr,
     deckName: clampStr(deckInfo.name, 80),
@@ -1328,7 +1435,7 @@ function buildDeckReviewPrompt(payload, retrievedCandidates = []) {
         : '';
   const lockNote =
     ctx.lockedCards.length > 0
-      ? `CARTE INTOCCABILI (NON TAGLIARE MAI): ${ctx.lockedCards.join(', ')}.`
+      ? 'CARTE INTOCCABILI (NON TAGLIARE MAI): rispetta rigorosamente tutte le carte presenti nel campo JSON "lockedCards" (sono già escluse dallo schema cut).'
       : '';
   const comboNote =
     ctx.includedCombos.length > 0 && !(ctx.goal === 'bracket' && ctx.currentBracket && ctx.targetBracket < ctx.currentBracket)
@@ -1445,7 +1552,7 @@ function buildDeepPlannerPrompt(ctx) {
     playabilitySummary: ctx.playabilitySummary,
     bracketDetails: ctx.bracketDetails,
     almostIncludedCombos: ctx.almostIncludedCombos.length > 0 ? ctx.almostIncludedCombos : undefined,
-    cards: ctx.parsedMain.formattedLines.slice(0, 100),
+    cards: ctx.parsedMain.formattedLines.slice(0, 180),
   });
 
   return {
@@ -1508,9 +1615,13 @@ async function callGeminiStructured(
   const overallBudgetMs = options.overallBudgetMs || AI_OVERALL_BUDGET_MS;
   const perAttemptTimeoutMs = options.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS;
   const thinkingLevel = options.thinkingLevel || 'medium';
+  const externalSignal = options.signal;
   const deadlineMs = Date.now() + overallBudgetMs;
 
   for (const model of models) {
+    if (externalSignal?.aborted) {
+      return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
+    }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs < 3500) {
       attempts.push(`${model}:budget`);
@@ -1546,7 +1657,7 @@ async function callGeminiStructured(
             max_output_tokens: maxOutputTokens,
           },
         }),
-        signal: AbortSignal.timeout(attemptTimeoutMs),
+        signal: combineAbortSignals(attemptTimeoutMs, externalSignal),
       });
 
       if (!upstream.ok) {
@@ -1605,6 +1716,9 @@ async function callGeminiStructured(
       }
       return { ok: true, model, data: parsed };
     } catch (err) {
+      if (externalSignal?.aborted) {
+        return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
+      }
       attempts.push(`${model}:err`);
       logWorkerEvent('warn', 'gemini_request_exception', {
         model,
@@ -1633,7 +1747,8 @@ async function runVerifyAndRepairReview(
   reviewData,
   retrievedCandidates,
   deadlineMs,
-  onStage
+  onStage,
+  signal
 ) {
   const rawSwaps = Array.isArray(reviewData?.swaps) ? reviewData.swaps.slice(0, 10) : [];
   if (rawSwaps.length === 0) {
@@ -1641,7 +1756,7 @@ async function runVerifyAndRepairReview(
   }
 
   onStage?.('verifying', 'Verifica rigorosa di legalità, colori, budget e Bracket su Scryfall...');
-  const scLookup = await resolveScryfallBatchWorker(rawSwaps.map((s) => s?.add || ''));
+  const scLookup = await resolveScryfallBatchWorker(rawSwaps.map((s) => s?.add || ''), signal);
   const { validSwaps, invalidEntries } = validateSwapsServerSide(rawSwaps, ctx, scLookup);
 
   if (invalidEntries.length === 0) {
@@ -1653,12 +1768,12 @@ async function runVerifyAndRepairReview(
   }
 
   const remainingMs = deadlineMs - Date.now();
-  if (remainingMs < 11000) {
-    // Not enough budget for repair pass: keep valid swaps + attach remaining if Scryfall wasn't reachable
+  if (remainingMs < 11000 || signal?.aborted) {
+    // Not enough budget for repair pass: always drop swaps that failed local or Scryfall validation
     return {
-      review: { ...reviewData, swaps: scLookup.ok ? validSwaps : rawSwaps },
+      review: { ...reviewData, swaps: validSwaps },
       repairedCount: 0,
-      verifiedOnServer: scLookup.ok,
+      verifiedOnServer: scLookup.ok && validSwaps.length > 0,
     };
   }
 
@@ -1739,19 +1854,20 @@ async function runVerifyAndRepairReview(
       thinkingLevel: 'medium',
       overallBudgetMs: Math.max(10000, deadlineMs - Date.now()),
       perAttemptTimeoutMs: Math.min(26000, Math.max(10000, deadlineMs - Date.now())),
+      signal,
     }
   );
 
   if (!repairRes.ok || !Array.isArray(repairRes.data?.replacements)) {
     return {
-      review: { ...reviewData, swaps: validSwaps.length > 0 ? validSwaps : rawSwaps },
+      review: { ...reviewData, swaps: validSwaps },
       repairedCount: 0,
-      verifiedOnServer: scLookup.ok,
+      verifiedOnServer: scLookup.ok && validSwaps.length > 0,
     };
   }
 
   const repairedRaw = repairRes.data.replacements.slice(0, invalidEntries.length + 1);
-  const repairLookup = await resolveScryfallBatchWorker(repairedRaw.map((s) => s?.add || ''));
+  const repairLookup = await resolveScryfallBatchWorker(repairedRaw.map((s) => s?.add || ''), signal);
   const mergedLookup = {
     ok: scLookup.ok && repairLookup.ok,
     byNorm: new Map([...scLookup.byNorm, ...repairLookup.byNorm]),
@@ -1769,11 +1885,11 @@ async function runVerifyAndRepairReview(
   return {
     review: { ...reviewData, swaps: revalidated.validSwaps },
     repairedCount,
-    verifiedOnServer: mergedLookup.ok,
+    verifiedOnServer: mergedLookup.ok && revalidated.validSwaps.length > 0,
   };
 }
 
-async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
+async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) {
   const ctx = sanitizeDeckReviewContext(payload);
   const isDeep = ctx.analysisMode === 'deep';
   const totalBudgetMs = isDeep ? AI_DEEP_OVERALL_BUDGET_MS : AI_OVERALL_BUDGET_MS;
@@ -1796,8 +1912,13 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
         thinkingLevel: 'medium',
         overallBudgetMs: Math.min(32000, Math.max(10000, deadlineMs - Date.now() - 45000)),
         perAttemptTimeoutMs: 26000,
+        signal,
       }
     );
+
+    if (signal?.aborted) {
+      return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
+    }
 
     // STAGE 2: Execute real Scryfall queries + card lookups (0 Gemini quota!)
     if (planRes.ok && planRes.data) {
@@ -1806,6 +1927,12 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
         : [];
       const lookupNames = sanitizeStringArray(planRes.data.lookupCardNames, 8, 100);
       const isColorlessCmd = ctx.isSingleton && ctx.hasCommander && ctx.colorIdentity.length === 0;
+      const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
+      const allowedColors = new Set(ctx.colorIdentity);
+      const enforceDeckColors = Boolean(
+        (ctx.isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0)) ||
+          ctx.colorIdentity.length > 0
+      );
 
       onStage?.(
         'retrieving',
@@ -1820,6 +1947,29 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
         const maxAllowed = ctx.isSingleton ? 1 : 4;
         const inDeck = Math.max(ctx.allDeckQtyByNorm.get(norm) || 0, ctx.allDeckQtyByNorm.get(front) || 0);
         if (!BASIC_LAND_NAMES_WORKER.has(norm) && inDeck >= maxAllowed) return;
+        // Enforce format legality for both search queries and lookupCardNames
+        if (sfFmt && c.legalities) {
+          const st = c.legalities[sfFmt];
+          if (st === 'banned' || st === 'not_legal') return;
+        }
+        // Enforce color identity
+        if (enforceDeckColors) {
+          const ci = Array.isArray(c.colorIdentity) ? c.colorIdentity : [];
+          if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !allowedColors.has(col))) {
+            return;
+          }
+        }
+        // Enforce budget cap (unless owned in Vault)
+        const ownedInVault = ctx.vaultByNorm.has(norm) || ctx.vaultByNorm.has(front);
+        if (
+          ctx.budgetMaxEur &&
+          ctx.budgetMaxEur > 0 &&
+          !ownedInVault &&
+          c.priceEur !== null &&
+          c.priceEur > ctx.budgetMaxEur * 1.15
+        ) {
+          return;
+        }
         // Filter out Game Changers when aiming for Bracket 1 or 2
         if (ctx.format === 'Commander' && ctx.goal === 'bracket' && ctx.targetBracket <= 2 && c.isGameChanger) {
           return;
@@ -1830,7 +1980,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
       };
 
       for (let qi = 0; qi < rawQueries.length; qi++) {
-        if (deadlineMs - Date.now() < 38000) break;
+        if (signal?.aborted || deadlineMs - Date.now() < 38000) break;
         const qObj = rawQueries[qi];
         const safeQ = buildSafeScryfallQuery(
           qObj?.query || '',
@@ -1840,15 +1990,15 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
           isColorlessCmd
         );
         plannerQueries.push({ purpose: clampStr(qObj?.purpose, 80), query: safeQ });
-        const found = await fetchScryfallSearchWorker(safeQ, 14);
+        const found = await fetchScryfallSearchWorker(safeQ, 14, signal);
         for (const c of found) addCandidate(c);
-        if (qi < rawQueries.length - 1) {
+        if (qi < rawQueries.length - 1 && !signal?.aborted) {
           await new Promise((r) => setTimeout(r, 85));
         }
       }
 
-      if (lookupNames.length > 0 && deadlineMs - Date.now() > 35000) {
-        const lookedUp = await resolveScryfallBatchWorker(lookupNames);
+      if (lookupNames.length > 0 && !signal?.aborted && deadlineMs - Date.now() > 35000) {
+        const lookedUp = await resolveScryfallBatchWorker(lookupNames, signal);
         if (lookedUp.ok) {
           for (const c of lookedUp.byNorm.values()) addCandidate(c);
         }
@@ -1856,6 +2006,10 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
 
       retrievedCandidates = Array.from(dedupByNorm.values());
     }
+  }
+
+  if (signal?.aborted) {
+    return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
   }
 
   // STAGE 3: Synthesis (Fast: thinking=medium, Deep: thinking=high with real Scryfall candidates)
@@ -1878,6 +2032,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
       thinkingLevel: isDeep ? 'high' : 'medium',
       overallBudgetMs: synthBudgetMs,
       perAttemptTimeoutMs: isDeep ? AI_DEEP_PER_ATTEMPT_TIMEOUT_MS : AI_PER_ATTEMPT_TIMEOUT_MS,
+      signal,
     }
   );
 
@@ -1893,7 +2048,8 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage) {
     synthRes.data,
     retrievedCandidates,
     deadlineMs,
-    onStage
+    onStage,
+    signal
   );
 
   return {
@@ -1935,11 +2091,16 @@ function buildSwapRerollRequest(payload) {
     ctx.goal === 'vault_only' ? 'Scegli SOLO dalla lista vaultPool!' : '',
     'NON proporre alcuna carta presente in excludeAddNames né già nel mazzo.',
     keepSameCut && rejectedCutClean
-      ? `Mantieni lo stesso taglio ("cut": "${rejectedCutClean}") e proponi una nuova carta migliore da aggiungere.`
+      ? 'Mantieni lo stesso taglio indicato in "rejectedSwap.cut" (già vincolato nello schema) e proponi una nuova carta migliore da aggiungere.'
       : 'Puoi cambiare sia la carta da tagliare (scegliendola dal mainboard, mai da lockedCards) sia quella da aggiungere.',
   ]
     .filter(Boolean)
     .join('\n');
+
+  const rejectedAddClean = stripCardLineFormatting(rejectedSwap.add || '');
+  const mergedExcludeAddNames = Array.from(
+    new Set([...excludeAddNames, ...(rejectedAddClean ? [rejectedAddClean] : [])])
+  );
 
   const userPrompt = JSON.stringify({
     name: ctx.deckName,
@@ -1953,19 +2114,20 @@ function buildSwapRerollRequest(payload) {
     synergyProfile: ctx.synergyProfile,
     rejectedSwap: {
       cut: rejectedCutClean,
-      add: stripCardLineFormatting(rejectedSwap.add || ''),
+      add: rejectedAddClean,
       category: clampStr(rejectedSwap.category, 40),
       reason: clampStr(rejectedSwap.reason, 220),
     },
     rejectReason,
-    excludeAddNames,
+    excludeAddNames: mergedExcludeAddNames,
     lockedCards: ctx.lockedCards,
-    cards: ctx.parsedMain.formattedLines.slice(0, 100),
+    cards: ctx.parsedMain.formattedLines.slice(0, 180),
     vaultPool: ctx.vaultList.slice(0, 60),
   });
 
   return {
     ctx,
+    excludeAddNames: mergedExcludeAddNames,
     schema: buildSwapRerollSchema(cutEnum),
     systemInstruction,
     userPrompt,
@@ -2019,7 +2181,7 @@ function buildDeckFollowupRequest(payload) {
       colorIdentity: ctx.colorIdentity,
       synergyProfile: ctx.synergyProfile,
       roleCounts: ctx.safeCategories,
-      cards: ctx.parsedMain.formattedLines.slice(0, 100),
+      cards: ctx.parsedMain.formattedLines.slice(0, 180),
     },
     reviewSummary: reviewContext,
     conversationHistory: history,
@@ -2421,35 +2583,53 @@ async function proxyFirebaseAuthHelper(request, url, env) {
   });
 }
 
-function createSseStreamResponse(aiHeaders, runPipeline) {
+function createSseStreamResponse(aiHeaders, runPipeline, requestSignal) {
   const encoder = new TextEncoder();
+  const streamAbort = new AbortController();
+  const onReqAbort = () => streamAbort.abort();
+  if (requestSignal) {
+    if (requestSignal.aborted) {
+      streamAbort.abort();
+    } else {
+      requestSignal.addEventListener('abort', onReqAbort, { once: true });
+    }
+  }
   const stream = new ReadableStream({
     async start(controller) {
       const sendEvent = (event, data) => {
+        if (streamAbort.signal.aborted) return;
         try {
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
         } catch {
-          // client disconnected
+          streamAbort.abort();
         }
       };
       try {
-        await runPipeline(sendEvent);
+        await runPipeline(sendEvent, streamAbort.signal);
       } catch (err) {
-        logWorkerEvent('error', 'ai_sse_exception', {
-          reason: err instanceof Error ? err.message : String(err),
-        });
-        sendEvent('error', {
-          error: 'GEMINI_ERROR',
-          message: 'Errore imprevisto durante l’elaborazione AI.',
-          status: 502,
-        });
+        if (!streamAbort.signal.aborted) {
+          logWorkerEvent('error', 'ai_sse_exception', {
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          sendEvent('error', {
+            error: 'GEMINI_ERROR',
+            message: 'Errore imprevisto durante l’elaborazione AI.',
+            status: 502,
+          });
+        }
       } finally {
+        if (requestSignal) {
+          requestSignal.removeEventListener('abort', onReqAbort);
+        }
         try {
           controller.close();
         } catch {
           // ignore
         }
       }
+    },
+    cancel() {
+      streamAbort.abort();
     },
   });
 
@@ -2804,6 +2984,20 @@ export default {
         if (!payload || typeof payload !== 'object' || !payload.deck || !Array.isArray(payload.deck.cards)) {
           return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, corsHeaders);
         }
+        if (
+          payload.goal === 'vault_only' &&
+          (!Array.isArray(payload.vaultPool) || payload.vaultPool.length === 0)
+        ) {
+          return jsonResponse(
+            {
+              error: 'EMPTY_VAULT_POOL',
+              message:
+                'Obiettivo "Solo dal Vault" selezionato ma nessuna carta idonea del tuo Vault è disponibile per questo mazzo.',
+            },
+            400,
+            corsHeaders
+          );
+        }
 
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
@@ -2814,39 +3008,45 @@ export default {
           (request.headers.get('Accept') || '').toLowerCase().includes('text/event-stream');
 
         if (wantsStream) {
-          return createSseStreamResponse(aiHeaders, async (sendEvent) => {
-            const result = await executeDeckReviewPipeline(
-              gate.apiKey,
-              env,
-              payload,
-              (stage, message, detail) => {
-                sendEvent('stage', { stage, message, detail });
+          return createSseStreamResponse(
+            aiHeaders,
+            async (sendEvent, streamSignal) => {
+              const result = await executeDeckReviewPipeline(
+                gate.apiKey,
+                env,
+                payload,
+                (stage, message, detail) => {
+                  sendEvent('stage', { stage, message, detail });
+                },
+                streamSignal
+              );
+              if (streamSignal?.aborted) return;
+              if (!result.ok) {
+                sendEvent('error', {
+                  error:
+                    result.status === 429
+                      ? 'RATE_LIMITED'
+                      : result.status === 503
+                        ? 'GEMINI_MISCONFIGURED'
+                        : 'GEMINI_ERROR',
+                  message: result.error,
+                  status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+                });
+                return;
               }
-            );
-            if (!result.ok) {
-              sendEvent('error', {
-                error:
-                  result.status === 429
-                    ? 'RATE_LIMITED'
-                    : result.status === 503
-                      ? 'GEMINI_MISCONFIGURED'
-                      : 'GEMINI_ERROR',
-                message: result.error,
-                status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+              sendEvent('done', {
+                ok: true,
+                model: result.model,
+                review: result.review,
+                meta: result.meta,
               });
-              return;
-            }
-            sendEvent('done', {
-              ok: true,
-              model: result.model,
-              review: result.review,
-              meta: result.meta,
-            });
-          });
+            },
+            request.signal
+          );
         }
 
         try {
-          const result = await executeDeckReviewPipeline(gate.apiKey, env, payload);
+          const result = await executeDeckReviewPipeline(gate.apiKey, env, payload, undefined, request.signal);
 
           if (!result.ok) {
             return jsonResponse(
@@ -2900,6 +3100,20 @@ export default {
         if (!payload || typeof payload !== 'object' || !payload.deck || !Array.isArray(payload.deck.cards)) {
           return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, corsHeaders);
         }
+        if (
+          payload.goal === 'vault_only' &&
+          (!Array.isArray(payload.vaultPool) || payload.vaultPool.length === 0)
+        ) {
+          return jsonResponse(
+            {
+              error: 'EMPTY_VAULT_POOL',
+              message:
+                'Obiettivo "Solo dal Vault" selezionato ma nessuna carta idonea del tuo Vault è disponibile per questo mazzo.',
+            },
+            400,
+            corsHeaders
+          );
+        }
 
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
@@ -2913,7 +3127,7 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', overallBudgetMs: 42000, perAttemptTimeoutMs: 28000 }
+            { thinkingLevel: 'medium', overallBudgetMs: 36000, perAttemptTimeoutMs: 22000, signal: request.signal }
           );
           if (!result.ok) {
             return jsonResponse(
@@ -2931,17 +3145,66 @@ export default {
             );
           }
 
-          let finalSwap = result.data?.swap;
-          if (finalSwap?.add) {
-            const scLookup = await resolveScryfallBatchWorker([finalSwap.add]);
-            const check = validateSwapsServerSide([finalSwap], spec.ctx, scLookup);
+          let finalSwap = null;
+          let finalNote = result.data?.note || '';
+          const candidateSwap = result.data?.swap;
+          if (candidateSwap?.add) {
+            const scLookup = await resolveScryfallBatchWorker([candidateSwap.add], request.signal);
+            const check = validateSwapsServerSide(
+              [candidateSwap],
+              spec.ctx,
+              scLookup,
+              spec.excludeAddNames
+            );
             if (check.validSwaps.length > 0) {
               finalSwap = check.validSwaps[0];
+            } else {
+              const failReasons = check.invalidEntries[0]?.reasons || ['Swap fuori vincolo'];
+              const retryExclude = Array.from(
+                new Set([...spec.excludeAddNames, stripCardLineFormatting(candidateSwap.add)])
+              );
+              const repairUserPrompt = JSON.stringify({
+                ...JSON.parse(spec.userPrompt),
+                excludeAddNames: retryExclude,
+                previousInvalidAttempt: {
+                  cut: candidateSwap.cut || '',
+                  add: candidateSwap.add || '',
+                  errors: failReasons,
+                },
+              });
+              const repairRes = await callGeminiStructured(
+                gate.apiKey,
+                getGeminiModelChain(env, 'fast'),
+                `${spec.systemInstruction}\nATTENZIONE: il tentativo precedente è stato scartato (${failReasons.join('; ')}). Scegli una carta diversa e 100% legale.`,
+                repairUserPrompt,
+                spec.schema,
+                { thinkingLevel: 'medium', overallBudgetMs: 22000, perAttemptTimeoutMs: 20000, signal: request.signal }
+              );
+              const repairedSwap = repairRes.ok ? repairRes.data?.swap : null;
+              if (repairedSwap?.add) {
+                const repairLookup = await resolveScryfallBatchWorker([repairedSwap.add], request.signal);
+                const recheck = validateSwapsServerSide(
+                  [repairedSwap],
+                  spec.ctx,
+                  repairLookup,
+                  retryExclude
+                );
+                if (recheck.validSwaps.length > 0) {
+                  finalSwap = recheck.validSwaps[0];
+                  finalNote = repairRes.data?.note || finalNote;
+                } else {
+                  finalNote =
+                    recheck.invalidEntries[0]?.reasons?.join(' · ') ||
+                    'Nessuna alternativa valida trovata nel rispetto di formato, colori e budget.';
+                }
+              } else {
+                finalNote = failReasons.join(' · ');
+              }
             }
           }
 
           return jsonResponse(
-            { ok: true, model: result.model, swap: finalSwap, note: result.data?.note || '' },
+            { ok: true, model: result.model, swap: finalSwap, note: finalNote },
             200,
             aiHeaders
           );

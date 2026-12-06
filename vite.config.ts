@@ -1,9 +1,28 @@
-import { defineConfig } from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+/** Stamps a unique build hash into dist/sw.js so each deployment cleanly rotates PWA Cache Storage */
+function stampServiceWorkerVersion(): Plugin {
+  return {
+    name: 'arcane-vault-sw-version',
+    apply: 'build',
+    closeBundle() {
+      const swDist = path.resolve(process.cwd(), 'dist', 'sw.js');
+      if (!fs.existsSync(swDist)) return;
+      const hash = Date.now().toString(36);
+      const raw = fs.readFileSync(swDist, 'utf8');
+      if (raw.includes('__SW_BUILD_HASH__')) {
+        fs.writeFileSync(swDist, raw.replace(/__SW_BUILD_HASH__/g, hash), 'utf8');
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), stampServiceWorkerVersion()],
   server: {
     proxy: {
       '/api/spellbook': {

@@ -38,6 +38,7 @@ import {
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  mapScryfallLangToCardLanguage,
   matchesSearchQuery,
   normalizeCardName,
   resolveColorHex,
@@ -144,8 +145,13 @@ export const CollectionPage: React.FC = () => {
   useEffect(() => {
     if (metaHydrated && activeAlbum !== 'ALL' && !albums.some((x) => x.id === activeAlbum)) {
       setActiveAlbum('ALL');
+      if (searchParams.has('album')) {
+        const next = new URLSearchParams(searchParams);
+        next.delete('album');
+        setSearchParams(next, { replace: true });
+      }
     }
-  }, [metaHydrated, activeAlbum, albums]);
+  }, [metaHydrated, activeAlbum, albums, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (bulkDeckId && !decks.some((d) => d.id === bulkDeckId)) {
@@ -468,11 +474,25 @@ export const CollectionPage: React.FC = () => {
     const chosen = collection.filter((c) => selectedIds.has(c.id));
     if (!chosen.length) return;
     const nextMain = [...targetDeck.mainboard];
+    const cmdNorms = new Set<string>();
+    for (const cmd of [targetDeck.commander, targetDeck.partnerCommander]) {
+      if (!cmd) continue;
+      const cn = normalizeCardName(cmd.name);
+      cmdNorms.add(cn);
+      if (cn.includes('//')) cmdNorms.add(cn.split('//')[0].trim());
+    }
+    let addedCount = 0;
     for (const c of chosen) {
       const norm = normalizeCardName(c.name);
-      const idx = nextMain.findIndex((x) => normalizeCardName(x.name) === norm);
+      const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+      if (cmdNorms.has(norm) || cmdNorms.has(front)) continue;
+      const idx = nextMain.findIndex((x) => {
+        const xn = normalizeCardName(x.name);
+        const xf = xn.includes('//') ? xn.split('//')[0].trim() : xn;
+        return xn === norm || xf === front;
+      });
       if (idx >= 0) {
-        nextMain[idx] = { ...nextMain[idx], qty: (nextMain[idx].qty || 1) + 1 };
+        nextMain[idx] = { ...nextMain[idx], qty: Math.min(999, (nextMain[idx].qty || 1) + 1) };
       } else {
         nextMain.push({
           id: generateId('dc'),
@@ -499,12 +519,17 @@ export const CollectionPage: React.FC = () => {
           edhrecUrl: c.edhrecUrl,
         });
       }
+      addedCount++;
+    }
+    if (addedCount === 0) {
+      addToast('Le carte selezionate sono già Comandanti in questo mazzo.', 'info');
+      return;
     }
     setBulkBusy(true);
     try {
       await saveDeck({ ...targetDeck, mainboard: nextMain });
       setSelectedIds(new Set());
-      addToast(`${chosen.length} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
+      addToast(`${addedCount} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
     } catch {
       // Error toast already emitted by useVaultStore.saveDeck
     } finally {
@@ -526,7 +551,7 @@ export const CollectionPage: React.FC = () => {
         ...base,
         albumId: unownedTargetAlbum || albums[0]?.id || 'album_main',
         condition: 'NM',
-        language: 'IT',
+        language: mapScryfallLangToCardLanguage(sc.lang),
         qty: 1,
       });
       addToast(`"${sc.name}"${isFoil ? ' (Foil)' : ''} aggiunta alla Collezione!`, 'success');
@@ -1006,7 +1031,7 @@ export const CollectionPage: React.FC = () => {
 
         {/* Always-Visible Bulk Bar when selectMode is ON */}
         {selectMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-950/70 border border-indigo-500/40 text-xs mobile-tablet:sticky mobile-tablet:top-16 mobile-tablet:z-30 mobile-tablet:backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-indigo-950/70 border border-indigo-500/40 text-xs mobile-tablet:sticky mobile-tablet:top-[calc(3.5rem+env(safe-area-inset-top))] mobile-tablet:z-30 mobile-tablet:backdrop-blur-md">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-bold text-indigo-100">{selectedIds.size} selezionate</span>
               <button

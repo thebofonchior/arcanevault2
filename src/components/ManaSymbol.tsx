@@ -216,9 +216,10 @@ export const ManaCost: React.FC<{ cost?: string; size?: 'xs' | 'sm' | 'md' }> = 
   cost,
   size = 'sm',
 }) => {
-  if (!cost) return null;
-  if (cost.includes('//')) {
-    const halves = cost
+  if (typeof cost !== 'string' || !cost) return null;
+  const safeCost = cost.slice(0, 120);
+  if (safeCost.includes('//')) {
+    const halves = safeCost
       .split('//')
       .map((part) => extractManaSymbols(part))
       .filter((syms) => syms.length > 0);
@@ -240,7 +241,7 @@ export const ManaCost: React.FC<{ cost?: string; size?: 'xs' | 'sm' | 'md' }> = 
       </span>
     );
   }
-  const symbols = extractManaSymbols(cost);
+  const symbols = extractManaSymbols(safeCost);
   if (!symbols.length) return null;
   return (
     <span className="inline-flex items-center gap-0.5 flex-wrap">
@@ -291,8 +292,8 @@ export const OracleText: React.FC<{
   size?: 'xs' | 'sm';
   className?: string;
 }> = ({ text, size = 'xs', className = '' }) => {
-  if (!text) return null;
-  const lines = text.split('\n');
+  if (typeof text !== 'string' || !text) return null;
+  const lines = text.slice(0, 4000).split('\n').slice(0, 80);
 
   return (
     <div className={`space-y-1.5 leading-relaxed ${className}`}>

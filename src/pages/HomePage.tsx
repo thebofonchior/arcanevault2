@@ -24,9 +24,11 @@ import {
   getCardImageUrl,
   getFallbackCardSvg,
   handleCardImgError,
+  mapScryfallLangToCardLanguage,
   normalizeCardName,
   resolveColorHex,
   sanitizeExternalUrl,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   buildEdhrecCombosUrl,
@@ -224,11 +226,12 @@ export const HomePage: React.FC = () => {
   const albumStatsMap = useMemo(() => {
     const map = new Map<string, { copies: number; val: number }>();
     for (const c of collection) {
-      const prev = map.get(c.albumId) || { copies: 0, val: 0 };
+      const aid = c.albumId || 'album_main';
+      const prev = map.get(aid) || { copies: 0, val: 0 };
       const q = c.qty || 1;
       prev.copies += q;
       prev.val += (c.priceEur || 0) * q;
-      map.set(c.albumId, prev);
+      map.set(aid, prev);
     }
     return map;
   }, [collection]);
@@ -266,7 +269,7 @@ export const HomePage: React.FC = () => {
           await addCard({
             ...base,
             condition: 'NM',
-            language: 'IT',
+            language: mapScryfallLangToCardLanguage(resolvedSc.lang),
             qty: 1,
             albumId: albums[0]?.id || 'album_main',
           });
@@ -284,7 +287,7 @@ export const HomePage: React.FC = () => {
             imageBack: dailyCard.imageBack,
             foil: false,
             condition: 'NM',
-            language: 'IT',
+            language: dailyCard.printedName && dailyCard.printedName !== dailyCard.name ? 'IT' : 'EN',
             qty: 1,
             priceEur: dailyCard.priceEur,
             initialPrice: dailyCard.priceEur,
@@ -654,9 +657,9 @@ export const HomePage: React.FC = () => {
                 >
                   <img
                     src={
-                      dailyCardFlipped && sanitizeExternalUrl(dailyCard.imageBack)
-                        ? sanitizeExternalUrl(dailyCard.imageBack)
-                        : sanitizeExternalUrl(dailyCard.image) || getFallbackCardSvg(dailyCard.name)
+                      dailyCardFlipped && sanitizeScryfallImageUrl(dailyCard.imageBack)
+                        ? sanitizeScryfallImageUrl(dailyCard.imageBack)
+                        : sanitizeScryfallImageUrl(dailyCard.image) || getFallbackCardSvg(dailyCard.name)
                     }
                     alt={dailyCard.name}
                     referrerPolicy="no-referrer"
@@ -669,7 +672,7 @@ export const HomePage: React.FC = () => {
                     </span>
                   )}
                 </button>
-                {dailyCard.imageBack && (
+                {sanitizeScryfallImageUrl(dailyCard.imageBack) && (
                   <button
                     type="button"
                     onClick={() => setDailyCardFlipped((f) => !f)}

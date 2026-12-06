@@ -21,6 +21,7 @@ import {
   getCardColorCategory,
   getPrimaryCardTypeLabel,
   isLandCard,
+  mapScryfallLangToCardLanguage,
   matchesSearchQuery,
   resolveColorHex,
 } from '../lib/mtgUtils';
@@ -50,6 +51,8 @@ export const StatsPage: React.FC = () => {
   const location = useLocation();
   const collection = useVaultStore((s) => s.collection);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
+  const syncFromCache = useVaultStore((s) => s.syncFromCache);
+  const isDemo = useVaultStore((s) => s.isDemo);
   const albums = useVaultStore((s) => s.meta.albums);
   const valueHistory = useVaultStore((s) => s.meta.valueHistory);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -91,16 +94,21 @@ export const StatsPage: React.FC = () => {
     }
   }, [albums, recvTargetAlbum]);
 
-  // Auto-record today's snapshot ONLY after both meta & collection hydrate on Stats page
+  // Auto-record today's snapshot ONLY after live server hydration (skip stale cache snapshots)
   const snapshotRecordedRef = useRef(false);
   useEffect(() => {
-    if (metaHydrated && collection.length > 0 && !snapshotRecordedRef.current) {
+    if (
+      metaHydrated &&
+      (isDemo || !syncFromCache) &&
+      collection.length > 0 &&
+      !snapshotRecordedRef.current
+    ) {
       snapshotRecordedRef.current = true;
       recordValueSnapshot().catch(() => {
         // Non-fatal snapshot failure
       });
     }
-  }, [metaHydrated, collection.length, recordValueSnapshot]);
+  }, [metaHydrated, isDemo, syncFromCache, collection.length, recordValueSnapshot]);
 
   // Debounced Scryfall search for Trade Receive side
   useEffect(() => {
@@ -284,8 +292,8 @@ export const StatsPage: React.FC = () => {
           ...scryfallToCardBase(r.sc, false, priceSettings),
           albumId: recvTargetAlbum || albums[0]?.id || 'album_main',
           condition: 'NM',
-          language: 'IT',
-          qty: r.qty,
+          language: mapScryfallLangToCardLanguage(r.sc.lang),
+          qty: Math.max(1, Math.min(9999, Math.round(Number(r.qty) || 1))),
           priceEur: r.priceEur,
           initialPrice: r.priceEur,
         }))

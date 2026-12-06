@@ -246,6 +246,8 @@ const IT_TRIBE_ALIASES: Record<string, string> = {
   druidi: 'Druid',
   bestie: 'Beast',
   lupi: 'Wolf',
+  'lupi mannari': 'Werewolf',
+  'lupo mannaro': 'Werewolf',
   lupi_mannari: 'Werewolf',
   scheletri: 'Skeleton',
   guerrieri: 'Warrior',
@@ -290,10 +292,24 @@ function extractCreatureSubtypes(typeLine?: string): string[] {
     if (parts.length < 2) continue;
     const left = parts[0].toLowerCase();
     if (!/\b(creature|kindred|tribal)\b/.test(left)) continue;
-    const rightTokens = parts.slice(1).join(' ').trim().split(/\s+/);
-    for (const tok of rightTokens) {
-      const clean = tok.replace(/[^a-zA-Z]/g, '').toLowerCase();
-      const canonical = TRIBE_MAP_LOWER.get(clean);
+    const rightTokens = parts
+      .slice(1)
+      .join(' ')
+      .trim()
+      .split(/\s+/)
+      .map((tok) => tok.replace(/[^a-zA-Z]/g, '').toLowerCase())
+      .filter(Boolean);
+    for (let i = 0; i < rightTokens.length; i++) {
+      if (i + 1 < rightTokens.length) {
+        const pair = `${rightTokens[i]} ${rightTokens[i + 1]}`;
+        const multiCanonical = TRIBE_MAP_LOWER.get(pair);
+        if (multiCanonical) {
+          if (!out.includes(multiCanonical)) out.push(multiCanonical);
+          i += 1;
+          continue;
+        }
+      }
+      const canonical = TRIBE_MAP_LOWER.get(rightTokens[i]);
       if (canonical && !out.includes(canonical)) {
         out.push(canonical);
       }
@@ -306,22 +322,28 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const IRREGULAR_TRIBE_PLURALS: Record<string, string> = {
+  elf: 'elves',
+  wolf: 'wolves',
+  werewolf: 'werewolves',
+  dwarf: 'dwarves',
+  mouse: 'mice',
+  fox: 'foxes',
+  sphinx: 'sphinxes',
+  hero: 'heroes',
+  fungus: 'fungi',
+  'time lord': 'time lords',
+};
+
 function detectTribeMentionsInText(text: string): string[] {
   if (!text) return [];
   const low = text.toLowerCase();
   const found: string[] = [];
   for (const [lowTribe, canonical] of TRIBE_MAP_LOWER.entries()) {
     if (lowTribe.length < 3) continue;
-    // Match singular or simple plural ("Vampire" / "Vampires", "Elf" / "Elves", "Ally" / "Allies")
-    const plural = lowTribe === 'elf'
-      ? 'elves'
-      : lowTribe === 'wolf'
-      ? 'wolves'
-      : lowTribe === 'dwarf'
-      ? 'dwarves'
-      : lowTribe.endsWith('y')
-      ? `${lowTribe.slice(0, -1)}ies`
-      : `${lowTribe}s`;
+    const plural =
+      IRREGULAR_TRIBE_PLURALS[lowTribe] ||
+      (lowTribe.endsWith('y') ? `${lowTribe.slice(0, -1)}ies` : `${lowTribe}s`);
     const re = new RegExp(`\\b(?:${escapeRegExp(lowTribe)}|${escapeRegExp(plural)})\\b`, 'i');
     if (re.test(low)) found.push(canonical);
   }
@@ -375,6 +397,7 @@ export function extractDeckSynergyProfile(
 
   const mainTribeCounts = new Map<string, number>();
   let totalCreatures = 0;
+  // Pass 1: count all creature subtypes first so tribal payoff scoring is order-independent
   for (const c of main) {
     const qty = Math.max(1, c.qty || 1);
     const tl = (c.typeLine || '').toLowerCase();
@@ -383,12 +406,13 @@ export function extractDeckSynergyProfile(
       mainTribeCounts.set(t, (mainTribeCounts.get(t) || 0) + qty);
       addTribeScore(t, qty * 1.1);
     }
-    // Tribal payoff cards in mainboard
-    if (c.oracleText) {
-      for (const t of detectTribeMentionsInText(c.oracleText)) {
-        if ((mainTribeCounts.get(t) || 0) >= 2 || (tribeScores.get(t) || 0) >= 4) {
-          addTribeScore(t, 1.5);
-        }
+  }
+  // Pass 2: score tribal payoff cards in mainboard using full subtype totals
+  for (const c of main) {
+    if (!c.oracleText) continue;
+    for (const t of detectTribeMentionsInText(c.oracleText)) {
+      if ((mainTribeCounts.get(t) || 0) >= 2 || (tribeScores.get(t) || 0) >= 4) {
+        addTribeScore(t, 1.5);
       }
     }
   }
@@ -571,7 +595,8 @@ export function buildSynergyScryfallClauses(
 
   if (profile.primaryTribes.length > 0) {
     const t = profile.primaryTribes[0].toLowerCase();
-    clauses.push(`(t:${t} or o:"${t}")`);
+    const typeClause = t.includes(' ') ? `t:"${t}"` : `t:${t}`;
+    clauses.push(`(${typeClause} or o:"${t}")`);
   }
   for (const th of profile.themes.slice(0, 2)) {
     if (th.scryfallClause && !clauses.includes(th.scryfallClause)) {

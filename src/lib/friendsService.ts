@@ -3,7 +3,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   setDoc,
@@ -12,8 +14,14 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from './firebase';
-import { sanitizeDeckForPublicShare, sanitizeFirestoreDocId, stripUndefined } from './firestoreVault';
-import { resolveColorHex, sanitizeHttpsUrl } from './mtgUtils';
+import {
+  normalizeV1DeckCard,
+  normalizeV1Format,
+  sanitizeDeckForPublicShare,
+  sanitizeFirestoreDocId,
+  stripUndefined,
+} from './firestoreVault';
+import { resolveColorHex, sanitizeScryfallImageUrl } from './mtgUtils';
 import {
   ALLOWED_FRIEND_FORMATS,
   buildDecksIndexPayload,
@@ -22,9 +30,9 @@ import {
   buildWishlistSharePayload,
   generateFriendCode,
   getSortedUserPair,
-  isDeckVisibleToFriends,
   isValidFriendCode,
   normalizeFriendCode,
+  selectEligibleFriendSharedDecks,
 } from './tradeMatch';
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
@@ -34,12 +42,32 @@ import type {
   FriendFullDeckShare,
   FriendPrivacySettings,
   FriendProfileRecord,
+  FriendSharedCard,
+  FriendSharedDeckSummary,
+  FriendSharedWishlistItem,
   FriendTradeBinderPayload,
   FriendWishlistPayload,
   FriendshipRecord,
 } from '../types/friends';
 
 const VALID_FORMAT_SET = new Set<string>(ALLOWED_FRIEND_FORMATS);
+
+function parseTimestampMs(val: unknown): number {
+  if (val && typeof val === 'object' && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    const ms = (val as { toMillis: () => number }).toMillis();
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : Date.now();
+}
+
+function getDocPreferServer(ref: ReturnType<typeof doc>) {
+  return typeof getDocFromServer === 'function' ? getDocFromServer(ref) : getDoc(ref);
+}
+
+function getDocsPreferServer(ref: ReturnType<typeof collection> | ReturnType<typeof query>) {
+  return typeof getDocsFromServer === 'function' ? getDocsFromServer(ref) : getDocs(ref);
+}
 
 function clampDisplayName(name?: string): string {
   const clean = String(name || '').trim().slice(0, 100);
@@ -105,7 +133,7 @@ function parseFriendProfileDoc(uid: string, raw: Record<string, unknown>): Frien
     sharedDecksCount: Math.max(0, Math.round(Number(raw.sharedDecksCount) || 0)),
     sharedTradeCount: Math.max(0, Math.round(Number(raw.sharedTradeCount) || 0)),
     sharedWishlistCount: Math.max(0, Math.round(Number(raw.sharedWishlistCount) || 0)),
-    updatedAt: Number(raw.updatedAt) || Date.now(),
+    updatedAt: parseTimestampMs(raw.updatedAt),
   };
 }
 
@@ -116,6 +144,10 @@ function parseFriendshipDoc(id: string, raw: Record<string, unknown>): Friendshi
   if (!u0 || !u1) return null;
   const status = raw.status;
   if (status !== 'pending' && status !== 'accepted' && status !== 'blocked') return null;
+  const inviteCode =
+    typeof raw.inviteCode === 'string' && isValidFriendCode(raw.inviteCode)
+      ? normalizeFriendCode(raw.inviteCode)
+      : undefined;
   return {
     pairId: typeof raw.pairId === 'string' ? raw.pairId : id,
     users: [u0, u1],
@@ -125,8 +157,9 @@ function parseFriendshipDoc(id: string, raw: Record<string, unknown>): Friendshi
     blockedBy: typeof raw.blockedBy === 'string' ? raw.blockedBy : '',
     requesterName: clampDisplayName(typeof raw.requesterName === 'string' ? raw.requesterName : undefined),
     recipientName: clampDisplayName(typeof raw.recipientName === 'string' ? raw.recipientName : undefined),
-    createdAt: Number(raw.createdAt) || Date.now(),
-    updatedAt: Number(raw.updatedAt) || Date.now(),
+    ...(inviteCode ? { inviteCode } : {}),
+    createdAt: parseTimestampMs(raw.createdAt),
+    updatedAt: parseTimestampMs(raw.updatedAt),
   };
 }
 
@@ -160,8 +193,14 @@ export function subscribeMyFriendProfile(
 ): Unsubscribe {
   return onSnapshot(
     doc(db, 'friend_profiles', uid),
+    { includeMetadataChanges: true },
     (snap) => {
       if (!snap.exists()) {
+        // Never report missing profile from cold/offline local cache before server confirms non-existence!
+        // Prevents cross-device overwrites that would wipe PC bio/settings and orphan friend_codes.
+        if (snap.metadata?.fromCache) {
+          return;
+        }
         onData(null);
         return;
       }
@@ -175,7 +214,7 @@ export function subscribeMyFriendProfile(
 
 /**
  * Ensures the verified user has a `friend_profiles/{uid}` document and an active `friend_codes/{code}` lookup doc.
- * Retries up to 3 times if a generated code collides.
+ * Checks authoritative server state first (`getDocFromServer`) so cold mobile cache never overwrites an existing PC profile.
  */
 export async function ensureUserFriendProfile(
   uid: string,
@@ -183,14 +222,14 @@ export async function ensureUserFriendProfile(
 ): Promise<FriendProfileRecord> {
   const safeName = clampDisplayName(displayName);
   const profileRef = doc(db, 'friend_profiles', uid);
-  const existing = await getDoc(profileRef);
+  const existing = await getDocPreferServer(profileRef);
   if (existing.exists()) {
     const parsed = parseFriendProfileDoc(uid, existing.data() as Record<string, unknown>);
     if (parsed.friendCode && isValidFriendCode(parsed.friendCode)) {
       // Ensure lookup code doc exists (self-heal if previously deleted)
       const codeRef = doc(db, 'friend_codes', parsed.friendCode);
       try {
-        const codeSnap = await getDoc(codeRef);
+        const codeSnap = await getDocPreferServer(codeRef);
         if (!codeSnap.exists()) {
           const codeDoc: FriendCodeRecord = {
             code: parsed.friendCode,
@@ -256,10 +295,22 @@ export async function regenerateUserFriendCode(
   const oldCode = currentProfile.friendCode;
   const safeName = clampDisplayName(currentProfile.displayName);
 
+  // Verify whether old code doc exists before deleting (matches hardened `resource != null` rule)
+  let oldCodeExists = false;
+  const normalizedOldCode = oldCode && isValidFriendCode(oldCode) ? normalizeFriendCode(oldCode) : '';
+  if (normalizedOldCode) {
+    try {
+      const oldSnap = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
+      oldCodeExists = oldSnap.exists();
+    } catch {
+      oldCodeExists = true;
+    }
+  }
+
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const newCode = generateFriendCode();
-    if (newCode === oldCode) continue;
+    if (newCode === normalizedOldCode) continue;
     const now = Date.now();
     const updatedProfile = sanitizeFriendProfileRecord(
       uid,
@@ -276,8 +327,8 @@ export async function regenerateUserFriendCode(
       const batch = writeBatch(db);
       batch.set(doc(db, 'friend_codes', newCode), stripUndefined(newCodeDoc));
       batch.set(doc(db, 'friend_profiles', uid), stripUndefined(updatedProfile));
-      if (oldCode && isValidFriendCode(oldCode)) {
-        batch.delete(doc(db, 'friend_codes', normalizeFriendCode(oldCode)));
+      if (normalizedOldCode && oldCodeExists) {
+        batch.delete(doc(db, 'friend_codes', normalizedOldCode));
       }
       await batch.commit();
       return updatedProfile;
@@ -308,13 +359,18 @@ export async function sendFriendRequestToTarget(params: {
   myDisplayName: string;
   targetUid: string;
   targetDisplayName: string;
+  inviteCode?: string;
 }): Promise<FriendshipRecord> {
-  const { myUid, myDisplayName, targetUid, targetDisplayName } = params;
+  const { myUid, myDisplayName, targetUid, targetDisplayName, inviteCode } = params;
   if (!myUid || !targetUid) {
     throw new Error('Utente non valido.');
   }
   if (myUid === targetUid) {
     throw new Error('Non puoi aggiungere te stesso come amico.');
+  }
+  const normalizedInviteCode = inviteCode && isValidFriendCode(inviteCode) ? normalizeFriendCode(inviteCode) : undefined;
+  if (!normalizedInviteCode) {
+    throw new Error('È necessario un Codice Amico valido per inviare una richiesta di amicizia.');
   }
 
   const pairId = buildFriendshipPairId(myUid, targetUid);
@@ -322,7 +378,7 @@ export async function sendFriendRequestToTarget(params: {
 
   let existing: FriendshipRecord | null = null;
   try {
-    const snap = await getDoc(ref);
+    const snap = await getDocPreferServer(ref);
     if (snap.exists()) {
       existing = parseFriendshipDoc(snap.id, snap.data() as Record<string, unknown>);
     }
@@ -360,6 +416,7 @@ export async function sendFriendRequestToTarget(params: {
     blockedBy: '',
     requesterName: clampDisplayName(myDisplayName),
     recipientName: clampDisplayName(targetDisplayName),
+    inviteCode: normalizedInviteCode,
     createdAt: now,
     updatedAt: now,
   };
@@ -417,7 +474,7 @@ async function safeDeleteDoc(pathSegments: [string, ...string[]]): Promise<void>
 
 async function clearUserFriendSharedDecks(uid: string, keepIds?: Set<string>): Promise<void> {
   try {
-    const snap = await getDocs(collection(db, 'friend_shares', uid, 'decks'));
+    const snap = await getDocsPreferServer(collection(db, 'friend_shares', uid, 'decks'));
     const toDelete = snap.docs
       .map((d) => d.id)
       .filter((id) => !keepIds || !keepIds.has(id));
@@ -485,24 +542,33 @@ export async function syncFriendShareSnapshots(params: {
 
   if (syncDecks) {
     if (profile.shareDecks) {
-      const eligible = decks.filter(isDeckVisibleToFriends).slice(0, 100);
+      // Filter <=300 main / <=100 side AND sort by updatedAt DESC BEFORE slicing to 100 so index & docs 100% match
+      const eligible = selectEligibleFriendSharedDecks(decks).map((d) => ({
+        ...d,
+        id: sanitizeFirestoreDocId(d.id, 'deck'),
+      }));
       const indexPayload = buildDecksIndexPayload(uid, eligible);
       await setDoc(doc(db, 'friend_shares', uid, 'payloads', 'decks_index'), stripUndefined(indexPayload));
 
       const keepIds = new Set<string>();
       const now = Date.now();
-      for (const d of eligible) {
-        if ((d.mainboard || []).length > 300 || (d.sideboard || []).length > 100) continue;
-        const deckId = sanitizeFirestoreDocId(d.id, 'deck');
-        keepIds.add(deckId);
-        const fullShare: FriendFullDeckShare = {
-          deckId,
-          ownerUid: uid,
-          ownerName: clampDisplayName(profile.displayName),
-          deck: sanitizeDeckForPublicShare(d),
-          updatedAt: now,
-        };
-        await setDoc(doc(db, 'friend_shares', uid, 'decks', deckId), stripUndefined(fullShare));
+      const DECK_BATCH_SIZE = 20;
+      for (let i = 0; i < eligible.length; i += DECK_BATCH_SIZE) {
+        const chunk = eligible.slice(i, i + DECK_BATCH_SIZE);
+        const batch = writeBatch(db);
+        for (const d of chunk) {
+          const deckId = d.id;
+          keepIds.add(deckId);
+          const fullShare: FriendFullDeckShare = {
+            deckId,
+            ownerUid: uid,
+            ownerName: clampDisplayName(profile.displayName),
+            deck: sanitizeDeckForPublicShare(d),
+            updatedAt: now,
+          };
+          batch.set(doc(db, 'friend_shares', uid, 'decks', deckId), stripUndefined(fullShare));
+        }
+        await batch.commit();
       }
       await clearUserFriendSharedDecks(uid, keepIds);
       sharedDecksCount = indexPayload.decks.length;
@@ -632,7 +698,89 @@ export async function syncFriendDisplayName(
   }
 }
 
-export async function fetchFriendBundle(friendUid: string): Promise<FriendBundleData> {
+function sanitizeSharedCardItem(raw: unknown): FriendSharedCard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const name = typeof r.name === 'string' ? r.name.trim().slice(0, 200) : '';
+  if (!name) return null;
+  const safeImg = sanitizeScryfallImageUrl(typeof r.image === 'string' ? r.image : undefined);
+  const cond = typeof r.condition === 'string' ? r.condition.trim().slice(0, 16) : '';
+  return {
+    id: typeof r.id === 'string' ? r.id.slice(0, 128) : name,
+    ...(typeof r.scryfallId === 'string' && r.scryfallId ? { scryfallId: r.scryfallId.slice(0, 64) } : {}),
+    ...(typeof r.oracleId === 'string' && r.oracleId ? { oracleId: r.oracleId.slice(0, 64) } : {}),
+    name,
+    ...(typeof r.printedName === 'string' && r.printedName ? { printedName: r.printedName.trim().slice(0, 200) } : {}),
+    setCode: typeof r.setCode === 'string' && r.setCode.trim() ? r.setCode.trim().toUpperCase().slice(0, 20) : '???',
+    ...(typeof r.setName === 'string' && r.setName ? { setName: r.setName.trim().slice(0, 150) } : {}),
+    ...(typeof r.collectorNumber === 'string' && r.collectorNumber ? { collectorNumber: r.collectorNumber.trim().slice(0, 30) } : {}),
+    ...(typeof r.rarity === 'string' && r.rarity ? { rarity: r.rarity.trim().slice(0, 30) } : {}),
+    ...(typeof r.typeLine === 'string' && r.typeLine ? { typeLine: r.typeLine.trim().slice(0, 200) } : {}),
+    ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
+    foil: Boolean(r.foil),
+    condition: (cond || 'NM') as FriendSharedCard['condition'],
+    ...(typeof r.language === 'string' && r.language ? { language: r.language.trim().toUpperCase().slice(0, 16) } : {}),
+    qty: Math.max(1, Math.min(9999, Math.round(Number(r.qty) || 1))),
+    priceEur: Math.max(0, Math.min(10_000_000, Number(r.priceEur) || 0)),
+  };
+}
+
+function sanitizeSharedWishlistItem(raw: unknown): FriendSharedWishlistItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const name = typeof r.name === 'string' ? r.name.trim().slice(0, 200) : '';
+  if (!name) return null;
+  const safeImg = sanitizeScryfallImageUrl(typeof r.image === 'string' ? r.image : undefined);
+  const cond = typeof r.condition === 'string' ? r.condition.trim().slice(0, 16) : '';
+  const prio = r.priority === 'alta' || r.priority === 'media' || r.priority === 'bassa' ? r.priority : 'media';
+  return {
+    id: typeof r.id === 'string' ? r.id.slice(0, 128) : name,
+    ...(typeof r.scryfallId === 'string' && r.scryfallId ? { scryfallId: r.scryfallId.slice(0, 64) } : {}),
+    name,
+    ...(typeof r.printedName === 'string' && r.printedName ? { printedName: r.printedName.trim().slice(0, 200) } : {}),
+    ...(typeof r.setCode === 'string' && r.setCode.trim() ? { setCode: r.setCode.trim().toUpperCase().slice(0, 20) } : {}),
+    ...(typeof r.setName === 'string' && r.setName ? { setName: r.setName.trim().slice(0, 150) } : {}),
+    ...(typeof r.rarity === 'string' && r.rarity ? { rarity: r.rarity.trim().slice(0, 30) } : {}),
+    ...(typeof r.typeLine === 'string' && r.typeLine ? { typeLine: r.typeLine.trim().slice(0, 200) } : {}),
+    ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
+    ...(typeof r.foil === 'boolean' ? { foil: r.foil } : {}),
+    ...(cond ? { condition: cond as FriendSharedWishlistItem['condition'] } : {}),
+    ...(typeof r.language === 'string' && r.language ? { language: r.language.trim().toUpperCase().slice(0, 16) } : {}),
+    qty: Math.max(1, Math.min(9999, Math.round(Number(r.qty) || 1))),
+    priceEur: Math.max(0, Math.min(10_000_000, Number(r.priceEur) || 0)),
+    priority: prio,
+  };
+}
+
+function sanitizeSharedDeckSummary(raw: unknown): FriendSharedDeckSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === 'string' ? r.id.trim().slice(0, 128) : '';
+  const name = typeof r.name === 'string' ? r.name.trim().slice(0, 150) : '';
+  if (!id || !name) return null;
+  const safeCover = sanitizeScryfallImageUrl(typeof r.coverImage === 'string' ? r.coverImage : undefined);
+  const safeCmdImg = sanitizeScryfallImageUrl(typeof r.commanderImage === 'string' ? r.commanderImage : undefined);
+  return {
+    id,
+    name,
+    format: normalizeV1Format(r.format),
+    ...(typeof r.description === 'string' && r.description ? { description: r.description.slice(0, 400) } : {}),
+    ...(safeCover ? { coverImage: safeCover.slice(0, 600) } : {}),
+    ...(Array.isArray(r.colorIdentity)
+      ? { colorIdentity: r.colorIdentity.filter((c): c is string => typeof c === 'string' && ['W', 'U', 'B', 'R', 'G'].includes(c)).slice(0, 5) }
+      : {}),
+    ...(typeof r.commanderName === 'string' && r.commanderName ? { commanderName: r.commanderName.slice(0, 200) } : {}),
+    ...(safeCmdImg ? { commanderImage: safeCmdImg.slice(0, 600) } : {}),
+    ...(typeof r.partnerCommanderName === 'string' && r.partnerCommanderName ? { partnerCommanderName: r.partnerCommanderName.slice(0, 200) } : {}),
+    totalCards: Math.max(0, Math.min(9999, Math.round(Number(r.totalCards) || 0))),
+    estimatedValueEur: Math.max(0, Math.min(10_000_000, Number(r.estimatedValueEur) || 0)),
+    isPublic: Boolean(r.isPublic),
+    ...(typeof r.shareId === 'string' && r.shareId ? { shareId: r.shareId.slice(0, 64) } : {}),
+    updatedAt: parseTimestampMs(r.updatedAt),
+  };
+}
+
+export async function fetchFriendBundle(friendUid: string, forceServer = false): Promise<FriendBundleData> {
   const empty: FriendBundleData = {
     profile: null,
     decksIndex: null,
@@ -641,10 +789,11 @@ export async function fetchFriendBundle(friendUid: string): Promise<FriendBundle
     loadedAt: Date.now(),
   };
   if (!friendUid) return empty;
+  const readDoc = forceServer ? getDocPreferServer : getDoc;
 
   let profile: FriendProfileRecord | null = null;
   try {
-    const snap = await getDoc(doc(db, 'friend_profiles', friendUid));
+    const snap = await readDoc(doc(db, 'friend_profiles', friendUid));
     if (snap.exists()) {
       profile = parseFriendProfileDoc(friendUid, snap.data() as Record<string, unknown>);
     }
@@ -656,28 +805,59 @@ export async function fetchFriendBundle(friendUid: string): Promise<FriendBundle
 
   const [decksRes, tradeRes, wishRes] = await Promise.all([
     profile.shareDecks
-      ? getDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'decks_index')).catch(() => null)
+      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'decks_index')).catch(() => null)
       : Promise.resolve(null),
     profile.shareTradeBinder
-      ? getDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'trade_binder')).catch(() => null)
+      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'trade_binder')).catch(() => null)
       : Promise.resolve(null),
     profile.shareWishlist
-      ? getDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'wishlist')).catch(() => null)
+      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'wishlist')).catch(() => null)
       : Promise.resolve(null),
   ]);
 
-  const decksIndex: FriendDecksIndexPayload | null =
-    decksRes && decksRes.exists()
-      ? (decksRes.data() as FriendDecksIndexPayload)
-      : null;
-  const tradeBinder: FriendTradeBinderPayload | null =
-    tradeRes && tradeRes.exists()
-      ? (tradeRes.data() as FriendTradeBinderPayload)
-      : null;
-  const wishlist: FriendWishlistPayload | null =
-    wishRes && wishRes.exists()
-      ? (wishRes.data() as FriendWishlistPayload)
-      : null;
+  let decksIndex: FriendDecksIndexPayload | null = null;
+  if (decksRes && decksRes.exists()) {
+    const raw = decksRes.data() as Record<string, unknown>;
+    const decksList = Array.isArray(raw.decks)
+      ? raw.decks.slice(0, 100).map(sanitizeSharedDeckSummary).filter((d): d is FriendSharedDeckSummary => d !== null)
+      : [];
+    decksIndex = {
+      ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : friendUid,
+      decks: decksList,
+      updatedAt: parseTimestampMs(raw.updatedAt),
+    };
+  }
+
+  let tradeBinder: FriendTradeBinderPayload | null = null;
+  if (tradeRes && tradeRes.exists()) {
+    const raw = tradeRes.data() as Record<string, unknown>;
+    const items = Array.isArray(raw.items)
+      ? raw.items.slice(0, 1500).map(sanitizeSharedCardItem).filter((c): c is FriendSharedCard => c !== null)
+      : [];
+    tradeBinder = {
+      ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : friendUid,
+      albumName: typeof raw.albumName === 'string' && raw.albumName.trim() ? raw.albumName.trim().slice(0, 80) : 'Trade Binder',
+      items,
+      totalCopies: items.reduce((s, i) => s + i.qty, 0),
+      truncated: Boolean(raw.truncated),
+      updatedAt: parseTimestampMs(raw.updatedAt),
+    };
+  }
+
+  let wishlist: FriendWishlistPayload | null = null;
+  if (wishRes && wishRes.exists()) {
+    const raw = wishRes.data() as Record<string, unknown>;
+    const items = Array.isArray(raw.items)
+      ? raw.items.slice(0, 1500).map(sanitizeSharedWishlistItem).filter((c): c is FriendSharedWishlistItem => c !== null)
+      : [];
+    wishlist = {
+      ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : friendUid,
+      items,
+      totalCopies: items.reduce((s, i) => s + i.qty, 0),
+      truncated: Boolean(raw.truncated),
+      updatedAt: parseTimestampMs(raw.updatedAt),
+    };
+  }
 
   return {
     profile,
@@ -699,44 +879,66 @@ export async function fetchFriendFullDeck(
   const raw = snap.data() as Record<string, any>;
   if (!raw || !raw.deck || typeof raw.deck !== 'object') return null;
   const d = raw.deck;
+  const emptyMap = new Map<string, string>();
+  const mainboard = Array.isArray(d.mainboard)
+    ? d.mainboard
+        .slice(0, 300)
+        .filter((c: unknown) => Boolean(c && typeof c === 'object'))
+        .map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+    : [];
+  const sideboard = Array.isArray(d.sideboard)
+    ? d.sideboard
+        .slice(0, 100)
+        .filter((c: unknown) => Boolean(c && typeof c === 'object'))
+        .map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+    : [];
+  const commander =
+    d.commander && typeof d.commander === 'object'
+      ? { ...normalizeV1DeckCard(d.commander, emptyMap), qty: 1, isCommander: true }
+      : null;
+  const partnerCommander =
+    d.partnerCommander && typeof d.partnerCommander === 'object'
+      ? { ...normalizeV1DeckCard(d.partnerCommander, emptyMap), qty: 1, isCommander: true }
+      : null;
+
   const safeDeck: DeckRecord = {
     id: sanitizeFirestoreDocId(d.id || deckId, 'deck'),
-    name: String(d.name || 'Mazzo Condiviso').slice(0, 150),
-    format: VALID_FORMAT_SET.has(String(d.format)) ? (d.format as DeckFormat) : 'Commander',
+    name: typeof d.name === 'string' && d.name.trim() ? d.name.trim().slice(0, 150) : 'Mazzo Condiviso',
+    format: normalizeV1Format(d.format),
     description: typeof d.description === 'string' ? d.description.slice(0, 4000) : '',
-    coverImage: sanitizeHttpsUrl(d.coverImage),
+    coverImage: sanitizeScryfallImageUrl(typeof d.coverImage === 'string' ? d.coverImage : undefined) || commander?.image || mainboard[0]?.image,
     colorIdentity: Array.isArray(d.colorIdentity)
       ? d.colorIdentity.filter((c: unknown): c is string => typeof c === 'string' && ['W', 'U', 'B', 'R', 'G'].includes(c))
       : undefined,
-    commander: d.commander && typeof d.commander === 'object' ? { ...d.commander, qty: 1, isCommander: true } : null,
-    partnerCommander:
-      d.partnerCommander && typeof d.partnerCommander === 'object'
-        ? { ...d.partnerCommander, qty: 1, isCommander: true }
-        : null,
-    mainboard: Array.isArray(d.mainboard) ? d.mainboard.slice(0, 300) : [],
-    sideboard: Array.isArray(d.sideboard) ? d.sideboard.slice(0, 100) : [],
+    commander,
+    partnerCommander,
+    mainboard,
+    sideboard,
     maybeboard: [],
     customGroups: Array.isArray(d.customGroups)
-      ? d.customGroups.slice(0, 50).map((g: Record<string, unknown>) => ({
-          id: sanitizeFirestoreDocId(g.id, 'cg'),
-          name: String(g.name || 'Gruppo').slice(0, 60),
-          color: resolveColorHex(typeof g.color === 'string' ? g.color : '#818cf8'),
-        }))
+      ? d.customGroups
+          .slice(0, 50)
+          .filter((g: unknown): g is Record<string, unknown> => Boolean(g && typeof g === 'object'))
+          .map((g: Record<string, unknown>) => ({
+            id: sanitizeFirestoreDocId(g.id, 'cg'),
+            name: typeof g.name === 'string' && g.name.trim() ? g.name.trim().slice(0, 60) : 'Gruppo',
+            color: resolveColorHex(typeof g.color === 'string' ? g.color : '#818cf8'),
+          }))
       : [],
     versions: [],
     isPublic: Boolean(d.isPublic),
     shareWithFriends: true,
-    shareId: typeof d.shareId === 'string' ? d.shareId : undefined,
-    createdAt: Number(d.createdAt) || Date.now(),
-    updatedAt: Number(d.updatedAt) || Date.now(),
+    shareId: typeof d.shareId === 'string' ? d.shareId.slice(0, 64) : undefined,
+    createdAt: parseTimestampMs(d.createdAt),
+    updatedAt: parseTimestampMs(d.updatedAt),
   };
 
   return {
-    deckId: String(raw.deckId || deckId),
-    ownerUid: String(raw.ownerUid || friendUid),
+    deckId: typeof raw.deckId === 'string' ? raw.deckId : deckId,
+    ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : friendUid,
     ownerName: clampDisplayName(typeof raw.ownerName === 'string' ? raw.ownerName : undefined),
     deck: safeDeck,
-    updatedAt: Number(raw.updatedAt) || Date.now(),
+    updatedAt: parseTimestampMs(raw.updatedAt),
   };
 }
 
@@ -747,10 +949,10 @@ export async function fetchFriendFullDeck(
 export async function deleteUserSocialData(uid: string): Promise<void> {
   if (!uid) return;
 
-  // 1. Read friendCode before removing profile
+  // 1. Read friendCode from authoritative server before removing profile
   let friendCode = '';
   try {
-    const profSnap = await getDoc(doc(db, 'friend_profiles', uid));
+    const profSnap = await getDocPreferServer(doc(db, 'friend_profiles', uid));
     if (profSnap.exists()) {
       const code = profSnap.data()?.friendCode;
       if (typeof code === 'string' && isValidFriendCode(code)) {
@@ -777,7 +979,7 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
 
   // 5. Delete friendships where user is allowed (never attempts to unblock a block set by another user)
   try {
-    const fsSnap = await getDocs(
+    const fsSnap = await getDocsPreferServer(
       query(collection(db, 'friendships'), where('users', 'array-contains', uid))
     );
     const deletableIds: string[] = [];

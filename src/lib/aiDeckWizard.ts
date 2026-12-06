@@ -4,6 +4,8 @@ import {
   FORMAT_RULES,
   getCardLegalityIssues,
   getDeckColorIdentity,
+  getKnownGameChangersSet,
+  getMaxAllowedCopiesForCard,
 } from './analytics';
 import {
   DEFAULT_CLIENT_GEMINI_MODELS,
@@ -23,6 +25,7 @@ import {
 import {
   fetchScryfallSuggestionPageForNeed,
   findVaultSuggestionsForNeed,
+  getCardColorIdentityLoose,
 } from './deckSuggestions';
 import {
   extractDeckSynergyProfile,
@@ -258,7 +261,7 @@ export function normalizeSlotDistribution(
   return s;
 }
 
-function isEligibleCommanderForFormat(
+export function isEligibleCommanderForFormat(
   card: { name?: string; typeLine?: string; oracleText?: string; legalities?: Record<string, string> },
   format: DeckFormat
 ): boolean {
@@ -334,7 +337,7 @@ function buildVaultPoolForWizard(
       if (st === 'banned' || st === 'not_legal') continue;
     }
     if (allowed.size > 0 || enforceColorless) {
-      const ci = c.colorIdentity?.length ? c.colorIdentity : c.colors || [];
+      const ci = getCardColorIdentityLoose(c);
       if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !allowed.has(col))) {
         continue;
       }
@@ -1102,9 +1105,7 @@ export async function generateVerifiedAiDeck(params: {
     // Also enforce chosen deck colors on 60/40-card formats when the user selected explicit colors
     let constructedColorViolation = false;
     if (!rule.requiresCommander && allowedFinalColorSet.size > 0) {
-      const cardCi = (card.colorIdentity?.length ? card.colorIdentity : card.colors || []).filter((col) =>
-        ['W', 'U', 'B', 'R', 'G'].includes(col)
-      );
+      const cardCi = getCardColorIdentityLoose(card);
       constructedColorViolation = cardCi.some((col) => !allowedFinalColorSet.has(col as 'W' | 'U' | 'B' | 'R' | 'G'));
     }
     if (issue.colorViolation || constructedColorViolation || issue.banned || issue.notLegal) {
@@ -1112,8 +1113,8 @@ export async function generateVerifiedAiDeck(params: {
       return false;
     }
 
-    const basic = isBasicLandName(card.name);
-    const maxAllowed = basic ? 60 : issue.restricted ? 1 : rule.maxCopies;
+    const rawMaxAllowed = getMaxAllowedCopiesForCard(card, params.format);
+    const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
     const existing = mainByNorm.get(norm);
     if (existing) {
       const nextQty = Math.min(maxAllowed, existing.qty + qtyToAdd);
@@ -1157,6 +1158,52 @@ export async function generateVerifiedAiDeck(params: {
     const desiredQty = Math.max(1, Math.round(Number(rc.qty || 1)));
     tryInsertCard({ ...base, id: generateId('dc') }, desiredQty, roleLabel);
   }
+
+  // Derive effective deck colors from inserted cards on Constructed formats when user left colors open
+  const effectiveFinalColors: Array<'W' | 'U' | 'B' | 'R' | 'G'> =
+    finalColors.length > 0 || rule.requiresCommander
+      ? finalColors
+      : getDeckColorIdentity({ ...tempDeckShell, mainboard: Array.from(mainByNorm.values()) }).filter(
+          (c): c is 'W' | 'U' | 'B' | 'R' | 'G' => ['W', 'U', 'B', 'R', 'G'].includes(c)
+        );
+  tempDeckShell.colorIdentity = effectiveFinalColors;
+
+  // Game Changers ceiling for Commander Bracket auto-fill guardrails
+  const knownGcSet = getKnownGameChangersSet();
+  const autoFillGcCap =
+    params.format === 'Commander' && params.targetBracket
+      ? params.targetBracket <= 2
+        ? 0
+        : params.targetBracket === 3
+        ? 3
+        : Infinity
+      : Infinity;
+  let currentGcCount = 0;
+  if (Number.isFinite(autoFillGcCap)) {
+    for (const c of [
+      ...(commander ? [commander] : []),
+      ...(partnerCommander ? [partnerCommander] : []),
+      ...mainByNorm.values(),
+    ]) {
+      const n = normalizeCardName(c.name);
+      const f = n.includes('//') ? n.split('//')[0].trim() : n;
+      if (knownGcSet.has(n) || knownGcSet.has(f)) currentGcCount += 1;
+    }
+  }
+  const canAutoFillBracketSafe = (cardName: string): boolean => {
+    if (!Number.isFinite(autoFillGcCap)) return true;
+    const n = normalizeCardName(cardName);
+    const f = n.includes('//') ? n.split('//')[0].trim() : n;
+    const isGc = knownGcSet.has(n) || knownGcSet.has(f);
+    if (isGc && currentGcCount >= autoFillGcCap) return false;
+    return true;
+  };
+  const recordAutoFillCard = (cardName: string) => {
+    if (!Number.isFinite(autoFillGcCap)) return;
+    const n = normalizeCardName(cardName);
+    const f = n.includes('//') ? n.split('//')[0].trim() : n;
+    if (knownGcSet.has(n) || knownGcSet.has(f)) currentGcCount += 1;
+  };
 
   // 3. Enforce exact target mainboard count WITHOUT inflating basic lands when non-lands were discarded!
   const targetMain = getTargetMainboardSize(params.format, Boolean(partnerCommander));
@@ -1239,7 +1286,9 @@ export async function generateVerifiedAiDeck(params: {
           let addedForRole = 0;
           for (const s of vaultSugg) {
             if (nonLandFillBudget <= 0 || addedForRole >= want) break;
+            if (!canAutoFillBracketSafe(s.name)) continue;
             if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
+              recordAutoFillCard(s.name);
               nonLandFillBudget--;
               autoFilledNonLands++;
               addedForRole++;
@@ -1272,7 +1321,9 @@ export async function generateVerifiedAiDeck(params: {
             let added = 0;
             for (const s of page.suggestions) {
               if (nonLandFillBudget <= 0 || added >= want) break;
+              if (!canAutoFillBracketSafe(s.name)) continue;
               if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
+                recordAutoFillCard(s.name);
                 nonLandFillBudget--;
                 autoFilledNonLands++;
                 added++;
@@ -1292,7 +1343,7 @@ export async function generateVerifiedAiDeck(params: {
   if (diff > 0) {
     // Top up remaining slots proportionally with Basic Lands matching color pips
     const currentList = Array.from(mainByNorm.values());
-    const basicAdds = distributeBasicLandCounts(diff, currentList, finalColors);
+    const basicAdds = distributeBasicLandCounts(diff, currentList, effectiveFinalColors);
     for (const b of basicAdds) {
       const sc = findResolvedCard({ name: b.name }, lookup);
       const base: DeckCard = sc
@@ -1467,7 +1518,7 @@ export async function refineDraftDeckWithAi(params: {
     String(raw || '')
       .trim()
       .replace(/^\d+\s*[xX×]?\s+/, '')
-      .replace(/\s*\(CMC\s+\d+[^)]*\)\s*$/i, '')
+      .replace(/\s*\((?:CMC|MV|\{|€)[^)]*\)\s*$/i, '')
       .trim();
 
   const replacements = Array.isArray(data?.replacements) ? data.replacements.slice(0, 12) : [];
@@ -1540,10 +1591,7 @@ export async function refineDraftDeckWithAi(params: {
     const issue = getCardLegalityIssues(addDeckCard, params.deck);
     let constructedColorViolation = false;
     if (!rule.requiresCommander && allowedColorsSet.size > 0) {
-      const cardCi = (addDeckCard.colorIdentity?.length
-        ? addDeckCard.colorIdentity
-        : addDeckCard.colors || []
-      ).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col));
+      const cardCi = getCardColorIdentityLoose(addDeckCard);
       constructedColorViolation = cardCi.some(
         (col) => !allowedColorsSet.has(col as 'W' | 'U' | 'B' | 'R' | 'G')
       );
@@ -1554,8 +1602,8 @@ export async function refineDraftDeckWithAi(params: {
     }
 
     const existingAddIdx = nextMain.findIndex((c) => matchesCardName(c.name, addNorm));
-    const basic = isBasicLandName(addDeckCard.name);
-    const maxAllowed = basic ? 60 : issue.restricted ? 1 : rule.maxCopies;
+    const rawMaxAllowed = getMaxAllowedCopiesForCard(addDeckCard, params.deck.format);
+    const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
     const sbQty = Math.max(sideboardQtyByNorm.get(addNorm) || 0, sideboardQtyByNorm.get(addFront) || 0);
     const currentAddQty = (existingAddIdx >= 0 ? nextMain[existingAddIdx].qty : 0) + sbQty;
     const headroom = maxAllowed - currentAddQty;

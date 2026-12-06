@@ -30,6 +30,7 @@ import {
   matchesSearchQuery,
   normalizeCardName,
   resolveColorHex,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   evaluateCommanderBracket,
@@ -133,11 +134,13 @@ export const DecksPage: React.FC = () => {
     }
     if (toScan.length === 0) return;
 
-    // 2. Scan uncached Commander decks cleanly in background
+    // 2. Scan uncached Commander decks in background (capped per mount with spacing to avoid 429 bursts)
     let alive = true;
     (async () => {
-      for (const d of toScan) {
+      const batch = toScan.slice(0, 5);
+      for (let i = 0; i < batch.length; i++) {
         if (!alive) break;
+        const d = batch[i];
         try {
           const res = await findDeckCombosSpellbook(d, false);
           if (alive && res.source === 'spellbook-live') {
@@ -146,6 +149,9 @@ export const DecksPage: React.FC = () => {
           }
         } catch {
           // ignore individual deck scan failure
+        }
+        if (i < batch.length - 1 && alive) {
+          await new Promise((r) => window.setTimeout(r, 400));
         }
       }
     })();
@@ -489,14 +495,28 @@ export const DecksPage: React.FC = () => {
         }
       }
 
+      const derivedCi = colorIdentity.length
+        ? colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c))
+        : getDeckColorIdentity({
+            format,
+            commander,
+            partnerCommander,
+            mainboard,
+            sideboard,
+            maybeboard,
+            id: '',
+            name: '',
+            createdAt: 0,
+            updatedAt: 0,
+          });
       const finalName = (name.trim() || commander?.name || 'Nuovo Mazzo').slice(0, 150);
       const created = await createDeck({
         name: finalName,
         format,
         folderId: folderId || undefined,
         description: description.trim().slice(0, 4000),
-        colorIdentity: colorIdentity.length ? colorIdentity : undefined,
-        coverImage: commander?.image || mainboard[0]?.image,
+        colorIdentity: derivedCi.length ? derivedCi : undefined,
+        coverImage: sanitizeScryfallImageUrl(commander?.image || mainboard[0]?.image),
         commander,
         partnerCommander,
         mainboard,
@@ -766,7 +786,7 @@ export const DecksPage: React.FC = () => {
             return (
               <div
                 key={d.id}
-                draggable
+                draggable={!isTouchDevice}
                 onDragStart={() => setDragDeckId(d.id)}
                 onDragEnd={() => {
                   setDragDeckId(null);
@@ -776,7 +796,7 @@ export const DecksPage: React.FC = () => {
               >
                 <Link to={`/decks/${encodeURIComponent(d.id)}`} className="relative h-40 bg-slate-900 overflow-hidden block group">
                   <img
-                    src={cover || getFallbackCardSvg(d.name)}
+                    src={sanitizeScryfallImageUrl(cover) || getFallbackCardSvg(d.name)}
                     alt={d.name}
                     onError={(e) => handleCardImgError(e, d.commander?.name || d.name, d.commander?.scryfallId)}
                     className="w-full h-full object-cover object-top opacity-75 group-hover:scale-105 transition duration-300"
@@ -1016,7 +1036,7 @@ export const DecksPage: React.FC = () => {
                             setPickedCommanders(nextCmds);
                             const nextColors = Array.from(
                               new Set(nextCmds.flatMap((c) => c.colorIdentity || c.colors || []))
-                            );
+                            ).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col));
                             setColorIdentity(nextColors);
                           }}
                           className="text-amber-300 hover:text-white cursor-pointer av-hit-expand mobile-tablet:p-1"

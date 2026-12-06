@@ -46,6 +46,7 @@ interface FriendsStoreState {
     myDisplayName: string;
     targetUid: string;
     targetDisplayName: string;
+    inviteCode?: string;
   }) => Promise<FriendshipRecord>;
   acceptRequest: (friendship: FriendshipRecord, myUid: string, myDisplayName: string) => Promise<void>;
   declineOrRemove: (pairId: string) => Promise<void>;
@@ -138,7 +139,9 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
   ensureProfile: async (uid, displayName) => {
     const profile = await ensureUserFriendProfile(uid, displayName);
-    set({ myProfile: profile, profileLoaded: true });
+    if (get().listeningUid === uid) {
+      set({ myProfile: profile, profileLoaded: true });
+    }
     return profile;
   },
 
@@ -148,7 +151,9 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       throw new Error('Profilo amici non inizializzato.');
     }
     const updated = await regenerateUserFriendCode(uid, current);
-    set({ myProfile: updated });
+    if (get().listeningUid === uid) {
+      set({ myProfile: updated });
+    }
     return updated;
   },
 
@@ -223,7 +228,9 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       decks,
       albums,
     });
-    set({ myProfile: updated, profileLoaded: true });
+    if (get().listeningUid === uid) {
+      set({ myProfile: updated, profileLoaded: true });
+    }
     return updated;
   },
 
@@ -239,12 +246,15 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       albums,
       targets,
     });
-    set({ myProfile: updated });
+    if (get().listeningUid === uid) {
+      set({ myProfile: updated });
+    }
   },
 
   loadFriendBundle: async (friendUid, force = false) => {
     if (!friendUid) return null;
     const s = get();
+    const startUid = s.listeningUid;
     const existing = s.friendBundles[friendUid];
     if (!force && existing && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
       return existing;
@@ -255,16 +265,19 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       loadingBundles: { ...st.loadingBundles, [friendUid]: true },
     }));
     try {
-      const bundle = await fetchFriendBundle(friendUid);
+      const bundle = await fetchFriendBundle(friendUid, force);
+      if (get().listeningUid !== startUid) return null;
       set((st) => ({
         friendBundles: { ...st.friendBundles, [friendUid]: bundle },
         loadingBundles: { ...st.loadingBundles, [friendUid]: false },
       }));
       return bundle;
     } catch {
-      set((st) => ({
-        loadingBundles: { ...st.loadingBundles, [friendUid]: false },
-      }));
+      if (get().listeningUid === startUid) {
+        set((st) => ({
+          loadingBundles: { ...st.loadingBundles, [friendUid]: false },
+        }));
+      }
       return existing || null;
     }
   },

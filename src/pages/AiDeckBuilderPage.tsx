@@ -38,6 +38,7 @@ import {
   generateVerifiedAiDeck,
   getDefaultSlotsForFormat,
   getTargetMainboardSize,
+  isEligibleCommanderForFormat,
   normalizeSlotDistribution,
   refineDraftDeckWithAi,
   requestWizardBlueprint,
@@ -57,7 +58,7 @@ import {
   getFallbackCardSvg,
   handleCardImgError,
   normalizeCardName,
-  sanitizeExternalUrl,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallImage,
@@ -161,6 +162,7 @@ export const AiDeckBuilderPage: React.FC = () => {
   const [generated, setGenerated] = useState<WizardGeneratedDeckResult | null>(null);
   const [draftDeck, setDraftDeck] = useState<DeckRecord | null>(null);
   const [hoveredCard, setHoveredCard] = useState<DeckCard | null>(null);
+  const [hoveredCardFlipped, setHoveredCardFlipped] = useState(false);
   const [refineInput, setRefineInput] = useState('');
   const [refining, setRefining] = useState(false);
   const [lastRefineSummary, setLastRefineSummary] = useState<{
@@ -270,13 +272,12 @@ export const AiDeckBuilderPage: React.FC = () => {
     };
   }, [mustQuery]);
 
-  // Legendary creatures already owned in Vault (quick pick chips!)
+  // Eligible commanders/build-arounds already owned in Vault (format-aware quick pick chips!)
   const vaultLegendaries = useMemo(() => {
     const seen = new Set<string>();
     return collection
       .filter((c) => {
-        const tl = (c.typeLine || '').toLowerCase();
-        if (!tl.includes('legendary') || !tl.includes('creature')) return false;
+        if (!isEligibleCommanderForFormat(c, format)) return false;
         const k = normalizeCardName(c.name);
         if (seen.has(k)) return false;
         seen.add(k);
@@ -284,13 +285,18 @@ export const AiDeckBuilderPage: React.FC = () => {
       })
       .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0))
       .slice(0, 8);
-  }, [collection]);
+  }, [collection, format]);
 
   const ownedByName = useMemo(() => {
     const map = new Map<string, number>();
     for (const c of collection) {
       const k = normalizeCardName(c.name);
-      map.set(k, (map.get(k) || 0) + (c.qty || 1));
+      const q = c.qty || 1;
+      map.set(k, (map.get(k) || 0) + q);
+      if (k.includes('//')) {
+        const front = k.split('//')[0].trim();
+        if (front && front !== k) map.set(front, (map.get(front) || 0) + q);
+      }
     }
     return map;
   }, [collection]);
@@ -452,8 +458,13 @@ export const AiDeckBuilderPage: React.FC = () => {
   };
 
   const applyIdea = (idea: WizardIdea) => {
-    if (idea.commanderCard && ['Commander', 'Brawl', 'Oathbreaker'].includes(format)) {
-      setCommander({ ...idea.commanderCard, id: generateId('cmd'), qty: 1, isCommander: true });
+    const isCmdFmt = ['Commander', 'Brawl', 'Oathbreaker'].includes(format);
+    if (idea.commanderCard) {
+      if (!isCmdFmt || isEligibleCommanderForFormat(idea.commanderCard, format)) {
+        setCommander({ ...idea.commanderCard, id: generateId('cmd'), qty: 1, isCommander: isCmdFmt });
+      } else {
+        setCommander(null);
+      }
       setPartnerCommander(null);
     } else {
       setCommander(null);
@@ -755,14 +766,20 @@ export const AiDeckBuilderPage: React.FC = () => {
           ).map(([s, label]) => {
             const active = step === s;
             const done = step > s;
+            const busyAny = step === 3 || blueprintLoading || ideasLoading || refining || saving;
             const clickable =
-              s === 1 || (s === 2 && (step >= 2 || hasVisitedStep2)) || (s === 4 && Boolean(draftDeck));
+              !busyAny &&
+              (s === 1 || (s === 2 && (step >= 2 || hasVisitedStep2)) || (s === 4 && Boolean(draftDeck)));
             return (
               <button
                 key={s}
                 type="button"
-                disabled={!clickable || step === 3}
-                onClick={() => clickable && setStep(s)}
+                disabled={!clickable}
+                onClick={() => {
+                  if (!clickable) return;
+                  if (s === 1) blueprintReqIdRef.current++;
+                  setStep(s);
+                }}
                 className={`px-3 py-2 mobile-tablet:py-2.5 rounded-xl border font-semibold text-left truncate transition ${
                   active
                     ? 'bg-indigo-600 border-indigo-400 text-white shadow'
@@ -805,9 +822,12 @@ export const AiDeckBuilderPage: React.FC = () => {
                         if (f !== 'Commander') {
                           setPartnerCommander(null);
                         }
-                        if (!['Commander', 'Brawl', 'Oathbreaker'].includes(f)) {
+                        if (
+                          ['Commander', 'Brawl', 'Oathbreaker'].includes(f) &&
+                          commander &&
+                          !isEligibleCommanderForFormat(commander, f)
+                        ) {
                           setCommander(null);
-                          setPartnerCommander(null);
                         }
                       }}
                       className={`px-3 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold border cursor-pointer ${
@@ -1544,7 +1564,10 @@ export const AiDeckBuilderPage: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800">
               <button
                 type="button"
-                onClick={() => setStep(1)}
+                onClick={() => {
+                  blueprintReqIdRef.current++;
+                  setStep(1);
+                }}
                 className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
               >
                 ← Indietro
@@ -1601,7 +1624,11 @@ export const AiDeckBuilderPage: React.FC = () => {
                     type="text"
                     maxLength={150}
                     value={draftDeck.name}
-                    onChange={(e) => setDraftDeck({ ...draftDeck, name: e.target.value })}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setDeckName(nextName);
+                      setDraftDeck({ ...draftDeck, name: nextName });
+                    }}
                     className="font-display text-xl font-bold text-white bg-transparent border-b border-slate-700 focus:border-indigo-400 focus:outline-none pb-0.5 max-w-full min-w-0 phone:w-full"
                   />
                   <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/35 text-indigo-200 text-xs font-semibold">
@@ -1812,13 +1839,17 @@ export const AiDeckBuilderPage: React.FC = () => {
                   return (
                     <div
                       key={card!.id}
-                      onMouseEnter={() => setHoveredCard(card!)}
+                      onMouseEnter={() => {
+                        setHoveredCard(card!);
+                        setHoveredCardFlipped(false);
+                      }}
                       onClick={() => {
                         if (isCompactViewport) {
                           setTouchPreviewCard(card!);
                           setTouchPreviewFlipped(false);
                         } else if (isTouchDevice) {
                           setHoveredCard(card!);
+                          setHoveredCardFlipped(false);
                         }
                       }}
                       className={`vault-panel rounded-2xl p-3 border-amber-500/35 flex items-center gap-3 flex-1 min-w-[240px] phone:min-w-0 ${
@@ -1872,13 +1903,17 @@ export const AiDeckBuilderPage: React.FC = () => {
                       return (
                         <div
                           key={c.id}
-                          onMouseEnter={() => setHoveredCard(c)}
+                          onMouseEnter={() => {
+                            setHoveredCard(c);
+                            setHoveredCardFlipped(false);
+                          }}
                           onClick={() => {
                             if (isCompactViewport) {
                               setTouchPreviewCard(c);
                               setTouchPreviewFlipped(false);
                             } else if (isTouchDevice) {
                               setHoveredCard(c);
+                              setHoveredCardFlipped(false);
                             }
                           }}
                           className={`py-1.5 mobile-tablet:py-2.5 px-1 flex items-center justify-between gap-2 text-xs hover:bg-white/5 rounded-lg ${
@@ -1938,10 +1973,12 @@ export const AiDeckBuilderPage: React.FC = () => {
             {/* Sticky Card Preview */}
             <aside className="vault-panel rounded-2xl p-4 space-y-3 lg:sticky lg:top-20 max-lg:hidden">
               <div className="text-xs font-bold uppercase text-indigo-300">Anteprima Carta</div>
-              {hoveredCard ? (
+              {hoveredCard ? (() => {
+                const backUrl = sanitizeScryfallImageUrl(hoveredCard.imageBack);
+                return (
                 <>
                   <img
-                    src={getCardImageUrl(hoveredCard)}
+                    src={hoveredCardFlipped && backUrl ? backUrl : getCardImageUrl(hoveredCard)}
                     alt={hoveredCard.name}
                     onError={(e) => handleCardImgError(e, hoveredCard.name, hoveredCard.scryfallId)}
                     className="w-full max-w-[235px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
@@ -1963,9 +2000,24 @@ export const AiDeckBuilderPage: React.FC = () => {
                         {formatEur(hoveredCard.priceEur)}
                       </span>
                     </div>
+                    {hoveredCard.oracleText && (
+                      <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto">
+                        <OracleText text={hoveredCard.oracleText} size="xs" />
+                      </div>
+                    )}
+                    {backUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setHoveredCardFlipped((f) => !f)}
+                        className="w-full mt-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <RotateCw className="w-3 h-3" /> Gira Carta (MDFC)
+                      </button>
+                    )}
                   </div>
                 </>
-              ) : (
+                );
+              })() : (
                 <p className="text-xs text-slate-500 py-8 text-center">
                   {isTouchDevice ? 'Tocca una carta per vederla.' : 'Passa il mouse su una carta per vederla.'}
                 </p>
@@ -1977,7 +2029,7 @@ export const AiDeckBuilderPage: React.FC = () => {
 
       {/* Compact Viewport Touch Card Preview Sheet (< 1024px) */}
       {touchPreviewCard && isCompactViewport && (() => {
-        const backUrl = sanitizeExternalUrl(touchPreviewCard.imageBack);
+        const backUrl = sanitizeScryfallImageUrl(touchPreviewCard.imageBack);
         return (
           <div
             role="dialog"

@@ -16,12 +16,13 @@ interface DeckCompareModalProps {
 
 function summarizeDeck(deck?: DeckRecord) {
   if (!deck) return null;
+  const rawMain = Array.isArray(deck.mainboard) ? deck.mainboard.filter((c) => Boolean(c && typeof c === 'object')) : [];
   const mainAll = [
     ...(deck.commander ? [deck.commander] : []),
     ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-    ...deck.mainboard,
+    ...rawMain,
   ];
-  const sideAll = deck.sideboard || [];
+  const sideAll = Array.isArray(deck.sideboard) ? deck.sideboard.filter((c) => Boolean(c && typeof c === 'object')) : [];
   const map = new Map<string, { name: string; qty: number }>();
   let lands = 0;
   let nonLands = 0;
@@ -67,24 +68,51 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
   const [deckBId, setDeckBId] = useState(decks[1]?.id || decks[0]?.id || '');
   const { isMobileOrTablet } = useDeviceMode();
 
+  const externalDeckKey = externalDeck ? `${externalDeck.ownerLabel}:${externalDeck.deck.id}` : '';
+
+  // Initialize default selection only when opening modal or changing external friend deck (never overwrite user dropdown changes)
   useEffect(() => {
     if (!open) return;
     if (externalDeck) {
       const sameFormat = decks.find((d) => d.format === externalDeck.deck.format);
-      setDeckAId((cur) => (cur && decks.some((d) => d.id === cur) ? cur : sameFormat?.id || decks[0]?.id || EXTERNAL_DECK_KEY));
+      setDeckAId((cur) =>
+        cur && cur !== EXTERNAL_DECK_KEY && decks.some((d) => d.id === cur)
+          ? cur
+          : sameFormat?.id || decks[0]?.id || EXTERNAL_DECK_KEY
+      );
       setDeckBId(EXTERNAL_DECK_KEY);
     } else {
-      if ((!deckAId || !decks.some((d) => d.id === deckAId)) && decks[0]) setDeckAId(decks[0].id);
-      if ((!deckBId || !decks.some((d) => d.id === deckBId)) && (decks[1] || decks[0])) {
-        setDeckBId((decks[1] || decks[0]).id);
-      }
+      setDeckAId((cur) => (cur && cur !== EXTERNAL_DECK_KEY && decks.some((d) => d.id === cur) ? cur : decks[0]?.id || ''));
+      setDeckBId((cur) =>
+        cur && cur !== EXTERNAL_DECK_KEY && decks.some((d) => d.id === cur)
+          ? cur
+          : decks[1]?.id || decks[0]?.id || ''
+      );
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, externalDeckKey]);
+
+  // Recover gracefully only if a currently selected deck was deleted while modal is open
+  useEffect(() => {
+    if (!open) return;
+    const isValidChoice = (id: string) =>
+      (id === EXTERNAL_DECK_KEY && Boolean(externalDeck)) || decks.some((d) => d.id === id);
+    if (deckAId && !isValidChoice(deckAId)) {
+      setDeckAId(decks[0]?.id || (externalDeck ? EXTERNAL_DECK_KEY : ''));
+    }
+    if (deckBId && !isValidChoice(deckBId)) {
+      setDeckBId(externalDeck ? EXTERNAL_DECK_KEY : decks[1]?.id || decks[0]?.id || '');
+    }
+  }, [open, decks, externalDeck, deckAId, deckBId]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, decks, deckAId, deckBId, externalDeck, onClose]);
+  }, [open, onClose]);
 
   const deckA =
     deckAId === EXTERNAL_DECK_KEY && externalDeck

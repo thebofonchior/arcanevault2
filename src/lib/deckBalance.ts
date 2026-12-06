@@ -130,7 +130,7 @@ function getFormatCategory(format: DeckFormat): DeckBalanceReport['formatCategor
   return 'constructed60';
 }
 
-function isAlwaysTappedLand(card: DeckCard): boolean {
+export function isAlwaysTappedLand(card: DeckCard): boolean {
   const tl = (card.typeLine || '').toLowerCase();
   const isFrontLand = isLandCard(card.typeLine);
   const rawText = (card.oracleText || '').toLowerCase();
@@ -483,6 +483,34 @@ export function computeDeckBalanceReport(
   const recommendedLands = categories.find((c) => c.key === 'lands')!;
   const issues: BalanceIssue[] = [];
   let penalty = 0;
+
+  // Short-circuit diagnostics for completely empty decks (avoid noisy false-positive errors)
+  if (report.totalDeckCards === 0) {
+    return {
+      score: 0,
+      grade: 'D',
+      summaryLabel: 'Mazzo vuoto',
+      archetype,
+      formatCategory,
+      categories,
+      issues: [],
+      cutCandidates: [],
+      tutorsCount: 0,
+      tutorsCards: [],
+      recursionCount: 0,
+      recursionCards: [],
+      tappedLandsCount: 0,
+      tappedLandsPct: 0,
+      earlyPlaysCount: 0,
+      highCmcCount: 0,
+      recommendedLands: {
+        min: recommendedLands.min,
+        ideal: recommendedLands.ideal,
+        max: recommendedLands.max,
+      },
+      deckColors,
+    };
+  }
 
   // 1. Legality issues
   if (!validation.valid && validation.errors.length > 0) {

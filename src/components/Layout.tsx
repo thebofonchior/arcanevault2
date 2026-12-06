@@ -26,6 +26,7 @@ import {
   Wand2,
   Shield,
   Users,
+  RefreshCw,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -62,7 +63,11 @@ export const Layout: React.FC = () => {
   const meta = useVaultStore((s) => s.meta);
   const wishlist = useVaultStore((s) => s.wishlist);
   const syncStatus = useVaultStore((s) => s.syncStatus);
+  const syncFromCache = useVaultStore((s) => s.syncFromCache);
+  const syncHasPendingWrites = useVaultStore((s) => s.syncHasPendingWrites);
+  const manualSyncRunning = useVaultStore((s) => s.manualSyncRunning);
   const syncError = useVaultStore((s) => s.syncError);
+  const forceCloudSync = useVaultStore((s) => s.forceCloudSync);
   const exitDemoMode = useVaultStore((s) => s.exitDemoMode);
   const setNickname = useVaultStore((s) => s.setNickname);
   const friendships = useFriendsStore((s) => s.friendships);
@@ -139,6 +144,16 @@ export const Layout: React.FC = () => {
   };
 
   const needsFirstNickname = !isDemo && Boolean(user) && metaHydrated && !meta.nicknameConfirmed;
+  // Debounce full-width pending banner by 2.5s so fast optimistic writes (~150ms) never cause CLS page jump
+  const [showPendingBanner, setShowPendingBanner] = useState(false);
+  useEffect(() => {
+    if (!syncHasPendingWrites || isDemo || !user || Boolean(syncError)) {
+      setShowPendingBanner(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowPendingBanner(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, [syncHasPendingWrites, isDemo, user, syncError]);
 
   const priceAlerts = useMemo(() => {
     return wishlist
@@ -370,43 +385,79 @@ export const Layout: React.FC = () => {
 
           {/* Actions */}
           <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
-            <div
+            <button
+              type="button"
+              disabled={manualSyncRunning}
+              onClick={() => {
+                if (isDemo) {
+                  setPrivacyModalOpen(true);
+                  return;
+                }
+                void forceCloudSync({
+                  resetConnection: true,
+                });
+              }}
+              aria-label={
+                syncStatus === 'demo'
+                  ? 'Modalità Demo attiva (dati solo locali)'
+                  : syncStatus === 'synced'
+                  ? 'Sincronizzato con il Cloud — clicca per forzare l’aggiornamento dal server'
+                  : syncStatus === 'pending'
+                  ? 'Modifiche locali in invio al Cloud — clicca per forzare la sincronizzazione'
+                  : syncStatus === 'offline'
+                  ? 'Solo cache locale — clicca per riconnettere al Cloud'
+                  : syncStatus === 'syncing'
+                  ? 'Sincronizzazione con il Cloud in corso'
+                  : 'Errore sincronizzazione — clicca per riprovare'
+              }
               title={
                 syncStatus === 'demo'
-                  ? 'Modalità Demo (salvato in localStorage)'
+                  ? 'Modalità Demo (salvato solo in localStorage — i dati NON si sincronizzano tra dispositivi)'
                   : syncStatus === 'synced'
-                  ? 'Sincronizzato in tempo reale con Firebase'
+                  ? 'Sincronizzato con Firebase Cloud — clicca per forzare la verifica dal server'
+                  : syncStatus === 'pending'
+                  ? 'Modifiche locali in attesa di invio al Cloud — clicca per sincronizzare ora'
+                  : syncStatus === 'offline'
+                  ? 'Dati caricati da cache locale (server Cloud non ancora confermato) — clicca per riconnettere'
                   : syncStatus === 'syncing'
-                  ? 'Sincronizzazione...'
-                  : syncError || 'Errore sincronizzazione'
+                  ? 'Sincronizzazione con Firebase Cloud in corso...'
+                  : `${syncError || 'Errore sincronizzazione'} — clicca per riprovare`
               }
-              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-full text-[11px] font-medium border transition cursor-pointer disabled:opacity-60 ${
                 syncStatus === 'demo'
-                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
                   : syncStatus === 'synced'
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
                   : syncStatus === 'syncing'
                   ? 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  : syncStatus === 'pending' || syncStatus === 'offline'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 hover:bg-amber-500/25'
+                  : 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
               }`}
             >
-              {syncStatus === 'syncing' ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : syncStatus === 'error' ? (
-                <CloudOff className="w-3 h-3" />
+              {syncStatus === 'syncing' || manualSyncRunning ? (
+                <Loader2 className="w-3.5 h-3.5 sm:w-3 sm:h-3 animate-spin shrink-0" />
+              ) : syncStatus === 'error' || syncStatus === 'offline' ? (
+                <CloudOff className="w-3.5 h-3.5 sm:w-3 sm:h-3 shrink-0" />
+              ) : syncStatus === 'pending' ? (
+                <RefreshCw className="w-3.5 h-3.5 sm:w-3 sm:h-3 animate-spin shrink-0" />
               ) : (
-                <Cloud className="w-3 h-3" />
+                <Cloud className="w-3.5 h-3.5 sm:w-3 sm:h-3 shrink-0" />
               )}
-              <span>
+              <span className={syncStatus === 'synced' ? 'hidden sm:inline' : 'inline'}>
                 {syncStatus === 'demo'
                   ? 'Demo'
                   : syncStatus === 'synced'
                   ? 'Cloud'
                   : syncStatus === 'syncing'
                   ? 'Sync'
+                  : syncStatus === 'pending'
+                  ? 'In invio'
+                  : syncStatus === 'offline'
+                  ? 'Cache'
                   : 'Errore'}
               </span>
-            </div>
+            </button>
 
             {/* Dedicated Friends Icon Button with Live Pending Requests Badge */}
             <NavLink
@@ -650,16 +701,22 @@ export const Layout: React.FC = () => {
                           ? 'bg-emerald-400'
                           : syncStatus === 'syncing'
                           ? 'bg-indigo-400 animate-pulse'
+                          : syncStatus === 'pending' || syncStatus === 'offline'
+                          ? 'bg-amber-400 animate-pulse'
                           : 'bg-rose-400'
                       }`}
                     />
                     <span className="truncate">
                       {syncStatus === 'demo'
-                        ? 'Modalità Demo'
+                        ? 'Modalità Demo (solo locale)'
                         : syncStatus === 'synced'
                         ? 'Sincronizzato Cloud'
                         : syncStatus === 'syncing'
                         ? 'Sincronizzazione...'
+                        : syncStatus === 'pending'
+                        ? 'Modifiche in invio al Cloud...'
+                        : syncStatus === 'offline'
+                        ? 'Solo cache locale (offline)'
                         : 'Errore Sync'}
                     </span>
                   </div>
@@ -777,6 +834,19 @@ export const Layout: React.FC = () => {
                 <Plus className="w-4 h-4" />
                 {defaultAddTarget === 'wishlist' ? 'Aggiungi in Wishlist' : 'Aggiungi Carta'}
               </button>
+              {!isDemo && user && (
+                <button
+                  type="button"
+                  disabled={manualSyncRunning}
+                  onClick={() => {
+                    void forceCloudSync({ resetConnection: true });
+                  }}
+                  className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-900 border border-slate-800 hover:border-emerald-500/40 disabled:opacity-50 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 ${manualSyncRunning ? 'animate-spin' : ''}`} />
+                  <span>{manualSyncRunning ? 'Sincronizzazione Cloud...' : 'Forza Sincronizzazione Cloud'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -812,11 +882,70 @@ export const Layout: React.FC = () => {
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-4 sm:py-5 max-lg:pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))] av-safe-x">
         {syncError && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2 no-print">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>
-              <strong>Errore sincronizzazione Cloud:</strong> {syncError}. Controlla la connessione o ricarica la pagina.
-            </span>
+          <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2 no-print">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                <strong>Errore sincronizzazione Cloud:</strong> {syncError}
+              </span>
+            </div>
+            {!isDemo && user && (
+              <button
+                type="button"
+                disabled={manualSyncRunning}
+                onClick={() => void forceCloudSync({ resetConnection: true })}
+                className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${manualSyncRunning ? 'animate-spin' : ''}`} />
+                Riprova Sync
+              </button>
+            )}
+          </div>
+        )}
+
+        {!syncError && !isDemo && user && showPendingBanner && (
+          <div
+            role="status"
+            className="mb-4 p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2 no-print"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <RefreshCw className="w-4 h-4 shrink-0 text-amber-300 animate-spin" />
+              <span>
+                <strong>Salvataggio Cloud in corso:</strong> alcune carte o mazzi sono salvati solo in locale su questo dispositivo e in attesa di invio al server.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={manualSyncRunning}
+              onClick={() => void forceCloudSync({ resetConnection: true })}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/40 text-amber-100 font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${manualSyncRunning ? 'animate-spin' : ''}`} />
+              Sincronizza ora
+            </button>
+          </div>
+        )}
+
+        {!syncError && !isDemo && user && !syncHasPendingWrites && syncStatus === 'offline' && syncFromCache && (
+          <div
+            role="status"
+            className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2 no-print"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <CloudOff className="w-4 h-4 shrink-0 text-amber-300" />
+              <span>
+                <strong>Modalità cache locale:</strong> i dati mostrati provengono dalla cache di questo dispositivo e non sono ancora stati confermati dal server Cloud.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={manualSyncRunning}
+              onClick={() => void forceCloudSync({ resetConnection: true })}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${manualSyncRunning ? 'animate-spin' : ''}`} />
+              Riconnetti Cloud
+            </button>
           </div>
         )}
 

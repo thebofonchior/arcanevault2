@@ -32,8 +32,18 @@ import {
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
+import {
+  saveCompanionStateCloud,
+  subscribeCompanionState,
+  type CompanionCloudPayload,
+} from '../lib/firestoreVault';
 import { getOtherFriendName, getOtherFriendUid } from '../lib/tradeMatch';
-import { formatShortDate, getCardImageUrl, resolveColorHex, sanitizeExternalUrl } from '../lib/mtgUtils';
+import {
+  formatShortDate,
+  getCardImageUrl,
+  resolveColorHex,
+  sanitizeScryfallImageUrl,
+} from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import {
   QuickCardLookupModal,
@@ -110,6 +120,7 @@ interface CompanionSavedState {
   timerMode: 'stopwatch' | 'round50';
   timerSeconds: number;
   players: CompanionPlayer[];
+  updatedAt?: number;
 }
 
 const LEGACY_STORAGE_KEY = 'arcane_vault_companion_v2';
@@ -158,56 +169,144 @@ function safeNum(val: unknown, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function sanitizeLoadedPlayer(p: unknown, idx: number, fallbackLife = 40): CompanionPlayer {
+  const rec = p && typeof p === 'object' ? (p as Record<string, unknown>) : {};
+  const rawCmdDmg =
+    rec.commanderDamage && typeof rec.commanderDamage === 'object' && !Array.isArray(rec.commanderDamage)
+      ? (rec.commanderDamage as Record<string, unknown>)
+      : {};
+  const cleanCmdDmg: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawCmdDmg).slice(0, 20)) {
+    const n = Number(v);
+    if (k && k.length <= 64 && Number.isFinite(n) && n >= 0) {
+      cleanCmdDmg[k] = Math.min(999, Math.round(n));
+    }
+  }
+  const rawTokens =
+    rec.tokens && typeof rec.tokens === 'object' && !Array.isArray(rec.tokens)
+      ? (rec.tokens as Record<string, unknown>)
+      : {};
+  return {
+    id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.slice(0, 64) : `p_${idx + 1}`,
+    name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.slice(0, 60) : `Giocatore ${idx + 1}`,
+    friendUid: typeof rec.friendUid === 'string' && rec.friendUid.trim() ? rec.friendUid.slice(0, 128) : undefined,
+    color:
+      typeof rec.color === 'string' && rec.color.trim()
+        ? resolveColorHex(rec.color)
+        : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+    deckId: typeof rec.deckId === 'string' && rec.deckId.trim() ? rec.deckId.slice(0, 300) : undefined,
+    deckName: typeof rec.deckName === 'string' && rec.deckName.trim() ? rec.deckName.slice(0, 200) : undefined,
+    commanderImage: sanitizeScryfallImageUrl(typeof rec.commanderImage === 'string' ? rec.commanderImage : undefined),
+    life: Math.max(-9999, Math.min(9999, Math.round(safeNum(rec.life, fallbackLife)))),
+    poison: Math.max(0, Math.min(999, Math.round(safeNum(rec.poison, 0)))),
+    commanderTax: Math.max(0, Math.min(99, Math.round(safeNum(rec.commanderTax, 0)))),
+    energy: Math.max(0, Math.min(999, Math.round(safeNum(rec.energy, 0)))),
+    experience: Math.max(0, Math.min(999, Math.round(safeNum(rec.experience, 0)))),
+    storm: Math.max(0, Math.min(999, Math.round(safeNum(rec.storm, 0)))),
+    ascend: Boolean(rec.ascend),
+    commanderDamage: cleanCmdDmg,
+    tokens: {
+      treasure: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.treasure, 0)))),
+      clue: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.clue, 0)))),
+      food: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.food, 0)))),
+      blood: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.blood, 0)))),
+      creature: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.creature, 0)))),
+    },
+  };
+}
+
+function hydrateStateFromCloud(
+  cloud: CompanionCloudPayload,
+  current: CompanionSavedState
+): CompanionSavedState {
+  const validPreset = (FORMAT_PRESETS.some((f) => f.key === cloud.presetKey)
+    ? cloud.presetKey
+    : 'commander') as FormatPresetKey;
+  const startingLife = Math.max(1, Math.min(1000, Math.round(safeNum(cloud.startingLife, 40))));
+  const safePlayers = Array.isArray(cloud.players)
+    ? cloud.players.slice(0, 6).map((p, idx) => sanitizeLoadedPlayer(p, idx, startingLife))
+    : [];
+  if (safePlayers.length < 2) return current;
+  const validIds = new Set(safePlayers.map((p) => p.id));
+  return {
+    presetKey: validPreset,
+    startingLife,
+    tabletopRotate: Boolean(cloud.tabletopRotate),
+    cmdDamageReducesLife:
+      typeof cloud.cmdDamageReducesLife === 'boolean' ? cloud.cmdDamageReducesLife : true,
+    turnCount: Math.max(1, Math.min(9999, Math.round(safeNum(cloud.turnNumber, 1)))),
+    firstPlayerIdx: Math.min(safePlayers.length - 1, Math.max(0, current.firstPlayerIdx ?? 0)),
+    activePlayerIdx: Math.min(
+      safePlayers.length - 1,
+      Math.max(0, Math.round(safeNum(cloud.activePlayerIdx, 0)))
+    ),
+    monarchId:
+      typeof cloud.monarchId === 'string' && validIds.has(cloud.monarchId) ? cloud.monarchId : null,
+    initiativeId:
+      typeof cloud.initiativeId === 'string' && validIds.has(cloud.initiativeId)
+        ? cloud.initiativeId
+        : null,
+    timerMode: current.timerMode,
+    timerSeconds: current.timerSeconds,
+    players: safePlayers,
+    updatedAt: Math.max(1, Math.round(safeNum(cloud.updatedAt, Date.now()))),
+  };
+}
+
+function toCompanionCloudPayload(s: CompanionSavedState, updatedAt: number): CompanionCloudPayload {
+  return {
+    presetKey: s.presetKey,
+    startingLife: s.startingLife,
+    players: s.players.slice(0, 6).map((p) => ({
+      id: p.id,
+      name: p.name,
+      color: p.color,
+      life: p.life,
+      poison: p.poison,
+      energy: p.energy,
+      experience: p.experience,
+      commanderTax: p.commanderTax,
+      storm: p.storm,
+      ascend: p.ascend,
+      commanderDamage: p.commanderDamage,
+      tokens: p.tokens,
+      deckId: p.deckId,
+      deckName: p.deckName,
+      commanderImage: p.commanderImage,
+      friendUid: p.friendUid,
+    })),
+    turnNumber: s.turnCount,
+    activePlayerIdx: s.activePlayerIdx,
+    cmdDamageReducesLife: s.cmdDamageReducesLife,
+    tabletopRotate: s.tabletopRotate,
+    monarchId: s.monarchId,
+    initiativeId: s.initiativeId,
+    updatedAt,
+  };
+}
+
 function loadInitialState(ownerName: string, storageKey: string): CompanionSavedState {
   try {
     // Strictly isolate state per account/demo key (no cross-account fallback to global legacy key)
     const raw = localStorage.getItem(storageKey);
     if (raw) {
-      const parsed = JSON.parse(raw) as CompanionSavedState;
+      const parsed = JSON.parse(raw) as Partial<CompanionSavedState>;
       if (parsed && Array.isArray(parsed.players) && parsed.players.length >= 2) {
-        const safePlayers = parsed.players.slice(0, 6).map((p, idx) => {
-          const rawCmdDmg =
-            p && typeof p.commanderDamage === 'object' && p.commanderDamage !== null
-              ? p.commanderDamage
-              : {};
-          const cleanCmdDmg: Record<string, number> = {};
-          for (const [k, v] of Object.entries(rawCmdDmg)) {
-            const n = Number(v);
-            if (Number.isFinite(n) && n >= 0) cleanCmdDmg[k] = Math.min(999, Math.round(n));
-          }
-          const rawTokens = p && typeof p.tokens === 'object' && p.tokens !== null ? p.tokens : createEmptyTokens();
-          return {
-            ...p,
-            id: typeof p?.id === 'string' && p.id ? p.id : `p_${idx + 1}`,
-            name: typeof p?.name === 'string' && p.name ? p.name.slice(0, 60) : `Giocatore ${idx + 1}`,
-            friendUid: typeof p?.friendUid === 'string' && p.friendUid ? p.friendUid.slice(0, 128) : undefined,
-            color: typeof p?.color === 'string' && p.color ? resolveColorHex(p.color) : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
-            commanderImage: sanitizeExternalUrl(p?.commanderImage),
-            life: Math.round(safeNum(p?.life, 40)),
-            poison: Math.max(0, Math.round(safeNum(p?.poison, 0))),
-            commanderTax: Math.max(0, Math.round(safeNum(p?.commanderTax, 0))),
-            energy: Math.max(0, Math.round(safeNum(p?.energy, 0))),
-            experience: Math.max(0, Math.round(safeNum(p?.experience, 0))),
-            storm: Math.max(0, Math.round(safeNum(p?.storm, 0))),
-            ascend: Boolean(p?.ascend),
-            commanderDamage: cleanCmdDmg,
-            tokens: {
-              treasure: Math.max(0, Math.round(safeNum(rawTokens.treasure, 0))),
-              clue: Math.max(0, Math.round(safeNum(rawTokens.clue, 0))),
-              food: Math.max(0, Math.round(safeNum(rawTokens.food, 0))),
-              blood: Math.max(0, Math.round(safeNum(rawTokens.blood, 0))),
-              creature: Math.max(0, Math.round(safeNum(rawTokens.creature, 0))),
-            },
-          };
-        });
-        const validPreset = FORMAT_PRESETS.some((f) => f.key === parsed.presetKey)
+        const startingLife = Math.max(1, Math.min(1000, Math.round(safeNum(parsed.startingLife, 40))));
+        const safePlayers = parsed.players
+          .slice(0, 6)
+          .map((p, idx) => sanitizeLoadedPlayer(p, idx, startingLife));
+        const validIds = new Set(safePlayers.map((p) => p.id));
+        const validPreset = (FORMAT_PRESETS.some((f) => f.key === parsed.presetKey)
           ? parsed.presetKey
-          : 'commander';
+          : 'commander') as FormatPresetKey;
         return {
-          ...parsed,
           presetKey: validPreset,
-          startingLife: Math.max(1, Math.round(safeNum(parsed.startingLife, 40))),
-          turnCount: Math.max(1, Math.round(safeNum(parsed.turnCount, 1))),
+          startingLife,
+          tabletopRotate: Boolean(parsed.tabletopRotate),
+          cmdDamageReducesLife:
+            typeof parsed.cmdDamageReducesLife === 'boolean' ? parsed.cmdDamageReducesLife : true,
+          turnCount: Math.max(1, Math.min(9999, Math.round(safeNum(parsed.turnCount, 1)))),
           firstPlayerIdx: Math.min(
             safePlayers.length - 1,
             Math.max(0, Math.round(safeNum(parsed.firstPlayerIdx, 0)))
@@ -216,9 +315,18 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
             safePlayers.length - 1,
             Math.max(0, Math.round(safeNum(parsed.activePlayerIdx, 0)))
           ),
+          monarchId:
+            typeof parsed.monarchId === 'string' && validIds.has(parsed.monarchId)
+              ? parsed.monarchId
+              : null,
+          initiativeId:
+            typeof parsed.initiativeId === 'string' && validIds.has(parsed.initiativeId)
+              ? parsed.initiativeId
+              : null,
           timerMode: parsed.timerMode === 'round50' ? 'round50' : 'stopwatch',
           timerSeconds: Math.max(0, Math.round(safeNum(parsed.timerSeconds, 0))),
           players: safePlayers,
+          updatedAt: Math.max(0, Math.round(safeNum(parsed.updatedAt, 0))),
         };
       }
     }
@@ -238,6 +346,7 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
     timerMode: 'stopwatch',
     timerSeconds: 0,
     players: buildPlayers(4, 40, ownerName),
+    updatedAt: 0,
   };
 }
 
@@ -273,6 +382,7 @@ export const CompanionPage: React.FC = () => {
   const friendships = useFriendsStore((s) => s.friendships);
   const friendBundles = useFriendsStore((s) => s.friendBundles);
   const loadFriendBundle = useFriendsStore((s) => s.loadFriendBundle);
+  const loadAllAcceptedFriendBundles = useFriendsStore((s) => s.loadAllAcceptedFriendBundles);
 
   const acceptedFriends = useMemo(() => {
     if (isDemo || !user) return [];
@@ -338,42 +448,140 @@ export const CompanionPage: React.FC = () => {
   // Persist live tabletop state automatically without 1Hz localStorage thrashing while timer runs
   const latestStateRef = useRef(state);
   const latestKeyRef = useRef(storageKey);
+  const localSaveTimerRef = useRef<number | null>(null);
+  const cloudSaveTimerRef = useRef<number | null>(null);
+  const suppressNextCloudPushRef = useRef(true);
+  const lastAppliedCloudTsRef = useRef<number>(state.updatedAt || 0);
 
   useEffect(() => {
     latestStateRef.current = state;
   }, [state]);
 
+  // Preload accepted friends' shared decks when opening Companion
+  useEffect(() => {
+    if (isDemo || !user || !user.emailVerified || acceptedFriends.length === 0) return;
+    void loadAllAcceptedFriendBundles(user.uid);
+  }, [isDemo, user, acceptedFriends.length, loadAllAcceptedFriendBundles]);
+
+  // Cross-device Companion Cloud Sync (users/{uid}/meta/companion)
+  useEffect(() => {
+    if (isDemo || !user?.uid) return;
+    const uid = user.uid;
+    const activeKey = getCompanionStorageKey(uid, false);
+    const unsub = subscribeCompanionState(uid, (remote) => {
+      if (!remote || remote.players.length < 2) return;
+      const localTs = Math.max(latestStateRef.current.updatedAt || 0, lastAppliedCloudTsRef.current);
+      if (remote.updatedAt > localTs) {
+        lastAppliedCloudTsRef.current = remote.updatedAt;
+        suppressNextCloudPushRef.current = true;
+        const merged = hydrateStateFromCloud(remote, latestStateRef.current);
+        latestStateRef.current = merged;
+        try {
+          localStorage.setItem(activeKey, JSON.stringify(merged));
+        } catch {
+          // Ignore storage quota errors
+        }
+        setState(merged);
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [isDemo, user?.uid]);
+
   useEffect(() => {
     if (prevStorageKeyRef.current !== storageKey) {
+      if (localSaveTimerRef.current !== null) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+      if (cloudSaveTimerRef.current !== null) {
+        window.clearTimeout(cloudSaveTimerRef.current);
+        cloudSaveTimerRef.current = null;
+      }
       // Flush previous user's state under the previous key before switching
       try {
         localStorage.setItem(prevStorageKeyRef.current, JSON.stringify(latestStateRef.current));
       } catch {
         // Ignore storage quota errors
       }
+      const next = loadInitialState(ownerName, storageKey);
       prevStorageKeyRef.current = storageKey;
       latestKeyRef.current = storageKey;
+      latestStateRef.current = next;
+      lastAppliedCloudTsRef.current = next.updatedAt || 0;
+      suppressNextCloudPushRef.current = true;
       setTimerRunning(false);
-      setState(loadInitialState(ownerName, storageKey));
+      setState(next);
     }
   }, [storageKey, ownerName]);
 
-  // Persist immediately on gameplay mutations (debounced 800ms), or every 15s during active timer
+  // Persist immediately on gameplay mutations (debounced 800ms local, 1500ms cloud), or every 15s during active timer
   const stateWithoutTimer = useMemo(() => {
-    const { timerSeconds: _ts, ...rest } = state;
+    const { timerSeconds: _ts, updatedAt: _ua, ...rest } = state;
     return rest;
   }, [state]);
 
   useEffect(() => {
-    const t = window.setTimeout(() => {
+    const targetKey = storageKey;
+    const isInitialOrRemote = suppressNextCloudPushRef.current;
+    suppressNextCloudPushRef.current = false;
+
+    const mutationTs = isInitialOrRemote ? state.updatedAt || 0 : Date.now();
+    const snapState: CompanionSavedState = {
+      ...state,
+      updatedAt: Math.max(state.updatedAt || 0, mutationTs),
+    };
+    if (!isInitialOrRemote) {
+      lastAppliedCloudTsRef.current = snapState.updatedAt || mutationTs;
+      latestStateRef.current = snapState;
+    }
+
+    if (localSaveTimerRef.current !== null) {
+      window.clearTimeout(localSaveTimerRef.current);
+    }
+    localSaveTimerRef.current = window.setTimeout(() => {
+      localSaveTimerRef.current = null;
+      if (latestKeyRef.current !== targetKey) return;
       try {
-        localStorage.setItem(latestKeyRef.current, JSON.stringify(latestStateRef.current));
+        localStorage.setItem(targetKey, JSON.stringify(snapState));
       } catch {
         // Ignore storage quota errors
       }
     }, 800);
-    return () => window.clearTimeout(t);
-  }, [stateWithoutTimer, timerRunning]);
+
+    if (!isInitialOrRemote && !isDemo && user?.uid) {
+      const targetUid = user.uid;
+      if (cloudSaveTimerRef.current !== null) {
+        window.clearTimeout(cloudSaveTimerRef.current);
+      }
+      cloudSaveTimerRef.current = window.setTimeout(() => {
+        cloudSaveTimerRef.current = null;
+        if (latestKeyRef.current !== targetKey) return;
+        const payload = toCompanionCloudPayload(snapState, snapState.updatedAt || Date.now());
+        void saveCompanionStateCloud(targetUid, payload).catch(() => {
+          // Non-fatal: localStorage remains authoritative offline
+        });
+      }, 1500);
+    }
+
+    return () => {
+      if (localSaveTimerRef.current !== null) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stateWithoutTimer, timerRunning, storageKey, isDemo, user?.uid]);
+
+  useEffect(() => {
+    return () => {
+      if (cloudSaveTimerRef.current !== null) {
+        window.clearTimeout(cloudSaveTimerRef.current);
+        cloudSaveTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!timerRunning) return;
@@ -488,6 +696,20 @@ export const CompanionPage: React.FC = () => {
     const nextVal = Math.max(0, cur + delta);
     const appliedDiff = nextVal - cur;
     if (appliedDiff === 0) return;
+
+    // Optimistically reflect commander damage in latestStateRef so rapid double-taps compute accurate deltas
+    latestStateRef.current = {
+      ...curState,
+      players: curState.players.map((p) =>
+        p.id === targetPlayerId
+          ? {
+              ...p,
+              life: p.life + (curState.cmdDamageReducesLife ? -appliedDiff : 0),
+              commanderDamage: { ...p.commanderDamage, [sourcePlayerId]: nextVal },
+            }
+          : p
+      ),
+    };
 
     const lifeDelta = curState.cmdDamageReducesLife ? -appliedDiff : 0;
     setState((prev) => ({
@@ -654,13 +876,14 @@ export const CompanionPage: React.FC = () => {
     }));
   };
 
+  const openSettingsFriendUid = openSettingsId
+    ? state.players.find((x) => x.id === openSettingsId)?.friendUid || null
+    : null;
+
   useEffect(() => {
-    if (!openSettingsId || isDemo || !user) return;
-    const pl = state.players.find((x) => x.id === openSettingsId);
-    if (pl?.friendUid) {
-      void loadFriendBundle(pl.friendUid);
-    }
-  }, [openSettingsId, isDemo, user, state.players, loadFriendBundle]);
+    if (!openSettingsFriendUid || isDemo || !user) return;
+    void loadFriendBundle(openSettingsFriendUid);
+  }, [openSettingsFriendUid, isDemo, user, loadFriendBundle]);
 
   const linkDeckToPlayer = (playerId: string, deckId: string) => {
     if (!deckId) {
@@ -682,7 +905,7 @@ export const CompanionPage: React.FC = () => {
         ...p,
         deckId,
         deckName: fDeck.name,
-        commanderImage: fDeck.commanderImage || fDeck.coverImage,
+        commanderImage: sanitizeScryfallImageUrl(fDeck.commanderImage || fDeck.coverImage),
       }));
       return;
     }
@@ -737,6 +960,8 @@ export const CompanionPage: React.FC = () => {
       let creditedWinForMatch = false;
       for (const pl of Array.isArray(m?.players) ? m.players : []) {
         if (!pl || (!pl.deckId && !pl.deckName)) continue;
+        // Exclude opponent friend decks from the user's personal Vault deck winrate stats
+        if (typeof pl.deckId === 'string' && pl.deckId.startsWith('friend:')) continue;
         const key = pl.deckId || pl.deckName || '';
         const cur = deckMap.get(key) || {
           id: key,
@@ -1102,7 +1327,7 @@ export const CompanionPage: React.FC = () => {
                 >
                   {/* Optional Commander Art Backdrop */}
                   {(() => {
-                    const safeBackdrop = sanitizeExternalUrl(p.commanderImage);
+                    const safeBackdrop = sanitizeScryfallImageUrl(p.commanderImage);
                     if (!safeBackdrop) return null;
                     return (
                       <div
@@ -1218,7 +1443,7 @@ export const CompanionPage: React.FC = () => {
                             </Link>
                           )}
                         </div>
-                        {acceptedFriends.length > 0 ? (
+                        {acceptedFriends.length > 0 || Boolean(p.friendUid) ? (
                           <select
                             aria-label={`Seleziona amico per ${p.name}`}
                             value={p.friendUid || ''}
@@ -1226,6 +1451,11 @@ export const CompanionPage: React.FC = () => {
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-sky-500/40 text-white"
                           >
                             <option value="">— Giocatore personalizzato —</option>
+                            {p.friendUid && !acceptedFriends.some((f) => f.uid === p.friendUid) && (
+                              <option value={p.friendUid}>
+                                {p.name} (amico non più in lista)
+                              </option>
+                            )}
                             {acceptedFriends.map((f) => (
                               <option key={f.uid} value={f.uid}>
                                 {f.name}
@@ -1260,7 +1490,13 @@ export const CompanionPage: React.FC = () => {
                             type="text"
                             maxLength={60}
                             value={p.name}
-                            onChange={(e) => updatePlayer(p.id, (cur) => ({ ...cur, name: e.target.value }))}
+                            onChange={(e) =>
+                              updatePlayer(p.id, (cur) => ({
+                                ...cur,
+                                name: e.target.value,
+                                friendUid: undefined,
+                              }))
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                           />
                         </div>
@@ -1903,7 +2139,8 @@ export const CompanionPage: React.FC = () => {
                     <div className="flex flex-wrap gap-1.5">
                       {m.players.map((pl, pIdx) => {
                         const isWinnerRow =
-                          pl.name === m.winnerName &&
+                          String(pl.name || '').trim().toLowerCase() ===
+                            String(m.winnerName || '').trim().toLowerCase() &&
                           (!m.winnerDeckId || pl.deckId === m.winnerDeckId);
                         return (
                           <span

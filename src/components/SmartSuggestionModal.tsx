@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckZone, PriceSettings } from '../types/mtg';
-import { FORMAT_RULES } from '../lib/analytics';
+import { FORMAT_RULES, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import type { BalanceCategoryKey, DeckBalanceReport } from '../lib/deckBalance';
 import {
   buildSwapTargetGroups,
@@ -39,7 +39,10 @@ import {
   formatEur,
   getCardImageUrl,
   handleCardImgError,
-  sanitizeExternalUrl,
+  isBasicLandName,
+  sanitizeCardmarketUrl,
+  sanitizeEdhrecUrl,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallBackImage,
@@ -253,15 +256,15 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
               const enriched = {
                 ...prev,
                 oracleText: prev.oracleText || enrichedOracle || undefined,
-                imageBack: prev.imageBack || enrichedBack,
+                imageBack: prev.imageBack || sanitizeScryfallImageUrl(enrichedBack),
                 typeLine: prev.typeLine || matched.type_line,
                 manaCost: prev.manaCost || matched.mana_cost || matched.card_faces?.[0]?.mana_cost,
                 setName: prev.setName || matched.set_name,
                 rarity: prev.rarity || matched.rarity,
                 legalities: prev.legalities || matched.legalities,
                 cardmarketUrl:
-                  prev.cardmarketUrl || sanitizeExternalUrl(matched.purchase_uris?.cardmarket),
-                edhrecUrl: prev.edhrecUrl || sanitizeExternalUrl(matched.related_uris?.edhrec),
+                  prev.cardmarketUrl || sanitizeCardmarketUrl(matched.purchase_uris?.cardmarket),
+                edhrecUrl: prev.edhrecUrl || sanitizeEdhrecUrl(matched.related_uris?.edhrec),
               };
               defaultPayloadRef.current = enriched;
               return enriched;
@@ -341,7 +344,13 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
   const legalityBadge = legalityStatus ? LEGALITY_BADGE_MAP[legalityStatus] : null;
 
   const rarInfo = RARITY_LABELS[(activePayload?.rarity || '').toLowerCase()];
-  const safeImageBack = sanitizeExternalUrl(activePayload?.imageBack);
+  const maxAllowedCopies = activePayload
+    ? getMaxAllowedCopiesForCard(activePayload, deck.format)
+    : formatRule.maxCopies;
+  const isMaxedInDeck = Boolean(
+    activePayload && !isBasicLandName(activePayload.name) && inDeckQty >= maxAllowedCopies
+  );
+  const safeImageBack = sanitizeScryfallImageUrl(activePayload?.imageBack);
   const shownImg = activePayload
     ? flipped && safeImageBack
       ? safeImageBack
@@ -640,7 +649,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                 <div className="grid grid-cols-3 gap-1.5 w-full">
                   <a
                     href={
-                      sanitizeExternalUrl(activePayload.cardmarketUrl) ||
+                      sanitizeCardmarketUrl(activePayload.cardmarketUrl) ||
                       buildCardmarketSearchUrl(activePayload.name, activePayload.setName)
                     }
                     target="_blank"
@@ -651,7 +660,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                   </a>
                   <a
                     href={
-                      sanitizeExternalUrl(activePayload.edhrecUrl) ||
+                      sanitizeEdhrecUrl(activePayload.edhrecUrl) ||
                       buildEdhrecUrl(activePayload.name)
                     }
                     target="_blank"
@@ -800,21 +809,24 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                             setActivePayload({
                               ...activePayload,
                               scryfallId: chosen.id,
+                              printedName: chosen.printed_name || undefined,
                               setCode: chosen.set.toUpperCase(),
                               setName: chosen.set_name,
                               collectorNumber: chosen.collector_number,
                               rarity: chosen.rarity || activePayload.rarity,
-                              image: extractScryfallImage(chosen, 'normal') || activePayload.image,
-                              imageBack: extractScryfallBackImage(chosen),
+                              image:
+                                sanitizeScryfallImageUrl(extractScryfallImage(chosen, 'normal')) ||
+                                activePayload.image,
+                              imageBack: sanitizeScryfallImageUrl(extractScryfallBackImage(chosen)),
                               oracleText:
                                 extractScryfallOracleText(chosen) || activePayload.oracleText,
                               priceEur: nextPrice > 0 ? nextPrice : activePayload.priceEur,
                               legalities: chosen.legalities || activePayload.legalities,
                               cardmarketUrl:
-                                sanitizeExternalUrl(chosen.purchase_uris?.cardmarket) ||
+                                sanitizeCardmarketUrl(chosen.purchase_uris?.cardmarket) ||
                                 activePayload.cardmarketUrl,
                               edhrecUrl:
-                                sanitizeExternalUrl(chosen.related_uris?.edhrec) ||
+                                sanitizeEdhrecUrl(chosen.related_uris?.edhrec) ||
                                 activePayload.edhrecUrl,
                               layout: chosen.layout || activePayload.layout,
                               producedMana: Array.isArray(chosen.produced_mana)
@@ -853,13 +865,14 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                       <button
                         type="button"
                         autoFocus={!isTouchDevice}
-                        disabled={busy}
+                        disabled={busy || isMaxedInDeck}
                         onClick={() => onAddCard(activePayload, 'mainboard')}
                         className={`py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white font-semibold flex items-center justify-center gap-1.5 shadow cursor-pointer ${
                           !slotStatus.canOfferSwap ? 'sm:col-span-2' : ''
                         }`}
                       >
-                        <Plus className="w-4 h-4" /> Aggiungi al mazzo (Mainboard)
+                        <Plus className="w-4 h-4" />{' '}
+                        {isMaxedInDeck ? 'Già al limite nel mazzo' : 'Aggiungi al mazzo (Mainboard)'}
                       </button>
                       <button
                         type="button"
@@ -981,7 +994,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                         </div>
 
                         {/* Categorized Mainboard Picker */}
-                        <div className="max-h-[260px] overflow-y-auto pr-1 space-y-3 av-untrap-scroll">
+                        <div className="max-h-[260px] phone:max-h-[42dvh] overflow-y-auto pr-1 space-y-3">
                           {swapGroups.cuts.length > 0 && (
                             <div className="space-y-1.5">
                               <div className="text-[10px] font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1">

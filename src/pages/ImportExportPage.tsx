@@ -478,7 +478,10 @@ export const ImportExportPage: React.FC = () => {
             value={bulkText}
             onChange={(e) => {
               const nextVal = e.target.value;
-              if (new Blob([nextVal]).size > MAX_IMPORT_FILE_BYTES) {
+              if (
+                nextVal.length * 4 > MAX_IMPORT_FILE_BYTES &&
+                new Blob([nextVal]).size > MAX_IMPORT_FILE_BYTES
+              ) {
                 addToast('Testo incollato troppo grande (limite massimo 10 MB).', 'error');
                 return;
               }
@@ -615,8 +618,9 @@ export const ImportExportPage: React.FC = () => {
 
               <button
                 type="button"
+                disabled={anyBusy}
                 onClick={handleExportCsv}
-                className="sm:col-span-2 p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-left space-y-1 cursor-pointer"
+                className="sm:col-span-2 p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-left space-y-1 cursor-pointer"
               >
                 <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
                   <FileSpreadsheet className="w-4 h-4" /> Esporta Collezione CSV (incl. Lingua &amp; Album)

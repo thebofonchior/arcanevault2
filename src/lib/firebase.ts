@@ -22,6 +22,9 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   getFirestore,
+  enableNetwork,
+  disableNetwork,
+  waitForPendingWrites,
   type Firestore,
 } from 'firebase/firestore';
 
@@ -66,11 +69,53 @@ try {
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
     }),
+    experimentalAutoDetectLongPolling: true,
   });
 } catch {
   dbInstance = getFirestore(app);
 }
 export const db = dbInstance;
+
+/**
+ * Ensures Firestore's network transport is active (essential after mobile Safari/PWA
+ * backgrounding or Wi-Fi/cellular switches where WebChannel streams can silently stall).
+ * When `resetConnection` is true, cycles disableNetwork -> enableNetwork to drop dead sockets.
+ */
+export async function reconnectFirestoreNetwork(resetConnection = false): Promise<void> {
+  if (!IS_FIREBASE_CONFIGURED) return;
+  try {
+    if (resetConnection && typeof disableNetwork === 'function') {
+      await disableNetwork(db);
+    }
+    if (typeof enableNetwork === 'function') {
+      await enableNetwork(db);
+    }
+  } catch {
+    // Non-fatal: caller handles subsequent read/write errors
+  }
+}
+
+/**
+ * Waits until all locally queued IndexedDB writes have been acknowledged by the Firestore backend,
+ * bounded by a timeout so offline clients never hang indefinitely.
+ */
+export async function flushPendingFirestoreWrites(timeoutMs = 15000): Promise<boolean> {
+  if (!IS_FIREBASE_CONFIGURED || typeof waitForPendingWrites !== 'function') return true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const flushed = await Promise.race<boolean>([
+      waitForPendingWrites(db).then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+    return flushed;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -201,8 +246,30 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
     return;
   }
   if (providers.includes('google.com')) {
-    await reauthenticateWithPopup(user, googleProvider);
-    return;
+    try {
+      await reauthenticateWithPopup(user, googleProvider);
+      return;
+    } catch (popupErr) {
+      const code = (popupErr as { code?: string })?.code || '';
+      const popupBlocked =
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        code === 'auth/web-storage-unsupported';
+      if (!popupBlocked) {
+        throw popupErr;
+      }
+      // Mobile PWA fallback: if Google sign-in happened within the last 4 minutes, Firebase Auth accepts deleteUser directly
+      const lastSignInRaw = user.metadata?.lastSignInTime;
+      const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
+      if (Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs <= 4 * 60 * 1000) {
+        return;
+      }
+      const err = new Error(
+        'Su PWA mobile il popup Google è bloccato dal browser: esci, accedi nuovamente con Google e riprova l’eliminazione entro 4 minuti.'
+      ) as Error & { code?: string };
+      err.code = 'auth/requires-recent-login';
+      throw err;
+    }
   }
   // Fallback for unknown providers: enforce a strict 2-minute recent login check
   const lastSignInRaw = user.metadata?.lastSignInTime;

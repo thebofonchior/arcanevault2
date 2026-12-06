@@ -173,7 +173,7 @@ const UNLIMITED_COPIES_NAMES = new Set([
   'cid, timeless artificer',
 ]);
 
-function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleText'>, formatDefault: number): number {
+export function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleText'>, formatDefault: number): number {
   if (isBasicLandName(card.name)) return Infinity;
   const norm = normalizeCardName(card.name);
   if (UNLIMITED_COPIES_NAMES.has(norm)) return Infinity;
@@ -190,6 +190,17 @@ function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleText'>, f
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
   return formatDefault;
+}
+
+export function getMaxAllowedCopiesForCard(
+  card: Pick<DeckCard, 'name' | 'oracleText' | 'legalities'>,
+  format: DeckFormat
+): number {
+  const rule = FORMAT_RULES[format] || FORMAT_RULES.Casual;
+  if (rule.scryfallKey && card.legalities?.[rule.scryfallKey] === 'restricted') {
+    return 1;
+  }
+  return getCardMaxCopiesOverride(card, rule.maxCopies);
 }
 
 export interface CardLegalityIssue {
@@ -1566,6 +1577,10 @@ const KNOWN_TWO_CARD_COMBOS: Array<[string, string, string, 'cedh' | 'early' | '
 ];
 
 let liveGameChangers: Set<string> | null = null;
+
+export function getKnownGameChangersSet(): Set<string> {
+  return liveGameChangers || FALLBACK_GAME_CHANGERS;
+}
 let gcFetchPromise: Promise<Set<string>> | null = null;
 let gcFetchGen = 0;
 

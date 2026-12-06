@@ -55,7 +55,11 @@ import { inferCardStrategicRoles, isBasicLandName } from '../src/lib/mtgUtils';
 import {
   validateBackupPayload,
   normalizeBackupOrV1Data,
+  sanitizeCardForFirestore,
+  sanitizeDeckForFirestore,
   sanitizeDeckForPublicShare,
+  sanitizeWishlistForFirestore,
+  translateFirestoreSyncError,
   DEFAULT_PROFILE_META,
   MAX_JSON_BACKUP_BYTES,
   MAX_JSON_BACKUP_MB,
@@ -65,7 +69,7 @@ import {
   chunkItemsByBatchLimits,
   shouldFlushFirestoreBatch,
 } from '../src/lib/firestoreVault';
-import { useVaultStore } from '../src/store/useVaultStore';
+import { deriveVaultSyncState, useVaultStore } from '../src/store/useVaultStore';
 import type { CardRecord, DeckCard, DeckRecord } from '../src/types/mtg';
 
 function makeDeck(overrides: Partial<DeckRecord> = {}): DeckRecord {
@@ -1276,6 +1280,118 @@ describe('16. Firestore Serialization, Backup Safety & Store Integrity Regressio
     } finally {
       useVaultStore.setState(prevState);
     }
+  });
+
+  it('tracks accurate cross-device Cloud sync metadata (fromCache/hasPendingWrites), strips extra DeckCard keys, omits false shareWithFriends, and wires mobile recovery', () => {
+    const idle = deriveVaultSyncState({
+      meta: { received: false, fromCache: false, hasPendingWrites: false },
+      cards: { received: false, fromCache: false, hasPendingWrites: false },
+      wishlist: { received: false, fromCache: false, hasPendingWrites: false },
+      decks: { received: false, fromCache: false, hasPendingWrites: false },
+    });
+    assert.equal(idle.syncStatus, 'syncing');
+
+    // Local IndexedDB cache alone must report 'offline', NEVER falsely 'synced'
+    const cachedOnly = deriveVaultSyncState({
+      meta: { received: true, fromCache: true, hasPendingWrites: false },
+      cards: { received: true, fromCache: true, hasPendingWrites: false },
+      wishlist: { received: true, fromCache: true, hasPendingWrites: false },
+      decks: { received: true, fromCache: true, hasPendingWrites: false },
+    });
+    assert.equal(cachedOnly.syncStatus, 'offline');
+    assert.equal(cachedOnly.syncFromCache, true);
+    assert.equal(cachedOnly.syncHasPendingWrites, false);
+
+    // Unconfirmed local writes on mobile must report 'pending'
+    const pendingWrites = deriveVaultSyncState({
+      meta: { received: true, fromCache: false, hasPendingWrites: false },
+      cards: { received: true, fromCache: false, hasPendingWrites: true },
+      wishlist: { received: true, fromCache: false, hasPendingWrites: false },
+      decks: { received: true, fromCache: false, hasPendingWrites: false },
+    });
+    assert.equal(pendingWrites.syncStatus, 'pending');
+    assert.equal(pendingWrites.syncHasPendingWrites, true);
+
+    // Partial server confirmation waits until all 4 collections confirm
+    const partial = deriveVaultSyncState({
+      meta: { received: true, fromCache: false, hasPendingWrites: false },
+      cards: { received: true, fromCache: false, hasPendingWrites: false },
+      wishlist: { received: true, fromCache: false, hasPendingWrites: false },
+      decks: { received: false, fromCache: false, hasPendingWrites: false },
+    });
+    assert.equal(partial.syncStatus, 'syncing');
+
+    // Only when all 4 streams confirm from server with 0 pending writes -> 'synced'
+    const confirmed = deriveVaultSyncState({
+      meta: { received: true, fromCache: false, hasPendingWrites: false },
+      cards: { received: true, fromCache: false, hasPendingWrites: false },
+      wishlist: { received: true, fromCache: false, hasPendingWrites: false },
+      decks: { received: true, fromCache: false, hasPendingWrites: false },
+    });
+    assert.equal(confirmed.syncStatus, 'synced');
+    assert.equal(confirmed.syncFromCache, false);
+    assert.equal(confirmed.syncHasPendingWrites, false);
+
+    // Deck sanitizer omits false shareWithFriends and strips extra non-allowlisted keys from DeckCard
+    const noisyCard = {
+      ...makeCard({ name: 'Sol Ring', qty: 1 }),
+      ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`extra_${i}`, `v_${i}`])),
+    } as DeckCard;
+    const defaultDeck = sanitizeDeckForFirestore(
+      makeDeck({ shareWithFriends: false, mainboard: [noisyCard] })
+    );
+    assert.equal(defaultDeck.shareWithFriends, undefined);
+    assert.ok(Object.keys(defaultDeck.mainboard[0]).length <= 35);
+    assert.equal('extra_0' in defaultDeck.mainboard[0], false);
+
+    const sharedDeck = sanitizeDeckForFirestore(makeDeck({ shareWithFriends: true }));
+    assert.equal(sharedDeck.shareWithFriends, true);
+
+    // Card & Wishlist sanitizers clamp condition <= 16 and pricesSnapshot <= 10_000_000
+    const strictCard = sanitizeCardForFirestore({
+      id: 'c_strict',
+      name: 'Black Lotus',
+      setCode: 'LEA',
+      foil: false,
+      condition: 'NEAR_MINT_EXTRA_LONG_CONDITION' as CardRecord['condition'],
+      qty: 1,
+      priceEur: 50000,
+      pricesSnapshot: { eur: 99_999_999, usd: 50_000_000 },
+      albumId: 'album_main',
+      addedAt: Date.now(),
+    });
+    assert.ok(strictCard.condition.length <= 16);
+    assert.equal(strictCard.pricesSnapshot?.eur, 10_000_000);
+    assert.equal(strictCard.pricesSnapshot?.usd, 10_000_000);
+
+    const strictWish = sanitizeWishlistForFirestore({
+      id: 'w_strict',
+      name: 'Mox Pearl',
+      qty: 1,
+      priceEur: 1000,
+      condition: 'VERY_LONG_CONDITION_VALUE' as CardRecord['condition'],
+      pricesSnapshot: { eurFoil: 25_000_000 },
+      wishlistId: 'wish_main',
+      addedAt: Date.now(),
+    });
+    assert.ok((strictWish.condition || '').length <= 16);
+    assert.equal(strictWish.pricesSnapshot?.eurFoil, 10_000_000);
+
+    // Friendly Italian sync error translations
+    assert.ok(translateFirestoreSyncError({ code: 'permission-denied' }).includes('Permessi Firestore'));
+    assert.ok(translateFirestoreSyncError({ code: 'unavailable' }).includes('connessione'));
+
+    // Static sync reliability invariants
+    const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firestoreVault.ts'), 'utf8');
+    const firebaseSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firebase.ts'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert.ok(vaultSrc.includes('includeMetadataChanges: true'));
+    assert.ok(vaultSrc.includes('getDocsFromServer'));
+    assert.ok(firebaseSrc.includes('experimentalAutoDetectLongPolling: true'));
+    assert.ok(firebaseSrc.includes('waitForPendingWrites'));
+    assert.ok(appSrc.includes("addEventListener('visibilitychange'"));
+    assert.ok(appSrc.includes("addEventListener('online'"));
+    assert.ok(appSrc.includes("addEventListener('beforeunload'"));
   });
 });
 

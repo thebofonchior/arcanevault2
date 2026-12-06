@@ -30,9 +30,10 @@ import { useFriendsStore } from '../store/useFriendsStore';
 import { fetchFriendFullDeck } from '../lib/friendsService';
 import {
   ALLOWED_FRIEND_FORMATS,
-  PENDING_INVITE_STORAGE_KEY,
   buildFriendInviteUrl,
+  clearPendingFriendInvite,
   computeAllTradeMatches,
+  computeCappedTradeMatchesTotalEur,
   computeFriendTradeMatches,
   getOtherFriendName,
   getOtherFriendUid,
@@ -40,6 +41,8 @@ import {
   isValidFriendCode,
   normalizeFriendCode,
   parseInviteCodeFromSearch,
+  readPendingFriendInvite,
+  resolveEffectiveTradeBinderAlbumId,
 } from '../lib/tradeMatch';
 import {
   buildCardmarketSearchUrl,
@@ -48,6 +51,7 @@ import {
   getFallbackCardSvg,
   handleCardImgError,
   normalizeCardName,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import { ColorIdentityPips } from '../components/ManaSymbol';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -130,6 +134,7 @@ export const FriendsPage: React.FC = () => {
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [deckShareBusyId, setDeckShareBusyId] = useState<string | null>(null);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
 
   // Trade match filters
@@ -161,6 +166,7 @@ export const FriendsPage: React.FC = () => {
   const tradeAlbumSelectId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const initAttemptedUidRef = useRef<string | null>(null);
+  const previewDeckReqRef = useRef(0);
 
   const isVerified = !isDemo && Boolean(user) && Boolean(user?.emailVerified);
   const myUid = user?.uid || '';
@@ -188,27 +194,16 @@ export const FriendsPage: React.FC = () => {
       .finally(() => setInitBusy(false));
   }, [isVerified, user, profileLoaded, myProfile, ensureProfile, myName, addToast]);
 
-  // Resolve invite link (?invite=AV-XXXX-XXXX) or pending post-login sessionStorage invite
+  // Resolve invite link (?invite=AV-XXXX-XXXX) or pending post-login invite (sessionStorage / localStorage)
   useEffect(() => {
     if (!isVerified || !user) return;
     let inviteCode = parseInviteCodeFromSearch(searchParams.toString());
     if (!inviteCode) {
-      try {
-        const stored = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY);
-        if (stored && isValidFriendCode(stored)) {
-          inviteCode = normalizeFriendCode(stored);
-        }
-      } catch {
-        // Ignore sessionStorage restrictions
-      }
+      inviteCode = readPendingFriendInvite();
     }
     if (!inviteCode) return;
 
-    try {
-      sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
-    } catch {
-      // Ignore
-    }
+    clearPendingFriendInvite();
     if (searchParams.has('invite') || searchParams.has('code')) {
       const next = new URLSearchParams(searchParams);
       next.delete('invite');
@@ -281,7 +276,10 @@ export const FriendsPage: React.FC = () => {
     }
   }, [isVerified, myUid, activeTab, acceptedFriendships.length, loadAllAcceptedFriendBundles]);
 
-  const myTradeAlbumId = myProfile?.tradeBinderAlbumId || 'album_trades';
+  const myTradeAlbumId = useMemo(
+    () => resolveEffectiveTradeBinderAlbumId(meta.albums, myProfile?.tradeBinderAlbumId).albumId,
+    [meta.albums, myProfile?.tradeBinderAlbumId]
+  );
   const myTradeBinderCards = useMemo(
     () => collection.filter((c) => c.albumId === myTradeAlbumId && (c.qty || 0) > 0),
     [collection, myTradeAlbumId]
@@ -326,7 +324,6 @@ export const FriendsPage: React.FC = () => {
   const filteredTradeMatches = useMemo(() => {
     const q = tradeSearch.trim().toLowerCase();
     return allTradeMatches
-      .filter((m) => (!tradeOnlyMutual ? true : m.isMutualMatch))
       .map((m) => {
         if (!q || m.friendName.toLowerCase().includes(q)) return m;
         const fh = m.friendHasForMe.filter(
@@ -343,9 +340,12 @@ export const FriendsPage: React.FC = () => {
           ...m,
           friendHasForMe: fh,
           iHaveForFriend: ih,
+          totalValueFriendHasEur: computeCappedTradeMatchesTotalEur(fh),
+          totalValueIHaveEur: computeCappedTradeMatchesTotalEur(ih),
           isMutualMatch: fh.length > 0 && ih.length > 0,
         };
       })
+      .filter((m) => (!tradeOnlyMutual ? true : m.isMutualMatch))
       .filter((m) => m.friendHasForMe.length > 0 || m.iHaveForFriend.length > 0);
   }, [allTradeMatches, tradeOnlyMutual, tradeSearch]);
 
@@ -446,6 +446,7 @@ export const FriendsPage: React.FC = () => {
         myDisplayName: myName,
         targetUid: resolvedTarget.uid,
         targetDisplayName: resolvedTarget.displayName,
+        inviteCode: resolvedTarget.code,
       });
       addToast(`Richiesta di amicizia inviata a ${resolvedTarget.displayName}!`, 'success');
       setResolvedTarget(null);
@@ -510,16 +511,21 @@ export const FriendsPage: React.FC = () => {
   };
 
   const handleOpenFriendDeck = async (friendUid: string, deckSummary: FriendSharedDeckSummary) => {
+    const reqId = ++previewDeckReqRef.current;
     setPreviewDeckOpen(true);
     setPreviewDeckLoading(true);
     setPreviewDeckShare(null);
     try {
       const full = await fetchFriendFullDeck(friendUid, deckSummary.id);
+      if (reqId !== previewDeckReqRef.current) return;
       setPreviewDeckShare(full);
     } catch {
+      if (reqId !== previewDeckReqRef.current) return;
       addToast('Impossibile caricare la lista completa del mazzo.', 'error');
     } finally {
-      setPreviewDeckLoading(false);
+      if (reqId === previewDeckReqRef.current) {
+        setPreviewDeckLoading(false);
+      }
     }
   };
 
@@ -1159,6 +1165,7 @@ export const FriendsPage: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => {
+                                setTradeOnlyMutual(false);
                                 setTradeSearch(selectedFriendName);
                                 setActiveTab('trades');
                               }}
@@ -1249,7 +1256,7 @@ export const FriendsPage: React.FC = () => {
                               >
                                 <div className="relative h-32 bg-slate-950 overflow-hidden">
                                   <img
-                                    src={d.coverImage || getFallbackCardSvg(d.name)}
+                                    src={sanitizeScryfallImageUrl(d.coverImage) || getFallbackCardSvg(d.name)}
                                     alt={d.name}
                                     onError={(e) => handleCardImgError(e, d.commanderName || d.name)}
                                     className="w-full h-full object-cover object-top opacity-75"
@@ -1626,7 +1633,7 @@ export const FriendsPage: React.FC = () => {
                           <ul className="space-y-2 max-h-72 overflow-y-auto">
                             {m.friendHasForMe.map((item) => (
                               <li
-                                key={`${item.normalizedName}_${item.setCode}_${item.foil}`}
+                                key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
                                 className="flex items-center justify-between gap-2"
                               >
                                 <div className="flex items-center gap-2 min-w-0">
@@ -1669,7 +1676,7 @@ export const FriendsPage: React.FC = () => {
                           <ul className="space-y-2 max-h-72 overflow-y-auto">
                             {m.iHaveForFriend.map((item) => (
                               <li
-                                key={`${item.normalizedName}_${item.setCode}_${item.foil}`}
+                                key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
                                 className="flex items-center justify-between gap-2"
                               >
                                 <div className="flex items-center gap-2 min-w-0">
@@ -1946,9 +1953,29 @@ export const FriendsPage: React.FC = () => {
                             </div>
                             <button
                               type="button"
+                              disabled={
+                                deckShareBusyId === d.id || (Boolean(d.isPublic) && !d.shareWithFriends)
+                              }
                               aria-pressed={Boolean(d.shareWithFriends)}
-                              onClick={() => void toggleDeckFriendsShare(d.id)}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer border transition ${
+                              title={
+                                d.isPublic && !d.shareWithFriends
+                                  ? 'Mazzo già pubblico: per renderlo privato disattiva la condivisione pubblica dal Deck Builder'
+                                  : undefined
+                              }
+                              onClick={async () => {
+                                if (deckShareBusyId) return;
+                                setDeckShareBusyId(d.id);
+                                try {
+                                  await toggleDeckFriendsShare(d.id);
+                                } catch {
+                                  addToast('Impossibile aggiornare la visibilità del mazzo.', 'error');
+                                } finally {
+                                  setDeckShareBusyId(null);
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 border transition disabled:opacity-60 ${
+                                d.isPublic && !d.shareWithFriends ? 'cursor-not-allowed' : 'cursor-pointer'
+                              } ${
                                 visible
                                   ? 'bg-sky-600/25 border-sky-400/40 text-sky-200'
                                   : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'

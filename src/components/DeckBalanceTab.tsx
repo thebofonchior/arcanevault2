@@ -39,6 +39,7 @@ import type {
 } from '../types/mtg';
 import {
   FORMAT_RULES,
+  getMaxAllowedCopiesForCard,
   type CommanderBracketReport,
   type DeckPlayabilityReport,
 } from '../lib/analytics';
@@ -295,7 +296,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     };
     // Avoid refetching Scryfall on every unrelated card edit/collection mutation
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [suggestionSource, deck.id, deck.format, deckColorSig, activeNeed.role, activeNeed.color, budgetMaxEur, synergyMode]);
+  }, [suggestionSource, deck.id, deck.format, deckColorSig, activeNeed.role, activeNeed.color, budgetMaxEur, synergyMode, hasDetectedSynergy, deckSynergyProfile.summaryIt]);
 
   const filterScryfallLive = (pool: SmartCardSuggestion[]): SmartCardSuggestion[] => {
     const seenKeys = new Set<string>();
@@ -305,10 +306,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       for (const k of keys) seenKeys.add(k);
       if (isBasicLandName(s.name)) return true;
       const inDeck = Math.max(0, ...keys.map((k) => liveDeckCounts.get(k) || 0));
-      const isRestricted = Boolean(
-        formatRule.scryfallKey && s.deckCardPayload.legalities?.[formatRule.scryfallKey] === 'restricted'
-      );
-      const maxAllowed = isRestricted ? 1 : formatRule.maxCopies;
+      const maxAllowed = getMaxAllowedCopiesForCard(s.deckCardPayload, deck.format);
       return inDeck < maxAllowed;
     });
   };
@@ -372,11 +370,14 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         synergyProfile: deckSynergyProfile,
       });
       if (!mountedRef.current || reqId !== scryfallReqIdRef.current) return null;
-      const mergedRaw = [...scryfallPool, ...res.suggestions];
-      setScryfallPool(mergedRaw);
+      let mergedRaw: SmartCardSuggestion[] = [];
+      setScryfallPool((prev) => {
+        mergedRaw = [...prev, ...res.suggestions];
+        return mergedRaw;
+      });
       setScryfallPage(res.page);
       setScryfallHasMore(res.hasMore);
-      return filterScryfallLive(mergedRaw);
+      return filterScryfallLive(mergedRaw.length > 0 ? mergedRaw : [...scryfallPool, ...res.suggestions]);
     } catch (err) {
       if (!isAbortError(err) && mountedRef.current && reqId === scryfallReqIdRef.current) {
         onNotify((err as Error).message || 'Errore caricamento altre proposte Scryfall.', 'error');
@@ -391,6 +392,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
   const handleReplaceSingleProposal = async (target: SmartCardSuggestion) => {
     if (loadingMoreScryfall) return;
+    const reqIdAtStart = scryfallReqIdRef.current;
     const nextDismissed = new Set(dismissedSuggestionNames);
     for (const k of getCardNameKeys(target.name)) nextDismissed.add(k);
 
@@ -408,6 +410,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
     if (!replacement && suggestionSource === 'scryfall' && scryfallHasMore) {
       const expandedPool = await loadNextScryfallPage();
+      if (!mountedRef.current || reqIdAtStart !== scryfallReqIdRef.current) return;
       if (expandedPool) {
         poolForSelection = expandedPool;
         nextEligible = poolForSelection.filter(
@@ -447,6 +450,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
   const handleGenerateNewProposals = async () => {
     if (loadingScryfall || loadingMoreScryfall) return;
+    const reqIdAtStart = scryfallReqIdRef.current;
     const nextDismissed = new Set(dismissedSuggestionNames);
     for (const s of visibleSuggestions) {
       for (const k of getCardNameKeys(s.name)) nextDismissed.add(k);
@@ -463,6 +467,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       scryfallHasMore
     ) {
       const expandedPool = await loadNextScryfallPage();
+      if (!mountedRef.current || reqIdAtStart !== scryfallReqIdRef.current) return;
       if (expandedPool) {
         workingPool = expandedPool;
         remainingEligible = workingPool.filter(
@@ -525,14 +530,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       if (zone === 'mainboard') {
         const keys = getCardNameKeys(cardPayload.name);
         const currentInDeck = Math.max(0, ...keys.map((k) => liveDeckCounts.get(k) || 0));
-        const isRestricted = Boolean(
-          formatRule.scryfallKey && cardPayload.legalities?.[formatRule.scryfallKey] === 'restricted'
-        );
-        const maxAllowed = isBasicLandName(cardPayload.name)
-          ? Infinity
-          : isRestricted
-          ? 1
-          : formatRule.maxCopies;
+        const maxAllowed = getMaxAllowedCopiesForCard(cardPayload, deck.format);
         if (currentInDeck + 1 >= maxAllowed) {
           setModalState(null);
         }
@@ -624,6 +622,9 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   const [followupInput, setFollowupInput] = useState('');
   const [followupLoading, setFollowupLoading] = useState(false);
   const aiReqIdRef = useRef(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const deckIdRef = useRef(deck.id);
+  deckIdRef.current = deck.id;
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -631,6 +632,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     return () => {
       mountedRef.current = false;
       scryfallMoreAbortRef.current?.abort();
+      aiAbortRef.current?.abort();
     };
   }, []);
 
@@ -649,6 +651,8 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   }, []);
 
   useEffect(() => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
     aiReqIdRef.current++;
     setAiResult(null);
     setAiError(null);
@@ -663,6 +667,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     setDismissedAddHistory([]);
     setFollowupHistory([]);
     setFollowupInput('');
+    setFollowupLoading(false);
     setAiTargetBracket(bracketReport?.bracket || 3);
     if (deck.format !== 'Commander' && aiGoal === 'bracket') {
       setAiGoal('balance');
@@ -670,7 +675,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deck.id, deck.format]);
 
-  const buildCurrentAiOptions = (forceRefresh = false) => ({
+  const buildCurrentAiOptions = (forceRefresh = false, signal?: AbortSignal) => ({
     goal: aiGoal,
     archetype,
     analysisMode: aiMode,
@@ -682,9 +687,17 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     comboScan,
     gcSet,
     forceRefresh,
+    signal,
   });
 
   const handleRunAiReview = async (forceRefresh = false) => {
+    if (playabilityReport.totalDeckCards === 0) {
+      onNotify('Aggiungi almeno una carta al mazzo prima di avviare il Coach AI.', 'warning');
+      return;
+    }
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     const reqId = ++aiReqIdRef.current;
     const reqDeckId = deck.id;
     setAiLoading(true);
@@ -704,16 +717,16 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         playabilityReport,
         bracketReport,
         {
-          ...buildCurrentAiOptions(forceRefresh),
+          ...buildCurrentAiOptions(forceRefresh, controller.signal),
           onProgress: (ev) => {
-            if (mountedRef.current && reqId === aiReqIdRef.current && reqDeckId === deck.id) {
+            if (mountedRef.current && reqId === aiReqIdRef.current && reqDeckId === deckIdRef.current) {
               setAiProgress(ev);
             }
           },
         },
         priceSettings
       );
-      if (!mountedRef.current || reqId !== aiReqIdRef.current || reqDeckId !== deck.id) return;
+      if (!mountedRef.current || reqId !== aiReqIdRef.current || reqDeckId !== deckIdRef.current) return;
       setAiResult(res);
       setAppliedSwapIds(new Set());
       setRerollMenuSwapId(null);
@@ -744,7 +757,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         onNotify(`Revisione AI completata con ${res.modelUsed}${repairNote}!`, 'success');
       }
     } catch (err) {
-      if (!mountedRef.current || reqId !== aiReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== aiReqIdRef.current || isAbortError(err)) return;
       const msg = (err as Error).message || 'Errore durante la revisione AI.';
       setAiError(msg);
     } finally {
@@ -761,6 +774,8 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     keepSameCut: boolean
   ) => {
     if (!aiResult || rerollingSwapId) return;
+    const reqDeckId = deck.id;
+    const reqReviewGen = aiReqIdRef.current;
     setRerollingSwapId(swap.id);
     setRerollMenuSwapId(null);
     const nextDismissed = Array.from(new Set([...dismissedAddHistory, swap.addName]));
@@ -775,7 +790,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         balanceReport,
         playabilityReport,
         bracketReport,
-        options: buildCurrentAiOptions(true),
+        options: buildCurrentAiOptions(true, aiAbortRef.current?.signal),
         rejectedSwap: swap,
         rejectReason,
         keepSameCut,
@@ -783,9 +798,11 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         existingCutNames: existingCuts,
         priceSettings,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqDeckId !== deckIdRef.current || reqReviewGen !== aiReqIdRef.current) {
+        return;
+      }
       if (!res.swap) {
-        onNotify('Nessuna alternativa valida trovata per questo swap. Riprova.', 'warning');
+        onNotify(res.note || 'Nessuna alternativa valida trovata per questo swap. Riprova.', 'warning');
         return;
       }
       const newSwap: VerifiedAiSwap = {
@@ -804,24 +821,32 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       setSelectedSwapIds((prev) => {
         const next = new Set(prev);
         next.delete(swap.id);
-        if (newSwap.verifiedOnScryfall && newSwap.legalityOk && !newSwap.alreadyInDeck) {
+        if (
+          newSwap.verifiedOnScryfall &&
+          newSwap.legalityOk &&
+          !newSwap.alreadyInDeck &&
+          !newSwap.lockedWarning &&
+          !newSwap.comboWarning
+        ) {
           next.add(newSwap.id);
         }
         return next;
       });
       onNotify(`Nuova alternativa proposta: "${newSwap.addName}"!`, 'success');
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqDeckId === deckIdRef.current && !isAbortError(err)) {
         onNotify((err as Error).message || 'Errore durante la rigenerazione dello swap.', 'error');
       }
     } finally {
-      if (mountedRef.current) setRerollingSwapId(null);
+      if (mountedRef.current && reqDeckId === deckIdRef.current) setRerollingSwapId(null);
     }
   };
 
   const handleAskFollowup = async (customQuestion?: string) => {
     const q = (customQuestion ?? followupInput).trim();
     if (!q || !aiResult || followupLoading) return;
+    const reqDeckId = deck.id;
+    const reqReviewGen = aiReqIdRef.current;
     setFollowupLoading(true);
     setFollowupInput('');
     const nextHist: AiFollowupTurn[] = [...followupHistory, { role: 'user', text: q }];
@@ -833,12 +858,14 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         balanceReport,
         playabilityReport,
         bracketReport,
-        options: buildCurrentAiOptions(false),
+        options: buildCurrentAiOptions(false, aiAbortRef.current?.signal),
         review: aiResult,
         history: followupHistory,
         question: q,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqDeckId !== deckIdRef.current || reqReviewGen !== aiReqIdRef.current) {
+        return;
+      }
       setFollowupHistory([
         ...nextHist,
         {
@@ -848,7 +875,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         },
       ]);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqDeckId !== deckIdRef.current || isAbortError(err)) return;
       setFollowupHistory([
         ...nextHist,
         {
@@ -857,7 +884,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         },
       ]);
     } finally {
-      if (mountedRef.current) setFollowupLoading(false);
+      if (mountedRef.current && reqDeckId === deckIdRef.current) setFollowupLoading(false);
     }
   };
 
@@ -891,6 +918,16 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     });
   };
 
+  const isSwapAlreadyMaxedLive = (swap: VerifiedAiSwap): boolean => {
+    if (!swap.addCard) return swap.alreadyInDeck;
+    if (isBasicLandName(swap.addCard.name)) return false;
+    const norm = normalizeCardName(swap.addCard.name);
+    const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+    const inDeck = Math.max(liveDeckCounts.get(norm) || 0, liveDeckCounts.get(front) || 0);
+    const maxAllowed = getMaxAllowedCopiesForCard(swap.addCard, deck.format);
+    return inDeck >= maxAllowed;
+  };
+
   const selectedPendingSwaps = useMemo(() => {
     if (!aiResult) return [];
     return aiResult.swaps.filter(
@@ -899,9 +936,10 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         !appliedSwapIds.has(sw.id) &&
         sw.verifiedOnScryfall &&
         sw.legalityOk &&
-        !sw.alreadyInDeck
+        !isSwapAlreadyMaxedLive(sw)
     );
-  }, [aiResult, selectedSwapIds, appliedSwapIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiResult, selectedSwapIds, appliedSwapIds, liveDeckCounts, deck.format]);
 
   const swapSimulation = useMemo(() => {
     if (!aiResult || selectedPendingSwaps.length === 0) return null;
@@ -923,20 +961,35 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       const nextMaybe = deck.maybeboard.map((c) => ({ ...c }));
       const newlyApplied: string[] = [];
 
+      const fixedZoneCounts = new Map<string, number>();
+      for (const c of [
+        ...(deck.commander ? [deck.commander] : []),
+        ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+        ...(deck.sideboard || []),
+      ]) {
+        const q = c.qty || 1;
+        for (const k of getCardNameKeys(c.name)) {
+          fixedZoneCounts.set(k, (fixedZoneCounts.get(k) || 0) + q);
+        }
+      }
+
       for (const sw of selectedPendingSwaps) {
         if (!sw.addCard || !sw.legalityOk) continue;
-        // Skip if already maxed in working nextMain
+        const addNorm = normalizeCardName(sw.addCard.name);
+        const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
+
+        // Check live limit across commander + partner + sideboard + working nextMain
         if (!isBasicLandName(sw.addCard.name)) {
-          const addNorm = normalizeCardName(sw.addCard.name);
-          const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
-          const curQty = nextMain
+          const maxAllowed = getMaxAllowedCopiesForCard(sw.addCard, deck.format);
+          const curMainQty = nextMain
             .filter((c) => {
               const cn = normalizeCardName(c.name);
               const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
               return cn === addNorm || cf === addFront;
             })
             .reduce((s, c) => s + (c.qty || 1), 0);
-          if (curQty >= formatRule.maxCopies) continue;
+          const fixedQty = Math.max(fixedZoneCounts.get(addNorm) || 0, fixedZoneCounts.get(addFront) || 0);
+          if (curMainQty + fixedQty >= maxAllowed) continue;
         }
 
         if (sw.cutName) {
@@ -947,25 +1000,25 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
             const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
             return cn === cutNorm || cf === cutFront;
           });
-          if (cutIdx >= 0) {
-            const target = nextMain[cutIdx];
-            if ((target.qty || 1) > 1) {
-              nextMain[cutIdx] = { ...target, qty: target.qty - 1 };
-            } else {
-              nextMain = nextMain.filter((_, i) => i !== cutIdx);
-            }
-            const tNorm = normalizeCardName(target.name);
-            const mIdx = nextMaybe.findIndex((c) => normalizeCardName(c.name) === tNorm);
-            if (mIdx >= 0) {
-              nextMaybe[mIdx] = { ...nextMaybe[mIdx], qty: (nextMaybe[mIdx].qty || 1) + 1 };
-            } else {
-              nextMaybe.push({ ...target, id: generateId('dc'), qty: 1 });
-            }
+          if (cutIdx < 0) {
+            // Skip swap if target cut card was already depleted by a prior swap or missing from mainboard
+            continue;
+          }
+          const target = nextMain[cutIdx];
+          if ((target.qty || 1) > 1) {
+            nextMain[cutIdx] = { ...target, qty: target.qty - 1 };
+          } else {
+            nextMain = nextMain.filter((_, i) => i !== cutIdx);
+          }
+          const tNorm = normalizeCardName(target.name);
+          const mIdx = nextMaybe.findIndex((c) => normalizeCardName(c.name) === tNorm);
+          if (mIdx >= 0) {
+            nextMaybe[mIdx] = { ...nextMaybe[mIdx], qty: (nextMaybe[mIdx].qty || 1) + 1 };
+          } else {
+            nextMaybe.push({ ...target, id: generateId('dc'), qty: 1 });
           }
         }
 
-        const addNorm = normalizeCardName(sw.addCard.name);
-        const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
         const existIdx = nextMain.findIndex((c) => {
           const cn = normalizeCardName(c.name);
           const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
@@ -989,19 +1042,6 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     } finally {
       setMutatingDeck(false);
     }
-  };
-
-  const isSwapAlreadyMaxedLive = (swap: VerifiedAiSwap): boolean => {
-    if (!swap.addCard) return swap.alreadyInDeck;
-    if (isBasicLandName(swap.addCard.name)) return false;
-    const norm = normalizeCardName(swap.addCard.name);
-    const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-    const inDeck = Math.max(liveDeckCounts.get(norm) || 0, liveDeckCounts.get(front) || 0);
-    const isRestricted = Boolean(
-      formatRule.scryfallKey && swap.addCard.legalities?.[formatRule.scryfallKey] === 'restricted'
-    );
-    const maxAllowed = isRestricted ? 1 : formatRule.maxCopies;
-    return inDeck >= maxAllowed;
   };
 
   const doesCutExistLive = (cutName?: string): boolean => {
@@ -1849,7 +1889,11 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                         <div className="grid grid-cols-3 gap-1">
                           <button
                             type="button"
-                            disabled={mutatingDeck}
+                            disabled={
+                              mutatingDeck ||
+                              (!isBasicLandName(s.name) &&
+                                inDeckQty >= getMaxAllowedCopiesForCard(s.deckCardPayload, deck.format))
+                            }
                             onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
                             title="Aggiungi questa carta al Mainboard senza sostituirne altre"
                             className="py-1 mobile-tablet:py-2 px-1 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer truncate"
@@ -1880,7 +1924,11 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                       <div className="grid grid-cols-2 gap-1 pt-1 border-t border-slate-800/80">
                         <button
                           type="button"
-                          disabled={mutatingDeck}
+                          disabled={
+                            mutatingDeck ||
+                            (!isBasicLandName(s.name) &&
+                              inDeckQty >= getMaxAllowedCopiesForCard(s.deckCardPayload, deck.format))
+                          }
                           onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
                           title="Aggiungi questa carta direttamente al Mainboard"
                           className="col-span-2 py-1.5 mobile-tablet:py-2 px-2 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 shadow-sm cursor-pointer"
@@ -2222,7 +2270,12 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
           <button
             type="button"
-            disabled={aiLoading}
+            disabled={aiLoading || playabilityReport.totalDeckCards === 0}
+            title={
+              playabilityReport.totalDeckCards === 0
+                ? 'Aggiungi almeno una carta al mazzo prima di avviare il Coach AI'
+                : undefined
+            }
             onClick={() => handleRunAiReview(false)}
             className="ml-auto phone:ml-0 phone:w-full phone:justify-center px-4 py-2 mobile-tablet:py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 shadow cursor-pointer"
           >
@@ -2743,15 +2796,21 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                             >
                               💰 Troppo cara
                             </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleRerollSwap(sw, `Non voglio tagliare "${sw.cutName}": scegli un altro taglio`, false)
-                              }
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
-                            >
-                              🔒 Non tagliare {sw.cutName || 'questa'}
-                            </button>
+                            {sw.cutName && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRerollSwap(
+                                    sw,
+                                    `Non voglio tagliare "${sw.cutName}": scegli un altro taglio`,
+                                    false
+                                  )
+                                }
+                                className="px-2 py-1 mobile-tablet:py-1.5 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
+                              >
+                                🔒 Non tagliare {sw.cutName}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>

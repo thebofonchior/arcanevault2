@@ -8,7 +8,9 @@ import {
   getCardImageUrl,
   handleCardImgError,
   normalizeCardName,
-  sanitizeExternalUrl,
+  sanitizeCardmarketUrl,
+  sanitizeEdhrecUrl,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallBackImage,
@@ -151,25 +153,37 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (saving) return;
     setSaving(true);
     try {
+      // Canonicalize chosen custom group names against existing deck.customGroups (case-insensitive)
+      const canonicalByLower = new Map<string, string>();
+      const nextCustomGroups = [...(deck.customGroups || [])];
+      for (const g of nextCustomGroups) {
+        const lower = g.name.trim().toLowerCase();
+        if (lower && !canonicalByLower.has(lower)) canonicalByLower.set(lower, g.name);
+      }
+      const canonicalSelectedGroups: string[] = [];
+      for (const rawG of selectedGroups) {
+        const trimmed = rawG.trim().slice(0, 60);
+        const lower = trimmed.toLowerCase();
+        if (!lower) continue;
+        let canonical = canonicalByLower.get(lower);
+        if (!canonical) {
+          canonical = trimmed;
+          canonicalByLower.set(lower, canonical);
+          if (nextCustomGroups.length < 100) {
+            nextCustomGroups.push({ id: generateId('cg'), name: canonical, color: '#818cf8' });
+          }
+        }
+        if (!canonicalSelectedGroups.includes(canonical)) {
+          canonicalSelectedGroups.push(canonical);
+        }
+      }
+
       const updatedCard: DeckCard = {
         ...activeCard,
         qty: Math.max(1, Math.min(999, Math.round(Number(qty) || 1))),
-        customGroups: selectedGroups,
-        customGroup: selectedGroups[0],
+        customGroups: canonicalSelectedGroups,
+        customGroup: canonicalSelectedGroups[0],
       };
-
-      // Ensure all chosen custom groups exist on deck.customGroups (case-insensitive)
-      const existingNamesLower = new Set(
-        (deck.customGroups || []).map((g) => g.name.trim().toLowerCase())
-      );
-      const nextCustomGroups = [...(deck.customGroups || [])];
-      for (const g of selectedGroups) {
-        const lower = g.trim().toLowerCase();
-        if (lower && !existingNamesLower.has(lower) && nextCustomGroups.length < 100) {
-          existingNamesLower.add(lower);
-          nextCustomGroups.push({ id: generateId('cg'), name: g.trim().slice(0, 60), color: '#818cf8' });
-        }
-      }
 
       let nextDeck: DeckRecord = { ...deck, customGroups: nextCustomGroups };
 
@@ -201,6 +215,16 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
           [sourceZone]: nextDeck[sourceZone].map((c) => (c.id === card.id ? updatedCard : c)),
         };
       } else if (destZone === 'commander' || destZone === 'partner') {
+        const otherCmd = destZone === 'commander' ? nextDeck.partnerCommander : nextDeck.commander;
+        if (otherCmd && normalizeCardName(otherCmd.name) === normalizeCardName(updatedCard.name)) {
+          addToast(
+            `"${updatedCard.name}" è già impostata come ${
+              destZone === 'commander' ? 'Partner' : 'Comandante principale'
+            }.`,
+            'warning'
+          );
+          return;
+        }
         // Always keep remaining copies (qty - 1) in sourceZone when promoting qty > 1
         const remaining =
           updatedCard.qty > 1
@@ -265,7 +289,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     }
   };
 
-  const safeImageBack = sanitizeExternalUrl(activeCard.imageBack);
+  const safeImageBack = sanitizeScryfallImageUrl(activeCard.imageBack);
   const shownImg =
     flipped && safeImageBack
       ? safeImageBack
@@ -514,12 +538,12 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                       setName: chosen.set_name,
                       collectorNumber: chosen.collector_number,
                       rarity: chosen.rarity || activeCard.rarity,
-                      image: extractScryfallImage(chosen, 'normal') || activeCard.image,
-                      imageBack: extractScryfallBackImage(chosen),
+                      image: sanitizeScryfallImageUrl(extractScryfallImage(chosen, 'normal')) || activeCard.image,
+                      imageBack: sanitizeScryfallImageUrl(extractScryfallBackImage(chosen)),
                       priceEur: nextPrice > 0 ? nextPrice : activeCard.priceEur,
                       legalities: chosen.legalities || activeCard.legalities,
-                      cardmarketUrl: sanitizeExternalUrl(chosen.purchase_uris?.cardmarket) || activeCard.cardmarketUrl,
-                      edhrecUrl: sanitizeExternalUrl(chosen.related_uris?.edhrec) || activeCard.edhrecUrl,
+                      cardmarketUrl: sanitizeCardmarketUrl(chosen.purchase_uris?.cardmarket) || activeCard.cardmarketUrl,
+                      edhrecUrl: sanitizeEdhrecUrl(chosen.related_uris?.edhrec) || activeCard.edhrecUrl,
                       layout: chosen.layout || activeCard.layout,
                       producedMana: Array.isArray(chosen.produced_mana) ? chosen.produced_mana : activeCard.producedMana,
                     });
@@ -585,6 +609,23 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   type="text"
                   value={newGroupInput}
                   onChange={(e) => setNewGroupInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    const clean = newGroupInput.trim().slice(0, 60);
+                    if (!clean) return;
+                    const existingCanonical =
+                      (deck.customGroups || []).find(
+                        (g) => g.name.trim().toLowerCase() === clean.toLowerCase()
+                      )?.name || clean;
+                    const exists = selectedGroups.some(
+                      (g) => g.trim().toLowerCase() === existingCanonical.toLowerCase()
+                    );
+                    if (!exists) {
+                      setSelectedGroups((p) => [...p, existingCanonical]);
+                    }
+                    setNewGroupInput('');
+                  }}
                   placeholder="Nuovo gruppo custom..."
                   className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white"
                 />
@@ -593,11 +634,15 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   onClick={() => {
                     const clean = newGroupInput.trim().slice(0, 60);
                     if (!clean) return;
+                    const existingCanonical =
+                      (deck.customGroups || []).find(
+                        (g) => g.name.trim().toLowerCase() === clean.toLowerCase()
+                      )?.name || clean;
                     const exists = selectedGroups.some(
-                      (g) => g.trim().toLowerCase() === clean.toLowerCase()
+                      (g) => g.trim().toLowerCase() === existingCanonical.toLowerCase()
                     );
                     if (!exists) {
-                      setSelectedGroups((p) => [...p, clean]);
+                      setSelectedGroups((p) => [...p, existingCanonical]);
                     }
                     setNewGroupInput('');
                   }}

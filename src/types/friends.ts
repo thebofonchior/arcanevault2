@@ -18,6 +18,7 @@ export interface FriendshipRecord {
   blockedBy: string;
   requesterName: string;
   recipientName: string;
+  inviteCode?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -139,6 +140,7 @@ export interface TradeMatchItem {
   image?: string;
   setCode?: string;
   setName?: string;
+  collectorNumber?: string;
   foil?: boolean;
   condition?: CardCondition;
   language?: string;

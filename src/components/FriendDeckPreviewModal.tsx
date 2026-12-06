@@ -24,6 +24,7 @@ import {
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
@@ -379,25 +380,32 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
               {previewCard && (
                 <div className="p-3.5 rounded-xl bg-slate-900/95 border border-indigo-500/40 flex flex-col sm:flex-row gap-4 items-start">
                   <div className="relative shrink-0 mx-auto sm:mx-0">
-                    <img
-                      src={
-                        previewFlipped && previewCard.imageBack
-                          ? previewCard.imageBack
-                          : getCardImageUrl(previewCard) || getFallbackCardSvg(previewCard.name)
-                      }
-                      alt={previewCard.name}
-                      onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
-                      className="w-40 rounded-xl shadow-lg border border-slate-700"
-                    />
-                    {previewCard.imageBack && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewFlipped((f) => !f)}
-                        className="mt-2 w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-indigo-200 font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <RotateCw className="w-3.5 h-3.5" aria-hidden="true" /> Gira Carta
-                      </button>
-                    )}
+                    {(() => {
+                      const safeBack = sanitizeScryfallImageUrl(previewCard.imageBack);
+                      return (
+                        <>
+                          <img
+                            src={
+                              previewFlipped && safeBack
+                                ? safeBack
+                                : getCardImageUrl(previewCard) || getFallbackCardSvg(previewCard.name)
+                            }
+                            alt={previewCard.name}
+                            onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
+                            className="w-40 rounded-xl shadow-lg border border-slate-700"
+                          />
+                          {safeBack && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFlipped((f) => !f)}
+                              className="mt-2 w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-indigo-200 font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                            >
+                              <RotateCw className="w-3.5 h-3.5" aria-hidden="true" /> Gira Carta
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <div className="flex-1 min-w-0 space-y-2 text-xs">
                     <div className="flex items-start justify-between gap-2">

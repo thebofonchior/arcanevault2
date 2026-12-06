@@ -2,7 +2,11 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Cloud,
+  CloudOff,
+  Copy,
   Download,
   Mail,
   RefreshCw,
@@ -11,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  FIREBASE_CONFIG,
   getCurrentUserAuthProviders,
   reloadCurrentAuthUser,
   sendCurrentUserVerificationEmail,
@@ -28,6 +33,14 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
   const meta = useVaultStore((s) => s.meta);
+  const collectionCount = useVaultStore((s) => s.collection.length);
+  const decksCount = useVaultStore((s) => s.decks.length);
+  const syncStatus = useVaultStore((s) => s.syncStatus);
+  const syncFromCache = useVaultStore((s) => s.syncFromCache);
+  const syncHasPendingWrites = useVaultStore((s) => s.syncHasPendingWrites);
+  const lastServerSyncAt = useVaultStore((s) => s.lastServerSyncAt);
+  const manualSyncRunning = useVaultStore((s) => s.manualSyncRunning);
+  const forceCloudSync = useVaultStore((s) => s.forceCloudSync);
   const setAuthUser = useVaultStore((s) => s.setAuthUser);
   const setTelemetryConsent = useVaultStore((s) => s.setTelemetryConsent);
   const deleteUserAccount = useVaultStore((s) => s.deleteUserAccount);
@@ -35,6 +48,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
 
   const [verifying, setVerifying] = useState(false);
   const [reloadingAuth, setReloadingAuth] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
   const [togglingConsent, setTogglingConsent] = useState(false);
   const [showDeleteZone, setShowDeleteZone] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -64,7 +78,24 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   if (!open) return null;
 
   const telemetryEnabled = Boolean(meta.telemetryConsent);
-  const hasPasswordProvider = getCurrentUserAuthProviders().includes('password');
+  const authProviders = getCurrentUserAuthProviders();
+  const hasPasswordProvider = authProviders.includes('password');
+  const authProviderLabel = authProviders.length
+    ? authProviders
+        .map((p) => (p === 'google.com' ? 'Google' : p === 'password' ? 'Email & Password' : p))
+        .join(' + ')
+    : 'Firebase Auth';
+
+  const handleCopyUid = async () => {
+    if (!user?.uid) return;
+    try {
+      await navigator.clipboard.writeText(user.uid);
+      setCopiedUid(true);
+      setTimeout(() => setCopiedUid(false), 1800);
+    } catch {
+      addToast(`ID Account: ${user.uid}`, 'info');
+    }
+  };
 
   const handleSendVerification = async () => {
     if (verifying) return;
@@ -222,6 +253,93 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
             <>
               <div className="text-xs text-slate-300">
                 Email: <strong className="text-white">{user?.email || '—'}</strong>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-400 inline-flex items-center gap-1.5 font-semibold">
+                    {syncStatus === 'error' || syncStatus === 'offline' ? (
+                      <CloudOff className="w-3.5 h-3.5 text-amber-300" />
+                    ) : (
+                      <Cloud className="w-3.5 h-3.5 text-emerald-300" />
+                    )}
+                    Sincronizzazione Cloud
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      syncStatus === 'synced'
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : syncStatus === 'pending' || syncStatus === 'offline'
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                        : syncStatus === 'syncing'
+                        ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-200'
+                        : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+                    }`}
+                  >
+                    {syncStatus === 'synced'
+                      ? 'Confermata dal server'
+                      : syncStatus === 'pending'
+                      ? 'Scritture locali in coda'
+                      : syncStatus === 'offline'
+                      ? 'Solo cache locale'
+                      : syncStatus === 'syncing'
+                      ? 'Sincronizzazione...'
+                      : 'Errore sincronizzazione'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-slate-400">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span>ID Account:</span>
+                    <code className="text-slate-200 font-mono text-[10px] truncate" title={user?.uid || ''}>
+                      {user?.uid ? `${user.uid.slice(0, 8)}…${user.uid.slice(-6)}` : '—'}
+                    </code>
+                    {user?.uid && (
+                      <button
+                        type="button"
+                        onClick={handleCopyUid}
+                        aria-label="Copia ID Account"
+                        title="Copia ID Account completo"
+                        className="p-0.5 text-slate-400 hover:text-white cursor-pointer shrink-0"
+                      >
+                        {copiedUid ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      </button>
+                    )}
+                  </div>
+                  <div>
+                    Accesso: <strong className="text-slate-200">{authProviderLabel}</strong>
+                  </div>
+                  <div>
+                    Progetto Cloud:{' '}
+                    <code className="text-slate-200 font-mono text-[10px]">
+                      {FIREBASE_CONFIG.projectId || 'non configurato'}
+                    </code>
+                  </div>
+                  <div>
+                    Vault locale: <strong className="text-slate-200">{collectionCount} carte · {decksCount} mazzi</strong>
+                  </div>
+                </div>
+                {lastServerSyncAt && (
+                  <div className="text-[10px] text-slate-500">
+                    Ultimo sync confermato dal server:{' '}
+                    <span className="text-slate-300">
+                      {new Date(lastServerSyncAt).toLocaleTimeString('it-IT')}
+                    </span>
+                    {syncHasPendingWrites ? ' · invio modifiche in corso' : syncFromCache ? ' · cache locale' : ''}
+                  </div>
+                )}
+                <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={manualSyncRunning}
+                    onClick={() => void forceCloudSync({ resetConnection: true })}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 disabled:opacity-50 text-indigo-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${manualSyncRunning ? 'animate-spin' : ''}`} />
+                    {manualSyncRunning ? 'Sincronizzazione...' : 'Forza sincronizzazione Cloud'}
+                  </button>
+                  <span className="text-[10px] text-slate-500">
+                    Mobile e PC devono avere stesso ID Account e Progetto Cloud.
+                  </span>
+                </div>
               </div>
               {!user?.emailVerified && (
                 <div className="space-y-2 pt-1">

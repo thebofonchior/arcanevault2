@@ -30,8 +30,8 @@ import { useVaultStore } from '../store/useVaultStore';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import {
   computeEffectivePresenceStatus,
+  deleteActivityLogsBatch,
   deleteActivityLogsOlderThan,
-  deleteAllActivityLogs,
   formatRelativeTimeIt,
   formatSessionDuration,
   subscribeActivityLogs,
@@ -184,7 +184,7 @@ export const AdminMonitorPage: React.FC = () => {
       return;
     }
     setCheckingAuth(true);
-    checkIsAdminUser(user)
+    checkIsAdminUser(user, true)
       .then((ok) => {
         if (alive) {
           setAuthorized(ok);
@@ -392,7 +392,7 @@ export const AdminMonitorPage: React.FC = () => {
     if (!source.length) return 'Nessuna';
     const counts = new Map<string, number>();
     for (const u of source) {
-      const label = u.currentSection.startsWith('Mazzo:') ? 'Editor Mazzi' : u.currentSection;
+      const label = u.currentSection || 'Home';
       counts.set(label, (counts.get(label) || 0) + 1);
     }
     let best = 'Home';
@@ -464,12 +464,14 @@ export const AdminMonitorPage: React.FC = () => {
           addToast(`Eliminati ${deletedCount} eventi più vecchi di 7 giorni.`, 'success');
         }
       } else {
-        const deletedCount = await deleteAllActivityLogs();
+        const idsToDelete = liveLogs.map((l) => l.id).filter(Boolean);
+        const deletedCount = idsToDelete.length > 0 ? await deleteActivityLogsBatch(idsToDelete) : 0;
         if (deletedCount === 0) {
-          addToast('Nessun evento da eliminare.', 'info');
+          addToast('Nessun evento caricato da eliminare.', 'info');
         } else {
-          setPausedLogs((prev) => (prev ? [] : prev));
-          addToast(`Eliminati ${deletedCount} eventi dal log attività.`, 'success');
+          const deletedSet = new Set(idsToDelete);
+          setPausedLogs((prev) => (prev ? prev.filter((l) => !deletedSet.has(l.id)) : prev));
+          addToast(`Eliminati ${deletedCount} eventi caricati dal log attività.`, 'success');
         }
       }
     } catch {

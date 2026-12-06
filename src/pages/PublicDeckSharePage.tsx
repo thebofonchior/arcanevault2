@@ -4,7 +4,17 @@ import { Sparkles, Trophy, Copy, Layers, ArrowLeft, Loader2, Crown, X, RotateCw 
 import { fetchPublicDeck } from '../lib/firestoreVault';
 import type { DeckCard, PublicDeckShare } from '../types/mtg';
 import { computeDeckPlayabilityReport, evaluateCommanderBracket, fetchOfficialGameChangers } from '../lib/analytics';
-import { formatEur, generateId, getCardImageUrl, getFallbackCardSvg, getPrimaryCardTypeLabel, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
+import {
+  formatEur,
+  generateId,
+  getCardImageUrl,
+  getFallbackCardSvg,
+  getPrimaryCardTypeLabel,
+  handleCardImgError,
+  sanitizeCardmarketUrl,
+  sanitizeEdhrecUrl,
+  sanitizeScryfallImageUrl,
+} from '../lib/mtgUtils';
 import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
 import { ManaCost, OracleText } from '../components/ManaSymbol';
@@ -88,7 +98,10 @@ export const PublicDeckSharePage: React.FC = () => {
   }, [shareId, retryTick]);
 
   const report = useMemo(() => (share ? computeDeckPlayabilityReport(share.deck) : null), [share]);
-  const bracket = useMemo(() => (share ? evaluateCommanderBracket(share.deck, gcSet) : null), [share, gcSet]);
+  const bracket = useMemo(
+    () => (share && share.deck.format === 'Commander' ? evaluateCommanderBracket(share.deck, gcSet) : null),
+    [share, gcSet]
+  );
 
   if (loading) {
     return (
@@ -119,7 +132,7 @@ export const PublicDeckSharePage: React.FC = () => {
     );
   }
 
-  if (notFound || !share || !report || !bracket) {
+  if (notFound || !share || !report) {
     return (
       <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex flex-col items-center justify-center p-6 text-center space-y-4">
         <h1 className="font-display text-2xl font-bold text-white">Mazzo non trovato o privato</h1>
@@ -160,10 +173,10 @@ export const PublicDeckSharePage: React.FC = () => {
       ...cloned,
       id: generateId(isCmd ? 'cmd' : 'dc'),
       qty: Math.max(1, Math.min(999, Math.round(Number(cloned.qty) || 1))),
-      image: sanitizeExternalUrl(cloned.image),
-      imageBack: sanitizeExternalUrl(cloned.imageBack),
-      cardmarketUrl: sanitizeExternalUrl(cloned.cardmarketUrl),
-      edhrecUrl: sanitizeExternalUrl(cloned.edhrecUrl),
+      image: sanitizeScryfallImageUrl(cloned.image),
+      imageBack: sanitizeScryfallImageUrl(cloned.imageBack),
+      cardmarketUrl: sanitizeCardmarketUrl(cloned.cardmarketUrl),
+      edhrecUrl: sanitizeEdhrecUrl(cloned.edhrecUrl),
     };
   };
 
@@ -176,7 +189,7 @@ export const PublicDeckSharePage: React.FC = () => {
         name: `${baseName} (Copia)`,
         format: deck.format,
         description: deck.description,
-        coverImage: sanitizeExternalUrl(deck.coverImage),
+        coverImage: sanitizeScryfallImageUrl(deck.coverImage),
         colorIdentity: deck.colorIdentity ? [...deck.colorIdentity] : undefined,
         commander: deck.commander ? sanitizeClonedCard(deck.commander, true) : null,
         partnerCommander: deck.partnerCommander ? sanitizeClonedCard(deck.partnerCommander, true) : null,
@@ -186,7 +199,7 @@ export const PublicDeckSharePage: React.FC = () => {
         customGroups: deck.customGroups ? structuredClone(deck.customGroups) : [],
       });
       addToast(`Mazzo "${cloned.name}" clonato nel tuo Vault!`, 'success');
-      navigate(`/decks/${cloned.id}`);
+      navigate(`/decks/${encodeURIComponent(cloned.id)}`);
     } catch (err) {
       addToast((err as Error).message || 'Errore durante la clonazione del mazzo.', 'error');
     } finally {
@@ -242,7 +255,7 @@ export const PublicDeckSharePage: React.FC = () => {
         {/* Hero */}
         <div className="vault-panel rounded-2xl p-6 phone:p-4 grid grid-cols-1 md:grid-cols-[180px_1fr_260px] max-lg:md:grid-cols-[160px_1fr] gap-6 items-center">
           <img
-            src={sanitizeExternalUrl(deck.coverImage) || sanitizeExternalUrl(deck.commander?.image) || getFallbackCardSvg(deck.name)}
+            src={sanitizeScryfallImageUrl(deck.coverImage) || sanitizeScryfallImageUrl(deck.commander?.image) || getFallbackCardSvg(deck.name)}
             alt={deck.name}
             referrerPolicy="no-referrer"
             onError={(e) =>
@@ -275,7 +288,7 @@ export const PublicDeckSharePage: React.FC = () => {
               <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 text-xs font-semibold">
                 {deck.format}
               </span>
-              {deck.format === 'Commander' && (
+              {deck.format === 'Commander' && bracket && (
                 <span
                   className="px-2.5 py-0.5 rounded-full border text-xs font-bold flex items-center gap-1"
                   style={{ borderColor: bracket.accentColor, color: bracket.accentColor }}
@@ -388,7 +401,7 @@ export const PublicDeckSharePage: React.FC = () => {
 
       {/* Quick Card Preview Modal (desktop & mobile/tablet) */}
       {previewCard && (() => {
-        const backUrl = sanitizeExternalUrl(previewCard.imageBack);
+        const backUrl = sanitizeScryfallImageUrl(previewCard.imageBack);
         return (
           <div
             role="dialog"

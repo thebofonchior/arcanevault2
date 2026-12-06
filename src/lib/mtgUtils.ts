@@ -33,17 +33,78 @@ export function sanitizeExternalUrl(url?: string | null): string | undefined {
 }
 
 export function sanitizeHttpsUrl(url?: string | null): string | undefined {
-  const raw = (url || '').trim();
+  const raw = typeof url === 'string' ? url.trim() : '';
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol === 'https:') {
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
       return parsed.toString();
     }
   } catch {
     // invalid URL
   }
   return undefined;
+}
+
+export function sanitizeDomainHttpsUrl(
+  url: string | null | undefined,
+  allowedDomains: readonly string[]
+): string | undefined {
+  const raw = typeof url === 'string' ? url.trim() : '';
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const ok = allowedDomains.some((d) => {
+      const domain = d.toLowerCase();
+      return host === domain || host.endsWith(`.${domain}`);
+    });
+    return ok ? parsed.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const SCRYFALL_IMAGE_DOMAINS = [
+  'cards.scryfall.io',
+  'api.scryfall.com',
+  'c1.scryfall.com',
+  'c2.scryfall.com',
+  'scryfall.com',
+] as const;
+
+export function sanitizeScryfallImageUrl(url?: string | null): string | undefined {
+  return sanitizeDomainHttpsUrl(url, SCRYFALL_IMAGE_DOMAINS);
+}
+
+export function sanitizeCardmarketUrl(url?: string | null): string | undefined {
+  return sanitizeDomainHttpsUrl(url, ['cardmarket.com']);
+}
+
+export function sanitizeEdhrecUrl(url?: string | null): string | undefined {
+  return sanitizeDomainHttpsUrl(url, ['edhrec.com']);
+}
+
+const SCRYFALL_LANG_MAP: Record<string, string> = {
+  it: 'IT',
+  en: 'EN',
+  de: 'DE',
+  fr: 'FR',
+  es: 'ES',
+  pt: 'PT',
+  ja: 'JP',
+  ko: 'KR',
+  ru: 'RU',
+  zhs: 'CN',
+  zht: 'CN',
+};
+
+export function mapScryfallLangToCardLanguage(lang?: string | null): string {
+  const key = typeof lang === 'string' ? lang.trim().toLowerCase() : '';
+  return SCRYFALL_LANG_MAP[key] || 'EN';
 }
 
 /** Browser-safe AbortSignal timeout helper (fallback for Safari < 16 where AbortSignal.timeout is absent) */
@@ -137,7 +198,7 @@ export function isBasicLandName(name?: string): boolean {
  * and prioritizing 'Terre' for Artifact Lands / Enchantment Lands / Creature Lands.
  */
 export function getPrimaryCardTypeLabel(typeLine?: string): string {
-  const raw = (typeLine || '').trim();
+  const raw = typeof typeLine === 'string' ? typeLine.trim() : '';
   if (!raw) return 'Altro';
   const frontFace = raw.split('//')[0].toLowerCase();
   if (/\bland\b/.test(frontFace)) return 'Terre';

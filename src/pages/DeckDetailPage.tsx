@@ -55,6 +55,7 @@ import {
   matchesSearchQuery,
   normalizeCardName,
   sanitizeExternalUrl,
+  sanitizeScryfallImageUrl,
   type StrategicRole,
 } from '../lib/mtgUtils';
 import {
@@ -122,10 +123,11 @@ const FORMATS: DeckFormat[] = [
 export const DeckDetailPage: React.FC = () => {
   const { deckId } = useParams<{ deckId: string }>();
   const navigate = useNavigate();
-  const { isPhone, isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  const { isPhone, isCompactViewport, isMobileOrTablet, isTouchDevice } = useDeviceMode();
   const [showMobileFilters, setShowMobileFilters] = useState(false);
   const [commanderPreview, setCommanderPreview] = useState<DeckCard | null>(null);
   const [commanderPreviewFlipped, setCommanderPreviewFlipped] = useState(false);
+  const [balanceTabMounted, setBalanceTabMounted] = useState(false);
 
   const decks = useVaultStore((s) => s.decks);
   const collection = useVaultStore((s) => s.collection);
@@ -271,7 +273,12 @@ export const DeckDetailPage: React.FC = () => {
     setShowMobileFilters(false);
     setConfirmState(null);
     setBalanceArchetype('balanced');
+    setBalanceTabMounted(false);
   }, [deckId]);
+
+  useEffect(() => {
+    if (tab === 'balance') setBalanceTabMounted(true);
+  }, [tab]);
 
   // Keep addDestZone valid when deck format changes
   useEffect(() => {
@@ -824,38 +831,66 @@ export const DeckDetailPage: React.FC = () => {
     if (deckBusy) return;
     setDeckBusy(true);
     try {
-      if (addDestZone === 'commander' && supportsCommander) {
+      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latest) return;
+      const latestSupportsCmd =
+        latest.format === 'Commander' || latest.format === 'Brawl' || latest.format === 'Oathbreaker';
+      const stripNameFromMain = (cards: DeckCard[], cardName: string) => {
+        const targetNorm = normalizeCardName(cardName);
+        const targetFront = targetNorm.includes('//') ? targetNorm.split('//')[0].trim() : targetNorm;
+        return cards
+          .map((c) => {
+            const cn = normalizeCardName(c.name);
+            const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
+            if (cn === targetNorm || cf === targetFront) {
+              return (c.qty || 1) > 1 ? { ...c, qty: (c.qty || 1) - 1 } : null;
+            }
+            return c;
+          })
+          .filter((c): c is DeckCard => Boolean(c));
+      };
+      if (addDestZone === 'commander' && latestSupportsCmd) {
         const cmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
-        let nextMain = [...deck.mainboard];
-        if (deck.commander && normalizeCardName(deck.commander.name) !== normalizeCardName(cmd.name)) {
+        let nextMain = stripNameFromMain([...latest.mainboard], cmd.name);
+        if (latest.commander && normalizeCardName(latest.commander.name) !== normalizeCardName(cmd.name)) {
           nextMain = mergeCardsIntoZone(nextMain, [
-            { ...deck.commander, id: generateId('dc'), qty: 1, isCommander: false },
+            { ...latest.commander, id: generateId('dc'), qty: 1, isCommander: false },
           ]);
         }
+        const nextPartner =
+          latest.partnerCommander &&
+          normalizeCardName(latest.partnerCommander.name) === normalizeCardName(cmd.name)
+            ? null
+            : latest.partnerCommander;
         await saveDeck({
-          ...deck,
+          ...latest,
           commander: cmd,
+          partnerCommander: nextPartner,
           mainboard: nextMain,
-          coverImage: cmd.image || deck.coverImage,
+          coverImage: cmd.image || latest.coverImage,
         });
         addToast(`"${dc.name}" impostato come Comandante!`, 'success');
-      } else if (addDestZone === 'partner' && deck.format === 'Commander') {
+      } else if (addDestZone === 'partner' && latest.format === 'Commander') {
+        if (latest.commander && normalizeCardName(latest.commander.name) === normalizeCardName(dc.name)) {
+          addToast(`"${dc.name}" è già impostato come Comandante principale.`, 'warning');
+          return;
+        }
         const pCmd = { ...dc, id: generateId('cmd'), qty: 1, isCommander: true };
-        let nextMain = [...deck.mainboard];
+        let nextMain = stripNameFromMain([...latest.mainboard], pCmd.name);
         if (
-          deck.partnerCommander &&
-          normalizeCardName(deck.partnerCommander.name) !== normalizeCardName(pCmd.name)
+          latest.partnerCommander &&
+          normalizeCardName(latest.partnerCommander.name) !== normalizeCardName(pCmd.name)
         ) {
           nextMain = mergeCardsIntoZone(nextMain, [
-            { ...deck.partnerCommander, id: generateId('dc'), qty: 1, isCommander: false },
+            { ...latest.partnerCommander, id: generateId('dc'), qty: 1, isCommander: false },
           ]);
         }
-        await saveDeck({ ...deck, partnerCommander: pCmd, mainboard: nextMain });
+        await saveDeck({ ...latest, partnerCommander: pCmd, mainboard: nextMain });
         addToast(`"${dc.name}" impostato come Partner!`, 'success');
       } else {
         const zone: DeckZone =
           addDestZone === 'sideboard' || addDestZone === 'maybeboard' ? addDestZone : 'mainboard';
-        await addCardToDeck(deck.id, dc, zone);
+        await addCardToDeck(latest.id, dc, zone);
         addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
       }
       setAddQuery('');
@@ -969,17 +1004,19 @@ export const DeckDetailPage: React.FC = () => {
     if (deckBusy) return;
     setDeckBusy(true);
     try {
+      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latest) return;
       const strip = (cards: DeckCard[]) =>
         cards.map((c) => {
           const next = getCardCustomGroups(c).filter((g) => g !== groupName);
           return { ...c, customGroups: next, customGroup: next[0] };
         });
       await saveDeck({
-        ...deck,
-        customGroups: (deck.customGroups || []).filter((g) => g.name !== groupName),
-        mainboard: strip(deck.mainboard),
-        sideboard: strip(deck.sideboard),
-        maybeboard: strip(deck.maybeboard),
+        ...latest,
+        customGroups: (latest.customGroups || []).filter((g) => g.name !== groupName),
+        mainboard: strip(latest.mainboard),
+        sideboard: strip(latest.sideboard),
+        maybeboard: strip(latest.maybeboard),
       });
       if (bulkGroupTarget === groupName) setBulkGroupTarget('');
       addToast(`Gruppo "${groupName}" eliminato.`, 'info');
@@ -1008,23 +1045,32 @@ export const DeckDetailPage: React.FC = () => {
     if (!selectedIds.size || deckBusy) return;
     setDeckBusy(true);
     try {
+      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latest) return;
+      const liveZoneCards = latest[activeZone] || [];
       if (dest === 'commander') {
         if (!supportsCommander) return;
-        const first = zoneCards.find((c) => selectedIds.has(c.id));
+        const first = liveZoneCards.find((c) => selectedIds.has(c.id));
         if (!first) return;
         const remaining =
           (first.qty || 1) > 1
-            ? zoneCards.map((c) => (c.id === first.id ? { ...c, qty: c.qty - 1 } : c))
-            : zoneCards.filter((c) => c.id !== first.id);
-        const displaced = deck.commander;
-        let nextMain = activeZone === 'mainboard' ? remaining : [...deck.mainboard];
+            ? liveZoneCards.map((c) => (c.id === first.id ? { ...c, qty: c.qty - 1 } : c))
+            : liveZoneCards.filter((c) => c.id !== first.id);
+        const displaced = latest.commander;
+        let nextMain = activeZone === 'mainboard' ? remaining : [...latest.mainboard];
         if (displaced && normalizeCardName(displaced.name) !== normalizeCardName(first.name)) {
           nextMain = mergeCardsIntoZone(nextMain, [{ ...displaced, id: generateId('dc'), qty: 1, isCommander: false }]);
         }
+        const nextPartner =
+          latest.partnerCommander &&
+          normalizeCardName(latest.partnerCommander.name) === normalizeCardName(first.name)
+            ? null
+            : latest.partnerCommander;
         await saveDeck({
-          ...deck,
+          ...latest,
           commander: { ...first, qty: 1, isCommander: true },
-          coverImage: first.image || deck.coverImage,
+          partnerCommander: nextPartner,
+          coverImage: first.image || latest.coverImage,
           [activeZone]: remaining,
           mainboard: nextMain,
         });
@@ -1033,12 +1079,12 @@ export const DeckDetailPage: React.FC = () => {
         return;
       }
       if (dest === activeZone) return;
-      const moving = zoneCards.filter((c) => selectedIds.has(c.id));
-      const remaining = zoneCards.filter((c) => !selectedIds.has(c.id));
+      const moving = liveZoneCards.filter((c) => selectedIds.has(c.id));
+      const remaining = liveZoneCards.filter((c) => !selectedIds.has(c.id));
       await saveDeck({
-        ...deck,
+        ...latest,
         [activeZone]: remaining,
-        [dest]: mergeCardsIntoZone(deck[dest] || [], moving),
+        [dest]: mergeCardsIntoZone(latest[dest] || [], moving),
       });
       addToast(`${moving.length} carte spostate in ${dest}`, 'success');
       setSelectedIds(new Set());
@@ -1053,7 +1099,10 @@ export const DeckDetailPage: React.FC = () => {
     if (!bulkGroupTarget || !selectedIds.size || deckBusy) return;
     setDeckBusy(true);
     try {
-      const nextZone = zoneCards.map((c) => {
+      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latest) return;
+      const liveZoneCards = latest[activeZone] || [];
+      const nextZone = liveZoneCards.map((c) => {
         if (!selectedIds.has(c.id)) return c;
         const cur = new Set(getCardCustomGroups(c));
         if (mode === 'add') cur.add(bulkGroupTarget);
@@ -1061,7 +1110,7 @@ export const DeckDetailPage: React.FC = () => {
         const arr = Array.from(cur);
         return { ...c, customGroups: arr, customGroup: arr[0] };
       });
-      await saveDeck({ ...deck, [activeZone]: nextZone });
+      await saveDeck({ ...latest, [activeZone]: nextZone });
       addToast(
         mode === 'add'
           ? `Gruppo "${bulkGroupTarget}" assegnato a ${selectedIds.size} carte`
@@ -2284,11 +2333,14 @@ export const DeckDetailPage: React.FC = () => {
                         setPreviewFlipped(false);
                       }}
                       onClick={() => {
-                        if (isMobileOrTablet) {
+                        if (isCompactViewport) {
                           setHoveredCardId(card!.id);
                           setPreviewFlipped(false);
                           setCommanderPreview(card!);
                           setCommanderPreviewFlipped(false);
+                        } else if (isTouchDevice) {
+                          setHoveredCardId(card!.id);
+                          setPreviewFlipped(false);
                         }
                       }}
                       className={`vault-panel rounded-2xl p-3.5 flex items-center justify-between gap-3 border-amber-500/30 ${
@@ -2767,31 +2819,34 @@ export const DeckDetailPage: React.FC = () => {
         </div>
       )}
 
-      {/* ================= TAB 2: BILANCIAMENTO & COACH AI ================= */}
-      {tab === 'balance' && (
-        <DeckBalanceTab
-          deck={deck}
-          collection={collection}
-          playabilityReport={report}
-          bracketReport={bracketReport}
-          balanceReport={balanceReport}
-          comboScan={comboScan}
-          gcSet={gcSet}
-          archetype={balanceArchetype}
-          onArchetypeChange={setBalanceArchetype}
-          priceSettings={priceSettings}
-          onAddCard={async (dc, zone) => {
-            await addCardToDeck(deck.id, dc, zone);
-            addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
-          }}
-          onSaveDeck={saveDeck}
-          onJumpToBuilderRole={(role) => {
-            setFilterRole(role);
-            setActiveZone('mainboard');
-            setTab('builder');
-          }}
-          onNotify={addToast}
-        />
+      {/* ================= TAB 2: BILANCIAMENTO & COACH AI (kept mounted after first visit per deck) ================= */}
+      {(balanceTabMounted || tab === 'balance') && (
+        <div className={tab === 'balance' ? '' : 'hidden'}>
+          <DeckBalanceTab
+            key={deck.id}
+            deck={deck}
+            collection={collection}
+            playabilityReport={report}
+            bracketReport={bracketReport}
+            balanceReport={balanceReport}
+            comboScan={comboScan}
+            gcSet={gcSet}
+            archetype={balanceArchetype}
+            onArchetypeChange={setBalanceArchetype}
+            priceSettings={priceSettings}
+            onAddCard={async (dc, zone) => {
+              await addCardToDeck(deck.id, dc, zone);
+              addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
+            }}
+            onSaveDeck={saveDeck}
+            onJumpToBuilderRole={(role) => {
+              setFilterRole(role);
+              setActiveZone('mainboard');
+              setTab('builder');
+            }}
+            onNotify={addToast}
+          />
+        </div>
       )}
 
       {/* ================= TAB 3: ANALISI & CURVA ================= */}
@@ -3498,9 +3553,9 @@ export const DeckDetailPage: React.FC = () => {
         </div>
       )}
 
-      {/* Touch Quick Commander Preview Modal (mobile/tablet only) */}
-      {commanderPreview && isMobileOrTablet && (() => {
-        const backUrl = sanitizeExternalUrl(commanderPreview.imageBack);
+      {/* Touch Quick Commander Preview Modal (compact viewport only — avoids duplicate preview on landscape tablets) */}
+      {commanderPreview && isCompactViewport && (() => {
+        const backUrl = sanitizeScryfallImageUrl(commanderPreview.imageBack);
         return (
           <div
             role="dialog"

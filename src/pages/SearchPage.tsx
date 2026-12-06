@@ -196,8 +196,8 @@ export const SearchPage: React.FC = () => {
       if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
     };
   }, []);
-  const [mobileAdvancedOpen, setMobileAdvancedOpen] = useState(true);
   const { isCompactViewport } = useDeviceMode();
+  const [mobileAdvancedOpen, setMobileAdvancedOpen] = useState(() => !isCompactViewport);
   const advancedFilterCount =
     (selectedSet || manualSetCode.trim() ? 1 : 0) +
     (format ? 1 : 0) +
@@ -253,7 +253,12 @@ export const SearchPage: React.FC = () => {
     const m = new Map<string, number>();
     for (const c of collection) {
       const k = normalizeCardName(c.name);
-      m.set(k, (m.get(k) || 0) + (c.qty || 1));
+      const q = c.qty || 1;
+      m.set(k, (m.get(k) || 0) + q);
+      if (k.includes('//')) {
+        const front = k.split('//')[0].trim();
+        if (front && front !== k) m.set(front, (m.get(front) || 0) + q);
+      }
     }
     return m;
   }, [collection]);
@@ -291,19 +296,31 @@ export const SearchPage: React.FC = () => {
     if (rarities.length === 1) parts.push(`r:${rarities[0]}`);
     else if (rarities.length > 1) parts.push(`(${rarities.map((r) => `r:${r}`).join(' or ')})`);
 
-    if (cmcMin.trim() && cmcMax.trim() && cmcMin.trim() === cmcMax.trim()) {
-      parts.push(`mv=${cmcMin.trim()}`);
+    const safeNumeric = (val: string): string => {
+      const t = val.trim().replace(',', '.');
+      if (!t) return '';
+      const n = Number(t);
+      return Number.isFinite(n) && n >= 0 ? String(n) : '';
+    };
+    const safeCmcMin = safeNumeric(cmcMin);
+    const safeCmcMax = safeNumeric(cmcMax);
+    if (safeCmcMin && safeCmcMax && safeCmcMin === safeCmcMax) {
+      parts.push(`mv=${safeCmcMin}`);
     } else {
-      if (cmcMin.trim()) parts.push(`mv>=${cmcMin.trim()}`);
-      if (cmcMax.trim()) parts.push(`mv<=${cmcMax.trim()}`);
+      if (safeCmcMin) parts.push(`mv>=${safeCmcMin}`);
+      if (safeCmcMax) parts.push(`mv<=${safeCmcMax}`);
     }
 
     const cleanMana = manaSymbols.trim().replace(/[^a-zA-Z0-9{}/]/g, '');
     if (cleanMana) parts.push(`m:${cleanMana}`);
-    if (priceMin.trim()) parts.push(`eur>=${priceMin.trim()}`);
-    if (priceMax.trim()) parts.push(`eur<=${priceMax.trim()}`);
-    if (powerMin.trim()) parts.push(`pow>=${powerMin.trim()}`);
-    if (toughnessMin.trim()) parts.push(`tou>=${toughnessMin.trim()}`);
+    const safePriceMin = safeNumeric(priceMin);
+    const safePriceMax = safeNumeric(priceMax);
+    const safePowerMin = safeNumeric(powerMin);
+    const safeToughnessMin = safeNumeric(toughnessMin);
+    if (safePriceMin) parts.push(`eur>=${safePriceMin}`);
+    if (safePriceMax) parts.push(`eur<=${safePriceMax}`);
+    if (safePowerMin) parts.push(`pow>=${safePowerMin}`);
+    if (safeToughnessMin) parts.push(`tou>=${safeToughnessMin}`);
     if (artist.trim()) parts.push(`a:"${artist.trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
 
     for (const kw of selectedKws) {
@@ -323,16 +340,23 @@ export const SearchPage: React.FC = () => {
     powerMin, toughnessMin, artist, selectedKws, flagCommander, flagFoil, flagFullArt, flagDfc, flagItalianOnly,
   ]);
 
-  const runSearch = async (nextPage = 1, append = false, overrideSort?: keyof typeof SORT_MAP) => {
+  const runSearch = async (
+    nextPage = 1,
+    append = false,
+    overrideSort?: keyof typeof SORT_MAP,
+    reuseLastQuery = false
+  ) => {
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
     const reqId = ++searchReqIdRef.current;
     const activeSortKey = overrideSort || sortKey;
     const sDef = SORT_MAP[activeSortKey] || SORT_MAP.edhrec;
-    // When paginating ("Carica altre carte"), always reuse the exact query that produced page 1
-    const queryToRun = append && lastQueryRef.current ? lastQueryRef.current : liveQuery;
-    const italianOnlyToRun = append && lastQueryRef.current ? lastItalianOnlyRef.current : flagItalianOnly;
+    // When paginating or re-sorting results, reuse the exact query that produced page 1
+    const queryToRun =
+      (append || reuseLastQuery) && lastQueryRef.current ? lastQueryRef.current : liveQuery;
+    const italianOnlyToRun =
+      (append || reuseLastQuery) && lastQueryRef.current ? lastItalianOnlyRef.current : flagItalianOnly;
     const hasExtraFilters = Boolean(
       oracle.trim() ||
       selectedTypes.length ||
@@ -838,7 +862,7 @@ export const SearchPage: React.FC = () => {
                   onChange={(e) => {
                     const next = e.target.value as keyof typeof SORT_MAP;
                     setSortKey(next);
-                    if (hasSearched) runSearch(1, false, next);
+                    if (hasSearched) runSearch(1, false, next, true);
                   }}
                   className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
                 >

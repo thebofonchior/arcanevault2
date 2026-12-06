@@ -2,7 +2,7 @@ import React, { Component, Suspense, lazy, useEffect, useRef, type ErrorInfo, ty
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { onAuthStateChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { auth, resolveGoogleRedirectResult } from './lib/firebase';
+import { auth, reconnectFirestoreNetwork, resolveGoogleRedirectResult } from './lib/firebase';
 import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
 import { useVaultStore } from './store/useVaultStore';
 import { AuthGate } from './components/AuthGate';
@@ -88,6 +88,22 @@ class AppErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ArcaneVault ErrorBoundary]', error, info.componentStack);
+    const msg = String(error?.message || '');
+    const isChunkErr =
+      error?.name === 'ChunkLoadError' ||
+      /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg);
+    if (isChunkErr && typeof window !== 'undefined') {
+      try {
+        const guardKey = 'av2_chunk_reload_ts';
+        const last = Number(sessionStorage.getItem(guardKey) || '0');
+        if (!Number.isFinite(last) || Date.now() - last > 30_000) {
+          sessionStorage.setItem(guardKey, String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
   }
 
   render() {
@@ -123,12 +139,20 @@ const ProtectedShell: React.FC = () => {
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
 
-  // Preserve friend invite code across login / Google OAuth redirect flows
+  // Preserve friend invite code across login / Google OAuth redirect / mobile email verification tabs (30 min TTL)
   useEffect(() => {
     const code = parseInviteCodeFromSearch(location.search);
     if (code && !user) {
       try {
         sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, code);
+      } catch {
+        // Ignore storage restrictions
+      }
+      try {
+        localStorage.setItem(
+          PENDING_INVITE_STORAGE_KEY,
+          JSON.stringify({ code, savedAt: Date.now() })
+        );
       } catch {
         // Ignore storage restrictions
       }
@@ -226,11 +250,61 @@ export const App: React.FC = () => {
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
       console.error('[ArcaneVault UnhandledRejection]', event.reason);
     };
+    let hiddenAt = 0;
+    const triggerBackgroundSyncRecovery = (resetConnection: boolean, forceServerRefresh = false) => {
+      const st = useVaultStore.getState();
+      if (!st.user || st.isDemo) return;
+      const shouldForce =
+        resetConnection ||
+        forceServerRefresh ||
+        st.syncHasPendingWrites ||
+        st.syncFromCache ||
+        st.syncStatus === 'error' ||
+        st.syncStatus === 'offline' ||
+        st.syncStatus === 'pending';
+      if (shouldForce) {
+        // forceCloudSync handles reconnectFirestoreNetwork sequentially — never race a parallel reconnect
+        void st.forceCloudSync({ silent: true, resetConnection });
+      } else {
+        void reconnectFirestoreNetwork(false);
+      }
+    };
+    const onOnline = () => triggerBackgroundSyncRecovery(false, true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
+        hiddenAt = 0;
+        // Mobile/tablet browsers often silently suspend WebChannel sockets in background while status still shows 'synced'
+        triggerBackgroundSyncRecovery(awayMs >= 60_000, awayMs >= 20_000);
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        triggerBackgroundSyncRecovery(true, true);
+      }
+    };
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      const st = useVaultStore.getState();
+      if (st.user && !st.isDemo && st.syncHasPendingWrites) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
     window.addEventListener('unhandledrejection', onUnhandledRejection);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
       active = false;
       unsub();
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       useVaultStore.getState()._unsubscribeVault?.();
     };
   }, [setAuthUser, setAuthRedirectError]);

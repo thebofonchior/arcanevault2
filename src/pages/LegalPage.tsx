@@ -27,13 +27,17 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
   ];
 
   return (
-    <div className="min-h-screen mobile-tablet:min-h-dvh bg-[#0a0b10] text-slate-200 px-4 py-6 sm:py-10">
+    <div className="min-h-screen mobile-tablet:min-h-dvh bg-[#0a0b10] text-slate-200 px-4 py-6 sm:py-10 av-safe-all">
       <div className="max-w-3xl mx-auto space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/'))}
+            onClick={() => {
+              const histIdx = (window.history.state as { idx?: number } | null)?.idx;
+              if (typeof histIdx === 'number' && histIdx > 0) navigate(-1);
+              else navigate('/');
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/40 text-xs text-slate-300 hover:text-white transition cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" /> Torna indietro

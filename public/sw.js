@@ -1,12 +1,15 @@
 // Arcane Vault 2.0 — Minimal, Safe App-Shell Service Worker
 // Never caches /api/*, /__/auth/*, Firestore, Auth, or cross-origin dynamic endpoints.
-const CACHE_NAME = 'arcane-vault-shell-v2';
+const CACHE_NAME = 'arcane-vault-shell-__SW_BUILD_HASH__';
 const APP_SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
   '/icon.svg',
   '/icon-192.png',
   '/icon-512.png',
+  '/apple-touch-icon.png',
+  '/icon-maskable-512.png',
+  '/icon-maskable.svg',
 ];
 
 self.addEventListener('install', (event) => {
@@ -68,7 +71,7 @@ self.addEventListener('fetch', (event) => {
       fetch(request)
         .then((response) => {
           const ct = (response.headers.get('content-type') || '').toLowerCase();
-          if (response.ok && ct.includes('text/html') && url.pathname === '/') {
+          if (response.ok && ct.includes('text/html')) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
           }
@@ -88,18 +91,20 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Content-hashed immutable Vite bundles: pure cache-first (no redundant background refetch)
+  // Content-hashed immutable Vite bundles: pure cache-first with safe offline error handling
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
-        return fetch(request).then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
-          }
-          return response;
-        });
+        return fetch(request)
+          .then((response) => {
+            if (response.ok) {
+              const copy = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+            }
+            return response;
+          })
+          .catch(() => new Response('', { status: 503, statusText: 'Offline' }));
       })
     );
     return;

@@ -278,9 +278,12 @@ export function buildSafePresencePayload(
 ): UserPresenceRecord {
   const safePhoto = sanitizeHttpsUrl(input.photoUrl || undefined);
   // Normalize private deck/share path segments so raw IDs are minimized in presence records
-  const normalizedPath = input.currentPath.startsWith('/decks/') && input.currentPath !== '/decks/ai-builder'
-    ? '/decks/[redacted]'
-    : input.currentPath || '/';
+  const normalizedPath =
+    input.currentPath.startsWith('/decks/') && input.currentPath !== '/decks/ai-builder'
+      ? '/decks/[redacted]'
+      : input.currentPath.startsWith('/share/')
+      ? '/share/[redacted]'
+      : input.currentPath || '/';
   return {
     uid: clampString(input.uid, 128),
     email: clampString(input.email, 200),
@@ -369,9 +372,12 @@ export function buildSafeActivityPayload(
   nowMs = Date.now()
 ): ActivityLogRecord {
   const rawPath = input.path || getCurrentPathname();
-  const safePath = rawPath.startsWith('/decks/') && rawPath !== '/decks/ai-builder'
-    ? '/decks/[redacted]'
-    : rawPath;
+  const safePath =
+    rawPath.startsWith('/decks/') && rawPath !== '/decks/ai-builder'
+      ? '/decks/[redacted]'
+      : rawPath.startsWith('/share/')
+      ? '/share/[redacted]'
+      : rawPath;
   return {
     id: clampString(eventId, 80),
     uid: clampString(input.uid, 128),

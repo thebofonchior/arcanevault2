@@ -8,13 +8,42 @@ import {
 } from '../lib/tradeMatch';
 
 const SYNC_DEBOUNCE_MS = 1800;
+const FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v1_';
+
+function loadPersistedFingerprints(uid: string): { trade: string; wish: string; decks: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(`${FP_STORAGE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<{ trade: string; wish: string; decks: string }>;
+    if (typeof parsed !== 'object' || !parsed) return null;
+    return {
+      trade: typeof parsed.trade === 'string' ? parsed.trade : '',
+      wish: typeof parsed.wish === 'string' ? parsed.wish : '',
+      decks: typeof parsed.decks === 'string' ? parsed.decks : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedFingerprints(uid: string, fp: { trade: string; wish: string; decks: string }): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`${FP_STORAGE_PREFIX}${uid}`, JSON.stringify(fp));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
 
 /**
  * Headless component mounted inside Layout:
  * 1) Keeps real-time listeners on friendships + own friend_profile active for verified users
  *    (so header badge updates immediately when incoming friend requests arrive).
  * 2) Debounces automatic snapshot syncs ONLY when the user has explicitly opted in
- *    to share Trade Binder, Wishlist, or Decks with friends.
+ *    to share Trade Binder, Wishlist, or Decks with friends, persisting confirmed fingerprints
+ *    so edits made right before closing a mobile tab/app catch up automatically on next open.
  */
 export const FriendsSyncTracker: React.FC = () => {
   const user = useVaultStore((s) => s.user);
@@ -81,14 +110,21 @@ export const FriendsSyncTracker: React.FC = () => {
     }
 
     if (lastSyncedRef.current.uid !== user.uid) {
-      // Seed baseline fingerprints once hydrated so page load doesn't fire unnecessary writes
-      lastSyncedRef.current = {
-        uid: user.uid,
-        trade: tradeFp,
-        wish: wishFp,
-        decks: decksFp,
-      };
-      return;
+      const persisted = loadPersistedFingerprints(user.uid);
+      if (persisted) {
+        // Restore last server-confirmed fingerprints so any edit missed before tab close catches up!
+        lastSyncedRef.current = {
+          uid: user.uid,
+          trade: persisted.trade,
+          wish: persisted.wish,
+          decks: persisted.decks,
+        };
+      } else {
+        const baseline = { trade: tradeFp, wish: wishFp, decks: decksFp };
+        lastSyncedRef.current = { uid: user.uid, ...baseline };
+        savePersistedFingerprints(user.uid, baseline);
+        return;
+      }
     }
 
     const tradeChanged = Boolean(myProfile.shareTradeBinder) && tradeFp !== lastSyncedRef.current.trade;
@@ -134,6 +170,11 @@ export const FriendsSyncTracker: React.FC = () => {
           if (tradeChanged) lastSyncedRef.current.trade = snapshotTrade;
           if (wishChanged) lastSyncedRef.current.wish = snapshotWish;
           if (decksChanged) lastSyncedRef.current.decks = snapshotDecks;
+          savePersistedFingerprints(uid, {
+            trade: lastSyncedRef.current.trade,
+            wish: lastSyncedRef.current.wish,
+            decks: lastSyncedRef.current.decks,
+          });
         })
         .catch(() => {
           // Non-fatal background sync failure; retries on next edit or manual sync in /friends
