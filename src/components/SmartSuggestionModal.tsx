@@ -122,6 +122,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const printReqIdRef = useRef(0);
+  const defaultPayloadRef = useRef<Omit<DeckCard, 'id'> | null>(suggestion?.deckCardPayload ?? null);
   const busy = mutatingDeck || rollingProposal;
   const busyRef = useRef(busy);
   busyRef.current = busy;
@@ -211,6 +212,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
 
     const reqId = ++printReqIdRef.current;
     setActivePayload(suggestion.deckCardPayload);
+    defaultPayloadRef.current = suggestion.deckCardPayload;
     setFlipped(false);
     setZoomed(false);
     setRulingsCount(null);
@@ -234,7 +236,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
             const enrichedBack = extractScryfallBackImage(matched);
             setActivePayload((prev) => {
               if (!prev) return prev;
-              return {
+              const enriched = {
                 ...prev,
                 oracleText: prev.oracleText || enrichedOracle || undefined,
                 imageBack: prev.imageBack || enrichedBack,
@@ -247,6 +249,8 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                   prev.cardmarketUrl || sanitizeExternalUrl(matched.purchase_uris?.cardmarket),
                 edhrecUrl: prev.edhrecUrl || sanitizeExternalUrl(matched.related_uris?.edhrec),
               };
+              defaultPayloadRef.current = enriched;
+              return enriched;
             });
           }
         }
@@ -787,7 +791,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                           const val = e.target.value;
                           if (val === '__default__') {
                             setFlipped(false);
-                            setActivePayload(suggestion.deckCardPayload);
+                            setActivePayload(defaultPayloadRef.current || suggestion.deckCardPayload);
                             return;
                           }
                           const chosen = printings.find((p) => p.id === val);

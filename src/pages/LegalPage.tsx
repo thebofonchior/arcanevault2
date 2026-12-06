@@ -169,7 +169,7 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Revoca del consenso (Art. 7(3)):</strong> disattivare in un clic la diagnostica live dalle impostazioni <em>Account &amp; Privacy</em>.
                   </li>
                   <li>
-                    <strong>Cancellazione completa (Art. 17 — Diritto all’oblio):</strong> eliminare autonomamente e definitivamente il tuo account e tutti i dati associati (collezione, wishlist, mazzi, link condivisi e profilo) dalle impostazioni <em>Account &amp; Privacy</em>.
+                    <strong>Cancellazione completa (Art. 17 — Diritto all’oblio):</strong> eliminare autonomamente e definitivamente il tuo account e tutti i dati associati (collezione, wishlist, mazzi, link condivisi, stato presenza e profilo) dalle impostazioni <em>Account &amp; Privacy</em> previa verifica dell’identità. Eventuali log diagnostici tecnici (raccolti solo con consenso esplicito) vengono eliminati automaticamente entro 14 giorni tramite policy di scadenza TTL.
                   </li>
                   <li>
                     <strong>Reclamo:</strong> proporre reclamo all’Autorità Garante per la protezione dei dati personali competente.

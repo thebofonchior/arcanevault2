@@ -120,9 +120,18 @@ export const ImportExportPage: React.FC = () => {
       setProgressLabel('Salvataggio su Cloud...');
 
       if (importDest === 'collection') {
+        const albumByLowerName = new Map(
+          meta.albums.map((a) => [a.name.trim().toLowerCase(), a.id])
+        );
+        const fallbackAlbumId = targetAlbum || meta.albums[0]?.id || 'album_main';
         const records: CardRecord[] = parsedPreview.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
-          const tags = p.customGroups?.length ? p.customGroups : undefined;
+          const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
+          const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
+          const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
+          const matchedAlbumId = p.albumName
+            ? albumByLowerName.get(p.albumName.trim().toLowerCase()) || fallbackAlbumId
+            : fallbackAlbumId;
           if (sc) {
             const base = scryfallToCardBase(sc, Boolean(p.foil), meta.priceSettings);
             const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
@@ -131,28 +140,30 @@ export const ImportExportPage: React.FC = () => {
               id: generateId('card'),
               condition: p.condition || 'NM',
               language: p.language || 'IT',
-              qty: p.qty,
+              qty: safeQty,
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
-              albumId: targetAlbum || meta.albums[0]?.id || 'album_main',
+              albumId: matchedAlbumId,
               ...(tags ? { tags } : {}),
+              ...(safeNotes ? { notes: safeNotes } : {}),
               addedAt: Date.now(),
             };
           }
           return {
             id: generateId('card'),
             scryfallId: p.scryfallId,
-            name: p.name,
-            setCode: p.setCode || '???',
+            name: (p.name || 'Carta').trim().slice(0, 200) || 'Carta',
+            setCode: (p.setCode || '???').slice(0, 20),
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
             language: p.language || 'IT',
-            qty: p.qty,
+            qty: safeQty,
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
-            albumId: targetAlbum || meta.albums[0]?.id || 'album_main',
+            albumId: matchedAlbumId,
             ...(tags ? { tags } : {}),
+            ...(safeNotes ? { notes: safeNotes } : {}),
             addedAt: Date.now(),
           };
         });
@@ -162,9 +173,11 @@ export const ImportExportPage: React.FC = () => {
         const wlId = targetWishlist || meta.wishlists[0]?.id || 'wish_main';
         const items: WishlistRecord[] = parsedPreview.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
-          const tags = p.customGroups?.length ? p.customGroups : undefined;
+          const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
+          const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
+          const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
           if (sc) {
-            const base = scryfallToWishlistBase(sc, wlId, p.qty, meta.priceSettings, Boolean(p.foil));
+            const base = scryfallToWishlistBase(sc, wlId, safeQty, meta.priceSettings, Boolean(p.foil));
             const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
             return {
               ...base,
@@ -175,24 +188,26 @@ export const ImportExportPage: React.FC = () => {
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
               ...(tags ? { tags } : {}),
+              ...(safeNotes ? { notes: safeNotes } : {}),
               addedAt: Date.now(),
             };
           }
           return {
             id: generateId('wish'),
             scryfallId: p.scryfallId,
-            name: p.name,
-            setCode: p.setCode,
+            name: (p.name || 'Carta').trim().slice(0, 200) || 'Carta',
+            setCode: p.setCode?.slice(0, 20),
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
             language: p.language || 'IT',
-            qty: p.qty,
+            qty: safeQty,
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
             wishlistId: wlId,
             priority: 'media',
             ...(tags ? { tags } : {}),
+            ...(safeNotes ? { notes: safeNotes } : {}),
             addedAt: Date.now(),
           };
         });

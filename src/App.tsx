@@ -192,10 +192,18 @@ const GlobalToastStack: React.FC = () => {
 
 export const App: React.FC = () => {
   const setAuthUser = useVaultStore((s) => s.setAuthUser);
+  const setAuthRedirectError = useVaultStore((s) => s.setAuthRedirectError);
 
   useEffect(() => {
-    void resolveGoogleRedirectResult();
+    let active = true;
+    void resolveGoogleRedirectResult().then((res) => {
+      if (!active) return;
+      if (res.error) {
+        setAuthRedirectError(res.error);
+      }
+    });
     const unsub = onAuthStateChanged(auth, (u) => {
+      if (u) setAuthRedirectError(null);
       setAuthUser(u);
     });
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
@@ -203,11 +211,12 @@ export const App: React.FC = () => {
     };
     window.addEventListener('unhandledrejection', onUnhandledRejection);
     return () => {
+      active = false;
       unsub();
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
       useVaultStore.getState()._unsubscribeVault?.();
     };
-  }, [setAuthUser]);
+  }, [setAuthUser, setAuthRedirectError]);
 
   return (
     <AppErrorBoundary>

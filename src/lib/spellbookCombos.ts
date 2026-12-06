@@ -1,5 +1,5 @@
 import type { DeckRecord } from '../types/mtg';
-import { getCardImageUrl, normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
+import { createTimeoutSignal, getCardImageUrl, normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
 import { getDeckColorIdentity, type LiveBracketComboInput } from './analytics';
 
 export interface SpellbookComboCard {
@@ -524,12 +524,13 @@ export async function findDeckCombosSpellbook(
     for (const ep of endpoints) {
       lastUrl = ep.url;
       lastUsingProxy = ep.usingProxy;
+      const timeout = createTimeoutSignal(15000);
       try {
         const res = await fetch(ep.url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ commanders, main }),
-          signal: AbortSignal.timeout(15000),
+          signal: timeout.signal,
         });
 
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -593,6 +594,8 @@ export async function findDeckCombosSpellbook(
       } catch (err) {
         lastError = err;
         if (ep.usingProxy) lastProxyFailure = { error: err, url: ep.url };
+      } finally {
+        timeout.cleanup();
       }
     }
 
@@ -610,10 +613,10 @@ export async function findDeckCombosSpellbook(
     const notice = isCorsLikely
       ? `Scansione live Commander Spellbook temporaneamente non disponibile. Mostro le combo del database locale integrato (${LOCAL_CURATED_COMBOS.length} combo principali).`
       : isInvalidContentType
-      ? `Il proxy Commander Spellbook (${effectiveUrl}) non ha restituito JSON valido: verifica che sul Worker Cloudflare sia deployato il codice di proxy/spellbook-worker.js.`
+      ? 'Il servizio Commander Spellbook non ha restituito una risposta valida. Mostro intanto le combo rilevate dal database locale integrato.'
       : isHttpError
       ? `Commander Spellbook ha risposto con errore (${effectiveMsg.replace('HTTP_', 'HTTP ')}). Mostro intanto le combo rilevate dal database locale integrato.`
-      : `Impossibile raggiungere il proxy Commander Spellbook (${effectiveUrl}). Mostro intanto le combo rilevate dal database locale integrato.`;
+      : `Servizio Commander Spellbook temporaneamente non raggiungibile (${effectiveUrl}). Mostro intanto le combo rilevate dal database locale integrato.`;
 
     return detectLocalFallbackCombos(deck, deckNames, isCorsLikely, notice);
   })();

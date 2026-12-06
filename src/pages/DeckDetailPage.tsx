@@ -152,13 +152,15 @@ export const DeckDetailPage: React.FC = () => {
   const [savingSettings, setSavingSettings] = useState(false);
 
   const deck = decks.find((d) => d.id === deckId);
+  const activeDeckIdRef = useRef<string | undefined>(deck?.id);
+  activeDeckIdRef.current = deck?.id;
 
   const [tab, setTab] = useState<DeckTab>('builder');
 
   useEffect(() => {
     if (!deck) return;
     setLiveContextDetail(
-      `/decks/${deck.id}`,
+      `/decks/${encodeURIComponent(deck.id)}`,
       `${deck.format} · Tab: ${DECK_TAB_LABELS[tab] || tab}`
     );
   }, [deck?.id, deck?.format, tab]);
@@ -791,11 +793,19 @@ export const DeckDetailPage: React.FC = () => {
   const supportsCommander =
     deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
 
-  const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]) => {
+  const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]): Promise<boolean> => {
+    if (deckBusy) return false;
+    setDeckBusy(true);
     try {
-      await saveDeck({ ...deck, [activeZone]: updater(deck[activeZone] || []) });
+      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      if (!latest) return false;
+      await saveDeck({ ...latest, [activeZone]: updater(latest[activeZone] || []) });
+      return true;
     } catch {
       // Error toast already emitted by useVaultStore.saveDeck
+      return false;
+    } finally {
+      if (mountedRef.current) setDeckBusy(false);
     }
   };
 
@@ -1073,8 +1083,9 @@ export const DeckDetailPage: React.FC = () => {
         addToast('Nessuna carta riconosciuta.', 'warning');
         return;
       }
+      const targetDeckId = deck.id;
       const lookup = await resolveScryfallEntriesBatch(parsed.entries);
-      const latestDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id);
+      const latestDeck = useVaultStore.getState().decks.find((d) => d.id === targetDeckId);
       if (!latestDeck) return;
       const latestSupportsCmd =
         latestDeck.format === 'Commander' ||
@@ -1175,7 +1186,7 @@ export const DeckDetailPage: React.FC = () => {
         maybeboard: nextMaybe,
         customGroups: nextCustomGroups,
       });
-      if (mountedRef.current) {
+      if (mountedRef.current && activeDeckIdRef.current === targetDeckId) {
         setImportText('');
         setImportFilename('');
         setImportReplace(false);
@@ -1358,9 +1369,9 @@ export const DeckDetailPage: React.FC = () => {
                 setDeckBusy(true);
                 try {
                   const cloned = await duplicateDeck(deck.id);
-                  if (cloned) navigate(`/decks/${cloned.id}`);
-                } catch (err) {
-                  addToast((err as Error).message || 'Errore duplicazione mazzo.', 'error');
+                  if (cloned) navigate(`/decks/${encodeURIComponent(cloned.id)}`);
+                } catch {
+                  // Error toast already emitted by useVaultStore.duplicateDeck
                 } finally {
                   if (mountedRef.current) setDeckBusy(false);
                 }
@@ -1431,8 +1442,8 @@ export const DeckDetailPage: React.FC = () => {
                     try {
                       await deleteDeck(deck.id);
                       navigate('/decks');
-                    } catch (err) {
-                      addToast((err as Error).message || 'Errore eliminazione mazzo.', 'error');
+                    } catch {
+                      // Error toast already emitted by useVaultStore.deleteDeck
                     } finally {
                       if (mountedRef.current) setDeckBusy(false);
                     }
@@ -2204,8 +2215,12 @@ export const DeckDetailPage: React.FC = () => {
                             title: 'Rimuovi Carte Selezionate',
                             message: `Rimuovere ${selectedIds.size} carte da ${activeZone}?`,
                             onConfirm: async () => {
-                              await updateZoneCards((cards) => cards.filter((c) => !selectedIds.has(c.id)));
-                              setSelectedIds(new Set());
+                              const ok = await updateZoneCards((cards) =>
+                                cards.filter((c) => !selectedIds.has(c.id))
+                              );
+                              if (ok) {
+                                setSelectedIds(new Set());
+                              }
                               setConfirmState(null);
                             },
                           })
@@ -2970,6 +2985,32 @@ export const DeckDetailPage: React.FC = () => {
                 const nextSupportsPartner = sFormat === 'Commander';
                 const nextCommander = nextSupportsCmd ? deck.commander : null;
                 const nextPartner = nextSupportsPartner ? deck.partnerCommander : null;
+
+                // Never silently delete Commander/Partner on format change — move them safely back into mainboard
+                const demoted: DeckCard[] = [];
+                if (!nextSupportsCmd && deck.commander) {
+                  demoted.push({ ...deck.commander, isCommander: false, qty: 1 });
+                }
+                if (!nextSupportsPartner && deck.partnerCommander) {
+                  demoted.push({ ...deck.partnerCommander, isCommander: false, qty: 1 });
+                }
+                let nextMainboard = deck.mainboard;
+                if (demoted.length > 0) {
+                  nextMainboard = [...deck.mainboard];
+                  for (const dc of demoted) {
+                    const norm = normalizeCardName(dc.name);
+                    const idx = nextMainboard.findIndex((c) => normalizeCardName(c.name) === norm);
+                    if (idx >= 0) {
+                      nextMainboard[idx] = {
+                        ...nextMainboard[idx],
+                        qty: Math.min(999, (nextMainboard[idx].qty || 1) + 1),
+                      };
+                    } else {
+                      nextMainboard.unshift(dc);
+                    }
+                  }
+                }
+
                 const sameAsDerived =
                   sCi.length === deckCi.length && sCi.every((c, i) => c === deckCi[i]);
                 await saveDeck({
@@ -2980,10 +3021,16 @@ export const DeckDetailPage: React.FC = () => {
                   description: sDesc.trim().slice(0, 4000),
                   commander: nextCommander,
                   partnerCommander: nextPartner,
+                  mainboard: nextMainboard,
                   colorIdentity: nextCommander && sameAsDerived ? deck.colorIdentity : (sCi.length ? sCi : undefined),
                 });
                 setSettingsOpen(false);
-                addToast('Impostazioni mazzo salvate!', 'success');
+                addToast(
+                  demoted.length > 0
+                    ? `Impostazioni salvate! ${demoted.map((c) => c.name).join(' e ')} spostati nel Mainboard.`
+                    : 'Impostazioni mazzo salvate!',
+                  'success'
+                );
               } catch {
                 // Error toast already emitted by useVaultStore.saveDeck
               } finally {
@@ -3050,20 +3097,28 @@ export const DeckDetailPage: React.FC = () => {
             <div>
               <label className="block text-slate-400 mb-1">
                 Identità Colore
-                {(deck.commander || deck.partnerCommander) && (
-                  <span className="text-[10px] text-amber-300 ml-1.5">
-                    (determinata automaticamente dal Comandante)
-                  </span>
-                )}
+                {(() => {
+                  const willKeepCommander =
+                    (sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker') &&
+                    Boolean(deck.commander || (sFormat === 'Commander' && deck.partnerCommander));
+                  return willKeepCommander ? (
+                    <span className="text-[10px] text-amber-300 ml-1.5">
+                      (determinata automaticamente dal Comandante)
+                    </span>
+                  ) : null;
+                })()}
               </label>
               <div className="flex flex-wrap gap-1.5">
                 {(['W', 'U', 'B', 'R', 'G'] as const).map((col) => {
                   const on = sCi.includes(col);
+                  const willKeepCommander =
+                    (sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker') &&
+                    Boolean(deck.commander || (sFormat === 'Commander' && deck.partnerCommander));
                   return (
                     <button
                       key={col}
                       type="button"
-                      disabled={savingSettings || Boolean(deck.commander || deck.partnerCommander)}
+                      disabled={savingSettings || willKeepCommander}
                       onClick={() =>
                         setSCi((prev) =>
                           prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]

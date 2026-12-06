@@ -30,8 +30,8 @@ import { useVaultStore } from '../store/useVaultStore';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import {
   computeEffectivePresenceStatus,
-  deleteActivityLogsBatch,
   deleteActivityLogsOlderThan,
+  deleteAllActivityLogs,
   formatRelativeTimeIt,
   formatSessionDuration,
   subscribeActivityLogs,
@@ -464,14 +464,12 @@ export const AdminMonitorPage: React.FC = () => {
           addToast(`Eliminati ${deletedCount} eventi più vecchi di 7 giorni.`, 'success');
         }
       } else {
-        const targets = liveLogs.map((l) => l.id);
-        if (!targets.length) {
+        const deletedCount = await deleteAllActivityLogs();
+        if (deletedCount === 0) {
           addToast('Nessun evento da eliminare.', 'info');
         } else {
-          await deleteActivityLogsBatch(targets);
-          const delSet = new Set(targets);
-          setPausedLogs((prev) => (prev ? prev.filter((l) => !delSet.has(l.id)) : prev));
-          addToast(`Eliminati ${targets.length} eventi dal log attività.`, 'success');
+          setPausedLogs((prev) => (prev ? [] : prev));
+          addToast(`Eliminati ${deletedCount} eventi dal log attività.`, 'success');
         }
       }
     } catch {

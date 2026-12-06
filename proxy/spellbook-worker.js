@@ -13,12 +13,13 @@
  * - Gemini API Key passata via header `x-goog-api-key` (mai nella query string)
  */
 
-const DEFAULT_FIREBASE_PROJECT_ID = 'test-3f434';
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const FIREBASE_APPCHECK_JWKS_URL = 'https://firebaseappcheck.googleapis.com/v1/jwks';
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
 const GEMINI_API_REVISION = '2026-05-20';
+const NOINDEX_ROBOTS_HEADER = 'noindex, nofollow, noarchive, nosnippet, noimageindex';
+const FIREBASE_PROJECT_ID_RE = /^[a-z0-9-]{4,64}$/;
 
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
 const MAX_BODY_BYTES = 128 * 1024; // 128 KB max payload for Spellbook
@@ -100,11 +101,27 @@ function checkInMemoryRateLimit(bucketKey, limit, windowMs) {
   return { allowed: true, remaining: Math.max(0, limit - timestamps.length), retryAfterSec: 0 };
 }
 
+function logWorkerEvent(level, event, details = {}) {
+  const payload = JSON.stringify({
+    level,
+    event,
+    ts: new Date().toISOString(),
+    ...details,
+  });
+  if (level === 'error') {
+    console.error(payload);
+  } else if (level === 'warn') {
+    console.warn(payload);
+  } else {
+    console.log(payload);
+  }
+}
+
 /**
- * Uses Cloudflare KV (`env.RATE_LIMIT_KV`) when bound for cross-isolate persistent limiting,
- * and falls back cleanly to bounded in-memory sliding-window limiting in local dev/tests.
+ * Uses Cloudflare KV (`env.RATE_LIMIT_KV`) ONLY for persistent daily quotas (1 write/request),
+ * while short-window burst limiters run in-memory to avoid saturating the Workers KV Free daily write cap.
  */
-async function checkRateLimit(env, bucketKey, limit, windowMs) {
+async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
   const kv = env?.RATE_LIMIT_KV;
   if (kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
     const now = Date.now();
@@ -125,22 +142,26 @@ async function checkRateLimit(env, bucketKey, limit, windowMs) {
       const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
       await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
       return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0 };
-    } catch {
+    } catch (err) {
+      logWorkerEvent('warn', 'kv_rate_limit_fallback', {
+        bucket: bucketKey,
+        reason: err instanceof Error ? err.message : String(err),
+      });
       // Fail over to in-memory limiter if KV experiences transient errors
     }
   }
   return checkInMemoryRateLimit(bucketKey, limit, windowMs);
 }
 
+// Store ONLY resolved plain JSON JWKS arrays across requests — never share active fetch() Promises
+// across request contexts (Cloudflare Workers forbids cross-request I/O sharing).
 let cachedJwks = null;
 let cachedJwksExpiresAt = 0;
 let lastJwksForcedRefreshAt = 0;
-let jwksInFlight = null;
 
 let cachedAppCheckJwks = null;
 let cachedAppCheckJwksExpiresAt = 0;
 let lastAppCheckForcedRefreshAt = 0;
-let appCheckJwksInFlight = null;
 
 function base64UrlToUint8Array(b64url) {
   const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
@@ -163,32 +184,24 @@ async function getFirebaseJwks(forceRefresh = false) {
   if (forceRefresh && cachedJwks && now - lastJwksForcedRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
     return cachedJwks;
   }
-  if (jwksInFlight) {
-    return jwksInFlight;
-  }
   if (forceRefresh) {
     lastJwksForcedRefreshAt = now;
   }
-  jwksInFlight = (async () => {
-    const res = await fetch(FIREBASE_JWKS_URL, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-      throw new Error(`JWKS HTTP ${res.status}`);
-    }
-    const cc = res.headers.get('Cache-Control') || '';
-    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-    const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
-    const json = await res.json();
-    const keys = Array.isArray(json?.keys) ? json.keys : [];
-    cachedJwks = keys;
-    cachedJwksExpiresAt = Date.now() + maxAgeSec * 1000;
-    return keys;
-  })().finally(() => {
-    jwksInFlight = null;
+  const res = await fetch(FIREBASE_JWKS_URL, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
   });
-  return jwksInFlight;
+  if (!res.ok) {
+    throw new Error(`JWKS HTTP ${res.status}`);
+  }
+  const cc = res.headers.get('Cache-Control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
+  const json = await res.json();
+  const keys = Array.isArray(json?.keys) ? json.keys : [];
+  cachedJwks = keys;
+  cachedJwksExpiresAt = Date.now() + maxAgeSec * 1000;
+  return keys;
 }
 
 async function getAppCheckJwks(forceRefresh = false) {
@@ -203,39 +216,37 @@ async function getAppCheckJwks(forceRefresh = false) {
   ) {
     return cachedAppCheckJwks;
   }
-  if (appCheckJwksInFlight) {
-    return appCheckJwksInFlight;
-  }
   if (forceRefresh) {
     lastAppCheckForcedRefreshAt = now;
   }
-  appCheckJwksInFlight = (async () => {
-    const res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-      throw new Error(`AppCheck JWKS HTTP ${res.status}`);
-    }
-    const json = await res.json();
-    const keys = Array.isArray(json?.keys) ? json.keys : [];
-    cachedAppCheckJwks = keys;
-    cachedAppCheckJwksExpiresAt = Date.now() + 6 * 3600 * 1000;
-    return keys;
-  })().finally(() => {
-    appCheckJwksInFlight = null;
+  const res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
   });
-  return appCheckJwksInFlight;
+  if (!res.ok) {
+    throw new Error(`AppCheck JWKS HTTP ${res.status}`);
+  }
+  const json = await res.json();
+  const keys = Array.isArray(json?.keys) ? json.keys : [];
+  cachedAppCheckJwks = keys;
+  cachedAppCheckJwksExpiresAt = Date.now() + 6 * 3600 * 1000;
+  return keys;
 }
 
 async function verifyFirebaseAppCheckToken(request, env) {
   if (String(env?.REQUIRE_APP_CHECK || '').toLowerCase() !== 'true') {
     return { ok: true };
   }
+  const projectNumber = String(env?.FIREBASE_PROJECT_NUMBER || '').trim();
+  const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
+  const expectedAppId = String(env?.FIREBASE_APP_ID || '').trim();
+  if (!projectId && !projectNumber) {
+    return { ok: false, status: 503, error: 'Configurazione App Check server mancante.' };
+  }
   const token = (request.headers.get('X-Firebase-AppCheck') || '').trim();
   const parts = token.split('.');
   if (parts.length !== 3) {
-    return { ok: false, error: 'Verifica App Check mancante o non valida.' };
+    return { ok: false, status: 401, error: 'Verifica App Check mancante o non valida.' };
   }
   let header;
   let claims;
@@ -243,19 +254,23 @@ async function verifyFirebaseAppCheckToken(request, env) {
     header = decodeBase64UrlJson(parts[0]);
     claims = decodeBase64UrlJson(parts[1]);
   } catch {
-    return { ok: false, error: 'Token App Check malformato.' };
+    return { ok: false, status: 401, error: 'Token App Check malformato.' };
   }
-  const projectNumber = String(env?.FIREBASE_PROJECT_NUMBER || '').trim();
-  const projectId = String(env?.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
   const nowSec = Math.floor(Date.now() / 1000);
   const audList = Array.isArray(claims?.aud) ? claims.aud : [];
   const validAud =
     (projectNumber && audList.includes(`projects/${projectNumber}`)) ||
-    audList.includes(`projects/${projectId}`);
+    (projectId && audList.includes(`projects/${projectId}`));
   const validIss =
     typeof claims?.iss === 'string' &&
     claims.iss.startsWith('https://firebaseappcheck.googleapis.com/') &&
     (!projectNumber || claims.iss === `https://firebaseappcheck.googleapis.com/${projectNumber}`);
+  const validSub =
+    typeof claims?.sub === 'string' &&
+    claims.sub.length > 0 &&
+    claims.sub.length <= 200 &&
+    (!expectedAppId || claims.sub === expectedAppId);
+  const validIat = typeof claims?.iat === 'number' && claims.iat <= nowSec + 300;
 
   if (
     header?.alg !== 'RS256' ||
@@ -263,10 +278,12 @@ async function verifyFirebaseAppCheckToken(request, env) {
     !header.kid ||
     !validAud ||
     !validIss ||
+    !validSub ||
+    !validIat ||
     typeof claims?.exp !== 'number' ||
     claims.exp <= nowSec
   ) {
-    return { ok: false, error: 'Token App Check scaduto o non autorizzato.' };
+    return { ok: false, status: 401, error: 'Token App Check scaduto o non autorizzato.' };
   }
 
   try {
@@ -277,7 +294,7 @@ async function verifyFirebaseAppCheckToken(request, env) {
       jwk = keys.find((k) => k.kid === header.kid);
     }
     if (!jwk) {
-      return { ok: false, error: 'Chiave App Check non riconosciuta.' };
+      return { ok: false, status: 401, error: 'Chiave App Check non riconosciuta.' };
     }
     const cryptoKey = await crypto.subtle.importKey(
       'jwk',
@@ -289,15 +306,25 @@ async function verifyFirebaseAppCheckToken(request, env) {
     const sigBytes = base64UrlToUint8Array(parts[2]);
     const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
-    return valid ? { ok: true } : { ok: false, error: 'Firma App Check non valida.' };
+    return valid ? { ok: true } : { ok: false, status: 401, error: 'Firma App Check non valida.' };
   } catch {
-    return { ok: false, error: 'Impossibile verificare il token App Check.' };
+    return { ok: false, status: 401, error: 'Impossibile verificare il token App Check.' };
   }
 }
 
 async function verifyFirebaseIdToken(request, env) {
   if (String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() === 'true') {
     return { ok: true, uid: 'unauthenticated-dev' };
+  }
+  const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
+  if (!FIREBASE_PROJECT_ID_RE.test(projectId)) {
+    logWorkerEvent('error', 'missing_firebase_project_id');
+    return {
+      ok: false,
+      status: 503,
+      code: 'AUTH_NOT_CONFIGURED',
+      error: 'Configurazione autenticazione server mancante.',
+    };
   }
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
@@ -318,7 +345,6 @@ async function verifyFirebaseIdToken(request, env) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Token di autenticazione malformato.' };
   }
 
-  const projectId = String(env?.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
   const nowSec = Math.floor(Date.now() / 1000);
 
   if (
@@ -659,6 +685,7 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
 
       if (!upstream.ok) {
         attempts.push(`${model}:${upstream.status}`);
+        logWorkerEvent('warn', 'gemini_upstream_error', { model, status: upstream.status });
         if (upstream.status === 429) {
           sawRateLimit = true;
         }
@@ -677,14 +704,14 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
           return {
             ok: false,
             status: 503,
-            error: `Configurazione chiave AI non valida sul server (${model}:${upstream.status}).`,
+            error: 'Servizio AI temporaneamente non disponibile per configurazione server.',
             model,
           };
         }
         return {
           ok: false,
           status: 502,
-          error: `Errore del provider AI (${model}:${upstream.status}). Riprova tra qualche secondo.`,
+          error: 'Errore temporaneo del servizio AI. Riprova tra qualche secondo.',
           model,
         };
       }
@@ -693,6 +720,7 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
       const rawText = extractGeminiJsonText(data);
       if (!rawText) {
         attempts.push(`${model}:empty`);
+        logWorkerEvent('warn', 'gemini_empty_response', { model });
         lastStatus = 502;
         lastSafeError = 'Risposta vuota dal servizio AI.';
         continue;
@@ -705,26 +733,31 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
       const parsed = JSON.parse(cleaned);
       if (!parsed || typeof parsed !== 'object') {
         attempts.push(`${model}:bad-json`);
+        logWorkerEvent('warn', 'gemini_invalid_json', { model });
         lastStatus = 502;
         continue;
       }
       return { ok: true, model, data: parsed };
-    } catch {
+    } catch (err) {
       attempts.push(`${model}:err`);
+      logWorkerEvent('warn', 'gemini_request_exception', {
+        model,
+        reason: err instanceof Error ? err.message : String(err),
+      });
       lastStatus = 502;
       lastSafeError = 'Timeout o errore di comunicazione con il servizio AI.';
     }
   }
 
-  const diag = attempts.length ? ` [${attempts.join(', ')}]` : '';
+  logWorkerEvent('error', 'gemini_chain_exhausted', { attempts, lastStatus, sawRateLimit });
   if (sawRateLimit) {
     return {
       ok: false,
       status: 429,
-      error: `Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.${diag}`,
+      error: 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.',
     };
   }
-  return { ok: false, status: lastStatus, error: `${lastSafeError}${diag}` };
+  return { ok: false, status: lastStatus, error: lastSafeError };
 }
 
 const WIZARD_IDEAS_SCHEMA = {
@@ -992,6 +1025,7 @@ function buildCorsHeaders(origin) {
     'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, X-Firebase-AppCheck',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
+    'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -1008,6 +1042,7 @@ function jsonResponse(body, status, headers = {}) {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
       ...headers,
     },
   });
@@ -1021,332 +1056,498 @@ function getClientIp(request) {
   );
 }
 
+/**
+ * Reverse-proxies Firebase Auth helper routes (`/__/auth/*`, `/__/firebase/*`) to the
+ * configured Firebase Hosting auth helper so same-origin `signInWithRedirect` works reliably
+ * in standalone PWAs and browsers with third-party storage partitioning (ITP/ETP).
+ */
+async function proxyFirebaseAuthHelper(request, url, env) {
+  const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
+  if (!FIREBASE_PROJECT_ID_RE.test(projectId)) {
+    return jsonResponse({ error: 'Auth proxy not configured' }, 503);
+  }
+  const upstreamUrl = `https://${projectId}.firebaseapp.com${url.pathname}${url.search}`;
+  const fwdHeaders = new Headers();
+  for (const [k, v] of request.headers.entries()) {
+    const lk = k.toLowerCase();
+    if (
+      lk === 'host' ||
+      lk === 'cf-connecting-ip' ||
+      lk === 'cf-ray' ||
+      lk === 'cf-visitor' ||
+      lk === 'x-forwarded-for' ||
+      lk === 'x-forwarded-host' ||
+      lk === 'connection'
+    ) {
+      continue;
+    }
+    fwdHeaders.set(k, v);
+  }
+  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+  const upstream = await fetch(upstreamUrl, {
+    method: request.method,
+    headers: fwdHeaders,
+    body: hasBody ? request.body : undefined,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+  });
+  const respHeaders = new Headers(upstream.headers);
+  respHeaders.set('X-Robots-Tag', NOINDEX_ROBOTS_HEADER);
+  respHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  return new Response(upstream.body, {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: respHeaders,
+  });
+}
+
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const origin = request.headers.get('Origin') || '';
-
-    const isFindMyCombos =
-      url.pathname === '/api/spellbook/find-my-combos' ||
-      url.pathname === '/api/spellbook/find-my-combos/';
-    const isVariants =
-      url.pathname === '/api/spellbook/variants' ||
-      url.pathname === '/api/spellbook/variants/';
-    const isAiStatus =
-      url.pathname === '/api/ai/status' ||
-      url.pathname === '/api/ai/status/';
-    const isAiDeckReview =
-      url.pathname === '/api/ai/deck-review' ||
-      url.pathname === '/api/ai/deck-review/';
-    const isAiDeckWizard =
-      url.pathname === '/api/ai/deck-wizard' ||
-      url.pathname === '/api/ai/deck-wizard/';
-    const isApiPrefix = url.pathname.startsWith('/api/');
-    const isKnownApi =
-      isFindMyCombos || isVariants || isAiStatus || isAiDeckReview || isAiDeckWizard;
-
-    // Serve static SPA assets for non-API routes when ASSETS binding exists
-    if (!isApiPrefix && env?.ASSETS) {
-      return env.ASSETS.fetch(request);
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return jsonResponse({ error: 'Invalid request URL' }, 400);
     }
 
-    if (!isOriginAllowed(origin, url, env, request.method)) {
-      return jsonResponse(
-        { error: 'Origin not allowed' },
-        403,
-        {
-          'X-Content-Type-Options': 'nosniff',
-          'X-Frame-Options': 'DENY',
-          Vary: 'Origin',
-        }
-      );
-    }
+    try {
+      const origin = request.headers.get('Origin') || '';
 
-    const corsHeaders = buildCorsHeaders(origin);
+      // Explicitly return 410 Gone for sitemap paths so SPA fallback never serves 200 HTML
+      if (url.pathname === '/sitemap.xml' || url.pathname === '/sitemap_index.xml') {
+        return new Response('Gone', {
+          status: 410,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
 
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders });
-    }
+      // Same-origin Firebase Auth handler reverse proxy (for PWA/ITP redirect support)
+      if (url.pathname.startsWith('/__/auth/') || url.pathname.startsWith('/__/firebase/')) {
+        return await proxyFirebaseAuthHelper(request, url, env);
+      }
 
-    // Standalone root discovery check
-    if (!isApiPrefix && !env?.ASSETS && (url.pathname === '/' || url.pathname === '')) {
-      if (request.method === 'GET' || request.method === 'HEAD') {
-        return new Response(
-          request.method === 'HEAD'
-            ? null
-            : JSON.stringify({
-                ok: true,
-                service: 'arcane-vault-api-proxy',
-              }),
+      const isFindMyCombos =
+        url.pathname === '/api/spellbook/find-my-combos' ||
+        url.pathname === '/api/spellbook/find-my-combos/';
+      const isVariants =
+        url.pathname === '/api/spellbook/variants' ||
+        url.pathname === '/api/spellbook/variants/';
+      const isAiStatus =
+        url.pathname === '/api/ai/status' ||
+        url.pathname === '/api/ai/status/';
+      const isAiDeckReview =
+        url.pathname === '/api/ai/deck-review' ||
+        url.pathname === '/api/ai/deck-review/';
+      const isAiDeckWizard =
+        url.pathname === '/api/ai/deck-wizard' ||
+        url.pathname === '/api/ai/deck-wizard/';
+      const isApiPrefix = url.pathname.startsWith('/api/');
+      const isKnownApi =
+        isFindMyCombos || isVariants || isAiStatus || isAiDeckReview || isAiDeckWizard;
+
+      // Serve static SPA assets for non-API routes when ASSETS binding exists
+      if (!isApiPrefix && env?.ASSETS) {
+        return await env.ASSETS.fetch(request);
+      }
+
+      if (!isOriginAllowed(origin, url, env, request.method)) {
+        return jsonResponse(
+          { error: 'Origin not allowed' },
+          403,
           {
-            status: 200,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+            'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            Vary: 'Origin',
           }
         );
       }
-      return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
-    }
 
-    // Unknown /api/* or unknown standalone path -> explicit 404 JSON
-    if (!isKnownApi) {
-      return jsonResponse({ error: 'Endpoint not found' }, 404, corsHeaders);
-    }
+      const corsHeaders = buildCorsHeaders(origin);
 
-    // AI Backend status check (never exposes API key)
-    if (isAiStatus) {
-      if (request.method !== 'GET') {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
+
+      // Standalone root discovery check
+      if (!isApiPrefix && !env?.ASSETS && (url.pathname === '/' || url.pathname === '')) {
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          return new Response(
+            request.method === 'HEAD'
+              ? null
+              : JSON.stringify({
+                  ok: true,
+                  service: 'arcane-vault-api-proxy',
+                }),
+            {
+              status: 200,
+              headers: {
+                ...corsHeaders,
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+              },
+            }
+          );
+        }
         return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
       }
-      const models = getGeminiModelChain(env);
-      return jsonResponse(
-        {
-          ok: true,
-          provider: 'gemini',
-          configured: Boolean(String(env?.GEMINI_API_KEY || '').trim()),
-          requiresAuth: String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() !== 'true',
-          model: models[0],
-        },
-        200,
-        corsHeaders
-      );
-    }
 
-    // AI Deck Wizard (POST /api/ai/deck-wizard)
-    if (isAiDeckWizard) {
+      // Unknown /api/* or unknown standalone path -> explicit 404 JSON
+      if (!isKnownApi) {
+        return jsonResponse({ error: 'Endpoint not found' }, 404, corsHeaders);
+      }
+
+      // AI Backend status check (minimal surface, never exposes API key or internal model chain)
+      if (isAiStatus) {
+        if (request.method !== 'GET') {
+          return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+        }
+        const statusRl = checkInMemoryRateLimit(`ai:status:${getClientIp(request)}`, 60, 60_000);
+        if (!statusRl.allowed) {
+          return jsonResponse(
+            { error: 'RATE_LIMITED' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(statusRl.retryAfterSec) }
+          );
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            configured: Boolean(String(env?.GEMINI_API_KEY || '').trim()),
+            requiresAuth: String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() !== 'true',
+          },
+          200,
+          { ...corsHeaders, 'Cache-Control': 'no-store' }
+        );
+      }
+
+      // AI Deck Wizard (POST /api/ai/deck-wizard)
+      if (isAiDeckWizard) {
+        if (request.method !== 'POST') {
+          return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+        }
+
+        const clientIp = getClientIp(request);
+        const preRl = checkInMemoryRateLimit(`ai:pre:${clientIp}`, 30, 60_000);
+        if (!preRl.allowed) {
+          return jsonResponse(
+            { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(preRl.retryAfterSec) }
+          );
+        }
+
+        const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
+        if (!appCheckRes.ok) {
+          return jsonResponse(
+            { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
+            appCheckRes.status || 401,
+            corsHeaders
+          );
+        }
+
+        const authRes = await verifyFirebaseIdToken(request, env);
+        if (!authRes.ok) {
+          return jsonResponse(
+            { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
+            authRes.status || 401,
+            corsHeaders
+          );
+        }
+
+        const apiKey = String(env?.GEMINI_API_KEY || '').trim();
+        if (!apiKey) {
+          return jsonResponse(
+            {
+              error: 'GEMINI_NOT_CONFIGURED',
+              message: 'Servizio AI non configurato sul server.',
+            },
+            503,
+            corsHeaders
+          );
+        }
+
+        // Validate body & wizard mode BEFORE consuming daily quota
+        const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
+        if (!bodyRes.ok) {
+          return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+        }
+
+        let payload;
+        try {
+          payload = JSON.parse(bodyRes.text);
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+        }
+        const spec = payload && typeof payload === 'object' ? buildDeckWizardRequest(payload) : null;
+        if (!spec) {
+          return jsonResponse(
+            { error: 'Invalid wizard mode (expected ideas, blueprint, generate, or refine)' },
+            400,
+            corsHeaders
+          );
+        }
+
+        // Burst rate limits (in-memory, zero KV writes) checked BEFORE daily KV quota
+        const rlUid = checkInMemoryRateLimit(`ai:uid:${authRes.uid}`, 12, 60_000);
+        const rlIp = checkInMemoryRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
+        if (!rlUid.allowed || !rlIp.allowed) {
+          const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
+          return jsonResponse(
+            { error: 'RATE_LIMITED', message: 'Troppe richieste AI ravvicinate. Riprova tra poco.' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
+          );
+        }
+
+        // Persistent daily quota (1 KV write per valid AI call)
+        const dailyLimit = Math.max(
+          1,
+          parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT
+        );
+        const rlDay = await checkPersistentRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
+        if (!rlDay.allowed) {
+          return jsonResponse(
+            {
+              error: 'RATE_LIMITED',
+              message: `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`,
+            },
+            429,
+            { ...corsHeaders, 'Retry-After': String(rlDay.retryAfterSec), 'X-RateLimit-Remaining': '0' }
+          );
+        }
+        const aiHeaders = {
+          ...corsHeaders,
+          'Cache-Control': 'no-store',
+          'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
+        };
+
+        try {
+          const result = await callGeminiStructured(
+            apiKey,
+            getGeminiModelChain(env),
+            spec.systemInstruction,
+            spec.userPrompt,
+            spec.schema
+          );
+
+          if (!result.ok) {
+            return jsonResponse(
+              {
+                error:
+                  result.status === 429
+                    ? 'RATE_LIMITED'
+                    : result.status === 503
+                      ? 'GEMINI_MISCONFIGURED'
+                      : 'GEMINI_ERROR',
+                message: result.error,
+              },
+              result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+              aiHeaders
+            );
+          }
+
+          return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, aiHeaders);
+        } catch (err) {
+          logWorkerEvent('error', 'ai_wizard_exception', {
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
+        }
+      }
+
+      // AI Deck Review (POST /api/ai/deck-review)
+      if (isAiDeckReview) {
+        if (request.method !== 'POST') {
+          return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+        }
+
+        const clientIp = getClientIp(request);
+        const preRl = checkInMemoryRateLimit(`ai:pre:${clientIp}`, 30, 60_000);
+        if (!preRl.allowed) {
+          return jsonResponse(
+            { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(preRl.retryAfterSec) }
+          );
+        }
+
+        const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
+        if (!appCheckRes.ok) {
+          return jsonResponse(
+            { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
+            appCheckRes.status || 401,
+            corsHeaders
+          );
+        }
+
+        const authRes = await verifyFirebaseIdToken(request, env);
+        if (!authRes.ok) {
+          return jsonResponse(
+            { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
+            authRes.status || 401,
+            corsHeaders
+          );
+        }
+
+        const apiKey = String(env?.GEMINI_API_KEY || '').trim();
+        if (!apiKey) {
+          return jsonResponse(
+            {
+              error: 'GEMINI_NOT_CONFIGURED',
+              message: 'Servizio AI non configurato sul server.',
+            },
+            503,
+            corsHeaders
+          );
+        }
+
+        // Validate body & payload BEFORE consuming daily quota
+        const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
+        if (!bodyRes.ok) {
+          return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+        }
+
+        let payload;
+        try {
+          payload = JSON.parse(bodyRes.text);
+        } catch {
+          return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+        }
+        if (!payload || typeof payload !== 'object' || !payload.deck || !Array.isArray(payload.deck.cards)) {
+          return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, corsHeaders);
+        }
+
+        // Burst rate limits (in-memory, zero KV writes) checked BEFORE daily KV quota
+        const rlUid = checkInMemoryRateLimit(`ai:uid:${authRes.uid}`, 12, 60_000);
+        const rlIp = checkInMemoryRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
+        if (!rlUid.allowed || !rlIp.allowed) {
+          const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
+          return jsonResponse(
+            { error: 'RATE_LIMITED', message: 'Troppe richieste AI ravvicinate. Riprova tra poco.' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
+          );
+        }
+
+        // Persistent daily quota (1 KV write per valid AI call)
+        const dailyLimit = Math.max(
+          1,
+          parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT
+        );
+        const rlDay = await checkPersistentRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
+        if (!rlDay.allowed) {
+          return jsonResponse(
+            {
+              error: 'RATE_LIMITED',
+              message: `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`,
+            },
+            429,
+            { ...corsHeaders, 'Retry-After': String(rlDay.retryAfterSec), 'X-RateLimit-Remaining': '0' }
+          );
+        }
+        const aiHeaders = {
+          ...corsHeaders,
+          'Cache-Control': 'no-store',
+          'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
+        };
+
+        try {
+          const { systemInstruction, userPrompt } = buildDeckReviewPrompt(payload);
+          const result = await callGeminiStructured(
+            apiKey,
+            getGeminiModelChain(env),
+            systemInstruction,
+            userPrompt,
+            DECK_REVIEW_RESPONSE_SCHEMA
+          );
+
+          if (!result.ok) {
+            return jsonResponse(
+              {
+                error:
+                  result.status === 429
+                    ? 'RATE_LIMITED'
+                    : result.status === 503
+                      ? 'GEMINI_MISCONFIGURED'
+                      : 'GEMINI_ERROR',
+                message: result.error,
+              },
+              result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+              aiHeaders
+            );
+          }
+
+          return jsonResponse({ ok: true, model: result.model, review: result.data }, 200, aiHeaders);
+        } catch (err) {
+          logWorkerEvent('error', 'ai_review_exception', {
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
+        }
+      }
+
+      // Proxy GET /api/spellbook/variants/ for daily popular combos (streamed, zero full-body buffering)
+      if (isVariants) {
+        if (request.method !== 'GET') {
+          return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+        }
+        const rl = checkInMemoryRateLimit(`sb:${getClientIp(request)}`, 20, 60_000);
+        if (!rl.allowed) {
+          return jsonResponse(
+            { error: 'Rate limit exceeded' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
+        try {
+          const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
+          const offset = Math.min(5000, Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10) || 0));
+          const upstreamUrl = `https://backend.commanderspellbook.com/variants/?limit=${limit}&offset=${offset}&ordering=-popularity&q=legal%3Acommander`;
+          const upstream = await fetch(upstreamUrl, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'ArcaneVault/2.0',
+            },
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+          });
+          const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
+          if (!ct.includes('json')) {
+            await upstream.body?.cancel().catch(() => {});
+            return jsonResponse(
+              { error: `Upstream Spellbook non-JSON response (HTTP ${upstream.status})` },
+              upstream.ok ? 502 : upstream.status,
+              corsHeaders
+            );
+          }
+          return new Response(upstream.body, {
+            status: upstream.status,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': upstream.ok ? 'public, max-age=1800' : 'no-store',
+            },
+          });
+        } catch (err) {
+          logWorkerEvent('warn', 'spellbook_variants_error', {
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return jsonResponse({ error: 'Upstream Spellbook error' }, 502, corsHeaders);
+        }
+      }
+
+      // Proxy POST /api/spellbook/find-my-combos/ (streamed, zero full-body buffering)
       if (request.method !== 'POST') {
         return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
       }
 
-      const clientIp = getClientIp(request);
-      const preRl = await checkRateLimit(env, `ai:pre:${clientIp}`, 30, 60_000);
-      if (!preRl.allowed) {
-        return jsonResponse(
-          { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
-          429,
-          { ...corsHeaders, 'Retry-After': String(preRl.retryAfterSec) }
-        );
-      }
-
-      const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
-      if (!appCheckRes.ok) {
-        return jsonResponse(
-          { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
-          401,
-          corsHeaders
-        );
-      }
-
-      const authRes = await verifyFirebaseIdToken(request, env);
-      if (!authRes.ok) {
-        return jsonResponse(
-          { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
-          authRes.status || 401,
-          corsHeaders
-        );
-      }
-
-      const apiKey = String(env?.GEMINI_API_KEY || '').trim();
-      if (!apiKey) {
-        return jsonResponse(
-          {
-            error: 'GEMINI_NOT_CONFIGURED',
-            message: 'Servizio AI non configurato sul server.',
-          },
-          503,
-          corsHeaders
-        );
-      }
-
-      const dailyLimit = Math.max(1, parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT);
-      const rlUid = await checkRateLimit(env, `ai:uid:${authRes.uid}`, 12, 60_000);
-      const rlIp = await checkRateLimit(env, `ai:ip:${clientIp}`, 20, 60_000);
-      const rlDay = await checkRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
-      if (!rlUid.allowed || !rlIp.allowed || !rlDay.allowed) {
-        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec, rlDay.retryAfterSec);
-        const msg = !rlDay.allowed
-          ? `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`
-          : 'Troppe richieste AI ravvicinate. Riprova tra poco.';
-        return jsonResponse(
-          { error: 'RATE_LIMITED', message: msg },
-          429,
-          { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
-        );
-      }
-      const aiHeaders = {
-        ...corsHeaders,
-        'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
-      };
-
-      const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
-      if (!bodyRes.ok) {
-        return jsonResponse({ error: bodyRes.error }, bodyRes.status, aiHeaders);
-      }
-
-      let payload;
-      try {
-        payload = JSON.parse(bodyRes.text);
-      } catch {
-        return jsonResponse({ error: 'Invalid JSON payload' }, 400, aiHeaders);
-      }
-      const spec = payload && typeof payload === 'object' ? buildDeckWizardRequest(payload) : null;
-      if (!spec) {
-        return jsonResponse(
-          { error: 'Invalid wizard mode (expected ideas, blueprint, generate, or refine)' },
-          400,
-          aiHeaders
-        );
-      }
-
-      try {
-        const result = await callGeminiStructured(
-          apiKey,
-          getGeminiModelChain(env),
-          spec.systemInstruction,
-          spec.userPrompt,
-          spec.schema
-        );
-
-        if (!result.ok) {
-          return jsonResponse(
-            {
-              error:
-                result.status === 429
-                  ? 'RATE_LIMITED'
-                  : result.status === 503
-                    ? 'GEMINI_MISCONFIGURED'
-                    : 'GEMINI_ERROR',
-              message: result.error,
-            },
-            result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
-            aiHeaders
-          );
-        }
-
-        return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, aiHeaders);
-      } catch {
-        return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
-      }
-    }
-
-    // AI Deck Review (POST /api/ai/deck-review)
-    if (isAiDeckReview) {
-      if (request.method !== 'POST') {
-        return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
-      }
-
-      const clientIp = getClientIp(request);
-      const preRl = await checkRateLimit(env, `ai:pre:${clientIp}`, 30, 60_000);
-      if (!preRl.allowed) {
-        return jsonResponse(
-          { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
-          429,
-          { ...corsHeaders, 'Retry-After': String(preRl.retryAfterSec) }
-        );
-      }
-
-      const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
-      if (!appCheckRes.ok) {
-        return jsonResponse(
-          { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
-          401,
-          corsHeaders
-        );
-      }
-
-      const authRes = await verifyFirebaseIdToken(request, env);
-      if (!authRes.ok) {
-        return jsonResponse(
-          { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
-          authRes.status || 401,
-          corsHeaders
-        );
-      }
-
-      const apiKey = String(env?.GEMINI_API_KEY || '').trim();
-      if (!apiKey) {
-        return jsonResponse(
-          {
-            error: 'GEMINI_NOT_CONFIGURED',
-            message: 'Servizio AI non configurato sul server.',
-          },
-          503,
-          corsHeaders
-        );
-      }
-
-      const dailyLimit = Math.max(1, parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT);
-      const rlUid = await checkRateLimit(env, `ai:uid:${authRes.uid}`, 12, 60_000);
-      const rlIp = await checkRateLimit(env, `ai:ip:${clientIp}`, 20, 60_000);
-      const rlDay = await checkRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
-      if (!rlUid.allowed || !rlIp.allowed || !rlDay.allowed) {
-        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec, rlDay.retryAfterSec);
-        const msg = !rlDay.allowed
-          ? `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`
-          : 'Troppe richieste AI ravvicinate. Riprova tra poco.';
-        return jsonResponse(
-          { error: 'RATE_LIMITED', message: msg },
-          429,
-          { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
-        );
-      }
-      const aiHeaders = {
-        ...corsHeaders,
-        'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
-      };
-
-      const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
-      if (!bodyRes.ok) {
-        return jsonResponse({ error: bodyRes.error }, bodyRes.status, aiHeaders);
-      }
-
-      let payload;
-      try {
-        payload = JSON.parse(bodyRes.text);
-      } catch {
-        return jsonResponse({ error: 'Invalid JSON payload' }, 400, aiHeaders);
-      }
-      if (!payload || typeof payload !== 'object' || !payload.deck || !Array.isArray(payload.deck.cards)) {
-        return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, aiHeaders);
-      }
-
-      try {
-        const { systemInstruction, userPrompt } = buildDeckReviewPrompt(payload);
-        const result = await callGeminiStructured(
-          apiKey,
-          getGeminiModelChain(env),
-          systemInstruction,
-          userPrompt,
-          DECK_REVIEW_RESPONSE_SCHEMA
-        );
-
-        if (!result.ok) {
-          return jsonResponse(
-            {
-              error:
-                result.status === 429
-                  ? 'RATE_LIMITED'
-                  : result.status === 503
-                    ? 'GEMINI_MISCONFIGURED'
-                    : 'GEMINI_ERROR',
-              message: result.error,
-            },
-            result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
-            aiHeaders
-          );
-        }
-
-        return jsonResponse({ ok: true, model: result.model, review: result.data }, 200, aiHeaders);
-      } catch {
-        return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
-      }
-    }
-
-    // Proxy GET /api/spellbook/variants/ for daily popular combos
-    if (isVariants) {
-      if (request.method !== 'GET') {
-        return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
-      }
-      const rl = await checkRateLimit(env, `sb:${getClientIp(request)}`, 30, 60_000);
+      const rl = checkInMemoryRateLimit(`sb:${getClientIp(request)}`, 20, 60_000);
       if (!rl.allowed) {
         return jsonResponse(
           { error: 'Rate limit exceeded' },
@@ -1354,117 +1555,90 @@ export default {
           { ...corsHeaders, 'Retry-After': String(rl.retryAfterSec) }
         );
       }
+
+      const bodyRes = await readBodyWithLimit(request, MAX_BODY_BYTES);
+      if (!bodyRes.ok) {
+        return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+      }
+
+      // Validate & sanitize JSON structure before forwarding
+      let parsed;
       try {
-        const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
-        const offset = Math.min(5000, Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10) || 0));
-        const upstreamUrl = `https://backend.commanderspellbook.com/variants/?limit=${limit}&offset=${offset}&ordering=-popularity&q=legal%3Acommander`;
-        const upstream = await fetch(upstreamUrl, {
-          method: 'GET',
+        parsed = JSON.parse(bodyRes.text);
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+      }
+      if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.main) && !Array.isArray(parsed.commanders))) {
+        return jsonResponse({ error: 'Expected deck payload with main/commanders arrays' }, 400, corsHeaders);
+      }
+
+      const sanitizeCardEntries = (list) =>
+        Array.isArray(list)
+          ? list
+              .slice(0, 300)
+              .filter((x) => x && typeof x === 'object' && typeof x.card === 'string' && x.card.trim())
+              .map((x) => ({
+                card: clampStr(x.card, 160),
+                quantity: Math.max(1, Math.min(99, Math.round(Number(x.quantity) || 1))),
+              }))
+          : [];
+      const safeForwardBody = JSON.stringify({
+        main: sanitizeCardEntries(parsed.main),
+        commanders: sanitizeCardEntries(parsed.commanders),
+      });
+
+      try {
+        const upstream = await fetch('https://backend.commanderspellbook.com/find-my-combos/', {
+          method: 'POST',
           headers: {
+            'Content-Type': 'application/json',
             Accept: 'application/json',
             'User-Agent': 'ArcaneVault/2.0',
           },
+          body: safeForwardBody,
           signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         });
+
         const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
         if (!ct.includes('json')) {
+          await upstream.body?.cancel().catch(() => {});
           return jsonResponse(
             { error: `Upstream Spellbook non-JSON response (HTTP ${upstream.status})` },
             upstream.ok ? 502 : upstream.status,
             corsHeaders
           );
         }
-        const data = await upstream.text();
-        return new Response(data, {
+
+        return new Response(upstream.body, {
           status: upstream.status,
           headers: {
             ...corsHeaders,
             'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': upstream.ok ? 'public, max-age=1800' : 'no-store',
+            'Cache-Control': 'no-store',
           },
         });
-      } catch {
+      } catch (err) {
+        logWorkerEvent('warn', 'spellbook_combos_error', {
+          reason: err instanceof Error ? err.message : String(err),
+        });
         return jsonResponse({ error: 'Upstream Spellbook error' }, 502, corsHeaders);
       }
-    }
-
-    // Proxy POST /api/spellbook/find-my-combos/
-    if (request.method !== 'POST') {
-      return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
-    }
-
-    const rl = await checkRateLimit(env, `sb:${getClientIp(request)}`, 30, 60_000);
-    if (!rl.allowed) {
+    } catch (err) {
+      logWorkerEvent('error', 'worker_unhandled_exception', {
+        path: url.pathname,
+        method: request.method,
+        reason: err instanceof Error ? err.message : String(err),
+      });
       return jsonResponse(
-        { error: 'Rate limit exceeded' },
-        429,
-        { ...corsHeaders, 'Retry-After': String(rl.retryAfterSec) }
-      );
-    }
-
-    const bodyRes = await readBodyWithLimit(request, MAX_BODY_BYTES);
-    if (!bodyRes.ok) {
-      return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
-    }
-
-    // Validate & sanitize JSON structure before forwarding
-    let parsed;
-    try {
-      parsed = JSON.parse(bodyRes.text);
-    } catch {
-      return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
-    }
-    if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.main) && !Array.isArray(parsed.commanders))) {
-      return jsonResponse({ error: 'Expected deck payload with main/commanders arrays' }, 400, corsHeaders);
-    }
-
-    const sanitizeCardEntries = (list) =>
-      Array.isArray(list)
-        ? list
-            .slice(0, 300)
-            .filter((x) => x && typeof x === 'object' && typeof x.card === 'string' && x.card.trim())
-            .map((x) => ({
-              card: clampStr(x.card, 160),
-              quantity: Math.max(1, Math.min(99, Math.round(Number(x.quantity) || 1))),
-            }))
-        : [];
-    const safeForwardBody = JSON.stringify({
-      main: sanitizeCardEntries(parsed.main),
-      commanders: sanitizeCardEntries(parsed.commanders),
-    });
-
-    try {
-      const upstream = await fetch('https://backend.commanderspellbook.com/find-my-combos/', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'User-Agent': 'ArcaneVault/2.0',
-        },
-        body: safeForwardBody,
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      });
-
-      const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
-      if (!ct.includes('json')) {
-        return jsonResponse(
-          { error: `Upstream Spellbook non-JSON response (HTTP ${upstream.status})` },
-          upstream.ok ? 502 : upstream.status,
-          corsHeaders
-        );
-      }
-
-      const data = await upstream.text();
-      return new Response(data, {
-        status: upstream.status,
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json; charset=utf-8',
+        { error: 'Internal server error' },
+        500,
+        {
+          'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
           'Cache-Control': 'no-store',
-        },
-      });
-    } catch {
-      return jsonResponse({ error: 'Upstream Spellbook error' }, 502, corsHeaders);
+        }
+      );
     }
   },
 };

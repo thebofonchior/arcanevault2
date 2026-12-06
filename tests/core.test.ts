@@ -441,7 +441,7 @@ describe('6. Spellbook Combos & Cloudflare Proxy Worker', () => {
   });
 
   it('enforces CORS allowlist, 403 on evil origin, 400 on invalid JSON, and 413 on oversized body', async () => {
-    const corsEnv = { ALLOWED_ORIGINS: 'https://test-3f434.web.app' };
+    const corsEnv = { ALLOWED_ORIGINS: 'https://demo-app.example' };
 
     const evilReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'OPTIONS',
@@ -453,15 +453,15 @@ describe('6. Spellbook Combos & Cloudflare Proxy Worker', () => {
 
     const okReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'OPTIONS',
-      headers: { Origin: 'https://test-3f434.web.app' },
+      headers: { Origin: 'https://demo-app.example' },
     });
     const okRes = await worker.fetch(okReq, corsEnv);
     assert.equal(okRes.status, 204);
-    assert.equal(okRes.headers.get('Access-Control-Allow-Origin'), 'https://test-3f434.web.app');
+    assert.equal(okRes.headers.get('Access-Control-Allow-Origin'), 'https://demo-app.example');
 
     const badJsonReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'POST',
-      headers: { Origin: 'https://test-3f434.web.app', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://demo-app.example', 'Content-Type': 'application/json' },
       body: '{not-valid-json',
     });
     const badJsonRes = await worker.fetch(badJsonReq, corsEnv);
@@ -469,7 +469,7 @@ describe('6. Spellbook Combos & Cloudflare Proxy Worker', () => {
 
     const bigReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'POST',
-      headers: { Origin: 'https://test-3f434.web.app', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://demo-app.example', 'Content-Type': 'application/json' },
       body: 'x'.repeat(130 * 1024),
     });
     const bigRes = await worker.fetch(bigReq, corsEnv);
@@ -855,9 +855,9 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
 
   it('handles /api/ai/status, auth enforcement, CORS, 404, and validation safely in Cloudflare Worker', async () => {
     const statusNoKey = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/status', {
+      new Request('https://arcanevault.example/api/ai/status', {
         method: 'GET',
-        headers: { Origin: 'https://arcanevault2.ricfio90.workers.dev' },
+        headers: { Origin: 'https://arcanevault.example' },
       }),
       {}
     );
@@ -866,9 +866,9 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.equal(jsonNoKey.configured, false);
 
     const statusWithKey = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/status', {
+      new Request('https://arcanevault.example/api/ai/status', {
         method: 'GET',
-        headers: { Origin: 'https://arcanevault2.ricfio90.workers.dev' },
+        headers: { Origin: 'https://arcanevault.example' },
       }),
       { GEMINI_API_KEY: 'secret_test_key' }
     );
@@ -878,7 +878,7 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
 
     // 1. Missing Origin on POST -> 403
     const missingOrigin = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deck: { cards: [] } }),
@@ -889,7 +889,7 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
 
     // 2. Localhost Origin against prod worker without ALLOW_LOCALHOST_ORIGINS -> 403
     const localhostProd = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: {
           Origin: 'http://localhost:5173',
@@ -901,38 +901,38 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     );
     assert.equal(localhostProd.status, 403);
 
-    // 3. Missing Bearer token on AI endpoints -> 401 UNAUTHORIZED
+    // 3. Missing Bearer token on AI endpoints -> 401 UNAUTHORIZED (when FIREBASE_PROJECT_ID is configured)
     const unauthReview = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ deck: { cards: [] } }),
       }),
-      { GEMINI_API_KEY: 'secret_test_key' }
+      { FIREBASE_PROJECT_ID: 'demo-test-project', GEMINI_API_KEY: 'secret_test_key' }
     );
     assert.equal(unauthReview.status, 401);
 
     const unauthWizard = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-wizard', {
+      new Request('https://arcanevault.example/api/ai/deck-wizard', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ mode: 'ideas', format: 'Commander' }),
       }),
-      { GEMINI_API_KEY: 'secret_test_key' }
+      { FIREBASE_PROJECT_ID: 'demo-test-project', GEMINI_API_KEY: 'secret_test_key' }
     );
     assert.equal(unauthWizard.status, 401);
 
     // 4. Unknown /api/* route -> 404 JSON
     const unknownApi = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/does-not-exist', {
+      new Request('https://arcanevault.example/api/does-not-exist', {
         method: 'GET',
-        headers: { Origin: 'https://arcanevault2.ricfio90.workers.dev' },
+        headers: { Origin: 'https://arcanevault.example' },
       }),
       {}
     );
@@ -940,10 +940,10 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
 
     // 5. Validation & missing API key when ALLOW_UNAUTHENTICATED_AI is enabled
     const reviewNoKey = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ deck: { cards: [] } }),
@@ -953,10 +953,10 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.equal(reviewNoKey.status, 503);
 
     const reviewBadPayload = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ nope: true }),
@@ -966,10 +966,10 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.equal(reviewBadPayload.status, 400);
 
     const wizardNoKey = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-wizard', {
+      new Request('https://arcanevault.example/api/ai/deck-wizard', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ mode: 'ideas', format: 'Commander' }),
@@ -979,10 +979,10 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.equal(wizardNoKey.status, 503);
 
     const wizardBadMode = await worker.fetch(
-      new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-wizard', {
+      new Request('https://arcanevault.example/api/ai/deck-wizard', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ mode: 'unknown_mode' }),

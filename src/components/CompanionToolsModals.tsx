@@ -705,6 +705,7 @@ export const SaveMatchModal: React.FC<{
             <label className="block text-slate-400 mb-1">Note serata / Carta MVP (opzionale)</label>
             <textarea
               rows={2}
+              maxLength={500}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Es. Chiusa di turno 7 con combo Quirion Ranger + Ashaya..."

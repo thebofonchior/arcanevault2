@@ -8,10 +8,16 @@ export const onAuthStateChanged = (_auth, cb) => {
 export class GoogleAuthProvider {
   setCustomParameters() {}
 }
+export class EmailAuthProvider {
+  static credential(email, password) {
+    return { providerId: 'password', email, password };
+  }
+}
 const mockUser = () => ({
   uid: 'test-uid',
   email: 'test@example.com',
   displayName: 'Test User',
+  providerData: [{ providerId: 'password' }],
   getIdToken: async () => 'test-token',
   reload: async () => {},
 });
@@ -20,6 +26,8 @@ export const createUserWithEmailAndPassword = async () => ({ user: mockUser() })
 export const signInWithPopup = async () => ({ user: mockUser() });
 export const signInWithRedirect = async () => {};
 export const getRedirectResult = async () => null;
+export const reauthenticateWithPopup = async () => ({ user: mockUser() });
+export const reauthenticateWithCredential = async () => ({ user: mockUser() });
 export const sendPasswordResetEmail = async () => {};
 export const sendEmailVerification = async () => {};
 export const deleteUser = async () => {};
@@ -29,6 +37,7 @@ export const initializeFirestore = () => ({});
 export const persistentLocalCache = () => ({});
 export const persistentMultipleTabManager = () => ({});
 export const getFirestore = () => ({});
+export const serverTimestamp = () => new Date();
 export const collection = () => ({});
 export const doc = () => ({});
 export const query = () => ({});

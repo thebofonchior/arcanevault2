@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 import type { User } from 'firebase/auth';
-import { deleteCurrentAuthUser, updateAuthDisplayName } from '../lib/firebase';
+import {
+  auth,
+  deleteCurrentAuthUser,
+  reauthenticateCurrentUser,
+  updateAuthDisplayName,
+} from '../lib/firebase';
 import type {
   Album,
   CardRecord,
@@ -22,7 +27,6 @@ import {
   DEFAULT_WISHLISTS,
   clearUserSubcollection,
   commitAtomicVaultOps,
-  compactDeckForStorage,
   deleteCardsBatch,
   deleteDeckDoc,
   deleteObsoleteSubcollectionDocs,
@@ -31,11 +35,16 @@ import {
   deleteWishlistItem,
   normalizeBackupOrV1Data,
   publishDeckShare,
+  sanitizeCardForFirestore,
+  sanitizeDeckForFirestore,
   sanitizeFirestoreDocId,
+  sanitizeProfileMetaPatch,
+  sanitizeWishlistForFirestore,
   saveProfileMeta,
   saveProfileMetaPatch,
   stripUndefined,
   subscribeUserVault,
+  syncPublicDeckShareOnly,
   unpublishDeckShare,
   upsertCard,
   upsertCardsBatch,
@@ -453,6 +462,7 @@ export interface VaultState {
   authReady: boolean;
   metaHydrated: boolean;
   user: User | null;
+  authRedirectError: string | null;
   isDemo: boolean;
   syncStatus: 'idle' | 'syncing' | 'synced' | 'error' | 'demo';
   syncError: string | null;
@@ -471,6 +481,7 @@ export interface VaultState {
 
   // Auth & lifecycle
   setAuthUser: (user: User | null) => void;
+  setAuthRedirectError: (msg: string | null) => void;
   enterDemoMode: () => void;
   exitDemoMode: () => void;
 
@@ -498,7 +509,7 @@ export interface VaultState {
   saveMeta: (patch: Partial<UserProfileMeta>) => Promise<void>;
   setNickname: (nickname: string) => Promise<void>;
   setTelemetryConsent: (enabled: boolean) => Promise<void>;
-  deleteUserAccount: () => Promise<void>;
+  deleteUserAccount: (password?: string) => Promise<void>;
   addAlbum: (album: Omit<Album, 'id'>) => Promise<Album>;
   updateAlbum: (album: Album) => Promise<void>;
   clearAlbumCards: (albumId: string) => Promise<void>;
@@ -537,6 +548,35 @@ export interface VaultState {
   restoreJsonBackup: (rawJson: Record<string, unknown>) => Promise<{ cards: number; wishlist: number; decks: number }>;
   clearAllCollection: () => Promise<void>;
   loadDemoDataIntoVault: () => Promise<void>;
+}
+
+function rollbackByIds<T extends { id: string }>(
+  current: T[],
+  affectedIds: Set<string>,
+  previousSnapshot: T[]
+): T[] {
+  const prevById = new Map(previousSnapshot.map((item) => [item.id, item]));
+  const result: T[] = [];
+  const seen = new Set<string>();
+  for (const item of current) {
+    if (affectedIds.has(item.id)) {
+      const orig = prevById.get(item.id);
+      if (orig) {
+        result.push(orig);
+        seen.add(orig.id);
+      }
+    } else {
+      result.push(item);
+      seen.add(item.id);
+    }
+  }
+  for (const id of affectedIds) {
+    if (!seen.has(id)) {
+      const orig = prevById.get(id);
+      if (orig) result.push(orig);
+    }
+  }
+  return result;
 }
 
 export const useVaultStore = create<VaultState>((set, get) => {
@@ -608,6 +648,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     authReady: false,
     metaHydrated: false,
     user: null,
+    authRedirectError: null,
     isDemo: false,
     syncStatus: 'idle',
     syncError: null,
@@ -629,6 +670,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     removeToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+    setAuthRedirectError: (msg) => set({ authRedirectError: msg }),
 
     setAuthUser: (user) => {
       const prevUnsub = get()._unsubscribeVault;
@@ -1084,7 +1127,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const s = get();
       const prevCollection = s.collection;
       const safeQty = Math.max(1, Math.min(9999, Math.round(Number(raw.qty) || 1)));
-      const incoming: CardRecord = {
+      const incoming = sanitizeCardForFirestore({
         ...raw,
         id: raw.id ? sanitizeFirestoreDocId(raw.id, 'card') : generateId('card'),
         qty: safeQty,
@@ -1093,13 +1136,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
         initialPrice: raw.initialPrice ?? raw.priceEur,
         addedAt: Date.now(),
         updatedAt: Date.now(),
-      };
+      });
       const key = getCardDedupKey(incoming);
       const existing = s.collection.find((c) => getCardDedupKey(c) === key);
 
       let target: CardRecord;
       if (existing) {
-        target = {
+        target = sanitizeCardForFirestore({
           ...existing,
           qty: Math.min(9999, existing.qty + safeQty),
           priceEur: incoming.priceEur > 0 ? incoming.priceEur : existing.priceEur,
@@ -1120,9 +1163,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
           edhrecUrl: existing.edhrecUrl || incoming.edhrecUrl,
           image: incoming.image || existing.image,
           imageBack: incoming.imageBack || existing.imageBack,
-          tags: Array.from(new Set([...(existing.tags || []), ...(incoming.tags || [])])),
+          tags: Array.from(new Set([...(existing.tags || []), ...(incoming.tags || [])])).slice(0, 50),
           updatedAt: Date.now(),
-        };
+        });
         set((st) => ({
           collection: st.collection.map((c) => (c.id === existing.id ? target : c)),
         }));
@@ -1135,7 +1178,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         try {
           await upsertCard(s.user.uid, target);
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, new Set([target.id]), prevCollection),
+          }));
           get().addToast('Errore salvataggio carta su Cloud. Riprova.', 'error');
           throw err;
         }
@@ -1169,18 +1214,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       for (const incoming of cards) {
         const safeQty = Math.max(1, Math.min(9999, Math.round(Number(incoming.qty) || 1)));
-        const normalized: CardRecord = {
+        const normalized = sanitizeCardForFirestore({
           ...incoming,
           qty: safeQty,
           setCode: (incoming.setCode || '???').toUpperCase(),
           language: incoming.language || 'IT',
           initialPrice: incoming.initialPrice ?? incoming.priceEur,
-        };
+        });
         const key = getCardDedupKey(normalized);
         const existingIdx = firstIndexByKey.get(key);
         if (existingIdx !== undefined) {
           const prev = nextCollection[existingIdx];
-          const merged: CardRecord = {
+          const merged = sanitizeCardForFirestore({
             ...prev,
             qty: Math.min(9999, prev.qty + safeQty),
             priceEur: normalized.priceEur > 0 ? normalized.priceEur : prev.priceEur,
@@ -1201,9 +1246,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
             edhrecUrl: prev.edhrecUrl || normalized.edhrecUrl,
             image: normalized.image || prev.image,
             imageBack: normalized.imageBack || prev.imageBack,
-            tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])),
+            tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])).slice(0, 50),
+            notes: prev.notes || normalized.notes,
             updatedAt: Date.now(),
-          };
+          });
           nextCollection[existingIdx] = merged;
           changedById.set(merged.id, merged);
         } else {
@@ -1211,25 +1257,28 @@ export const useVaultStore = create<VaultState>((set, get) => {
           const freshId =
             candidateId && !existingIds.has(candidateId) ? candidateId : generateId('card');
           existingIds.add(freshId);
-          const fresh: CardRecord = {
+          const fresh = sanitizeCardForFirestore({
             ...normalized,
             id: freshId,
             qty: safeQty,
             addedAt: normalized.addedAt || Date.now(),
             updatedAt: Date.now(),
-          };
+          });
           firstIndexByKey.set(key, nextCollection.length);
           nextCollection.push(fresh);
           changedById.set(fresh.id, fresh);
         }
       }
 
+      const affectedIds = new Set(changedById.keys());
       set({ collection: nextCollection });
       if (s.user) {
         try {
           await upsertCardsBatch(s.user.uid, Array.from(changedById.values()));
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, affectedIds, prevCollection),
+          }));
           get().addToast('Errore salvataggio carte su Cloud. Riprova.', 'error');
           throw err;
         }
@@ -1247,7 +1296,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     updateCard: async (card) => {
       const s = get();
       const prevCollection = s.collection;
-      const updated = { ...card, updatedAt: Date.now() };
+      const updated = sanitizeCardForFirestore({ ...card, updatedAt: Date.now() });
       set((st) => ({
         collection: st.collection.map((c) => (c.id === updated.id ? updated : c)),
       }));
@@ -1255,7 +1304,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         try {
           await upsertCard(s.user.uid, updated);
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, new Set([updated.id]), prevCollection),
+          }));
           get().addToast('Errore aggiornamento carta su Cloud.', 'error');
           throw err;
         }
@@ -1281,7 +1332,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         try {
           await deleteCardsBatch(s.user.uid, cardIds);
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, idSet, prevCollection),
+          }));
           get().addToast('Errore eliminazione carte su Cloud.', 'error');
           throw err;
         }
@@ -1305,7 +1358,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const changed: CardRecord[] = [];
       const next = s.collection.map((c) => {
         if (!idSet.has(c.id)) return c;
-        const u = { ...c, albumId, updatedAt: Date.now() };
+        const u = sanitizeCardForFirestore({ ...c, albumId, updatedAt: Date.now() });
         changed.push(u);
         return u;
       });
@@ -1314,7 +1367,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         try {
           await upsertCardsBatch(s.user.uid, changed);
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, idSet, prevCollection),
+          }));
           get().addToast('Errore spostamento carte su Cloud.', 'error');
           throw err;
         }
@@ -1333,15 +1388,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (group.length < 2) continue;
         const [primary, ...rest] = group;
         const totalQty = Math.min(9999, group.reduce((sum, c) => sum + (c.qty || 1), 0));
-        const mergedTags = Array.from(new Set(group.flatMap((c) => c.tags || [])));
+        const mergedTags = Array.from(new Set(group.flatMap((c) => c.tags || []))).slice(0, 50);
         const mergedNotes = Array.from(
           new Set(group.map((c) => c.notes?.trim()).filter((n): n is string => Boolean(n)))
-        ).join(' | ');
+        )
+          .join(' | ')
+          .slice(0, 2000);
         const bestPrice =
           primary.priceEur > 0
             ? primary.priceEur
             : Math.max(0, ...group.map((c) => Number(c.priceEur) || 0));
-        const merged: CardRecord = {
+        const merged = sanitizeCardForFirestore({
           ...primary,
           qty: totalQty,
           priceEur: bestPrice,
@@ -1351,7 +1408,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           tags: mergedTags,
           notes: mergedNotes || primary.notes,
           updatedAt: Date.now(),
-        };
+        });
         toUpsert.push(merged);
         for (const r of rest) toDelete.push(r.id);
       }
@@ -1359,6 +1416,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (!toDelete.length) return 0;
       const delSet = new Set(toDelete);
       const upMap = new Map(toUpsert.map((u) => [u.id, u]));
+      const affectedIds = new Set([...toDelete, ...toUpsert.map((u) => u.id)]);
 
       set((st) => ({
         collection: st.collection
@@ -1373,7 +1431,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             deleteCardIds: toDelete,
           });
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, affectedIds, prevCollection),
+          }));
           get().addToast('Errore unione duplicati su Cloud. Riprova.', 'error');
           throw err;
         }
@@ -1444,7 +1504,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           const existingIdx = firstIndexByKey.get(key);
           if (existingIdx !== undefined) {
             const prev = workingCollection[existingIdx];
-            const merged: CardRecord = {
+            const merged = sanitizeCardForFirestore({
               ...prev,
               qty: Math.min(9999, prev.qty + safeQty),
               priceEur: normalized.priceEur > 0 ? normalized.priceEur : prev.priceEur,
@@ -1452,9 +1512,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
               scryfallId: prev.scryfallId || normalized.scryfallId,
               image: normalized.image || prev.image,
               imageBack: normalized.imageBack || prev.imageBack,
-              tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])),
+              tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])).slice(0, 50),
               updatedAt: now,
-            };
+            });
             workingCollection[existingIdx] = merged;
             changedById.set(merged.id, merged);
           } else {
@@ -1463,7 +1523,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
               freshId = generateId('card');
             }
             existingIds.add(freshId);
-            const fresh: CardRecord = { ...normalized, id: freshId };
+            const fresh = sanitizeCardForFirestore({ ...normalized, id: freshId });
             firstIndexByKey.set(key, workingCollection.length);
             workingCollection.push(fresh);
             changedById.set(fresh.id, fresh);
@@ -1471,6 +1531,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
+      const affectedIds = new Set([...changedById.keys(), ...deletedIdSet]);
       set({ collection: workingCollection });
       if (s.user) {
         try {
@@ -1479,7 +1540,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             deleteCardIds: Array.from(deletedIdSet),
           });
         } catch (err) {
-          set({ collection: prevCollection });
+          set((st) => ({
+            collection: rollbackByIds(st.collection, affectedIds, prevCollection),
+          }));
           get().addToast('Errore registrazione scambio su Cloud. Nessuna modifica salvata.', 'error');
           throw err;
         }
@@ -1499,15 +1562,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
       // Never write partial updates to Firestore before remote meta has hydrated
       if (s.user && !s.metaHydrated) return;
       const prevMeta = s.meta;
+      const safePatch = sanitizeProfileMetaPatch(patch);
       const nextMeta: UserProfileMeta = {
         ...s.meta,
-        ...patch,
+        ...safePatch,
         updatedAt: Date.now(),
       };
       set({ meta: nextMeta });
       if (s.user) {
         try {
-          await saveProfileMetaPatch(s.user.uid, patch);
+          await saveProfileMetaPatch(s.user.uid, safePatch);
         } catch (err) {
           set({ meta: prevMeta });
           get().addToast('Errore salvataggio profilo su Cloud.', 'error');
@@ -1550,23 +1614,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       );
     },
 
-    deleteUserAccount: async () => {
+    deleteUserAccount: async (password?: string) => {
       const s = get();
       if (!s.user) {
         throw new Error('Devi essere autenticato per eliminare l’account.');
       }
-      // Guard against Firebase auth/requires-recent-login BEFORE wiping Firestore data
-      const lastSignInRaw = s.user.metadata?.lastSignInTime;
-      if (lastSignInRaw) {
-        const lastSignInMs = Date.parse(lastSignInRaw);
-        if (Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs > 4.5 * 60 * 1000) {
-          const err = new Error(
-            'Per sicurezza, esci e accedi nuovamente negli ultimi 4 minuti prima di eliminare definitivamente l’account.'
-          ) as Error & { code?: string };
-          err.code = 'auth/requires-recent-login';
-          throw err;
-        }
-      }
+      // Step 1: Force fresh re-authentication BEFORE detaching listeners or wiping ANY Firestore data
+      await reauthenticateCurrentUser(password);
 
       const uid = s.user.uid;
       const shareIds = s.decks
@@ -1578,8 +1632,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
       set({ _unsubscribeVault: null });
 
       setTelemetryConsentRuntime(false);
-      await deleteUserProfileAndAccountData(uid, shareIds);
-      await deleteCurrentAuthUser();
+      try {
+        await deleteUserProfileAndAccountData(uid, shareIds);
+        await deleteCurrentAuthUser();
+      } catch (err) {
+        // Re-attach live vault listeners if auth user still exists after partial failure
+        if (auth.currentUser) {
+          get().setAuthUser(auth.currentUser);
+        }
+        throw err;
+      }
       cleanupClientSessionCaches();
 
       set({
@@ -1598,8 +1660,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     addAlbum: async (album) => {
-      const created: Album = { ...album, id: generateId('album'), createdAt: Date.now() };
       const s = get();
+      if (s.meta.albums.length >= 100) {
+        s.addToast('Hai raggiunto il limite massimo di 100 album.', 'warning');
+        throw new Error('Limite massimo di 100 album raggiunto.');
+      }
+      const created: Album = {
+        ...album,
+        id: generateId('album'),
+        name: (album.name || 'Album').trim().slice(0, 80) || 'Album',
+        description: album.description?.trim().slice(0, 300) || undefined,
+        createdAt: Date.now(),
+      };
       await s.saveMeta({ albums: [...s.meta.albums, created] });
       trackActivity('collection', 'album_create', `Creato album: ${created.name}`);
       return created;
@@ -1633,8 +1705,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     addWishlistMeta: async (wl) => {
-      const created: WishlistMeta = { ...wl, id: generateId('wl'), createdAt: Date.now() };
       const s = get();
+      if (s.meta.wishlists.length >= 100) {
+        s.addToast('Hai raggiunto il limite massimo di 100 wishlist.', 'warning');
+        throw new Error('Limite massimo di 100 wishlist raggiunto.');
+      }
+      const created: WishlistMeta = {
+        ...wl,
+        id: generateId('wl'),
+        name: (wl.name || 'Wishlist').trim().slice(0, 80) || 'Wishlist',
+        description: wl.description?.trim().slice(0, 300) || undefined,
+        createdAt: Date.now(),
+      };
       await s.saveMeta({ wishlists: [...s.meta.wishlists, created] });
       return created;
     },
@@ -1675,8 +1757,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     addDeckFolder: async (folder) => {
-      const created: DeckFolder = { ...folder, id: generateId('folder') };
       const s = get();
+      if (s.meta.deckFolders.length >= 100) {
+        s.addToast('Hai raggiunto il limite massimo di 100 cartelle mazzi.', 'warning');
+        throw new Error('Limite massimo di 100 cartelle raggiunto.');
+      }
+      const created: DeckFolder = {
+        ...folder,
+        id: generateId('folder'),
+        name: (folder.name || 'Cartella').trim().slice(0, 80) || 'Cartella',
+        description: folder.description?.trim().slice(0, 300) || undefined,
+      };
       await s.saveMeta({ deckFolders: [...s.meta.deckFolders, created] });
       return created;
     },
@@ -1799,17 +1890,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       let target: WishlistRecord;
       if (existing) {
-        target = {
+        target = sanitizeWishlistForFirestore({
           ...existing,
           qty: Math.min(9999, (existing.qty || 1) + safeQty),
           priceEur: raw.priceEur > 0 ? raw.priceEur : existing.priceEur,
           image: raw.image || existing.image,
-        };
+          tags: Array.from(new Set([...(existing.tags || []), ...(raw.tags || [])])).slice(0, 50),
+        });
         set((st) => ({
           wishlist: st.wishlist.map((w) => (w.id === existing.id ? target : w)),
         }));
       } else {
-        target = {
+        target = sanitizeWishlistForFirestore({
           ...raw,
           qty: safeQty,
           id: generateId('wish'),
@@ -1818,7 +1910,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           condition: cond,
           language: lang,
           addedAt: Date.now(),
-        };
+        });
         set((st) => ({ wishlist: [target, ...st.wishlist] }));
       }
 
@@ -1826,7 +1918,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         try {
           await upsertWishlistItem(s.user.uid, target);
         } catch (err) {
-          set({ wishlist: prevWishlist });
+          set((st) => ({
+            wishlist: rollbackByIds(st.wishlist, new Set([target.id]), prevWishlist),
+          }));
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
         }
@@ -1856,38 +1950,44 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const changedById = new Map<string, WishlistRecord>();
       for (const inc of items) {
         const safeQty = Math.max(1, Math.min(9999, Math.round(Number(inc.qty) || 1)));
-        const k = makeKey(inc);
+        const normalized = sanitizeWishlistForFirestore({ ...inc, qty: safeQty });
+        const k = makeKey(normalized);
         const existingIdx = firstIndexByKey.get(k);
         if (existingIdx !== undefined) {
           const prev = nextWishlist[existingIdx];
-          const merged = {
+          const merged = sanitizeWishlistForFirestore({
             ...prev,
             qty: Math.min(9999, (prev.qty || 1) + safeQty),
-            priceEur: inc.priceEur > 0 ? inc.priceEur : prev.priceEur,
-          };
+            priceEur: normalized.priceEur > 0 ? normalized.priceEur : prev.priceEur,
+            tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])).slice(0, 50),
+            notes: prev.notes || normalized.notes,
+          });
           nextWishlist[existingIdx] = merged;
           changedById.set(merged.id, merged);
         } else {
-          const candidateId = inc.id ? sanitizeFirestoreDocId(inc.id, 'wish') : '';
+          const candidateId = normalized.id ? sanitizeFirestoreDocId(normalized.id, 'wish') : '';
           const freshId = candidateId && !existingIds.has(candidateId) ? candidateId : generateId('wish');
           existingIds.add(freshId);
-          const fresh = {
-            ...inc,
+          const fresh = sanitizeWishlistForFirestore({
+            ...normalized,
             id: freshId,
             qty: safeQty,
-            addedAt: inc.addedAt || Date.now(),
-          };
+            addedAt: normalized.addedAt || Date.now(),
+          });
           firstIndexByKey.set(k, nextWishlist.length);
           nextWishlist.push(fresh);
           changedById.set(fresh.id, fresh);
         }
       }
+      const affectedIds = new Set(changedById.keys());
       set({ wishlist: nextWishlist });
       if (s.user) {
         try {
           await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()));
         } catch (err) {
-          set({ wishlist: prevWishlist });
+          set((st) => ({
+            wishlist: rollbackByIds(st.wishlist, affectedIds, prevWishlist),
+          }));
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
         }
@@ -1899,14 +1999,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
     updateWishlistItem: async (item) => {
       const s = get();
       const prevWishlist = s.wishlist;
+      const safeItem = sanitizeWishlistForFirestore(item);
       set((st) => ({
-        wishlist: st.wishlist.map((w) => (w.id === item.id ? item : w)),
+        wishlist: st.wishlist.map((w) => (w.id === safeItem.id ? safeItem : w)),
       }));
       if (s.user) {
         try {
-          await upsertWishlistItem(s.user.uid, item);
+          await upsertWishlistItem(s.user.uid, safeItem);
         } catch (err) {
-          set({ wishlist: prevWishlist });
+          set((st) => ({
+            wishlist: rollbackByIds(st.wishlist, new Set([safeItem.id]), prevWishlist),
+          }));
           get().addToast('Errore aggiornamento wishlist su Cloud.', 'error');
           throw err;
         }
@@ -2132,7 +2235,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const s = get();
       const prevDecks = s.decks;
       const safeName = (raw.name || 'Nuovo Mazzo').trim().slice(0, 150) || 'Nuovo Mazzo';
-      const deck: DeckRecord = {
+      const deck: DeckRecord = sanitizeDeckForFirestore({
         ...raw,
         name: safeName,
         id: generateId('deck'),
@@ -2143,13 +2246,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
         versions: raw.versions || [],
         createdAt: Date.now(),
         updatedAt: Date.now(),
-      };
+      });
       set((st) => ({ decks: [deck, ...st.decks] }));
       if (s.user) {
         try {
           await upsertDeck(s.user.uid, deck);
         } catch (err) {
-          set({ decks: prevDecks });
+          set((st) => ({
+            decks: rollbackByIds(st.decks, new Set([deck.id]), prevDecks),
+          }));
           get().addToast('Errore creazione mazzo su Cloud.', 'error');
           throw err;
         }
@@ -2164,7 +2269,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const s = get();
       const prevDecks = s.decks;
       const safeName = (deck.name || 'Mazzo').trim().slice(0, 150) || 'Mazzo';
-      const updated: DeckRecord = compactDeckForStorage({
+      const updated: DeckRecord = sanitizeDeckForFirestore({
         ...deck,
         name: safeName,
         updatedAt: Date.now(),
@@ -2173,17 +2278,26 @@ export const useVaultStore = create<VaultState>((set, get) => {
         decks: st.decks.map((d) => (d.id === updated.id ? updated : d)),
       }));
       if (s.user) {
+        // Save private deck first so public-share constraints (e.g. >300 rows or unverified email) never block private edits
         try {
-          if (updated.isPublic && updated.shareId) {
-            // Single atomic batch updates both public_decks/{shareId} and users/{uid}/decks/{id}
-            await publishDeckShare(s.user.uid, s.meta.displayName, updated);
-          } else {
-            await upsertDeck(s.user.uid, updated);
-          }
+          await upsertDeck(s.user.uid, updated);
         } catch (err) {
-          set({ decks: prevDecks });
+          set((st) => ({
+            decks: rollbackByIds(st.decks, new Set([updated.id]), prevDecks),
+          }));
           get().addToast('Errore salvataggio mazzo su Cloud.', 'error');
           throw err;
+        }
+        if (updated.isPublic && updated.shareId) {
+          try {
+            await syncPublicDeckShareOnly(s.user.uid, s.meta.displayName, updated);
+          } catch (pubErr) {
+            get().addToast(
+              (pubErr as Error)?.message ||
+                'Mazzo privato salvato, ma impossibile aggiornare il link pubblico condiviso.',
+              'warning'
+            );
+          }
         }
       } else {
         syncDemoIfNeeded();

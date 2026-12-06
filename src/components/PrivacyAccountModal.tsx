@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getCurrentUserAuthProviders,
   reloadCurrentAuthUser,
   sendCurrentUserVerificationEmail,
   translateFirebaseAuthError,
@@ -37,6 +38,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   const [togglingConsent, setTogglingConsent] = useState(false);
   const [showDeleteZone, setShowDeleteZone] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -48,6 +50,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
     if (!open) {
       setShowDeleteZone(false);
       setDeleteConfirmText('');
+      setDeletePassword('');
       setErrorMsg(null);
       return;
     }
@@ -61,6 +64,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   if (!open) return null;
 
   const telemetryEnabled = Boolean(meta.telemetryConsent);
+  const hasPasswordProvider = getCurrentUserAuthProviders().includes('password');
 
   const handleSendVerification = async () => {
     if (verifying) return;
@@ -113,10 +117,14 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   const handleDeleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (deleting || deleteConfirmText.trim().toUpperCase() !== 'ELIMINA') return;
+    if (hasPasswordProvider && !deletePassword.trim()) {
+      setErrorMsg('Inserisci la tua password attuale per confermare l’eliminazione.');
+      return;
+    }
     setDeleting(true);
     setErrorMsg(null);
     try {
-      await deleteUserAccount();
+      await deleteUserAccount(hasPasswordProvider ? deletePassword : undefined);
       addToast('Account e tutti i dati cloud eliminati definitivamente.', 'info');
       onClose();
     } catch (err) {
@@ -124,7 +132,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/requires-recent-login') {
         setErrorMsg(
-          rawMsg || 'Per sicurezza, esci e accedi nuovamente prima di eliminare l’account.'
+          rawMsg || 'Per sicurezza, conferma le credenziali o accedi nuovamente prima di eliminare l’account.'
         );
       } else {
         setErrorMsg(translateFirebaseAuthError(err));
@@ -323,7 +331,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   <Trash2 className="w-4 h-4 text-rose-400" /> Elimina Account e Tutti i Dati (Art. 17 GDPR)
                 </div>
                 <p className="text-[11px] text-rose-200/80 leading-relaxed">
-                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, profilo e credenziali di accesso. Azione irreversibile.
+                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, profilo, presenza e credenziali di accesso. Eventuali log diagnostici opzionali scadono automaticamente entro 14 giorni (TTL). Azione irreversibile.
                 </p>
               </div>
               {!showDeleteZone && (
@@ -339,6 +347,29 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
 
             {showDeleteZone && (
               <form onSubmit={handleDeleteAccount} className="space-y-2.5 pt-2 border-t border-rose-500/20">
+                {hasPasswordProvider ? (
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="delete-account-password"
+                      className="block text-[11px] text-rose-200 font-medium"
+                    >
+                      Password attuale (verifica identità richiesta prima della cancellazione):
+                    </label>
+                    <input
+                      id="delete-account-password"
+                      type="password"
+                      value={deletePassword}
+                      onChange={(e) => setDeletePassword(e.target.value)}
+                      placeholder="Inserisci la tua password"
+                      autoComplete="current-password"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-rose-500/40 text-xs text-white focus:outline-none focus:border-rose-400"
+                    />
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-amber-200/90">
+                    Prima di eliminare i dati verrà richiesta una rapida conferma del tuo account Google.
+                  </p>
+                )}
                 <label
                   htmlFor="delete-account-confirm"
                   className="block text-[11px] text-rose-200 font-medium"
@@ -361,6 +392,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                     onClick={() => {
                       setShowDeleteZone(false);
                       setDeleteConfirmText('');
+                      setDeletePassword('');
                     }}
                     className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
                   >
@@ -368,7 +400,11 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   </button>
                   <button
                     type="submit"
-                    disabled={deleting || deleteConfirmText.trim().toUpperCase() !== 'ELIMINA'}
+                    disabled={
+                      deleting ||
+                      deleteConfirmText.trim().toUpperCase() !== 'ELIMINA' ||
+                      (hasPasswordProvider && !deletePassword.trim())
+                    }
                     className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
                   >
                     {deleting ? 'Eliminazione...' : 'Elimina Definitivamente'}

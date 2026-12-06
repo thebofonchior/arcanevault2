@@ -587,7 +587,7 @@ export const HomePage: React.FC = () => {
                   return (
                     <Link
                       key={d.id}
-                      to={`/decks/${d.id}`}
+                      to={`/decks/${encodeURIComponent(d.id)}`}
                       className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/40 transition"
                     >
                       <div className="min-w-0">

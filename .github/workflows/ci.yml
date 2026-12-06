@@ -22,14 +22,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: TypeScript typecheck
-        run: npx tsc --noEmit
+      - name: TypeScript typecheck (strict + unused checks)
+        run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 
-      - name: Run unit & regression tests
+      - name: Worker & Service Worker syntax check
+        run: |
+          node --check proxy/spellbook-worker.js
+          node --check public/sw.js
+
+      - name: Run unit, security & delisting regression tests
         run: npm test
 
       - name: Production Vite build
         run: npm run build
+
+      - name: Verify delisting invariants in build output
+        run: |
+          test ! -f dist/sitemap.xml
+          grep -q 'X-Robots-Tag: noindex, nofollow, noarchive' dist/_headers
+          grep -q 'name="robots" content="noindex, nofollow, noarchive' dist/index.html
 
       - name: Dependency vulnerability audit (high/critical)
         run: npm audit --audit-level=high

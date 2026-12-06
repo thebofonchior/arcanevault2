@@ -434,7 +434,7 @@ dialog.av-drawer::backdrop {
     font-size: 0.9rem !important;
   }
 
-  .av-hit-expand {
+  .av-hit-expand:not(.absolute):not(.fixed) {
     position: relative;
   }
 

@@ -1,12 +1,15 @@
 import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
+  EmailAuthProvider,
   GoogleAuthProvider,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendPasswordResetEmail,
   sendEmailVerification,
   deleteUser,
@@ -22,20 +25,36 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 
-const ENV_FIREBASE_PROJECT_ID = import.meta.env.VITE_FIREBASE_PROJECT_ID || '';
+const ENV_FIREBASE_API_KEY = (import.meta.env.VITE_FIREBASE_API_KEY || '').trim();
+const ENV_FIREBASE_AUTH_DOMAIN = (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim();
+const ENV_FIREBASE_PROJECT_ID = (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+const ENV_FIREBASE_STORAGE_BUCKET = (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim();
+const ENV_FIREBASE_MESSAGING_SENDER_ID = (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim();
+const ENV_FIREBASE_APP_ID = (import.meta.env.VITE_FIREBASE_APP_ID || '').trim();
 
-/** True when Firebase env variables were not explicitly configured and dev fallback is active */
-export const IS_USING_FALLBACK_FIREBASE_CONFIG = !ENV_FIREBASE_PROJECT_ID;
+/** True when all mandatory Firebase client variables are explicitly configured */
+export const IS_FIREBASE_CONFIGURED = Boolean(
+  ENV_FIREBASE_API_KEY && ENV_FIREBASE_PROJECT_ID && ENV_FIREBASE_APP_ID
+);
+
+/** Retained for backwards compatibility: true when Firebase env variables are missing */
+export const IS_USING_FALLBACK_FIREBASE_CONFIG = !IS_FIREBASE_CONFIGURED;
 
 export const FIREBASE_CONFIG = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyAwwbxVadlmiSX7Ydb3v9emfyjsTKGVWXo',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'test-3f434.firebaseapp.com',
-  projectId: ENV_FIREBASE_PROJECT_ID || 'test-3f434',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'test-3f434.firebasestorage.app',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '881032252137',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:881032252137:web:2eeab8d9c7922f4a543e78',
+  apiKey: ENV_FIREBASE_API_KEY,
+  authDomain: ENV_FIREBASE_AUTH_DOMAIN,
+  projectId: ENV_FIREBASE_PROJECT_ID,
+  storageBucket: ENV_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: ENV_FIREBASE_MESSAGING_SENDER_ID,
+  appId: ENV_FIREBASE_APP_ID,
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || undefined,
 };
+
+if (!IS_FIREBASE_CONFIGURED && typeof window !== 'undefined') {
+  console.error(
+    '[ArcaneVault] Configurazione Firebase mancante: imposta VITE_FIREBASE_API_KEY, VITE_FIREBASE_PROJECT_ID e VITE_FIREBASE_APP_ID.'
+  );
+}
 
 const app = getApps().length ? getApps()[0] : initializeApp(FIREBASE_CONFIG);
 
@@ -56,6 +75,21 @@ export const db = dbInstance;
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+function assertFirebaseConfigured(): void {
+  if (!IS_FIREBASE_CONFIGURED && typeof window !== 'undefined') {
+    const err = new Error(
+      'Configurazione Firebase non presente in questa build. Contatta l’amministratore o usa la Modalità Demo.'
+    ) as Error & { code?: string };
+    err.code = 'auth/configuration-not-found';
+    throw err;
+  }
+}
+
+function isSameOriginAuthDomain(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(ENV_FIREBASE_AUTH_DOMAIN && ENV_FIREBASE_AUTH_DOMAIN === window.location.hostname);
+}
+
 function isStandalonePwa(): boolean {
   if (typeof window === 'undefined') return false;
   return (
@@ -65,6 +99,7 @@ function isStandalonePwa(): boolean {
 }
 
 export async function loginWithEmail(email: string, password: string): Promise<User> {
+  assertFirebaseConfigured();
   const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
   return cred.user;
 }
@@ -74,6 +109,7 @@ export async function registerWithEmail(
   password: string,
   displayName: string
 ): Promise<User> {
+  assertFirebaseConfigured();
   const cleanName = displayName.trim();
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
   if (cleanName) {
@@ -93,7 +129,10 @@ export async function registerWithEmail(
 }
 
 export async function loginWithGoogle(): Promise<User | null> {
-  if (isStandalonePwa()) {
+  assertFirebaseConfigured();
+  // Use redirect in standalone PWA ONLY when authDomain is same-origin (proxied via /__/auth/*),
+  // otherwise third-party storage partitioning (ITP/ETP) breaks cross-origin redirect flows.
+  if (isStandalonePwa() && isSameOriginAuthDomain()) {
     await signInWithRedirect(auth, googleProvider);
     return null;
   }
@@ -102,7 +141,10 @@ export async function loginWithGoogle(): Promise<User | null> {
     return cred.user;
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
-    if (code === 'auth/popup-blocked') {
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
       await signInWithRedirect(auth, googleProvider);
       return null;
     }
@@ -110,16 +152,72 @@ export async function loginWithGoogle(): Promise<User | null> {
   }
 }
 
-export async function resolveGoogleRedirectResult(): Promise<User | null> {
+export async function resolveGoogleRedirectResult(): Promise<{
+  user: User | null;
+  error?: string;
+}> {
+  if (!IS_FIREBASE_CONFIGURED) return { user: null };
   try {
     const res = await getRedirectResult(auth);
-    return res?.user ?? null;
-  } catch {
-    return null;
+    return { user: res?.user ?? null };
+  } catch (err) {
+    return {
+      user: null,
+      error: translateFirebaseAuthError(err),
+    };
+  }
+}
+
+export function getCurrentUserAuthProviders(): string[] {
+  const user = auth.currentUser;
+  if (!user || !Array.isArray(user.providerData)) return [];
+  return user.providerData
+    .map((p) => p?.providerId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
+/**
+ * Forces a fresh credential verification right before sensitive operations (e.g. Art. 17 account deletion)
+ * so Firestore data is NEVER wiped if Firebase Auth would reject `deleteUser` with `auth/requires-recent-login`.
+ */
+export async function reauthenticateCurrentUser(password?: string): Promise<void> {
+  assertFirebaseConfigured();
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Devi essere autenticato per completare questa operazione.');
+  }
+  const providers = getCurrentUserAuthProviders();
+  if (providers.includes('password') && user.email) {
+    const cleanPass = (password || '').trim();
+    if (!cleanPass) {
+      const err = new Error(
+        'Inserisci la tua password attuale per confermare l’identità prima dell’eliminazione.'
+      ) as Error & { code?: string };
+      err.code = 'auth/requires-recent-login';
+      throw err;
+    }
+    const cred = EmailAuthProvider.credential(user.email, cleanPass);
+    await reauthenticateWithCredential(user, cred);
+    return;
+  }
+  if (providers.includes('google.com')) {
+    await reauthenticateWithPopup(user, googleProvider);
+    return;
+  }
+  // Fallback for unknown providers: enforce a strict 2-minute recent login check
+  const lastSignInRaw = user.metadata?.lastSignInTime;
+  const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
+  if (!Number.isFinite(lastSignInMs) || Date.now() - lastSignInMs > 2 * 60 * 1000) {
+    const err = new Error(
+      'Per sicurezza, esci e accedi nuovamente prima di eliminare definitivamente l’account.'
+    ) as Error & { code?: string };
+    err.code = 'auth/requires-recent-login';
+    throw err;
   }
 }
 
 export async function sendCurrentUserVerificationEmail(): Promise<void> {
+  assertFirebaseConfigured();
   if (!auth.currentUser) {
     throw new Error('Devi essere autenticato per verificare la tua email.');
   }
@@ -145,6 +243,7 @@ export async function deleteCurrentAuthUser(): Promise<void> {
 }
 
 export async function resetPassword(email: string): Promise<void> {
+  assertFirebaseConfigured();
   await sendPasswordResetEmail(auth, email.trim());
 }
 
@@ -186,6 +285,7 @@ export function translateFirebaseAuthError(err: unknown): string {
     case 'auth/too-many-requests':
       return 'Troppi tentativi ravvicinati. Attendi qualche minuto e riprova.';
     case 'auth/operation-not-allowed':
+    case 'auth/configuration-not-found':
       return 'Metodo di accesso momentaneamente non disponibile. Riprova più tardi o usa la Modalità Demo.';
     case 'auth/unauthorized-domain':
       return 'Accesso non disponibile su questo dominio. Contatta l’amministratore del servizio.';
@@ -198,7 +298,7 @@ export function translateFirebaseAuthError(err: unknown): string {
     case 'auth/account-exists-with-different-credential':
       return 'Esiste già un account registrato con questa email usando un altro metodo di accesso.';
     case 'auth/requires-recent-login':
-      return 'Per sicurezza, esci e accedi nuovamente prima di eliminare l’account.';
+      return 'Per sicurezza, conferma le credenziali o accedi nuovamente prima di eliminare l’account.';
     case 'auth/network-request-failed':
       return 'Errore di rete: controlla la connessione internet.';
     default:

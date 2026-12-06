@@ -153,17 +153,21 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     try {
       const updatedCard: DeckCard = {
         ...activeCard,
-        qty: Math.max(1, qty),
+        qty: Math.max(1, Math.min(999, Math.round(Number(qty) || 1))),
         customGroups: selectedGroups,
         customGroup: selectedGroups[0],
       };
 
-      // Ensure all chosen custom groups exist on deck.customGroups
-      const existingNames = new Set((deck.customGroups || []).map((g) => g.name));
+      // Ensure all chosen custom groups exist on deck.customGroups (case-insensitive)
+      const existingNamesLower = new Set(
+        (deck.customGroups || []).map((g) => g.name.trim().toLowerCase())
+      );
       const nextCustomGroups = [...(deck.customGroups || [])];
       for (const g of selectedGroups) {
-        if (!existingNames.has(g)) {
-          nextCustomGroups.push({ id: generateId('cg'), name: g, color: '#818cf8' });
+        const lower = g.trim().toLowerCase();
+        if (lower && !existingNamesLower.has(lower) && nextCustomGroups.length < 100) {
+          existingNamesLower.add(lower);
+          nextCustomGroups.push({ id: generateId('cg'), name: g.trim().slice(0, 60), color: '#818cf8' });
         }
       }
 
@@ -182,7 +186,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               ...c,
               ...entry,
               id: c.id,
-              qty: (c.qty || 1) + (entry.qty || 1),
+              qty: Math.min(999, (c.qty || 1) + (entry.qty || 1)),
               customGroups: mergedGroups.length ? mergedGroups : undefined,
               customGroup: mergedGroups[0],
             };
@@ -237,8 +241,8 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       await onSaveDeck(nextDeck);
       addToast(`"${updatedCard.name}" aggiornata nel mazzo!`, 'success');
       onClose();
-    } catch (err) {
-      addToast((err as Error).message || 'Errore salvataggio modifiche carta.', 'error');
+    } catch {
+      // Error toast already emitted by useVaultStore.saveDeck
     } finally {
       setSaving(false);
     }
@@ -430,8 +434,9 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 <input
                   type="number"
                   min={1}
+                  max={999}
                   value={qty}
-                  onChange={(e) => setQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                  onChange={(e) => setQty(Math.max(1, Math.min(999, parseInt(e.target.value, 10) || 1)))}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
                 />
               </div>
@@ -446,10 +451,10 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   <option value="sideboard">Sideboard</option>
                   <option value="maybeboard">Maybeboard</option>
                   {(deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker') && (
-                    <>
-                      <option value="commander">👑 Imposta come Comandante</option>
-                      <option value="partner">🤝 Imposta come Partner</option>
-                    </>
+                    <option value="commander">👑 Imposta come Comandante</option>
+                  )}
+                  {deck.format === 'Commander' && (
+                    <option value="partner">🤝 Imposta come Partner</option>
                   )}
                 </select>
               </div>
@@ -586,9 +591,13 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (!newGroupInput.trim()) return;
-                    if (!selectedGroups.includes(newGroupInput.trim())) {
-                      setSelectedGroups((p) => [...p, newGroupInput.trim()]);
+                    const clean = newGroupInput.trim().slice(0, 60);
+                    if (!clean) return;
+                    const exists = selectedGroups.some(
+                      (g) => g.trim().toLowerCase() === clean.toLowerCase()
+                    );
+                    if (!exists) {
+                      setSelectedGroups((p) => [...p, clean]);
                     }
                     setNewGroupInput('');
                   }}

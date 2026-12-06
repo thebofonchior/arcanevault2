@@ -640,7 +640,9 @@ export const StatsPage: React.FC = () => {
                       onClick={() =>
                         setGivenRows((p) =>
                           p.map((x) =>
-                            x.card.id === row.card.id ? { ...x, qty: Math.max(1, x.qty - 1) } : x
+                            x.card.id === row.card.id
+                              ? { ...x, qty: Math.max(1, Math.min(row.card.qty || 1, x.qty) - 1) }
+                              : x
                           )
                         )
                       }
@@ -656,7 +658,7 @@ export const StatsPage: React.FC = () => {
                         setGivenRows((p) =>
                           p.map((x) =>
                             x.card.id === row.card.id
-                              ? { ...x, qty: Math.min(row.card.qty || 1, x.qty + 1) }
+                              ? { ...x, qty: Math.min(row.card.qty || 1, Math.min(row.card.qty || 1, x.qty) + 1) }
                               : x
                           )
                         )

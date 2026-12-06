@@ -415,8 +415,8 @@ export const WishlistPage: React.FC = () => {
                           onConfirm: async () => {
                             try {
                               await deleteWishlistItem(item.id);
-                            } catch (err) {
-                              addToast((err as Error).message || 'Errore eliminazione dalla wishlist.', 'error');
+                            } catch {
+                              // Error toast already emitted by useVaultStore.deleteWishlistItem
                             } finally {
                               setConfirmState(null);
                             }
@@ -466,6 +466,7 @@ export const WishlistPage: React.FC = () => {
               <input
                 type="text"
                 required
+                maxLength={80}
                 autoFocus={!isTouchDevice}
                 disabled={savingWl}
                 value={wlName}
@@ -478,6 +479,7 @@ export const WishlistPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione</label>
               <input
                 type="text"
+                maxLength={300}
                 disabled={savingWl}
                 value={wlDesc}
                 onChange={(e) => setWlDesc(e.target.value)}

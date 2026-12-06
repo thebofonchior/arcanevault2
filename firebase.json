@@ -12,7 +12,7 @@
           },
           {
             "key": "X-Robots-Tag",
-            "value": "noindex, nofollow, noarchive"
+            "value": "noindex, nofollow, noarchive, nosnippet, noimageindex"
           },
           {
             "key": "Strict-Transport-Security",

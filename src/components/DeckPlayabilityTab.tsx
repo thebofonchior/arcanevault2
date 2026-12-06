@@ -626,9 +626,8 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                               );
                             })}
                           {r.pips.C > 0 && (() => {
-                            const realC = Math.round(
-                              (report.landSources.C || 0) + (includeNonLandRamp ? report.nonLandManaProducers || 0 : 0)
-                            );
+                            // report.landSources.C already includes non-land {C} sources when includeNonLandRamp is enabled
+                            const realC = Math.round(report.landSources.C || 0);
                             const recC = karstenForC(r.pips.C, r.turnToCast);
                             const optionalOnly = !hasStrictColorOrHybrid('C');
                             const okC = optionalOnly || realC >= recC;

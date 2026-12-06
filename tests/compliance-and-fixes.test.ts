@@ -36,6 +36,10 @@ import {
 import {
   DEFAULT_PROFILE_META,
   normalizeBackupOrV1Data,
+  sanitizeCardForFirestore,
+  sanitizeDeckForFirestore,
+  sanitizeWishlistForFirestore,
+  stripUndefined,
 } from '../src/lib/firestoreVault';
 import {
   isTelemetryConsentEnabled,
@@ -558,7 +562,7 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
   it('verifies static official publication artifacts (firestore.rules, _headers, manifest, sw.js, robots.txt)', () => {
     const root = process.cwd();
     const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8');
-    assert.equal(rules.includes('ricfio90@gmail.com'), false, 'Personal email must not appear in firestore.rules');
+    assert.equal(/@gmail\.com/i.test(rules), false, 'Personal email must not appear in firestore.rules');
     assert.ok(rules.includes('request.auth.token.admin == true'));
     assert.ok(rules.includes('expireAt'));
     assert.match(rules, /match \/users\/\{userId\}\/meta\/profile[\s\S]*allow delete: if isOwner\(userId\)/);
@@ -566,7 +570,9 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
 
     const headers = fs.readFileSync(path.join(root, 'public/_headers'), 'utf8');
     assert.ok(headers.includes('Strict-Transport-Security:'));
-    assert.equal(headers.includes('ricfio90'), false);
+    assert.ok(headers.includes('X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex'));
+    assert.ok(headers.includes('! Cache-Control'));
+    assert.ok(headers.includes('Cache-Control: no-cache, no-store, must-revalidate'));
 
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'public/manifest.webmanifest'), 'utf8'));
     assert.equal(manifest.lang, 'it');
@@ -576,13 +582,342 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
 
     const sw = fs.readFileSync(path.join(root, 'public/sw.js'), 'utf8');
     assert.ok(sw.includes("url.pathname.startsWith('/api/')"));
+    assert.ok(sw.includes("url.pathname.startsWith('/__/')"));
 
     const robots = fs.readFileSync(path.join(root, 'public/robots.txt'), 'utf8');
+    assert.ok(robots.includes('Disallow: /api/'));
+    assert.ok(robots.includes('User-agent: GPTBot'));
     assert.ok(robots.includes('Disallow: /'));
 
     for (const png of ['icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png', 'og-image.png']) {
       const stat = fs.statSync(path.join(root, 'public', png));
       assert.ok(stat.size > 500, `Expected non-empty PNG asset public/${png}`);
     }
+  });
+});
+
+describe('20. Complete Delisting, Worker Hardening, Firestore Sanitization & Stability', () => {
+  it('enforces complete delisting across sitemap, HTML, headers, firebase.json, and all Worker responses', async () => {
+    const root = process.cwd();
+    assert.equal(fs.existsSync(path.join(root, 'public/sitemap.xml')), false, 'public/sitemap.xml must be deleted');
+
+    const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex"'));
+    assert.ok(indexHtml.includes('name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex"'));
+    assert.equal(indexHtml.includes('rel="canonical"'), false, 'canonical must be removed while delisted');
+    assert.equal(indexHtml.includes('og:url'), false, 'OpenGraph discovery tags must be removed while delisted');
+
+    const fbJson = fs.readFileSync(path.join(root, 'firebase.json'), 'utf8');
+    assert.ok(fbJson.includes('noindex, nofollow, noarchive, nosnippet, noimageindex'));
+
+    // Worker /sitemap.xml must return 410 Gone with X-Robots-Tag even when ASSETS binding is present
+    const sitemapRes = await worker.fetch(
+      new Request('https://arcanevault.example/sitemap.xml', { method: 'GET' }),
+      { ASSETS: { fetch: async () => new Response('<html>SPA</html>', { status: 200 }) } }
+    );
+    assert.equal(sitemapRes.status, 410);
+    assert.ok(sitemapRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+
+    // Every Worker response (200 status, 403 origin, 404 unknown, 405 method, 204 OPTIONS, 500 unhandled) must emit X-Robots-Tag
+    const statusRes = await worker.fetch(
+      new Request('https://arcanevault.example/api/ai/status', {
+        method: 'GET',
+        headers: { Origin: 'https://arcanevault.example' },
+      }),
+      {}
+    );
+    assert.ok(statusRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+    const statusBody = (await statusRes.json()) as Record<string, unknown>;
+    assert.equal('model' in statusBody, false, 'Unauthenticated /api/ai/status must not expose internal model names');
+
+    const forbiddenRes = await worker.fetch(
+      new Request('https://arcanevault.example/api/ai/deck-review', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+      }),
+      {}
+    );
+    assert.equal(forbiddenRes.status, 403);
+    assert.ok(forbiddenRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+
+    const notFoundRes = await worker.fetch(
+      new Request('https://arcanevault.example/api/does-not-exist', {
+        method: 'GET',
+        headers: { Origin: 'https://arcanevault.example' },
+      }),
+      {}
+    );
+    assert.equal(notFoundRes.status, 404);
+    assert.ok(notFoundRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+
+    const errorBoundaryRes = await worker.fetch(
+      new Request('https://arcanevault.example/app', { method: 'GET' }),
+      {
+        ASSETS: {
+          fetch: async () => {
+            throw new Error('simulated assets failure');
+          },
+        },
+      }
+    );
+    assert.equal(errorBoundaryRes.status, 500);
+    assert.ok(errorBoundaryRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+  });
+
+  it('prevents Worker KV quota burn on 400 errors, uses 1 KV write per valid AI call, fails closed without FIREBASE_PROJECT_ID, and proxies /__/auth/*', async () => {
+    const origFetch = globalThis.fetch;
+    const { token, jwk } = await createSignedFirebaseJwt({ email_verified: true, sub: 'uid_quota_guard' });
+    let kvPuts = 0;
+    const kvMap = new Map<string, string>();
+    const mockKv = {
+      get: async (k: string) => kvMap.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kvPuts++;
+        kvMap.set(k, v);
+      },
+    };
+
+    let proxiedAuthUrl = '';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('securetoken@system.gserviceaccount.com')) {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
+        return new Response(
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      verdict: 'Ok',
+                      strategySummary: 'Solid',
+                      strengths: ['A'],
+                      weaknesses: ['B'],
+                      swaps: [],
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('.firebaseapp.com/__/auth/')) {
+        proxiedAuthUrl = url;
+        return new Response('<html>auth handler</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      // 1. Fail-closed when FIREBASE_PROJECT_ID is omitted (no legacy project fallback)
+      const noProjRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-review', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ deck: { cards: ['1x Sol Ring'] } }),
+        }),
+        { GEMINI_API_KEY: 'secret', RATE_LIMIT_KV: mockKv }
+      );
+      assert.equal(noProjRes.status, 503);
+      assert.equal(kvPuts, 0);
+
+      const env = {
+        FIREBASE_PROJECT_ID: 'prod-vault-project',
+        GEMINI_API_KEY: 'secret',
+        AI_DAILY_LIMIT: '1',
+        RATE_LIMIT_KV: mockKv,
+      };
+
+      // 2. Malformed JSON (400) must NOT burn daily KV quota
+      const badJsonRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-review', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: '{broken-json',
+        }),
+        env
+      );
+      assert.equal(badJsonRes.status, 400);
+      assert.equal(kvPuts, 0, 'Malformed 400 request must not write to KV or consume daily quota');
+
+      // 3. Valid call succeeds and performs EXACTLY 1 KV write (not 4)
+      const okRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-review', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ deck: { name: 'Deck', format: 'Commander', cards: ['1x Sol Ring'] } }),
+        }),
+        env
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(kvPuts, 1, 'Expected exactly 1 KV write per valid AI request');
+
+      // 4. Same-origin /__/auth/* reverse proxy forwards to configured firebaseapp.com with X-Robots-Tag
+      const authProxyRes = await worker.fetch(
+        new Request('https://arcanevault.example/__/auth/handler?state=abc', { method: 'GET' }),
+        { FIREBASE_PROJECT_ID: 'arcane-vault-prod' }
+      );
+      assert.equal(authProxyRes.status, 200);
+      assert.equal(proxiedAuthUrl, 'https://arcane-vault-prod.firebaseapp.com/__/auth/handler?state=abc');
+      assert.ok(authProxyRes.headers.get('X-Robots-Tag')?.includes('noindex, nofollow, noarchive'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('clamps Card/Wishlist/Deck fields to firestore.rules bounds (including Infinity), preserves FieldValue in stripUndefined, and verifies hardened rules/CSS/SW', () => {
+    const root = process.cwd();
+    const clampedCard = sanitizeCardForFirestore({
+      id: 'bad/id',
+      name: 'X'.repeat(300),
+      setCode: 'cmm',
+      foil: false,
+      condition: 'NM',
+      qty: 50000,
+      priceEur: Infinity,
+      initialPrice: Number('1e309'),
+      cmc: Infinity,
+      image: 'http://insecure.example/img.png',
+      notes: 'N'.repeat(3000),
+      tags: Array.from({ length: 80 }, (_, i) => `tag_${i}`),
+      albumId: 'album_main',
+      addedAt: Date.now(),
+    });
+    assert.equal(clampedCard.name.length, 200);
+    assert.equal(clampedCard.qty, 9999);
+    assert.equal(clampedCard.priceEur, 0);
+    assert.equal(clampedCard.initialPrice, undefined);
+    assert.equal(clampedCard.cmc, undefined);
+    assert.equal(clampedCard.image, undefined);
+    assert.equal(clampedCard.notes?.length, 2000);
+    assert.equal(clampedCard.tags?.length, 50);
+
+    const clampedWish = sanitizeWishlistForFirestore({
+      id: 'w1',
+      name: 'Y'.repeat(250),
+      qty: 99999,
+      priceEur: 99_999_999,
+      targetPriceEur: Infinity,
+      wishlistId: 'wish_main',
+      notes: 'M'.repeat(2500),
+      addedAt: Date.now(),
+    });
+    assert.equal(clampedWish.name.length, 200);
+    assert.equal(clampedWish.qty, 9999);
+    assert.equal(clampedWish.priceEur, 10_000_000);
+    assert.equal(clampedWish.targetPriceEur, undefined);
+    assert.equal(clampedWish.notes?.length, 2000);
+
+    const clampedDeck = sanitizeDeckForFirestore(
+      makeDeck({
+        name: 'D'.repeat(200),
+        description: 'Z'.repeat(5000),
+        coverImage: 'http://cleartext.example/a.jpg',
+        mainboard: Array.from({ length: 550 }, (_, i) => makeCard({ id: `c_${i}`, name: `Card ${i}`, qty: 5000 })),
+      })
+    );
+    assert.equal(clampedDeck.name.length, 150);
+    assert.equal(clampedDeck.description?.length, 4000);
+    assert.equal(clampedDeck.coverImage, undefined);
+    assert.equal(clampedDeck.mainboard.length, 500);
+    assert.equal(clampedDeck.mainboard[0].qty, 999);
+
+    // stripUndefined preserves non-plain class instances (e.g. Firestore FieldValue / serverTimestamp)
+    class FakeFieldValue {
+      _methodName = 'serverTimestamp';
+    }
+    const sentinel = new FakeFieldValue();
+    const cleaned = stripUndefined({ updatedAt: sentinel, dropMe: undefined });
+    assert.equal(cleaned.updatedAt, sentinel);
+    assert.equal('dropMe' in cleaned, false);
+
+    // Vault suggestion dedup merges oracleText and image instead of dropping one
+    const monoWhite = makeDeck({
+      format: 'Commander',
+      colorIdentity: ['W'],
+      commander: makeCard({ name: 'Giada, Font of Hope', colorIdentity: ['W'], isCommander: true }),
+      mainboard: [],
+    });
+    const dupVault: CardRecord[] = [
+      {
+        id: 'v1',
+        name: 'Swords to Plowshares',
+        setCode: 'CMR',
+        typeLine: 'Instant',
+        manaCost: '{W}',
+        cmc: 1,
+        colors: ['W'],
+        colorIdentity: ['W'],
+        oracleText: 'Exile target creature. Its controller gains life equal to its power.',
+        image: undefined,
+        foil: false,
+        condition: 'NM',
+        qty: 1,
+        priceEur: 1,
+        albumId: 'album_main',
+        addedAt: Date.now(),
+      },
+      {
+        id: 'v2',
+        name: 'Swords to Plowshares',
+        setCode: 'ICE',
+        typeLine: 'Instant',
+        manaCost: '{W}',
+        cmc: 1,
+        colors: ['W'],
+        colorIdentity: ['W'],
+        oracleText: '',
+        image: 'https://cards.scryfall.io/normal/front/s/t/stp.jpg',
+        foil: false,
+        condition: 'NM',
+        qty: 2,
+        priceEur: 1,
+        albumId: 'album_main',
+        addedAt: Date.now(),
+      },
+    ];
+    const remSuggestions = findVaultSuggestionsForNeed(monoWhite, dupVault, { role: 'removal' });
+    const stp = remSuggestions.find((x) => x.name === 'Swords to Plowshares');
+    assert.ok(stp, 'Merged duplicate card must retain oracleText to match removal role');
+    assert.equal(stp.image, 'https://cards.scryfall.io/normal/front/s/t/stp.jpg');
+    assert.equal(stp.ownedQty, 3);
+
+    // Verify hardened firestore.rules, CSS layer override fix, and Service Worker offline fallback
+    const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8');
+    assert.ok(rules.includes('affectedKeys().hasOnly(profileMetaAllowedKeys())'));
+    assert.ok(rules.includes('isValidOptionalHttpsUrl'));
+    assert.equal(rules.includes('https?://'), false, 'Cleartext http:// URL regex must not remain in firestore.rules');
+    assert.match(rules, /isValidActivityLog[\s\S]*'expireAt'[\s\S]*data\.expireAt is timestamp/);
+    assert.equal(rules.includes("!('expireAt' in data)"), false, 'activity_logs.expireAt must be mandatory');
+
+    const css = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
+    assert.ok(css.includes('.av-hit-expand:not(.absolute):not(.fixed)'));
+
+    const sw = fs.readFileSync(path.join(root, 'public/sw.js'), 'utf8');
+    assert.ok(sw.includes('status: 503'), 'Service Worker must return valid offline Response fallback');
   });
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Plus,
@@ -91,7 +91,13 @@ export const DecksPage: React.FC = () => {
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
-    fetchOfficialGameChangers().then((s) => setGcSet(s));
+    let alive = true;
+    fetchOfficialGameChangers().then((s) => {
+      if (alive) setGcSet(s);
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const commanderDeckSigs = useMemo(
@@ -167,6 +173,7 @@ export const DecksPage: React.FC = () => {
   const [fColor, setFColor] = useState('#a855f7');
   const [fDeckIds, setFDeckIds] = useState<string[]>([]);
   const [savingFolder, setSavingFolder] = useState(false);
+  const createdFolderRef = useRef<DeckFolder | null>(null);
 
   // New Deck + Integrated Commander Picker + Optional Import Form
   const [name, setName] = useState('');
@@ -318,6 +325,7 @@ export const DecksPage: React.FC = () => {
   };
 
   const openFolderModal = (folder: DeckFolder | null) => {
+    createdFolderRef.current = null;
     setEditingFolder(folder);
     setFName(folder?.name || '');
     setFDesc(folder?.description || '');
@@ -331,26 +339,39 @@ export const DecksPage: React.FC = () => {
     if (!fName.trim() || savingFolder) return;
     setSavingFolder(true);
     try {
-      if (editingFolder) {
+      const targetExisting = editingFolder || createdFolderRef.current;
+      if (targetExisting) {
         await updateDeckFolder(
-          { ...editingFolder, name: fName.trim(), description: fDesc.trim(), color: fColor },
+          {
+            ...targetExisting,
+            name: fName.trim().slice(0, 80),
+            description: fDesc.trim().slice(0, 300),
+            color: fColor,
+          },
           fDeckIds
         );
-        addToast(`Cartella "${fName.trim()}" aggiornata!`, 'success');
+        addToast(
+          editingFolder
+            ? `Cartella "${fName.trim().slice(0, 80)}" aggiornata!`
+            : `Cartella "${fName.trim().slice(0, 80)}" creata!`,
+          'success'
+        );
       } else {
         const created = await addDeckFolder({
-          name: fName.trim(),
-          description: fDesc.trim(),
+          name: fName.trim().slice(0, 80),
+          description: fDesc.trim().slice(0, 300),
           color: fColor,
         });
+        createdFolderRef.current = created;
         if (fDeckIds.length) {
           await updateDeckFolder(created, fDeckIds);
         }
         addToast(`Cartella "${created.name}" creata!`, 'success');
       }
+      createdFolderRef.current = null;
       setFolderModalOpen(false);
-    } catch (err) {
-      addToast((err as Error).message || 'Errore salvataggio cartella mazzi.', 'error');
+    } catch {
+      // Error toast already emitted by useVaultStore
     } finally {
       setSavingFolder(false);
     }
@@ -472,7 +493,7 @@ export const DecksPage: React.FC = () => {
         name: finalName,
         format,
         folderId: folderId || undefined,
-        description: description.trim(),
+        description: description.trim().slice(0, 4000),
         colorIdentity: colorIdentity.length ? colorIdentity : undefined,
         coverImage: commander?.image || mainboard[0]?.image,
         commander,
@@ -480,18 +501,20 @@ export const DecksPage: React.FC = () => {
         mainboard,
         sideboard,
         maybeboard,
-        customGroups: Array.from(groupSet).map((g, i) => ({
-          id: generateId('cg'),
-          name: g,
-          color: ['#10b981', '#38bdf8', '#f43f5e', '#a855f7', '#fbbf24'][i % 5],
-        })),
+        customGroups: Array.from(groupSet)
+          .slice(0, 100)
+          .map((g, i) => ({
+            id: generateId('cg'),
+            name: g.slice(0, 60),
+            color: ['#10b981', '#38bdf8', '#f43f5e', '#a855f7', '#fbbf24'][i % 5],
+          })),
       });
 
       setNewModal(false);
       addToast(`Mazzo "${created.name}" creato e salvato!`, 'success');
-      navigate(`/decks/${created.id}`);
-    } catch (err) {
-      addToast((err as Error).message || 'Errore durante la creazione del mazzo.', 'error');
+      navigate(`/decks/${encodeURIComponent(created.id)}`);
+    } catch {
+      // Error toast already emitted by useVaultStore.createDeck
     } finally {
       setCreating(false);
     }
@@ -750,7 +773,7 @@ export const DecksPage: React.FC = () => {
                 }}
                 className="vault-panel rounded-2xl overflow-hidden hover:border-indigo-500/50 transition flex flex-col"
               >
-                <Link to={`/decks/${d.id}`} className="relative h-40 bg-slate-900 overflow-hidden block group">
+                <Link to={`/decks/${encodeURIComponent(d.id)}`} className="relative h-40 bg-slate-900 overflow-hidden block group">
                   <img
                     src={cover || getFallbackCardSvg(d.name)}
                     alt={d.name}
@@ -816,8 +839,8 @@ export const DecksPage: React.FC = () => {
                           onChange={async (e) => {
                             try {
                               await saveDeck({ ...d, folderId: e.target.value || undefined });
-                            } catch (err) {
-                              addToast((err as Error).message || 'Errore spostamento mazzo.', 'error');
+                            } catch {
+                              // Error toast already emitted by useVaultStore.saveDeck
                             }
                           }}
                           className="px-2 py-1 mobile-tablet:py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-slate-300 max-w-[110px] mobile-tablet:max-w-[140px]"
@@ -831,7 +854,7 @@ export const DecksPage: React.FC = () => {
                         </select>
                       )}
                       <Link
-                        to={`/decks/${d.id}`}
+                        to={`/decks/${encodeURIComponent(d.id)}`}
                         className="px-3 py-1.5 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 font-semibold"
                       >
                         Apri
@@ -846,8 +869,8 @@ export const DecksPage: React.FC = () => {
                             onConfirm: async () => {
                               try {
                                 await deleteDeck(d.id);
-                              } catch (err) {
-                                addToast((err as Error).message || 'Errore eliminazione mazzo.', 'error');
+                              } catch {
+                                // Error toast already emitted by useVaultStore.deleteDeck
                               } finally {
                                 setConfirmState(null);
                               }
@@ -1103,6 +1126,7 @@ export const DecksPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione / Note</label>
               <input
                 type="text"
+                maxLength={4000}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Strategia, combo principali, piano di gioco..."
@@ -1198,6 +1222,7 @@ export const DecksPage: React.FC = () => {
               <input
                 type="text"
                 required
+                maxLength={80}
                 autoFocus={!isTouchDevice}
                 value={fName}
                 onChange={(e) => setFName(e.target.value)}
@@ -1210,6 +1235,7 @@ export const DecksPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione</label>
               <input
                 type="text"
+                maxLength={300}
                 value={fDesc}
                 onChange={(e) => setFDesc(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"

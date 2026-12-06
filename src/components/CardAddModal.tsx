@@ -229,48 +229,63 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     if (saving) return;
     setSaving(true);
     try {
-      const tags = tagsRaw
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
+      const tags = Array.from(
+        new Set(
+          tagsRaw
+            .split(',')
+            .map((t) => t.trim().slice(0, 60))
+            .filter(Boolean)
+        )
+      ).slice(0, 50);
+      const safeQty = Math.max(1, Math.min(9999, Math.round(Number(qty) || 1)));
 
       if (entryMode === 'manual') {
-        if (!mName.trim()) {
+        const cleanName = mName.trim().slice(0, 200);
+        if (!cleanName) {
           addToast('Inserisci il nome della carta.', 'warning');
           return;
         }
-        const priceVal = Math.max(0, parseFloat(mPrice.replace(',', '.')) || 0);
-        const cmcVal = Math.max(0, Number(mCmc) || 0);
+        const parsedManualPrice = parseFloat(mPrice.replace(',', '.'));
+        const priceVal =
+          Number.isFinite(parsedManualPrice) && parsedManualPrice >= 0
+            ? Math.min(10_000_000, parsedManualPrice)
+            : 0;
+        const parsedCmc = Number(mCmc);
+        const cmcVal =
+          Number.isFinite(parsedCmc) && parsedCmc >= 0 ? Math.min(1_000_000, parsedCmc) : 0;
         const targetVal = parseFloat(targetPrice.replace(',', '.'));
-        const safeTarget = Number.isFinite(targetVal) && targetVal > 0 ? targetVal : undefined;
+        const safeTarget =
+          Number.isFinite(targetVal) && targetVal > 0
+            ? Math.min(10_000_000, targetVal)
+            : undefined;
         if (target === 'collection') {
           await addCard({
-            name: mName.trim(),
-            setCode: (mSet.trim() || 'CUST').toUpperCase(),
-            typeLine: mType,
+            name: cleanName,
+            setCode: (mSet.trim() || 'CUST').toUpperCase().slice(0, 20),
+            typeLine: mType.slice(0, 200),
             rarity: mRarity,
             cmc: cmcVal,
             foil,
             condition,
             language,
-            qty: Math.max(1, qty),
+            qty: safeQty,
             priceEur: priceVal,
             initialPrice: priceVal,
             albumId: albumId || albums[0]?.id || 'album_main',
             tags,
           });
-          addToast(`Aggiunta ${qty}x ${mName.trim()} manualmente!`, 'success');
+          addToast(`Aggiunta ${safeQty}x ${cleanName} manualmente!`, 'success');
         } else {
           await addWishlistItem({
-            name: mName.trim(),
-            setCode: (mSet.trim() || 'CUST').toUpperCase(),
-            typeLine: mType,
+            name: cleanName,
+            setCode: (mSet.trim() || 'CUST').toUpperCase().slice(0, 20),
+            typeLine: mType.slice(0, 200),
             rarity: mRarity,
             cmc: cmcVal,
             foil,
             condition,
             language,
-            qty: Math.max(1, qty),
+            qty: safeQty,
             priceEur: priceVal,
             initialPrice: priceVal,
             targetPriceEur: safeTarget,
@@ -278,7 +293,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
             wishlistId: wishlistId || wishlists[0]?.id || 'wish_main',
             priority: 'media',
           });
-          addToast(`Aggiunta ${qty}x ${mName.trim()} alla Wishlist!`, 'success');
+          addToast(`Aggiunta ${safeQty}x ${cleanName} alla Wishlist!`, 'success');
         }
         setMName('');
         resetCardOptions();
@@ -290,7 +305,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       const parsedCustom = parseFloat(customPrice.replace(',', '.'));
       const priceVal =
         Number.isFinite(parsedCustom) && parsedCustom >= 0
-          ? parsedCustom
+          ? Math.min(10_000_000, parsedCustom)
           : extractScryfallPriceEur(selected, foil, priceSettings);
       if (target === 'collection') {
         const base = scryfallToCardBase(selected, foil, priceSettings);
@@ -299,21 +314,24 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           albumId: albumId || albums[0]?.id || 'album_main',
           condition,
           language,
-          qty: Math.max(1, qty),
+          qty: safeQty,
           priceEur: priceVal,
           initialPrice: priceVal,
           tags,
         });
-        addToast(`Aggiunta ${qty}x ${selected.name} (${selected.set.toUpperCase()}) in Collezione`, 'success');
+        addToast(`Aggiunta ${safeQty}x ${selected.name} (${selected.set.toUpperCase()}) in Collezione`, 'success');
       } else {
         const base = scryfallToWishlistBase(
           selected,
           wishlistId || wishlists[0]?.id || 'wish_main',
-          Math.max(1, qty),
+          safeQty,
           priceSettings
         );
         const parsedTarget = parseFloat(targetPrice.replace(',', '.'));
-        const safeTarget = Number.isFinite(parsedTarget) && parsedTarget > 0 ? parsedTarget : undefined;
+        const safeTarget =
+          Number.isFinite(parsedTarget) && parsedTarget > 0
+            ? Math.min(10_000_000, parsedTarget)
+            : undefined;
         await addWishlistItem({
           ...base,
           foil,
@@ -324,7 +342,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           targetPriceEur: safeTarget,
           tags,
         });
-        addToast(`Aggiunta ${qty}x ${selected.name} alla Wishlist`, 'success');
+        addToast(`Aggiunta ${safeQty}x ${selected.name} alla Wishlist`, 'success');
       }
       setSelected(null);
       setQuery('');
@@ -433,6 +451,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   <input
                     type="text"
                     required
+                    maxLength={200}
                     value={mName}
                     onChange={(e) => setMName(e.target.value)}
                     placeholder="Es. Fulmine / Lightning Bolt"
@@ -478,6 +497,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   <input
                     type="number"
                     min={0}
+                    max={1000000}
                     value={mCmc}
                     onChange={(e) => setMCmc(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
@@ -489,6 +509,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                     type="number"
                     step="0.01"
                     min="0"
+                    max="10000000"
                     value={mPrice}
                     onChange={(e) => setMPrice(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"

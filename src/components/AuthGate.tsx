@@ -40,6 +40,8 @@ function buildShuffledIndices(length: number, avoidFirst?: number): number[] {
 export const AuthGate: React.FC = () => {
   const enterDemoMode = useVaultStore((s) => s.enterDemoMode);
   const addToast = useVaultStore((s) => s.addToast);
+  const authRedirectError = useVaultStore((s) => s.authRedirectError);
+  const setAuthRedirectError = useVaultStore((s) => s.setAuthRedirectError);
 
   const [deckOrder, setDeckOrder] = useState<number[]>(() => buildShuffledIndices(MTG_LORE_QUOTES.length));
   const posRef = useRef<number>(0);
@@ -78,11 +80,13 @@ export const AuthGate: React.FC = () => {
     setConfirmPassword('');
     setShowPassword(false);
     setError(null);
+    setAuthRedirectError(null);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setAuthRedirectError(null);
 
     if (mode === 'register') {
       if (password.length < 8) {
@@ -117,6 +121,7 @@ export const AuthGate: React.FC = () => {
 
   const handleGoogle = async () => {
     setError(null);
+    setAuthRedirectError(null);
     setLoading(true);
     try {
       const signedInUser = await loginWithGoogle();
@@ -195,12 +200,12 @@ export const AuthGate: React.FC = () => {
           </div>
         )}
 
-        {error && (
+        {(error || authRedirectError) && (
           <div
             role="alert"
             className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 leading-relaxed"
           >
-            {error}
+            {error || authRedirectError}
           </div>
         )}
 

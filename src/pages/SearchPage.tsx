@@ -183,7 +183,7 @@ export const SearchPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [flippedIds, setFlippedIds] = useState<Set<string>>(new Set());
-  const [addingCardKey, setAddingCardKey] = useState<string | null>(null);
+  const [addingCardKeys, setAddingCardKeys] = useState<Set<string>>(() => new Set());
   const [modalCard, setModalCard] = useState<ScryfallCard | null>(null);
   const searchReqIdRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
@@ -1054,11 +1054,11 @@ export const SearchPage: React.FC = () => {
               <div className="grid grid-cols-3 gap-1 pt-1">
                 <button
                   type="button"
-                  disabled={addingCardKey === `vault:${c.id}`}
+                  disabled={addingCardKeys.has(`vault:${c.id}`)}
                   onClick={async () => {
                     const key = `vault:${c.id}`;
-                    if (addingCardKey === key) return;
-                    setAddingCardKey(key);
+                    if (addingCardKeys.has(key)) return;
+                    setAddingCardKeys((prev) => new Set(prev).add(key));
                     try {
                       await addCard({
                         ...scryfallToCardBase(c, false, priceSettings),
@@ -1068,10 +1068,14 @@ export const SearchPage: React.FC = () => {
                         qty: 1,
                       });
                       addToast(`"${c.name}" aggiunta in Collezione!`, 'success');
-                    } catch (err) {
-                      addToast((err as Error).message || 'Errore aggiunta in Collezione.', 'error');
+                    } catch {
+                      // Error toast already emitted by useVaultStore.addCard
                     } finally {
-                      setAddingCardKey((cur) => (cur === key ? null : cur));
+                      setAddingCardKeys((prev) => {
+                        const next = new Set(prev);
+                        next.delete(key);
+                        return next;
+                      });
                     }
                   }}
                   className="py-1.5 mobile-tablet:py-2 phone:flex-col rounded-lg bg-indigo-600/25 hover:bg-indigo-600/45 disabled:opacity-50 text-indigo-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
@@ -1080,11 +1084,11 @@ export const SearchPage: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={addingCardKey === `wish:${c.id}`}
+                  disabled={addingCardKeys.has(`wish:${c.id}`)}
                   onClick={async () => {
                     const key = `wish:${c.id}`;
-                    if (addingCardKey === key) return;
-                    setAddingCardKey(key);
+                    if (addingCardKeys.has(key)) return;
+                    setAddingCardKeys((prev) => new Set(prev).add(key));
                     try {
                       await addWishlistItem({
                         ...scryfallToWishlistBase(
@@ -1096,10 +1100,14 @@ export const SearchPage: React.FC = () => {
                         language: mapScryfallLang(c.lang, flagItalianOnly ? 'IT' : 'EN'),
                       });
                       addToast(`"${c.name}" aggiunta alla Wishlist!`, 'success');
-                    } catch (err) {
-                      addToast((err as Error).message || 'Errore aggiunta in Wishlist.', 'error');
+                    } catch {
+                      // Error toast already emitted by useVaultStore.addWishlistItem
                     } finally {
-                      setAddingCardKey((cur) => (cur === key ? null : cur));
+                      setAddingCardKeys((prev) => {
+                        const next = new Set(prev);
+                        next.delete(key);
+                        return next;
+                      });
                     }
                   }}
                   className="py-1.5 mobile-tablet:py-2 phone:flex-col rounded-lg bg-amber-500/15 hover:bg-amber-500/30 disabled:opacity-50 text-amber-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
@@ -1109,11 +1117,11 @@ export const SearchPage: React.FC = () => {
                 {decks.length > 0 ? (
                   <button
                     type="button"
-                    disabled={addingCardKey === `deck:${c.id}`}
+                    disabled={addingCardKeys.has(`deck:${c.id}`)}
                     onClick={async () => {
                       const key = `deck:${c.id}`;
-                      if (addingCardKey === key) return;
-                      setAddingCardKey(key);
+                      if (addingCardKeys.has(key)) return;
+                      setAddingCardKeys((prev) => new Set(prev).add(key));
                       try {
                         await addCardToDeck(
                           targetDeckId || decks[0].id,
@@ -1121,10 +1129,14 @@ export const SearchPage: React.FC = () => {
                           'mainboard'
                         );
                         addToast(`"${c.name}" aggiunta al mazzo!`, 'success');
-                      } catch (err) {
-                        addToast((err as Error).message || 'Errore aggiunta al mazzo.', 'error');
+                      } catch {
+                        // Error toast already emitted by useVaultStore.addCardToDeck
                       } finally {
-                        setAddingCardKey((cur) => (cur === key ? null : cur));
+                        setAddingCardKeys((prev) => {
+                          const next = new Set(prev);
+                          next.delete(key);
+                          return next;
+                        });
                       }
                     }}
                     className="py-1.5 mobile-tablet:py-2 phone:flex-col rounded-lg bg-purple-500/20 hover:bg-purple-500/35 disabled:opacity-50 text-purple-200 text-[10px] font-semibold flex items-center justify-center gap-0.5 cursor-pointer"

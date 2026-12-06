@@ -1039,7 +1039,9 @@ export const CompanionPage: React.FC = () => {
                     return (
                       <div
                         className="absolute inset-0 bg-cover bg-center opacity-20 pointer-events-none"
-                        style={{ backgroundImage: `url("${safeBackdrop.replace(/"/g, '%22')}")` }}
+                        style={{
+                          backgroundImage: `url("${safeBackdrop.replace(/\\/g, '%5C').replace(/"/g, '%22')}")`,
+                        }}
                       />
                     );
                   })()}
@@ -1129,6 +1131,7 @@ export const CompanionPage: React.FC = () => {
                           <label className="block text-[10px] text-slate-400 mb-1">Nome Giocatore</label>
                           <input
                             type="text"
+                            maxLength={60}
                             value={p.name}
                             onChange={(e) => updatePlayer(p.id, (cur) => ({ ...cur, name: e.target.value }))}
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"

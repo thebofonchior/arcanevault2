@@ -250,9 +250,15 @@ export function findVaultSuggestionsForNeed(
       uniqueVault.set(k, { card: c, totalQty: c.qty || 1 });
     } else {
       prev.totalQty += c.qty || 1;
-      if ((!prev.card.oracleText && c.oracleText) || (!prev.card.image && c.image)) {
-        prev.card = c;
-      }
+      prev.card = {
+        ...prev.card,
+        oracleText: prev.card.oracleText || c.oracleText,
+        image: prev.card.image || c.image,
+        imageBack: prev.card.imageBack || c.imageBack,
+        typeLine: prev.card.typeLine || c.typeLine,
+        manaCost: prev.card.manaCost || c.manaCost,
+        legalities: prev.card.legalities || c.legalities,
+      };
     }
   }
 
@@ -539,8 +545,10 @@ export async function fetchScryfallSuggestionPageForNeed(
   const existingCounts = buildDeckCountsMap(deck);
   const ownedMap = new Map<string, number>();
   for (const c of collection) {
-    const k = normalizeCardName(c.name);
-    ownedMap.set(k, (ownedMap.get(k) || 0) + (c.qty || 1));
+    const qty = c.qty || 1;
+    for (const k of getCardNameKeys(c.name)) {
+      ownedMap.set(k, (ownedMap.get(k) || 0) + qty);
+    }
   }
 
   const out: SmartCardSuggestion[] = [];
@@ -557,7 +565,7 @@ export async function fetchScryfallSuggestionPageForNeed(
     const maxAllowed = basic ? Infinity : isRestricted ? 1 : rule.maxCopies;
     if (!basic && inDeck >= maxAllowed) continue;
     const payload = scryfallToDeckCard(sc, 1, priceSettings);
-    const ownedQty = ownedMap.get(norm) || 0;
+    const ownedQty = Math.max(ownedMap.get(norm) || 0, ownedMap.get(frontNorm) || 0);
     const roles = inferCardStrategicRoles(payload);
     const rankStr = sc.edhrec_rank ? `EDHREC #${sc.edhrec_rank.toLocaleString('it-IT')}` : 'Popolare su Scryfall';
 

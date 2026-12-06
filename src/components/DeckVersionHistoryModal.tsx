@@ -200,6 +200,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                 <div className="font-semibold text-indigo-300">Salva Snapshot Corrente</div>
                 <input
                   type="text"
+                  maxLength={80}
                   value={verLabel}
                   onChange={(e) => setVerLabel(e.target.value)}
                   placeholder="Etichetta (es. v2.1 Torneo)"
@@ -207,6 +208,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                 />
                 <input
                   type="text"
+                  maxLength={300}
                   value={verNote}
                   onChange={(e) => setVerNote(e.target.value)}
                   placeholder="Note sulle modifiche..."

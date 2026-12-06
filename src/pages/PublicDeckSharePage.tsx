@@ -10,12 +10,11 @@ import { useVaultStore } from '../store/useVaultStore';
 import { ManaCost, OracleText } from '../components/ManaSymbol';
 import { StackedBarChart } from '../components/SvgCharts';
 import { LegalFooter } from '../components/LegalFooter';
-import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 export const PublicDeckSharePage: React.FC = () => {
   const { shareId } = useParams<{ shareId: string }>();
   const navigate = useNavigate();
-  const { isMobileOrTablet } = useDeviceMode();
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
   const createDeck = useVaultStore((s) => s.createDeck);
@@ -32,6 +31,8 @@ export const PublicDeckSharePage: React.FC = () => {
   const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const previewPanelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(previewCard), previewPanelRef);
 
   useEffect(() => {
     let alive = true;
@@ -193,11 +194,10 @@ export const PublicDeckSharePage: React.FC = () => {
     }
   };
 
-  const openPreviewOnTouch = (card: DeckCard) => {
+  const openPreviewCard = (card: DeckCard) => {
     setPreviewCard(card);
     setPreviewFlipped(false);
   };
-  void isMobileOrTablet;
 
   return (
     <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] text-slate-100 p-4 sm:p-6">
@@ -313,19 +313,18 @@ export const PublicDeckSharePage: React.FC = () => {
               </div>
               <div className="divide-y divide-slate-800/60 text-xs">
                 {commanders.map((c, idx) => (
-                  <div
+                  <button
                     key={`${c.id || c.name}_${idx}`}
-                    onClick={() => openPreviewOnTouch(c)}
-                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
-                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
-                    }`}
+                    type="button"
+                    onClick={() => openPreviewCard(c)}
+                    className="w-full text-left py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/5 active:bg-white/10 rounded-lg px-1 -mx-1 transition"
                   >
                     <span className="truncate">
                       <strong className="text-amber-300 mr-1.5">1x</strong>
                       <span className="text-white font-semibold">{c.name}</span>
                     </span>
                     <ManaCost cost={c.manaCost} size="xs" />
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -341,19 +340,18 @@ export const PublicDeckSharePage: React.FC = () => {
               </div>
               <div className="divide-y divide-slate-800/60 text-xs">
                 {cards.map((c, idx) => (
-                  <div
+                  <button
                     key={`${c.id || c.name}_${idx}`}
-                    onClick={() => openPreviewOnTouch(c)}
-                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
-                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
-                    }`}
+                    type="button"
+                    onClick={() => openPreviewCard(c)}
+                    className="w-full text-left py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/5 active:bg-white/10 rounded-lg px-1 -mx-1 transition"
                   >
                     <span className="truncate">
                       <strong className="text-slate-300 mr-1.5">{c.qty}x</strong>
                       <span className="text-slate-100">{c.name}</span>
                     </span>
                     <ManaCost cost={c.manaCost} size="xs" />
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -369,19 +367,18 @@ export const PublicDeckSharePage: React.FC = () => {
               </div>
               <div className="divide-y divide-slate-800/60 text-xs">
                 {sideboard.map((c, idx) => (
-                  <div
+                  <button
                     key={`${c.id || c.name}_${idx}`}
-                    onClick={() => openPreviewOnTouch(c)}
-                    className={`py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 ${
-                      isMobileOrTablet ? 'cursor-pointer active:bg-white/5 rounded-lg px-1 -mx-1' : ''
-                    }`}
+                    type="button"
+                    onClick={() => openPreviewCard(c)}
+                    className="w-full text-left py-1.5 mobile-tablet:py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/5 active:bg-white/10 rounded-lg px-1 -mx-1 transition"
                   >
                     <span className="truncate">
                       <strong className="text-slate-300 mr-1.5">{c.qty}x</strong>
                       <span className="text-slate-100">{c.name}</span>
                     </span>
                     <ManaCost cost={c.manaCost} size="xs" />
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -402,7 +399,11 @@ export const PublicDeckSharePage: React.FC = () => {
             }}
             className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
           >
-            <div className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
+            <div
+              ref={previewPanelRef}
+              tabIndex={-1}
+              className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel"
+            >
               <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
                 <h3 className="font-display text-base font-bold text-white truncate">
                   {previewCard.name}

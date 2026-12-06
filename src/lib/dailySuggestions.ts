@@ -8,7 +8,7 @@ import {
   findResolvedCard,
   type ScryfallCard,
 } from './scryfall';
-import { normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
+import { createTimeoutSignal, normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
 
 export interface DailyCardItem {
   id: string;
@@ -341,10 +341,16 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
       const collected: DailyCardItem[] = [];
       // 3 pages (~525 cards) with Scryfall-compliant 95ms spacing and 12s timeout
       for (const p of [1, 2, 3]) {
-        const res = await fetch(
-          `https://api.scryfall.com/cards/search?q=game%3Apaper+f%3Acommander+-t%3Aland+eur%3E%3D0.5&order=edhrec&page=${p}`,
-          { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
-        );
+        const timeout = createTimeoutSignal(12000);
+        let res: Response;
+        try {
+          res = await fetch(
+            `https://api.scryfall.com/cards/search?q=game%3Apaper+f%3Acommander+-t%3Aland+eur%3E%3D0.5&order=edhrec&page=${p}`,
+            { headers: { Accept: 'application/json' }, signal: timeout.signal }
+          );
+        } finally {
+          timeout.cleanup();
+        }
         if (!res.ok) break;
         const json = await res.json();
         if (Array.isArray(json.data)) {
@@ -452,10 +458,16 @@ export async function loadDailyComboPool(): Promise<DailyComboItem[]> {
       try {
         const results: DailyComboItem[] = [];
         for (const off of offsets) {
-          const res = await fetch(
-            `${base}?limit=100&offset=${off}&ordering=-popularity&q=legal%3Acommander`,
-            { signal: AbortSignal.timeout(12000) }
-          );
+          const timeout = createTimeoutSignal(12000);
+          let res: Response;
+          try {
+            res = await fetch(
+              `${base}?limit=100&offset=${off}&ordering=-popularity&q=legal%3Acommander`,
+              { signal: timeout.signal }
+            );
+          } finally {
+            timeout.cleanup();
+          }
           const ct = (res.headers.get('content-type') || '').toLowerCase();
           if (!res.ok || !ct.includes('application/json')) break;
           const json = await res.json();

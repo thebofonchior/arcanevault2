@@ -60,7 +60,7 @@ const ACTIVITY_ALLOWED_KEYS = new Set([...ACTIVITY_REQUIRED_KEYS, 'detail', 'exp
 describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
   it('authorizes admin strictly via verified Custom Claims without hardcoded personal emails', async () => {
     // Zero personal emails hardcoded by default
-    assert.equal(isAdminEmail('ricfio90@gmail.com'), false);
+    assert.equal(isAdminEmail('owner@example.com'), false);
     assert.equal(isAdminEmail('other@gmail.com'), false);
     assert.equal(isAdminEmail(null), false);
 

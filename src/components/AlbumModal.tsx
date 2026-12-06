@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
 import type { Album, CardRecord } from '../types/mtg';
 import { useVaultStore } from '../store/useVaultStore';
@@ -55,9 +55,13 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     return () => window.removeEventListener('keydown', onKey);
   }, [open, saving, onClose]);
 
+  const deferredImportText = useDeferredValue(importText);
   const parsedPreview = useMemo(
-    () => (open && importText.trim() ? parseImportContentAuto(importText, importFileName) : null),
-    [open, importText, importFileName]
+    () =>
+      open && deferredImportText.trim()
+        ? parseImportContentAuto(deferredImportText, importFileName)
+        : null,
+    [open, deferredImportText, importFileName]
   );
 
   if (!open) return null;
@@ -122,16 +126,18 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           }
           return {
             id: generateId('card'),
-            name: p.name,
-            setCode: p.setCode || '???',
+            name: (p.name || 'Carta').trim().slice(0, 200) || 'Carta',
+            setCode: (p.setCode || '???').slice(0, 20),
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
             language: p.language || 'IT',
-            qty: p.qty,
+            qty: Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1))),
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
             albumId: targetId,
+            ...(p.notes?.trim() ? { notes: p.notes.trim().slice(0, 2000) } : {}),
+            ...(p.customGroups?.length ? { tags: p.customGroups.slice(0, 50) } : {}),
             addedAt: Date.now(),
           };
         });
@@ -188,6 +194,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             <input
               type="text"
               required
+              maxLength={80}
               autoFocus={!isTouchDevice}
               disabled={saving}
               value={name}
@@ -201,6 +208,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             <label className="block text-slate-400 mb-1">Descrizione (opzionale)</label>
             <input
               type="text"
+              maxLength={300}
               disabled={saving}
               value={description}
               onChange={(e) => setDescription(e.target.value)}

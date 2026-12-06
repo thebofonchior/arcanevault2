@@ -1,31 +1,28 @@
 # Arcane Vault 2.0
 
-Applicazione web per la gestione di collezioni, wishlist e deckbuilding di **Magic: The Gathering**, realizzata con React, TypeScript, Vite, Tailwind CSS e Firebase (Hosting, Authentication e Cloud Firestore).
+Applicazione web per la gestione di collezioni, wishlist, deckbuilding avanzato e partite dal vivo di **Magic: The Gathering**, realizzata con React, TypeScript, Vite, Tailwind CSS, **Cloudflare Workers (Static Assets + API Proxy)** e **Firebase** (Authentication e Cloud Firestore).
 
 ---
 
 ## Prerequisiti
 
-Prima di iniziare, assicurati di avere installato:
-
-- **Node.js** (v18 o superiore, consigliata LTS) e **npm**
-- **Firebase CLI** (installabile globalmente oppure eseguibile tramite `npx`):
-
-```bash
-npm install -g firebase-tools
-```
+- **Node.js** (v22+ consigliata) e **npm**
+- **Wrangler CLI** (per deploy su Cloudflare Workers: `npx wrangler`)
+- **Firebase CLI** (per deploy delle regole Firestore: `npx firebase-tools`)
 
 ---
 
 ## Installazione e sviluppo locale
 
-1. Installa le dipendenze del progetto:
+1. Installa le dipendenze:
 
 ```bash
 npm install
 ```
 
-2. Avvia il server di sviluppo locale:
+2. Copia `.env.example` in `.env.local` e compila le variabili `VITE_FIREBASE_*` del tuo progetto Firebase (`arcane-vault-prod` o ambiente dev). L'app non contiene credenziali di fallback hardcoded.
+
+3. Avvia il server di sviluppo:
 
 ```bash
 npm run dev
@@ -33,122 +30,54 @@ npm run dev
 
 ---
 
-## Configurazione Firebase (opzionale)
+## Configurazione Firebase & Firestore
 
-Il progetto è già collegato al progetto Firebase di default (`test-3f434`) definito in `.firebaserc`, con configurazione di fallback in `src/lib/firebase.ts`.
+Nella **Firebase Console** (progetto configurato in `.firebaserc`):
 
-Se vuoi puntare a un **altro progetto Firebase**:
-
-1. Aggiorna l'ID progetto in `.firebaserc` (oppure usa `firebase use <PROJECT_ID>`).
-2. Crea un file `.env.local` nella root del progetto con le credenziali della tua Web App Firebase:
-
-```env
-VITE_FIREBASE_API_KEY=...
-VITE_FIREBASE_AUTH_DOMAIN=...
-VITE_FIREBASE_PROJECT_ID=...
-VITE_FIREBASE_STORAGE_BUCKET=...
-VITE_FIREBASE_MESSAGING_SENDER_ID=...
-VITE_FIREBASE_APP_ID=...
-VITE_FIREBASE_MEASUREMENT_ID=...
-```
-
-3. Nella **Firebase Console** verifica che siano attivi:
-   - **Authentication → Sign-in method**: *Email/Password* e *Google*
-   - **Authentication → Settings → Authorized domains**: aggiungi il dominio di produzione se usi un dominio personalizzato
-   - **Firestore Database**: database inizializzato
+1. **Authentication → Sign-in method**: abilita *Email/Password* e *Google*.
+2. **Authentication → Settings → Authorized domains**: registra il dominio di produzione (`arcanevault2.arcanevault-app.workers.dev` o dominio custom).
+3. **Cloud Firestore**:
+   - Pubblica le regole di sicurezza con:
+     ```bash
+     firebase deploy --only firestore:rules
+     ```
+   - Abilita la **Firestore TTL Policy** sul campo `expireAt` della collezione `activity_logs` per garantire la cancellazione automatica dei log diagnostici opt-in dopo 14 giorni.
+4. **Ruolo Admin**: l'accesso alla dashboard `/admin` è controllato tramite Firebase Auth Custom Claim `admin: true` (nessuna email hardcoded).
 
 ---
 
-## Build di produzione
+## Deploy su Cloudflare Workers (Frontend + API Same-Origin)
 
-Per eseguire il controllo dei tipi TypeScript (`tsc -b`) e generare il bundle ottimizzato nella cartella `dist/`:
+L'applicazione frontend (`dist/`) e il proxy API (`/api/ai/*`, `/api/spellbook/*`, `/__/auth/*`) sono serviti same-origin tramite `wrangler.jsonc` e `proxy/spellbook-worker.js`.
+
+1. Configura il secret Gemini sul Worker (mai nel repository):
 
 ```bash
+npx wrangler secret put GEMINI_API_KEY
+```
+
+2. Esegui test e build di produzione:
+
+```bash
+npm test
 npm run build
 ```
 
-Puoi verificare localmente il risultato della build prima del deploy con:
+3. Effettua il deploy su Cloudflare Workers:
 
 ```bash
-npm run preview
-```
-
----
-
-## Deploy su Firebase
-
-### 1. Accesso a Firebase CLI
-
-Effettua il login con il tuo account Google (necessario solo la prima volta):
-
-```bash
-firebase login
-```
-
-Verifica di essere sul progetto corretto:
-
-```bash
-firebase use
-```
-
-*(Per cambiare progetto: `firebase use <PROJECT_ID>`.)*
-
-### 2. Build e deploy completo (Hosting + Regole Firestore)
-
-Esegui sempre la build prima di pubblicare, poi lancia il deploy:
-
-```bash
-npm run build
-firebase deploy
-```
-
-Questo comando pubblica:
-- i file statici della cartella `dist/` su **Firebase Hosting** (con rewrite SPA su `/index.html` configurato in `firebase.json`);
-- le regole di sicurezza definite in `firestore.rules` su **Cloud Firestore**.
-
-### 3. Deploy parziale (solo Hosting o solo Firestore Rules)
-
-Se hai modificato solo il frontend:
-
-```bash
-npm run build
-firebase deploy --only hosting
-```
-
-Se hai modificato solo `firestore.rules`:
-
-```bash
-firebase deploy --only firestore:rules
-```
-
-### 4. Anteprima su canale temporaneo (opzionale)
-
-Per testare una build online su un URL temporaneo prima di pubblicarla in produzione:
-
-```bash
-npm run build
-firebase hosting:channel:deploy preview
+npx wrangler deploy
 ```
 
 ---
 
-## Proxy Rilevatore Combo (Commander Spellbook in produzione)
+## Stato Delisting (Private Beta)
 
-L'API `https://backend.commanderspellbook.com/find-my-combos/` autorizza via CORS solo `http://localhost:*` e alcuni domini partner: quando l'app è pubblicata su Firebase Hosting (`*.web.app`), le chiamate dirette dal browser vengono bloccate per CORS (l'app passa automaticamente al motore combo locale integrato).
-
-Per riattivare la scansione live completa (35.000+ combo) in produzione **gratuitamente**:
-
-1. Vai su [Cloudflare Workers](https://dash.cloudflare.com) → **Workers & Pages** → **Create Worker**.
-2. Incolla il contenuto di `proxy/spellbook-worker.js` e clicca **Deploy**.
-3. Aggiungi l'URL del Worker in `.env.production` (già configurato di default nel progetto):
-   ```env
-   VITE_SPELLBOOK_PROXY_URL=https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/
-   ```
-4. Ricompila e pubblica su Firebase Hosting:
-   ```bash
-   npm run build
-   firebase deploy --only hosting
-   ```
+Il sito è configurato per rimanere **completamente delistato** dai motori di ricerca:
+- `public/_headers`, `firebase.json` e **tutte** le risposte del Worker Cloudflare emettono `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`.
+- `index.html` imposta `<meta name="robots">` e `<meta name="googlebot">` con le medesime direttive e omette `canonical`/OpenGraph.
+- `public/sitemap.xml` è rimosso e il Worker risponde `410 Gone` a `/sitemap.xml` (evitando il fallback SPA 200).
+- `public/robots.txt` consente ai crawler di ricerca di leggere gli header `noindex` per la rimozione attiva di eventuali URL residui, bloccando al contempo `/api/`, `/__/` e i principali bot di scraping/addestramento AI.
 
 ---
 
@@ -158,9 +87,8 @@ Per riattivare la scansione live completa (35.000+ combo) in produzione **gratui
 | --- | --- |
 | `npm install` | Installa le dipendenze |
 | `npm run dev` | Avvia l'app in modalità sviluppo |
+| `npm test` | Esegue la suite completa di test unitari, sicurezza e delisting |
 | `npm run build` | Type-check TypeScript + build produzione in `dist/` |
 | `npm run preview` | Anteprima locale della cartella `dist/` |
-| `firebase login` | Autenticazione su Firebase CLI |
-| `firebase deploy` | Pubblica Hosting e regole Firestore |
-| `firebase deploy --only hosting` | Pubblica solo il frontend su Firebase Hosting |
-| `firebase deploy --only firestore:rules` | Pubblica solo le regole di sicurezza Firestore |
+| `npx wrangler deploy` | Pubblica frontend Static Assets + Worker API su Cloudflare |
+| `firebase deploy --only firestore:rules` | Pubblica le regole di sicurezza Firestore |

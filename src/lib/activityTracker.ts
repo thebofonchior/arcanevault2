@@ -544,6 +544,23 @@ export async function deleteActivityLogsOlderThan(cutoffMs: number, maxBatches =
   return totalDeleted;
 }
 
+export async function deleteAllActivityLogs(maxBatches = 25): Promise<number> {
+  let totalDeleted = 0;
+  for (let pass = 0; pass < maxBatches; pass++) {
+    const q = query(collection(db, 'activity_logs'), limit(400));
+    const snap = await getDocs(q);
+    if (!snap.docs.length) break;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+    totalDeleted += snap.docs.length;
+    if (snap.docs.length < 400) break;
+  }
+  return totalDeleted;
+}
+
 export async function deleteUserPresenceDoc(uid: string): Promise<void> {
   if (!uid) return;
   await deleteDoc(doc(db, 'user_presence', uid));

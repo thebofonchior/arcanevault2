@@ -18,12 +18,30 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'firebase-auth': ['firebase/app', 'firebase/auth'],
-          'firebase-firestore': ['firebase/firestore'],
-          vendor: ['react', 'react-dom', 'react-router-dom', 'zustand', 'lucide-react']
-        }
-      }
-    }
-  }
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, '/');
+          if (!norm.includes('/node_modules/')) return undefined;
+          if (norm.includes('/@firebase/firestore') || norm.includes('/firebase/firestore')) {
+            return 'firebase-firestore';
+          }
+          if (norm.includes('/@firebase/') || norm.includes('/firebase/')) {
+            return 'firebase-auth';
+          }
+          if (norm.includes('/lucide-react/')) {
+            return 'icons';
+          }
+          if (
+            norm.includes('/react/') ||
+            norm.includes('/react-dom/') ||
+            norm.includes('/scheduler/') ||
+            norm.includes('/react-router') ||
+            norm.includes('/zustand/')
+          ) {
+            return 'vendor';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

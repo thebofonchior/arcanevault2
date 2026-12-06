@@ -186,6 +186,15 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card?.id, wishlistItem?.id]);
 
+  // Keep quickDeckId synchronized when decks hydrate or change while the modal is open
+  useEffect(() => {
+    if (!decks.length) {
+      setQuickDeckId('');
+    } else if (!quickDeckId || !decks.some((d) => d.id === quickDeckId)) {
+      setQuickDeckId(decks[0].id);
+    }
+  }, [decks, quickDeckId]);
+
   // Keyboard shortcuts: Escape to close, ArrowLeft / ArrowRight to browse cards
   useEffect(() => {
     if (!active) return;
@@ -254,21 +263,32 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     if (busy) return;
     setBusy(true);
     try {
-      const tags = tagsRaw
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
+      const tags = Array.from(
+        new Set(
+          tagsRaw
+            .split(',')
+            .map((t) => t.trim().slice(0, 60))
+            .filter(Boolean)
+        )
+      ).slice(0, 50);
+      const safeQty = Math.max(1, Math.min(9999, Math.round(Number(qty) || 1)));
+      const safeNotes = notes.slice(0, 2000);
       const parsedPrice = parseFloat(priceEur.replace(',', '.'));
-      const priceNum = Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 0;
+      const priceNum =
+        Number.isFinite(parsedPrice) && parsedPrice >= 0 ? Math.min(10_000_000, parsedPrice) : 0;
       const parsedInit = parseFloat(initialPrice.replace(',', '.'));
-      const initNum = Number.isFinite(parsedInit) && parsedInit >= 0 ? parsedInit : priceNum;
+      const initNum =
+        Number.isFinite(parsedInit) && parsedInit >= 0 ? Math.min(10_000_000, parsedInit) : priceNum;
       const parsedTarget = parseFloat(targetPriceEur.replace(',', '.'));
-      const targetNum = Number.isFinite(parsedTarget) && parsedTarget > 0 ? parsedTarget : undefined;
+      const targetNum =
+        Number.isFinite(parsedTarget) && parsedTarget > 0
+          ? Math.min(10_000_000, parsedTarget)
+          : undefined;
 
       if (card) {
         await updateCard({
           ...card,
-          qty: Math.max(1, qty),
+          qty: safeQty,
           foil,
           condition,
           language,
@@ -277,7 +297,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           initialPrice: initNum,
           pricesSnapshot: activeSnap,
           tags,
-          notes,
+          notes: safeNotes,
           image: activeImage,
           imageBack: activeImageBack,
           setCode: activeSet,
@@ -292,7 +312,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       } else if (wishlistItem) {
         await updateWishlistItem({
           ...wishlistItem,
-          qty: Math.max(1, qty),
+          qty: safeQty,
           foil,
           condition,
           language,
@@ -302,7 +322,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           targetPriceEur: targetNum,
           pricesSnapshot: activeSnap,
           tags,
-          notes,
+          notes: safeNotes,
           image: activeImage,
           imageBack: activeImageBack,
           setCode: activeSet,
@@ -787,8 +807,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   <input
                     type="number"
                     min={1}
+                    max={9999}
                     value={qty}
-                    onChange={(e) => setQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    onChange={(e) => setQty(Math.max(1, Math.min(9999, parseInt(e.target.value, 10) || 1)))}
                     className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                   />
                 </div>
@@ -931,6 +952,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <label className="block text-xs text-slate-400 mb-1">Note</label>
                 <textarea
                   rows={2}
+                  maxLength={2000}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"

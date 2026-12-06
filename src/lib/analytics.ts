@@ -1,5 +1,6 @@
 import type { DeckCard, DeckFormat, DeckRecord } from '../types/mtg';
 import {
+  createTimeoutSignal,
   getCardCustomGroups,
   getPrimaryCardTypeLabel,
   inferCardStrategicRole,
@@ -1581,7 +1582,13 @@ export async function fetchOfficialGameChangers(forceRefresh = false): Promise<S
         while (url && pages < 10) {
           pages++;
           if (!url.startsWith('https://api.scryfall.com/')) break;
-          const res: Response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+          const timeout = createTimeoutSignal(12000);
+          let res: Response;
+          try {
+            res = await fetch(url, { signal: timeout.signal });
+          } finally {
+            timeout.cleanup();
+          }
           if (!res.ok) {
             throw new Error(`Scryfall GC HTTP ${res.status}`);
           }

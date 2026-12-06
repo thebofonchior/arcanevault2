@@ -101,7 +101,8 @@ export const CollectionPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeckId, setBulkDeckId] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [addingUnownedKey, setAddingUnownedKey] = useState<string | null>(null);
+  const [addingUnownedKeys, setAddingUnownedKeys] = useState<Set<string>>(() => new Set());
+  const [busyQtyCardIds, setBusyQtyCardIds] = useState<Set<string>>(() => new Set());
 
   // Modals
   const [inspectCardId, setInspectCardId] = useState<string | null>(null);
@@ -513,8 +514,12 @@ export const CollectionPage: React.FC = () => {
 
   const handleQuickAddUnowned = async (sc: ScryfallCard, isFoil: boolean) => {
     const busyKey = `${sc.id}:${isFoil ? '1' : '0'}`;
-    if (addingUnownedKey === busyKey) return;
-    setAddingUnownedKey(busyKey);
+    if (addingUnownedKeys.has(busyKey)) return;
+    setAddingUnownedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(busyKey);
+      return next;
+    });
     try {
       const base = scryfallToCardBase(sc, isFoil, priceSettings);
       await addCard({
@@ -525,10 +530,14 @@ export const CollectionPage: React.FC = () => {
         qty: 1,
       });
       addToast(`"${sc.name}"${isFoil ? ' (Foil)' : ''} aggiunta alla Collezione!`, 'success');
-    } catch (err) {
-      addToast((err as Error).message || 'Errore aggiunta carta alla Collezione.', 'error');
+    } catch {
+      // Error toast already emitted by useVaultStore.addCard
     } finally {
-      setAddingUnownedKey((cur) => (cur === busyKey ? null : cur));
+      setAddingUnownedKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(busyKey);
+        return next;
+      });
     }
   };
 
@@ -683,6 +692,7 @@ export const CollectionPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={bulkBusy}
                 onClick={() =>
                   setConfirmState({
                     title: 'Svuota Carte Album',
@@ -693,21 +703,22 @@ export const CollectionPage: React.FC = () => {
                       try {
                         await clearAlbumCards(activeAlbumObj.id);
                         addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
-                      } catch (err) {
-                        addToast((err as Error).message || 'Errore svuotamento carte album.', 'error');
+                      } catch {
+                        // Error toast already emitted by store
                       } finally {
                         setBulkBusy(false);
                       }
                     },
                   })
                 }
-                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 cursor-pointer"
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Svuota Carte
               </button>
               {albums.length > 1 && (
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() =>
                     setConfirmState({
                       title: 'Elimina Album',
@@ -719,15 +730,15 @@ export const CollectionPage: React.FC = () => {
                           await deleteAlbum(activeAlbumObj.id);
                           setActiveAlbum('ALL');
                           setSearchParams({});
-                        } catch (err) {
-                          addToast((err as Error).message || 'Errore eliminazione album.', 'error');
+                        } catch {
+                          // Error toast already emitted by store
                         } finally {
                           setBulkBusy(false);
                         }
                       },
                     })
                   }
-                  className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs cursor-pointer"
+                  className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs disabled:opacity-40 cursor-pointer"
                 >
                   ✕ Elimina
                 </button>
@@ -1305,13 +1316,26 @@ export const CollectionPage: React.FC = () => {
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
-                          disabled={c.qty <= 1}
+                          disabled={c.qty <= 1 || busyQtyCardIds.has(c.id)}
                           onClick={async () => {
-                            if (c.qty <= 1) return;
+                            if (c.qty <= 1 || busyQtyCardIds.has(c.id)) return;
+                            setBusyQtyCardIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(c.id);
+                              return next;
+                            });
                             try {
-                              await updateCard({ ...c, qty: c.qty - 1 });
-                            } catch (err) {
-                              addToast((err as Error).message || 'Errore aggiornamento quantità.', 'error');
+                              const latest = useVaultStore.getState().collection.find((x) => x.id === c.id);
+                              if (!latest || latest.qty <= 1) return;
+                              await updateCard({ ...latest, qty: latest.qty - 1 });
+                            } catch {
+                              // Error toast already emitted by useVaultStore.updateCard
+                            } finally {
+                              setBusyQtyCardIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(c.id);
+                                return next;
+                              });
                             }
                           }}
                           className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
@@ -1321,14 +1345,29 @@ export const CollectionPage: React.FC = () => {
                         <span className="w-5 text-center font-bold">{c.qty}</span>
                         <button
                           type="button"
+                          disabled={c.qty >= 9999 || busyQtyCardIds.has(c.id)}
                           onClick={async () => {
+                            if (busyQtyCardIds.has(c.id)) return;
+                            setBusyQtyCardIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(c.id);
+                              return next;
+                            });
                             try {
-                              await updateCard({ ...c, qty: Math.min(9999, (c.qty || 1) + 1) });
-                            } catch (err) {
-                              addToast((err as Error).message || 'Errore aggiornamento quantità.', 'error');
+                              const latest = useVaultStore.getState().collection.find((x) => x.id === c.id);
+                              if (!latest) return;
+                              await updateCard({ ...latest, qty: Math.min(9999, (latest.qty || 1) + 1) });
+                            } catch {
+                              // Error toast already emitted by useVaultStore.updateCard
+                            } finally {
+                              setBusyQtyCardIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(c.id);
+                                return next;
+                              });
                             }
                           }}
-                          className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
                         >
                           +
                         </button>
@@ -1638,7 +1677,7 @@ export const CollectionPage: React.FC = () => {
                   <div className="grid grid-cols-2 gap-1 pt-0.5">
                     <button
                       type="button"
-                      disabled={addingUnownedKey === `${sc.id}:0`}
+                      disabled={addingUnownedKeys.has(`${sc.id}:0`)}
                       onClick={() => handleQuickAddUnowned(sc, false)}
                       className="py-1 mobile-tablet:py-2 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 disabled:opacity-50 text-indigo-100 text-[10px] font-semibold cursor-pointer"
                     >
@@ -1646,7 +1685,7 @@ export const CollectionPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      disabled={addingUnownedKey === `${sc.id}:1`}
+                      disabled={addingUnownedKeys.has(`${sc.id}:1`)}
                       onClick={() => handleQuickAddUnowned(sc, true)}
                       className="py-1 mobile-tablet:py-2 rounded-lg bg-fuchsia-600/25 hover:bg-fuchsia-600/45 disabled:opacity-50 text-fuchsia-200 text-[10px] font-semibold cursor-pointer"
                     >

@@ -85,8 +85,8 @@ function makeFakeJwt(kid: string): string {
   const now = Math.floor(Date.now() / 1000);
   const header = b64u({ alg: 'RS256', kid });
   const claims = b64u({
-    aud: 'test-3f434',
-    iss: 'https://securetoken.google.com/test-3f434',
+    aud: 'demo-test-project',
+    iss: 'https://securetoken.google.com/demo-test-project',
     sub: 'attacker-uid',
     auth_time: now - 10,
     exp: now + 3600,
@@ -140,17 +140,17 @@ describe('12. Cloudflare Worker Security & Proxy Hardening', () => {
     try {
       const statuses: number[] = [];
       for (let i = 0; i < 35; i++) {
-        const req = new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+        const req = new Request('https://arcanevault.example/api/ai/deck-review', {
           method: 'POST',
           headers: {
-            Origin: 'https://arcanevault2.ricfio90.workers.dev',
+            Origin: 'https://arcanevault.example',
             'CF-Connecting-IP': '198.51.100.77',
             Authorization: `Bearer ${makeFakeJwt(`bogus-kid-${i}`)}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ deck: { cards: [] } }),
         });
-        const res = await worker.fetch(req, { GEMINI_API_KEY: 'dummy' });
+        const res = await worker.fetch(req, { FIREBASE_PROJECT_ID: 'demo-test-project', GEMINI_API_KEY: 'dummy' });
         statuses.push(res.status);
       }
       assert.ok(statuses.includes(429), 'Pre-auth IP rate limit must return 429 on flood');
@@ -169,10 +169,10 @@ describe('12. Cloudflare Worker Security & Proxy Hardening', () => {
       })) as typeof fetch;
 
     try {
-      const req = new Request('https://arcanevault2.ricfio90.workers.dev/api/ai/deck-review', {
+      const req = new Request('https://arcanevault.example/api/ai/deck-review', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'CF-Connecting-IP': '198.51.100.88',
           'Content-Type': 'application/json',
         },
@@ -202,10 +202,10 @@ describe('12. Cloudflare Worker Security & Proxy Hardening', () => {
     }) as typeof fetch;
 
     try {
-      const req = new Request('https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/', {
+      const req = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
         method: 'POST',
         headers: {
-          Origin: 'https://arcanevault2.ricfio90.workers.dev',
+          Origin: 'https://arcanevault.example',
           'CF-Connecting-IP': '198.51.100.99',
           'Content-Type': 'application/json',
         },

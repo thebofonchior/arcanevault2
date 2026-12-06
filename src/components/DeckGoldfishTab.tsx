@@ -47,10 +47,14 @@ function isMdfcLand(card: DeckCard): boolean {
 
 function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
   const expanded: GoldfishCardInstance[] = [];
+  const MAX_SIM_CARDS = 600;
   for (const c of deck.mainboard) {
-    for (let i = 0; i < (c.qty || 1); i++) {
+    const copies = Math.max(1, Math.min(100, Math.round(Number(c.qty) || 1)));
+    for (let i = 0; i < copies; i++) {
+      if (expanded.length >= MAX_SIM_CARDS) break;
       expanded.push({ uid: `${c.id}_${i}_${Math.random().toString(36).slice(2, 7)}`, card: c });
     }
+    if (expanded.length >= MAX_SIM_CARDS) break;
   }
   for (let i = expanded.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -266,9 +270,10 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   const landsInHand = hand.filter((h) => isLandCard(h.card.typeLine) || isMdfcLand(h.card)).length;
   const spellsInHand = hand.length - landsInHand;
   const totalDeckPool = library.length + hand.length + battlefield.length + graveyard.length;
+  const maxMulligans = isCommanderFormat ? 7 : 6;
   const nextPenalty = isCommanderFormat ? Math.max(0, mulligans) : mulligans + 1;
   const nextMullSize = Math.min(totalDeckPool, Math.max(1, 7 - nextPenalty));
-  const canMulligan = totalDeckPool > 0 && (hand.length > 1 || (isCommanderFormat && mulligans === 0));
+  const canMulligan = totalDeckPool > 0 && mulligans < maxMulligans;
 
   return (
     <div className="space-y-4">
