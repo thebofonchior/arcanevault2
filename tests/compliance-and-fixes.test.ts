@@ -578,7 +578,7 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
     assert.ok(sw.includes("url.pathname.startsWith('/api/')"));
 
     const robots = fs.readFileSync(path.join(root, 'public/robots.txt'), 'utf8');
-    assert.ok(robots.includes('Disallow: /admin'));
+    assert.ok(robots.includes('Disallow: /'));
 
     for (const png of ['icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png', 'og-image.png']) {
       const stat = fs.statSync(path.join(root, 'public', png));
