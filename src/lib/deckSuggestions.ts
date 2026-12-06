@@ -2,6 +2,12 @@ import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/m
 import { FORMAT_RULES, getDeckColorIdentity } from './analytics';
 import type { BalanceCategoryKey } from './deckBalance';
 import {
+  buildSynergyScryfallClauses,
+  extractDeckSynergyProfile,
+  scoreCardSynergyWithProfile,
+  type DeckSynergyProfile,
+} from './deckSynergy';
+import {
   generateId,
   inferCardStrategicRoles,
   isBasicLandName,
@@ -35,6 +41,8 @@ export interface SmartCardSuggestion {
   image?: string;
   reason: string;
   roles: ExtendedStrategicRole[];
+  synergyTags?: string[];
+  synergyScore?: number;
 }
 
 const ROLE_TO_EXTENDED: Record<BalanceCategoryKey, ExtendedStrategicRole> = {
@@ -227,11 +235,17 @@ export function findVaultSuggestionsForNeed(
     limit?: number;
     excludeNames?: Iterable<string>;
     offset?: number;
+    prioritizeSynergy?: boolean;
+    synergyProfile?: DeckSynergyProfile;
   }
 ): SmartCardSuggestion[] {
   const limit = options?.limit ?? 14;
   const offset = Math.max(0, Math.floor(options?.offset ?? 0));
   const excludeSet = buildExclusionSet(options?.excludeNames);
+  const prioritizeSynergy = options?.prioritizeSynergy !== false;
+  const synergyProfile = prioritizeSynergy
+    ? options?.synergyProfile || extractDeckSynergyProfile(deck)
+    : null;
   const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const deckColors = getDeckColorIdentity(deck);
   const allowedColors = new Set(deckColors);
@@ -309,14 +323,21 @@ export function findVaultSuggestionsForNeed(
     const priceEur = Number(card.priceEur || 0);
     const rarityBonus =
       card.rarity === 'mythic' ? 12 : card.rarity === 'rare' ? 8 : card.rarity === 'uncommon' ? 4 : 1;
-    // Favor low-CMC, untapped lands, multi-role utility, and higher-value staples
-    let rankScore = rarityBonus + Math.min(25, priceEur * 1.4) + roles.length * 4;
+    const synMatch = synergyProfile ? scoreCardSynergyWithProfile(card, synergyProfile) : { score: 0, matchedLabels: [] };
+    // Favor deck-synergistic cards, low-CMC, untapped lands, multi-role utility, and staples
+    let rankScore = rarityBonus + Math.min(25, priceEur * 1.4) + roles.length * 4 + synMatch.score * 2.5;
     if (need.role === 'lands') {
       const entersTapped = /enters (the battlefield )?tapped/.test((card.oracleText || '').toLowerCase());
       rankScore += entersTapped ? -6 : 14;
       if (basic) rankScore -= 12;
     } else {
       rankScore += Math.max(0, 18 - cmc * 3.5);
+    }
+
+    if (synMatch.matchedLabels.length > 0 && need.role !== 'lands') {
+      reason = `Sinergia ${synMatch.matchedLabels.join(' · ')} — nel tuo Vault (${totalQty}x)`;
+    } else if (synMatch.matchedLabels.length > 0 && need.role === 'lands') {
+      reason = `${reason} · ${synMatch.matchedLabels[0]}`;
     }
 
     const deckCardPayload: Omit<DeckCard, 'id'> = {
@@ -358,6 +379,8 @@ export function findVaultSuggestionsForNeed(
         image: card.image,
         reason,
         roles,
+        synergyTags: synMatch.matchedLabels.length > 0 ? synMatch.matchedLabels : undefined,
+        synergyScore: synMatch.score > 0 ? synMatch.score : undefined,
       },
     });
   }
@@ -391,8 +414,12 @@ export function clearScryfallSuggestionCache(): void {
 export function buildScryfallSuggestionQuery(
   deck: DeckRecord,
   need: SuggestionNeed,
-  budgetMaxEur?: number | null
-): { primary: string; fallback: string } {
+  budgetMaxEur?: number | null,
+  options?: {
+    synergyMode?: boolean;
+    synergyProfile?: DeckSynergyProfile;
+  }
+): { primary: string; fallback: string; synergyPrimary?: string } {
   const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const deckColors = getDeckColorIdentity(deck);
 
@@ -410,6 +437,9 @@ export function buildScryfallSuggestionQuery(
   }
 
   const base = parts.join(' ');
+  const profile = options?.synergyMode ? options.synergyProfile || extractDeckSynergyProfile(deck) : null;
+  const synClauses = profile ? buildSynergyScryfallClauses(profile, need.role) : [];
+  const synExpr = synClauses.length > 0 ? `(${synClauses.slice(0, 2).join(' or ')})` : '';
 
   if (need.role === 'lands') {
     if (need.color) {
@@ -417,11 +447,13 @@ export function buildScryfallSuggestionQuery(
       return {
         primary: `${base} t:land -t:basic produces:${col}`,
         fallback: `${base} t:land -t:basic o:"{${need.color}}"`,
+        synergyPrimary: synExpr ? `${base} t:land -t:basic produces:${col} ${synExpr}` : undefined,
       };
     }
     return {
       primary: `${base} t:land -t:basic`,
       fallback: `${base} t:land`,
+      synergyPrimary: synExpr ? `${base} t:land -t:basic ${synExpr}` : undefined,
     };
   }
 
@@ -456,6 +488,7 @@ export function buildScryfallSuggestionQuery(
   return {
     primary: `${base} ${spec.otag}`,
     fallback: `${base} ${spec.fallback}`,
+    synergyPrimary: synExpr ? `${base} ${spec.otag} ${synExpr}` : undefined,
   };
 }
 
@@ -476,17 +509,27 @@ export async function fetchScryfallSuggestionPageForNeed(
     limit?: number;
     excludeNames?: Iterable<string>;
     signal?: AbortSignal;
+    synergyMode?: boolean;
+    synergyProfile?: DeckSynergyProfile;
   }
 ): Promise<ScryfallSuggestionPageResult> {
   const page = Math.max(1, Math.floor(options?.page ?? 1));
   const limit = options?.limit ?? Number.MAX_SAFE_INTEGER;
   const excludeSet = buildExclusionSet(options?.excludeNames);
   const priceSettings = options?.priceSettings || DEFAULT_PRICE_SETTINGS;
-  const { primary, fallback } = buildScryfallSuggestionQuery(deck, need, options?.budgetMaxEur);
+  const synergyMode = Boolean(options?.synergyMode);
+  const synergyProfile = options?.synergyProfile || extractDeckSynergyProfile(deck);
+  const { primary, fallback, synergyPrimary } = buildScryfallSuggestionQuery(deck, need, options?.budgetMaxEur, {
+    synergyMode,
+    synergyProfile,
+  });
+
+  const effectivePrimary = synergyMode && synergyPrimary ? synergyPrimary : primary;
+  const effectiveFallback = synergyMode && synergyPrimary ? primary : fallback;
 
   const now = Date.now();
-  const cacheKey = `${primary}::p${page}`;
-  const page1Cache = scryfallSuggestionCache.get(`${primary}::p1`);
+  const cacheKey = `${effectivePrimary}::p${page}`;
+  const page1Cache = scryfallSuggestionCache.get(`${effectivePrimary}::p1`);
   const preferFallback = Boolean(
     page > 1 && page1Cache && now - page1Cache.ts < SUGGESTION_CACHE_TTL_MS && page1Cache.usedFallback
   );
@@ -501,7 +544,7 @@ export async function fetchScryfallSuggestionPageForNeed(
     let usedFallback = preferFallback;
     if (!preferFallback) {
       try {
-        const res = await searchScryfall(primary, {
+        const res = await searchScryfall(effectivePrimary, {
           page,
           order: 'edhrec',
           unique: 'cards',
@@ -518,7 +561,7 @@ export async function fetchScryfallSuggestionPageForNeed(
     if (rawCards.length === 0 && !options?.signal?.aborted) {
       usedFallback = true;
       try {
-        const fbRes = await searchScryfall(fallback, {
+        const fbRes = await searchScryfall(effectiveFallback, {
           page,
           order: 'edhrec',
           unique: 'cards',
@@ -526,6 +569,23 @@ export async function fetchScryfallSuggestionPageForNeed(
         });
         rawCards = fbRes.data || [];
         hasMore = Boolean(fbRes.has_more);
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        rawCards = [];
+        hasMore = false;
+      }
+    }
+    if (rawCards.length === 0 && effectiveFallback !== fallback && !options?.signal?.aborted) {
+      usedFallback = true;
+      try {
+        const fbRes2 = await searchScryfall(fallback, {
+          page,
+          order: 'edhrec',
+          unique: 'cards',
+          signal: options?.signal,
+        });
+        rawCards = fbRes2.data || [];
+        hasMore = Boolean(fbRes2.has_more);
       } catch (err) {
         if (options?.signal?.aborted) throw err;
         rawCards = [];
@@ -567,7 +627,11 @@ export async function fetchScryfallSuggestionPageForNeed(
     const payload = scryfallToDeckCard(sc, 1, priceSettings);
     const ownedQty = Math.max(ownedMap.get(norm) || 0, ownedMap.get(frontNorm) || 0);
     const roles = inferCardStrategicRoles(payload);
+    const synMatch = scoreCardSynergyWithProfile(payload, synergyProfile);
     const rankStr = sc.edhrec_rank ? `EDHREC #${sc.edhrec_rank.toLocaleString('it-IT')}` : 'Popolare su Scryfall';
+    const baseReason = need.color
+      ? `Fonte ${COLOR_NAME_IT[need.color]} consigliata (${rankStr})`
+      : `Staple consigliata (${rankStr})`;
 
     out.push({
       id: `sf_${sc.id}`,
@@ -580,11 +644,18 @@ export async function fetchScryfallSuggestionPageForNeed(
       manaCost: payload.manaCost,
       typeLine: payload.typeLine,
       image: payload.image,
-      reason: need.color
-        ? `Fonte ${COLOR_NAME_IT[need.color]} consigliata (${rankStr})`
-        : `Staple consigliata (${rankStr})`,
+      reason:
+        synMatch.matchedLabels.length > 0
+          ? `Sinergia ${synMatch.matchedLabels.join(' · ')} (${rankStr})`
+          : baseReason,
       roles,
+      synergyTags: synMatch.matchedLabels.length > 0 ? synMatch.matchedLabels : undefined,
+      synergyScore: synMatch.score > 0 ? synMatch.score : undefined,
     });
+  }
+
+  if (synergyMode && out.length > 1) {
+    out.sort((a, b) => (b.synergyScore || 0) - (a.synergyScore || 0));
   }
 
   return { suggestions: out, page, hasMore };

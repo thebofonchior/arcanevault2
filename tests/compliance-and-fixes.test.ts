@@ -441,8 +441,11 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
       assert.equal(capturedGeminiUrl, 'https://generativelanguage.googleapis.com/v1/interactions');
       assert.equal(capturedHeaders['Api-Revision'], '2026-05-20');
       assert.equal(capturedBody.store, false);
-      assert.equal(capturedBody.model, 'gemini-3.5-flash-lite');
-      assert.equal('temperature' in ((capturedBody.generation_config as Record<string, unknown>) || {}), false);
+      assert.equal(capturedBody.model, 'gemini-4-hydrogen');
+      const genCfg = (capturedBody.generation_config as Record<string, unknown>) || {};
+      assert.equal('temperature' in genCfg, false);
+      assert.equal(genCfg.thinking_level, 'medium');
+      assert.equal(genCfg.max_output_tokens, 32768);
       assert.equal(resOk.headers.get('X-RateLimit-Remaining'), '0');
       assert.ok(kvMap.size > 0, 'Expected Cloudflare KV buckets to be persisted');
 

@@ -494,7 +494,10 @@ export function inferCardStrategicRoles(card: {
 
   // 5. Card Draw / Card Advantage
   const standardDraw =
-    /draw (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(text) ||
+    (/draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(text) &&
+      !/\b(?:an? opponent|each opponent|target opponent|opponents?) draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(
+        text
+      )) ||
     /whenever [^.\n]* draw a card/.test(text) ||
     /at the beginning of [^.\n]* draw (a|two|\d+) card/.test(text) ||
     /you may draw (a|two|three|x|\d+) card/.test(text) ||

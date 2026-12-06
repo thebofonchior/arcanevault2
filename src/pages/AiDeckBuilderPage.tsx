@@ -556,6 +556,11 @@ export const AiDeckBuilderPage: React.FC = () => {
         vaultMode,
         collection,
         priceSettings,
+        onProgress: (stageMsg) => {
+          if (mountedRef.current && reqId === genReqIdRef.current) {
+            setGenStageText(stageMsg);
+          }
+        },
       });
       if (!mountedRef.current || reqId !== genReqIdRef.current) return;
       setGenerated(res);
@@ -582,6 +587,7 @@ export const AiDeckBuilderPage: React.FC = () => {
         instruction: instr,
         collection,
         vaultMode,
+        archetype,
         priceSettings,
       });
       if (!mountedRef.current || reqId !== refineReqIdRef.current) return;
@@ -1699,6 +1705,11 @@ export const AiDeckBuilderPage: React.FC = () => {
                 <span className="text-emerald-300 font-semibold">
                   ✓ Verificato su Scryfall ({generated?.modelUsed})
                 </span>
+                {generated && (generated.stats.autoFilledNonLands || 0) > 0 && (
+                  <span className="text-indigo-300">
+                    • {generated.stats.autoFilledNonLands} magie/supporti integrati per ruolo (Vault/Scryfall)
+                  </span>
+                )}
                 {generated && generated.stats.autoFilledBasics > 0 && (
                   <span>
                     • {generated.stats.autoFilledBasics} terre base bilanciate automaticamente

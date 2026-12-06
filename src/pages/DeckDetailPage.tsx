@@ -2742,6 +2742,8 @@ export const DeckDetailPage: React.FC = () => {
           playabilityReport={report}
           bracketReport={bracketReport}
           balanceReport={balanceReport}
+          comboScan={comboScan}
+          gcSet={gcSet}
           archetype={balanceArchetype}
           onArchetypeChange={setBalanceArchetype}
           priceSettings={priceSettings}
