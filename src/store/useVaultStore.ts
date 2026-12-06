@@ -545,7 +545,10 @@ export interface VaultState {
   unpublishDeck: (deckId: string) => Promise<void>;
 
   // Backup / Restore / Reset
-  restoreJsonBackup: (rawJson: Record<string, unknown>) => Promise<{ cards: number; wishlist: number; decks: number }>;
+  restoreJsonBackup: (
+    rawJson: Record<string, unknown>,
+    onProgress?: (pct: number, label: string) => void
+  ) => Promise<{ cards: number; wishlist: number; decks: number }>;
   clearAllCollection: () => Promise<void>;
   loadDemoDataIntoVault: () => Promise<void>;
 }
@@ -2538,7 +2541,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
       trackActivity('deck', 'deck_unpublish', 'Disattivata condivisione mazzo', deck.format);
     },
 
-    restoreJsonBackup: async (rawJson) => {
+    restoreJsonBackup: async (rawJson, onProgress) => {
+      onProgress?.(5, 'Validazione e normalizzazione backup...');
       const validation = validateBackupPayload(rawJson);
       if (!validation.valid) {
         throw new Error(validation.reason || 'Backup JSON non valido.');
@@ -2562,17 +2566,44 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const normalized = normalizeBackupOrV1Data(rawJson, s.meta);
 
       if (s.user) {
+        const cardsTotal = hasCollection ? normalized.cards.length : 0;
+        const wishTotal = hasWishlist ? normalized.wishlist.length : 0;
+        const decksTotal = hasDecks ? normalized.decks.length : 0;
+        const totalDocs = cardsTotal + wishTotal + decksTotal;
+        let uploadedBase = 0;
+
+        const reportUpload = (doneInSection: number, label: string) => {
+          const pct =
+            totalDocs > 0
+              ? 10 + Math.round(((uploadedBase + doneInSection) / totalDocs) * 75)
+              : 85;
+          onProgress?.(Math.min(85, pct), label);
+        };
+
         // Safe write-before-delete order: upload ONLY sections present in backup, then prune obsolete IDs in those sections only!
         if (hasCollection && normalized.cards.length) {
-          await upsertCardsBatch(s.user.uid, normalized.cards);
+          reportUpload(0, `Caricamento collezione (0/${cardsTotal})...`);
+          await upsertCardsBatch(s.user.uid, normalized.cards, (done, total) => {
+            reportUpload(done, `Caricamento collezione (${done}/${total})...`);
+          });
+          uploadedBase += cardsTotal;
         }
         if (hasWishlist && normalized.wishlist.length) {
-          await upsertWishlistBatch(s.user.uid, normalized.wishlist);
+          reportUpload(0, `Caricamento wishlist (0/${wishTotal})...`);
+          await upsertWishlistBatch(s.user.uid, normalized.wishlist, (done, total) => {
+            reportUpload(done, `Caricamento wishlist (${done}/${total})...`);
+          });
+          uploadedBase += wishTotal;
         }
         if (hasDecks && normalized.decks.length) {
-          await upsertDecksBatch(s.user.uid, normalized.decks);
+          reportUpload(0, `Caricamento mazzi (0/${decksTotal})...`);
+          await upsertDecksBatch(s.user.uid, normalized.decks, (done, total) => {
+            reportUpload(done, `Caricamento mazzi (${done}/${total})...`);
+          });
+          uploadedBase += decksTotal;
         }
         if (hasMeta) {
+          onProgress?.(88, 'Salvataggio profilo e impostazioni...');
           await saveProfileMeta(s.user.uid, normalized.meta);
         }
 
@@ -2589,14 +2620,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
           const deckIds = new Set(normalized.decks.map((d) => d.id));
           pruneOps.push(deleteObsoleteSubcollectionDocs(s.user.uid, 'decks', deckIds));
         }
-        if (pruneOps.length) await Promise.all(pruneOps);
+        if (pruneOps.length) {
+          onProgress?.(92, 'Pulizia dati precedenti su Cloud...');
+          await Promise.all(pruneOps);
+        }
 
         // Clean up orphaned public deck shares only if decks were replaced
         if (oldShareIds.length) {
+          onProgress?.(96, 'Aggiornamento link condivisi...');
           await Promise.all(oldShareIds.map((sid) => deletePublicDeckShareDoc(sid, true)));
         }
       }
 
+      onProgress?.(98, 'Aggiornamento Vault locale...');
       const cleanMeta = stripUndefined(normalized.meta);
       const cleanCards = stripUndefined(normalized.cards);
       const cleanWishlist = stripUndefined(normalized.wishlist);
@@ -2619,6 +2655,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         'backup_restore',
         `Ripristinato backup JSON (${restoredCards} carte, ${restoredDecks} mazzi)`
       );
+      onProgress?.(100, 'Ripristino completato!');
       return {
         cards: restoredCards,
         wishlist: restoredWish,

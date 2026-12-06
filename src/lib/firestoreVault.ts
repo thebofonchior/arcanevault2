@@ -8,6 +8,7 @@ import {
   setDoc,
   deleteDoc,
   writeBatch,
+  type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from './firebase';
@@ -78,6 +79,96 @@ export function stripUndefined<T>(obj: T): T {
 
 const MAX_PRICE_EUR = 10_000_000;
 const MAX_CMC = 1_000_000;
+const utf8Encoder = new TextEncoder();
+
+export const MAX_JSON_BACKUP_MB = 200;
+export const MAX_JSON_BACKUP_BYTES = MAX_JSON_BACKUP_MB * 1024 * 1024;
+export const FIRESTORE_MAX_CARD_BATCH_OPS = 400;
+export const FIRESTORE_MAX_DECK_BATCH_OPS = 25;
+export const FIRESTORE_MAX_BATCH_BYTES = Math.floor(3.5 * 1024 * 1024);
+
+export function shouldFlushFirestoreBatch(
+  currentOps: number,
+  currentBytes: number,
+  nextItemBytes: number,
+  maxOps = FIRESTORE_MAX_CARD_BATCH_OPS,
+  maxBytes = FIRESTORE_MAX_BATCH_BYTES
+): boolean {
+  return currentOps > 0 && (currentOps >= maxOps || currentBytes + nextItemBytes > maxBytes);
+}
+
+export function chunkItemsByBatchLimits<T>(
+  items: T[],
+  estimateBytes: (item: T) => number,
+  maxOps = FIRESTORE_MAX_CARD_BATCH_OPS,
+  maxBytes = FIRESTORE_MAX_BATCH_BYTES
+): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const itemBytes = Math.max(1, estimateBytes(item));
+    if (shouldFlushFirestoreBatch(current.length, currentBytes, itemBytes, maxOps, maxBytes)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+function estimateFirestorePayloadBytes(payload: unknown): number {
+  try {
+    return utf8Encoder.encode(JSON.stringify(payload)).byteLength + 256;
+  } catch {
+    return 16 * 1024;
+  }
+}
+
+async function commitSanitizedSubcollectionBatches<T>(
+  uid: string,
+  subcol: 'cards' | 'wishlist' | 'decks',
+  items: T[],
+  prepare: (item: T) => { id: string; payload: DocumentData },
+  maxOps: number,
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
+  if (items.length === 0) return;
+
+  let batch = writeBatch(db);
+  let batchOps = 0;
+  let batchBytes = 0;
+  let committed = 0;
+
+  for (const item of items) {
+    const { id, payload } = prepare(item);
+    const itemBytes = estimateFirestorePayloadBytes(payload);
+    if (shouldFlushFirestoreBatch(batchOps, batchBytes, itemBytes, maxOps, FIRESTORE_MAX_BATCH_BYTES)) {
+      await batch.commit();
+      committed += batchOps;
+      onProgress?.(committed, items.length);
+      batch = writeBatch(db);
+      batchOps = 0;
+      batchBytes = 0;
+    }
+    batch.set(doc(db, 'users', uid, subcol, id), payload);
+    batchOps++;
+    batchBytes += itemBytes;
+  }
+
+  if (batchOps > 0) {
+    await batch.commit();
+    committed += batchOps;
+    onProgress?.(committed, items.length);
+  }
+}
 
 function clampFiniteNonNeg(val: unknown, max: number, fallback = 0): number {
   const n = Number(val);
@@ -417,7 +508,7 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
   let candidate: DeckRecord = { ...deck, versions: compactVersions };
   while (candidate.versions && candidate.versions.length > 0) {
     try {
-      const size = new TextEncoder().encode(JSON.stringify(candidate)).byteLength;
+      const size = utf8Encoder.encode(JSON.stringify(candidate)).byteLength;
       if (size <= MAX_DOC_BYTES) break;
     } catch {
       break;
@@ -653,18 +744,23 @@ export async function upsertCard(uid: string, card: CardRecord): Promise<void> {
   await setDoc(ref, stripUndefined(safe));
 }
 
-export async function upsertCardsBatch(uid: string, cards: CardRecord[]): Promise<void> {
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < cards.length; i += CHUNK_SIZE) {
-    const slice = cards.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const c of slice) {
-      const safe = sanitizeCardForFirestore({ ...c, updatedAt: Date.now() });
-      const ref = doc(db, 'users', uid, 'cards', safe.id);
-      batch.set(ref, stripUndefined(safe));
-    }
-    await batch.commit();
-  }
+export async function upsertCardsBatch(
+  uid: string,
+  cards: CardRecord[],
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
+  const now = Date.now();
+  await commitSanitizedSubcollectionBatches(
+    uid,
+    'cards',
+    cards,
+    (c) => {
+      const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+      return { id: safe.id, payload: stripUndefined(safe) };
+    },
+    FIRESTORE_MAX_CARD_BATCH_OPS,
+    onProgress
+  );
 }
 
 export async function deleteCardsBatch(uid: string, cardIds: string[]): Promise<void> {
@@ -685,17 +781,22 @@ export async function upsertWishlistItem(uid: string, item: WishlistRecord): Pro
   await setDoc(ref, stripUndefined(safe));
 }
 
-export async function upsertWishlistBatch(uid: string, items: WishlistRecord[]): Promise<void> {
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < items.length; i += CHUNK_SIZE) {
-    const slice = items.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const it of slice) {
+export async function upsertWishlistBatch(
+  uid: string,
+  items: WishlistRecord[],
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
+  await commitSanitizedSubcollectionBatches(
+    uid,
+    'wishlist',
+    items,
+    (it) => {
       const safe = sanitizeWishlistForFirestore(it);
-      batch.set(doc(db, 'users', uid, 'wishlist', safe.id), stripUndefined(safe));
-    }
-    await batch.commit();
-  }
+      return { id: safe.id, payload: stripUndefined(safe) };
+    },
+    FIRESTORE_MAX_CARD_BATCH_OPS,
+    onProgress
+  );
 }
 
 export async function deleteWishlistItem(uid: string, itemId: string): Promise<void> {
@@ -708,18 +809,24 @@ export async function upsertDeck(uid: string, deck: DeckRecord): Promise<void> {
   await setDoc(ref, stripUndefined(safe));
 }
 
-export async function upsertDecksBatch(uid: string, decks: DeckRecord[]): Promise<void> {
-  // Decks can be 100-300 KB each: keep batch size conservative to stay well under Firestore 10 MiB limit
-  const CHUNK_SIZE = 25;
-  for (let i = 0; i < decks.length; i += CHUNK_SIZE) {
-    const slice = decks.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const d of slice) {
-      const safe = sanitizeDeckForFirestore({ ...d, updatedAt: Date.now() });
-      batch.set(doc(db, 'users', uid, 'decks', safe.id), stripUndefined(safe));
-    }
-    await batch.commit();
-  }
+export async function upsertDecksBatch(
+  uid: string,
+  decks: DeckRecord[],
+  onProgress?: (done: number, total: number) => void
+): Promise<void> {
+  // Decks can be up to 850 KB each: enforce both op-count and byte-size batch ceilings safely under Firestore's 10 MiB limit
+  const now = Date.now();
+  await commitSanitizedSubcollectionBatches(
+    uid,
+    'decks',
+    decks,
+    (d) => {
+      const safe = sanitizeDeckForFirestore({ ...d, updatedAt: now });
+      return { id: safe.id, payload: stripUndefined(safe) };
+    },
+    FIRESTORE_MAX_DECK_BATCH_OPS,
+    onProgress
+  );
 }
 
 export async function deleteDeckDoc(uid: string, deckId: string): Promise<void> {

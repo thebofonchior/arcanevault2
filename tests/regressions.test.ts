@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import worker from '../proxy/spellbook-worker.js';
 import {
@@ -52,6 +54,13 @@ import {
   normalizeBackupOrV1Data,
   sanitizeDeckForPublicShare,
   DEFAULT_PROFILE_META,
+  MAX_JSON_BACKUP_BYTES,
+  MAX_JSON_BACKUP_MB,
+  FIRESTORE_MAX_BATCH_BYTES,
+  FIRESTORE_MAX_CARD_BATCH_OPS,
+  FIRESTORE_MAX_DECK_BATCH_OPS,
+  chunkItemsByBatchLimits,
+  shouldFlushFirestoreBatch,
 } from '../src/lib/firestoreVault';
 import { useVaultStore } from '../src/store/useVaultStore';
 import type { CardRecord, DeckCard, DeckRecord } from '../src/types/mtg';
@@ -1181,6 +1190,86 @@ describe('16. Firestore Serialization, Backup Safety & Store Integrity Regressio
       assert.ok(v2.summary?.added.some((s) => s.includes('Kenrith, the Returned King')));
       assert.ok(v2.summary?.added.some((s) => s.includes('Lurrus of the Dream-Den')));
       assert.ok(v2.summary?.removed.some((s) => s.includes('Atraxa')));
+    } finally {
+      useVaultStore.setState(prevState);
+    }
+  });
+
+  it('supports >20 MB JSON backups, byte-aware Firestore batching under 10 MiB, and restore progress reporting', async () => {
+    // 1. Dedicated JSON backup limit far exceeds 20 MB (200 MB) and is wired into ImportExportPage
+    assert.ok(MAX_JSON_BACKUP_MB >= 200);
+    assert.equal(MAX_JSON_BACKUP_BYTES, MAX_JSON_BACKUP_MB * 1024 * 1024);
+    assert.ok(MAX_JSON_BACKUP_BYTES > 20 * 1024 * 1024);
+
+    const importExportSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/pages/ImportExportPage.tsx'),
+      'utf8'
+    );
+    const restoreFnStart = importExportSrc.indexOf('const handleJsonRestoreFile');
+    const exportFnStart = importExportSrc.indexOf('const handleExportJsonBackup');
+    assert.ok(restoreFnStart > 0 && exportFnStart > restoreFnStart);
+    const restoreFnBody = importExportSrc.slice(restoreFnStart, exportFnStart);
+    assert.ok(restoreFnBody.includes('MAX_JSON_BACKUP_BYTES'));
+    assert.equal(restoreFnBody.includes('MAX_IMPORT_FILE_BYTES'), false);
+
+    // 2. Byte-aware batching prevents 25 large decks (600 KB each = 15 MB total) from exceeding Firestore's 10 MiB batch cap
+    const largeDecks = Array.from({ length: 25 }, (_, i) => ({ id: `d_${i}`, bytes: 600 * 1024 }));
+    const deckBatches = chunkItemsByBatchLimits(
+      largeDecks,
+      (d) => d.bytes,
+      FIRESTORE_MAX_DECK_BATCH_OPS,
+      FIRESTORE_MAX_BATCH_BYTES
+    );
+    assert.ok(deckBatches.length >= 5, `Expected at least 5 batches for 15 MB decks, got ${deckBatches.length}`);
+    for (const batch of deckBatches) {
+      assert.ok(batch.length <= FIRESTORE_MAX_DECK_BATCH_OPS);
+      const batchBytes = batch.reduce((sum, d) => sum + d.bytes, 0);
+      assert.ok(batchBytes <= FIRESTORE_MAX_BATCH_BYTES);
+    }
+    assert.equal(deckBatches.reduce((sum, b) => sum + b.length, 0), 25);
+
+    // Single oversized document still gets its own batch without infinite flushing
+    assert.equal(shouldFlushFirestoreBatch(0, 0, FIRESTORE_MAX_BATCH_BYTES + 1024), false);
+    const singleOversized = chunkItemsByBatchLimits(
+      [{ bytes: FIRESTORE_MAX_BATCH_BYTES + 5000 }],
+      (x) => x.bytes
+    );
+    assert.equal(singleOversized.length, 1);
+    assert.equal(singleOversized[0].length, 1);
+
+    // Op-count cap still applies for small cards (900 cards -> 400 + 400 + 100)
+    const manySmallCards = Array.from({ length: 900 }, (_, i) => ({ id: i, bytes: 1024 }));
+    const cardBatches = chunkItemsByBatchLimits(
+      manySmallCards,
+      (c) => c.bytes,
+      FIRESTORE_MAX_CARD_BATCH_OPS,
+      FIRESTORE_MAX_BATCH_BYTES
+    );
+    assert.deepEqual(
+      cardBatches.map((b) => b.length),
+      [400, 400, 100]
+    );
+
+    // 3. restoreJsonBackup emits monotonic progress updates reaching 100%
+    installMockLocalStorage();
+    const prevState = useVaultStore.getState();
+    try {
+      useVaultStore.getState().enterDemoMode();
+      const progressEvents: Array<{ pct: number; label: string }> = [];
+      const res = await useVaultStore.getState().restoreJsonBackup(
+        {
+          collection: [{ id: 'p_1', name: 'Sol Ring', setCode: 'CMM', qty: 1, priceEur: 1.5, albumId: 'album_main' }],
+          wishlist: [],
+          decks: [],
+        },
+        (pct, label) => progressEvents.push({ pct, label })
+      );
+      assert.equal(res.cards, 1);
+      assert.ok(progressEvents.length >= 2);
+      assert.equal(progressEvents[progressEvents.length - 1].pct, 100);
+      for (let i = 1; i < progressEvents.length; i++) {
+        assert.ok(progressEvents[i].pct >= progressEvents[i - 1].pct);
+      }
     } finally {
       useVaultStore.setState(prevState);
     }

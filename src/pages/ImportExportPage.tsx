@@ -11,7 +11,11 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { validateBackupPayload } from '../lib/firestoreVault';
+import {
+  MAX_JSON_BACKUP_BYTES,
+  MAX_JSON_BACKUP_MB,
+  validateBackupPayload,
+} from '../lib/firestoreVault';
 import {
   SAMPLE_COLLECTION_CSV,
   exportCollectionToCsv,
@@ -29,6 +33,18 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
+
+async function readFileAsText(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Errore lettura file'));
+    reader.readAsText(file);
+  });
+}
 
 export const ImportExportPage: React.FC = () => {
   const meta = useVaultStore((s) => s.meta);
@@ -63,7 +79,10 @@ export const ImportExportPage: React.FC = () => {
   const [fileName, setFileName] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [readingJson, setReadingJson] = useState(false);
   const [restoringJson, setRestoringJson] = useState(false);
+  const [restoreProgressPct, setRestoreProgressPct] = useState(0);
+  const [restoreProgressLabel, setRestoreProgressLabel] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
@@ -81,7 +100,7 @@ export const ImportExportPage: React.FC = () => {
     return parseImportContentAuto(bulkText, fileName);
   }, [bulkText, fileName]);
 
-  const anyBusy = importing || restoringJson || actionBusy;
+  const anyBusy = importing || readingJson || restoringJson || actionBusy;
 
   const readFileIntoImport = (file: File) => {
     if (anyBusy) return;
@@ -227,50 +246,80 @@ export const ImportExportPage: React.FC = () => {
     }
   };
 
-  const handleJsonRestoreFile = (file: File) => {
+  const handleJsonRestoreFile = async (file: File) => {
     if (anyBusy) return;
-    if (file.size > MAX_IMPORT_FILE_BYTES) {
-      addToast('File backup JSON troppo grande (massimo 10 MB).', 'warning');
+    if (file.size > MAX_JSON_BACKUP_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      addToast(
+        `File backup JSON troppo grande (${sizeMb} MB — massimo ${MAX_JSON_BACKUP_MB} MB).`,
+        'warning'
+      );
       return;
     }
-    const r = new FileReader();
-    r.onerror = () => addToast('Errore lettura file backup JSON.', 'error');
-    r.onload = () => {
-      try {
-        const parsed = JSON.parse(String(r.result || '')) as Record<string, unknown>;
-        const validation = validateBackupPayload(parsed);
-        if (!validation.valid) {
-          addToast(validation.reason || 'File JSON non riconosciuto come backup Arcane Vault.', 'error');
-          return;
-        }
-        const colCnt = Array.isArray(parsed.collection) ? parsed.collection.length : 0;
-        const wishCnt = Array.isArray(parsed.wishlist) ? parsed.wishlist.length : 0;
-        const deckCnt = Array.isArray(parsed.decks) ? parsed.decks.length : 0;
-        setConfirmState({
-          title: 'Ripristina Backup JSON',
-          message: `Ripristinare "${file.name}" (${colCnt} carte, ${wishCnt} wishlist, ${deckCnt} mazzi)? I dati attuali del tuo Vault verranno sostituiti con quelli del file JSON.`,
-          danger: true,
-          onConfirm: async () => {
-            setConfirmState(null);
-            setRestoringJson(true);
-            try {
-              const res = await restoreJsonBackup(parsed);
-              addToast(
-                `Backup ripristinato! ${res.cards} carte, ${res.wishlist} wishlist, ${res.decks} mazzi.`,
-                'success'
-              );
-            } catch (err) {
-              addToast((err as Error).message || 'Errore durante il ripristino del backup JSON.', 'error');
-            } finally {
-              setRestoringJson(false);
-            }
-          },
-        });
-      } catch {
+
+    setReadingJson(true);
+    // Let the browser paint the loading state before reading & parsing large JSON files
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    let parsed: Record<string, unknown>;
+    try {
+      const rawText = await readFileAsText(file);
+      const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+      parsed = JSON.parse(cleanText) as Record<string, unknown>;
+    } catch (err) {
+      if (err instanceof RangeError) {
+        addToast(
+          'Memoria del browser insufficiente per aprire questo file JSON così grande.',
+          'error'
+        );
+      } else if (err instanceof SyntaxError) {
         addToast('File JSON non valido o corrotto.', 'error');
+      } else {
+        addToast('Errore lettura file backup JSON.', 'error');
       }
-    };
-    r.readAsText(file);
+      return;
+    } finally {
+      setReadingJson(false);
+    }
+
+    const validation = validateBackupPayload(parsed);
+    if (!validation.valid) {
+      addToast(validation.reason || 'File JSON non riconosciuto come backup Arcane Vault.', 'error');
+      return;
+    }
+    const colCnt = Array.isArray(parsed.collection) ? parsed.collection.length : 0;
+    const wishCnt = Array.isArray(parsed.wishlist) ? parsed.wishlist.length : 0;
+    const deckCnt = Array.isArray(parsed.decks) ? parsed.decks.length : 0;
+    const sizeLabel =
+      file.size >= 1024 * 1024 ? ` — ${(file.size / (1024 * 1024)).toFixed(1)} MB` : '';
+
+    setConfirmState({
+      title: 'Ripristina Backup JSON',
+      message: `Ripristinare "${file.name}" (${colCnt} carte, ${wishCnt} wishlist, ${deckCnt} mazzi${sizeLabel})? I dati attuali del tuo Vault verranno sostituiti con quelli del file JSON.`,
+      danger: true,
+      onConfirm: async () => {
+        setConfirmState(null);
+        setRestoringJson(true);
+        setRestoreProgressPct(5);
+        setRestoreProgressLabel('Preparazione ripristino...');
+        try {
+          const res = await restoreJsonBackup(parsed, (pct, label) => {
+            setRestoreProgressPct(pct);
+            setRestoreProgressLabel(label);
+          });
+          addToast(
+            `Backup ripristinato! ${res.cards} carte, ${res.wishlist} wishlist, ${res.decks} mazzi.`,
+            'success'
+          );
+        } catch (err) {
+          addToast((err as Error).message || 'Errore durante il ripristino del backup JSON.', 'error');
+        } finally {
+          setRestoringJson(false);
+          setRestoreProgressPct(0);
+          setRestoreProgressLabel('');
+        }
+      },
+    });
   };
 
   const handleExportJsonBackup = () => {
@@ -282,9 +331,10 @@ export const ImportExportPage: React.FC = () => {
       wishlist,
       decks,
     };
+    const compactJson = collection.length + wishlist.length > 1500 || decks.length > 15;
     downloadTextFile(
       `arcane-vault-v2-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      JSON.stringify(payload, null, 2),
+      compactJson ? JSON.stringify(payload) : JSON.stringify(payload, null, 2),
       'application/json'
     );
     addToast('Backup JSON scaricato!', 'success');
@@ -525,13 +575,43 @@ export const ImportExportPage: React.FC = () => {
                   className="sr-only"
                 />
                 <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                  {restoringJson ? <Loader2 className="w-4 h-4 animate-spin" /> : <FolderUp className="w-4 h-4" />}
-                  {restoringJson ? 'Ripristino in corso...' : 'Ripristina da JSON'}
+                  {readingJson || restoringJson ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <FolderUp className="w-4 h-4" />
+                  )}
+                  {readingJson
+                    ? 'Lettura file JSON...'
+                    : restoringJson
+                    ? 'Ripristino in corso...'
+                    : 'Ripristina da JSON'}
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  Importa backup JSON v1 o v2 completo
+                  Importa backup JSON v1 o v2 completo (fino a {MAX_JSON_BACKUP_MB} MB)
                 </div>
               </label>
+
+              {restoringJson && (
+                <div className="sm:col-span-2 space-y-1 pt-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <span className="min-w-0 truncate">{restoreProgressLabel || 'Ripristino in corso...'}</span>
+                    <span className="shrink-0 font-mono">{restoreProgressPct}%</span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="Avanzamento ripristino backup JSON"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={restoreProgressPct}
+                    className="h-2 rounded-full bg-slate-800 overflow-hidden"
+                  >
+                    <div
+                      className="h-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-200"
+                      style={{ width: `${restoreProgressPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <button
                 type="button"
