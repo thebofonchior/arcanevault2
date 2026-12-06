@@ -41,9 +41,12 @@ import {
 import { computeDeckBalanceReport } from '../src/lib/deckBalance';
 import {
   applyDeckCardReplacement,
+  buildSwapTargetGroups,
   clearScryfallSuggestionCache,
   fetchScryfallSuggestionPageForNeed,
   findVaultSuggestionsForNeed,
+  getDeckSlotStatus,
+  getDefaultSwapTarget,
   reconcileVisibleSuggestionSlots,
   replaceSingleSuggestionSlot,
   type SmartCardSuggestion,
@@ -1495,5 +1498,105 @@ describe('17. Smart Suggestions Reroll, Pagination & In-Deck Card Replacement', 
     assert.equal(modSwap.nextDeck.maybeboard.length, 0);
     assert.equal(modSwap.nextDeck.mainboard.find((c) => c.id === 'm_target')?.qty, 3);
     assert.equal(modSwap.nextDeck.mainboard.find((c) => c.id === 'm_bolt')?.qty, 3);
+  });
+
+  it('hides swap until deck reaches format target (e.g. 99 vs 100 Commander) and resolves the first default swap target consistently', () => {
+    const cmd = makeCard({ id: 'cmd_1', name: 'Atraxa, Praetors\' Voice', cmc: 4, isCommander: true });
+    const partner = makeCard({ id: 'cmd_2', name: 'Tymna the Weaver', cmc: 3, isCommander: true });
+
+    // Commander at 99 cards (1 commander + 98 mainboard) -> 1 free slot, swap hidden
+    const deck99 = makeDeck({
+      format: 'Commander',
+      commander: cmd,
+      mainboard: [makeCard({ id: 'm1', name: 'Forest', typeLine: 'Basic Land — Forest', qty: 98 })],
+    });
+    const status99 = getDeckSlotStatus(deck99);
+    assert.equal(status99.currentCount, 99);
+    assert.equal(status99.targetCount, 100);
+    assert.equal(status99.freeSlots, 1);
+    assert.equal(status99.canOfferSwap, false);
+
+    // Commander at 100 cards (1 commander + 99 mainboard) -> 0 free slots, swap enabled
+    const deck100 = makeDeck({
+      format: 'Commander',
+      commander: cmd,
+      mainboard: [makeCard({ id: 'm1', name: 'Forest', typeLine: 'Basic Land — Forest', qty: 99 })],
+    });
+    const status100 = getDeckSlotStatus(deck100);
+    assert.equal(status100.currentCount, 100);
+    assert.equal(status100.freeSlots, 0);
+    assert.equal(status100.canOfferSwap, true);
+
+    // Partner commander (2 commanders + 98 mainboard = 100) -> swap enabled
+    const partnerDeck100 = makeDeck({
+      format: 'Commander',
+      commander: cmd,
+      partnerCommander: partner,
+      mainboard: [makeCard({ id: 'm1', name: 'Plains', typeLine: 'Basic Land — Plains', qty: 98 })],
+    });
+    assert.equal(getDeckSlotStatus(partnerDeck100).canOfferSwap, true);
+
+    // Modern 59 vs 60
+    const modern59 = makeDeck({
+      format: 'Modern',
+      mainboard: [makeCard({ id: 'm1', name: 'Mountain', typeLine: 'Basic Land — Mountain', qty: 59 })],
+    });
+    assert.equal(getDeckSlotStatus(modern59).canOfferSwap, false);
+    assert.equal(getDeckSlotStatus(modern59).freeSlots, 1);
+
+    const modern60 = makeDeck({
+      format: 'Modern',
+      mainboard: [makeCard({ id: 'm1', name: 'Mountain', typeLine: 'Basic Land — Mountain', qty: 60 })],
+    });
+    assert.equal(getDeckSlotStatus(modern60).canOfferSwap, true);
+
+    // Default swap target resolution matches modal picker order: cutCandidates -> sameRole -> others
+    const heavyCut = makeCard({
+      id: 'heavy_cut',
+      name: 'Colossal Dreadmaw',
+      cmc: 6,
+      typeLine: 'Creature — Dinosaur',
+      oracleText: 'Trample',
+    });
+    const rampCard = makeCard({
+      id: 'ramp_1',
+      name: 'Cultivate',
+      cmc: 3,
+      typeLine: 'Sorcery',
+      oracleText: 'Search your library for up to two basic land cards, reveal those cards, put one onto the battlefield tapped and the other into your hand.',
+    });
+    const otherCard = makeCard({
+      id: 'other_1',
+      name: 'Llanowar Elves',
+      cmc: 1,
+      typeLine: 'Creature — Elf Druid',
+      oracleText: '{T}: Add {G}.',
+    });
+    const swapDeck = makeDeck({
+      format: 'Commander',
+      commander: cmd,
+      mainboard: [heavyCut, rampCard, otherCard],
+    });
+    const baseReport = computeDeckBalanceReport(swapDeck);
+    const reportWithCut = {
+      ...baseReport,
+      cutCandidates: [{ card: heavyCut, reasons: ['CMC elevato (6)'], score: 30 }],
+    };
+
+    const targetFromCut = getDefaultSwapTarget(swapDeck, reportWithCut, 'ramp', 'Arcane Signet');
+    const groupsFromCut = buildSwapTargetGroups(swapDeck, reportWithCut, 'ramp', 'Arcane Signet');
+    assert.equal(targetFromCut?.source, 'cut');
+    assert.equal(targetFromCut?.card.name, 'Colossal Dreadmaw');
+    assert.equal(groupsFromCut.all[0]?.id, targetFromCut?.card.id);
+
+    // If incoming card has the same name as top cut, skips it and falls back cleanly
+    const reportNoCut = { ...baseReport, cutCandidates: [] };
+    const targetSameRole = getDefaultSwapTarget(swapDeck, reportNoCut, 'ramp', 'Arcane Signet');
+    assert.equal(targetSameRole?.source, 'sameRole');
+    assert.ok(targetSameRole?.card.id);
+
+    // Excludes incoming card itself from swap targets
+    const selfSkipped = getDefaultSwapTarget(swapDeck, reportWithCut, 'ramp', 'Colossal Dreadmaw');
+    assert.notEqual(selfSkipped?.card.name, 'Colossal Dreadmaw');
   });
 });

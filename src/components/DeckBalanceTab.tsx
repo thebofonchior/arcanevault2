@@ -18,6 +18,7 @@ import {
   Lock,
   MessageSquare,
   Package,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -52,6 +53,8 @@ import {
   fetchScryfallSuggestionPageForNeed,
   findVaultSuggestionsForNeed,
   getCardNameKeys,
+  getDeckSlotStatus,
+  getDefaultSwapTarget,
   reconcileVisibleSuggestionSlots,
   replaceSingleSuggestionSlot,
   type SmartCardSuggestion,
@@ -249,6 +252,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   }, [deck.mainboard]);
 
   const formatRule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const slotStatus = useMemo(() => getDeckSlotStatus(deck), [deck]);
   const deckColorSig = balanceReport.deckColors.join(',');
   useEffect(() => {
     if (suggestionSource !== 'scryfall') return;
@@ -341,9 +345,10 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   const dismissedCountInPool = Math.max(0, totalSourcePool.length - eligiblePool.length);
 
   const openSuggestionModal = (suggestionId: string, tab: SuggestionModalTab = 'details') => {
+    const safeTab: SuggestionModalTab = tab === 'swap' && !slotStatus.canOfferSwap ? 'details' : tab;
     setModalState((prev) => ({
       suggestionId,
-      tab,
+      tab: safeTab,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
   };
@@ -1447,7 +1452,15 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                 3. Suggerimenti Smart (Collezione + Scryfall · €0)
               </h3>
               <p className="text-[11px] text-slate-400">
-                Clicca una carta per <strong>visualizzarla completamente</strong> (testo Oracle, edizioni, ruling), aggiungerla, <strong>sostituirla nel mazzo</strong> o <strong>generare nuove proposte</strong>.
+                {slotStatus.canOfferSwap ? (
+                  <>
+                    Clicca una carta per <strong>visualizzarla completamente</strong> (testo Oracle, edizioni, ruling), aggiungerla, <strong>scegliere quale carta sostituire</strong> o <strong>generare nuove proposte</strong>.
+                  </>
+                ) : (
+                  <>
+                    Clicca una carta per <strong>visualizzarla completamente</strong> (testo Oracle, edizioni, ruling), <strong>aggiungerla al mazzo</strong> o <strong>generare nuove proposte</strong>.
+                  </>
+                )}
               </p>
             </div>
 
@@ -1476,6 +1489,25 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Free Slot Status Banner when deck is below format target (e.g. 99/100 in Commander) */}
+          {slotStatus.freeSlots > 0 && (
+            <div className="px-3 py-2 rounded-xl bg-indigo-500/10 border border-indigo-400/30 text-[11px] text-indigo-100 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Mazzo a{' '}
+                <strong className="text-white">
+                  {slotStatus.currentCount}/{slotStatus.targetCount} carte
+                </strong>{' '}
+                · hai{' '}
+                <strong className="text-emerald-300">
+                  {slotStatus.freeSlots === 1
+                    ? '1 slot libero'
+                    : `${slotStatus.freeSlots} slot liberi`}
+                </strong>
+                : puoi aggiungere direttamente al mazzo senza sostituire carte.
+              </span>
+            </div>
+          )}
 
           {/* Need, Budget, View Mode & Generate New Proposals Row */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs">
@@ -1679,6 +1711,9 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                   isFlipped && safeBack ? safeBack : getCardImageUrl(s.deckCardPayload);
                 const inMaybeQty = getSuggestionMaybeQty(s.name);
                 const inDeckQty = getSuggestionDeckQty(s.name);
+                const defaultSwapTarget = slotStatus.canOfferSwap
+                  ? getDefaultSwapTarget(deck, balanceReport, activeNeed.role, s.name)
+                  : null;
 
                 return (
                   <div
@@ -1780,45 +1815,98 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                       </div>
                     </div>
 
-                    {/* 2x2 Interactive Action Bar */}
-                    <div className="grid grid-cols-2 gap-1 pt-1 border-t border-slate-800/80">
-                      <button
-                        type="button"
-                        disabled={mutatingDeck}
-                        onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
-                        title="Aggiungi questa carta al Mainboard"
-                        className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer"
-                      >
-                        + Main
-                      </button>
-                      <button
-                        type="button"
-                        disabled={mutatingDeck}
-                        onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'maybeboard')}
-                        title="Aggiungi questa carta alla Maybeboard"
-                        className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-slate-200 text-[10px] mobile-tablet:text-[11px] font-semibold cursor-pointer"
-                      >
-                        + Maybe
-                      </button>
-                      <button
-                        type="button"
-                        disabled={mutatingDeck || deck.mainboard.length === 0}
-                        onClick={() => openSuggestionModal(s.id, 'swap')}
-                        title="Sostituisci una carta del tuo Mainboard con questa carta proposta"
-                        className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 border border-amber-400/35 text-amber-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <ArrowRightLeft className="w-3 h-3 shrink-0" /> Sostituisci
-                      </button>
-                      <button
-                        type="button"
-                        disabled={loadingMoreScryfall}
-                        onClick={() => handleReplaceSingleProposal(s)}
-                        title="Scarta questa proposta e genera subito una nuova carta"
-                        className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-400/35 text-emerald-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3 h-3 shrink-0" /> Nuova
-                      </button>
-                    </div>
+                    {/* Interactive Action Bar (adapts to free deck slots vs full deck) */}
+                    {slotStatus.canOfferSwap ? (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                        {defaultSwapTarget && (
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => openSuggestionModal(s.id, 'swap')}
+                            title={`Apri il selettore per sostituire "${defaultSwapTarget.card.name}" (o scegli un'altra carta del Mainboard)`}
+                            className="w-full px-2 py-1.5 mobile-tablet:py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 border border-amber-400/35 text-left transition cursor-pointer"
+                          >
+                            <div className="flex items-center justify-between gap-1 text-[10px] mobile-tablet:text-[11px]">
+                              <span className="text-amber-200 font-bold inline-flex items-center gap-1 shrink-0">
+                                <ArrowRightLeft className="w-3 h-3 shrink-0" /> Sostituisci…
+                              </span>
+                              <span className="text-amber-300/85 text-[9px] font-semibold shrink-0">
+                                scegli →
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-amber-100/90 truncate mt-0.5">
+                              <span className="text-amber-200/75">
+                                {defaultSwapTarget.source === 'cut'
+                                  ? 'Taglio consigliato: '
+                                  : defaultSwapTarget.source === 'sameRole'
+                                  ? 'Stesso ruolo: '
+                                  : 'Es. al posto di: '}
+                              </span>
+                              <strong className="text-white">{defaultSwapTarget.card.name}</strong>
+                            </div>
+                          </button>
+                        )}
+                        <div className="grid grid-cols-3 gap-1">
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
+                            title="Aggiungi questa carta al Mainboard senza sostituirne altre"
+                            className="py-1 mobile-tablet:py-2 px-1 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer truncate"
+                          >
+                            + Aggiungi
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'maybeboard')}
+                            title="Aggiungi questa carta alla Maybeboard"
+                            className="py-1 mobile-tablet:py-2 px-1 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-slate-200 text-[10px] mobile-tablet:text-[11px] font-semibold cursor-pointer truncate"
+                          >
+                            + Maybe
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loadingMoreScryfall}
+                            onClick={() => handleReplaceSingleProposal(s)}
+                            title="Scarta questa proposta e genera subito una nuova carta"
+                            className="py-1 mobile-tablet:py-2 px-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-400/35 text-emerald-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center justify-center gap-0.5 cursor-pointer truncate"
+                          >
+                            <RefreshCw className="w-2.5 h-2.5 shrink-0" /> Nuova
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1 pt-1 border-t border-slate-800/80">
+                        <button
+                          type="button"
+                          disabled={mutatingDeck}
+                          onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
+                          title="Aggiungi questa carta direttamente al Mainboard"
+                          className="col-span-2 py-1.5 mobile-tablet:py-2 px-2 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 shadow-sm cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5 shrink-0" /> Aggiungi al mazzo
+                        </button>
+                        <button
+                          type="button"
+                          disabled={mutatingDeck}
+                          onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'maybeboard')}
+                          title="Aggiungi questa carta alla Maybeboard"
+                          className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-slate-200 text-[10px] mobile-tablet:text-[11px] font-semibold cursor-pointer"
+                        >
+                          + Maybe
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingMoreScryfall}
+                          onClick={() => handleReplaceSingleProposal(s)}
+                          title="Scarta questa proposta e genera subito una nuova carta"
+                          className="py-1 mobile-tablet:py-2 px-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-400/35 text-emerald-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3 shrink-0" /> Nuova
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1827,6 +1915,9 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[540px] overflow-y-auto pr-1 av-untrap-scroll">
               {visibleSuggestions.map((s) => {
                 const inMaybeQty = getSuggestionMaybeQty(s.name);
+                const defaultSwapTarget = slotStatus.canOfferSwap
+                  ? getDefaultSwapTarget(deck, balanceReport, activeNeed.role, s.name)
+                  : null;
                 return (
                   <div
                     key={s.id}
@@ -1877,41 +1968,56 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
                           </span>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                        <button
-                          type="button"
-                          disabled={mutatingDeck}
-                          onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
-                          className="px-2 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer"
-                        >
-                          + Main
-                        </button>
-                        <button
-                          type="button"
-                          disabled={mutatingDeck}
-                          onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'maybeboard')}
-                          className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-slate-300 text-[10px] mobile-tablet:text-[11px] cursor-pointer"
-                        >
-                          + Maybe
-                        </button>
-                        <button
-                          type="button"
-                          disabled={mutatingDeck || deck.mainboard.length === 0}
-                          onClick={() => openSuggestionModal(s.id, 'swap')}
-                          title="Sostituisci una carta del Mainboard con questa"
-                          className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 border border-amber-400/35 text-amber-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer"
-                        >
-                          <ArrowRightLeft className="w-2.5 h-2.5" /> Sostituisci
-                        </button>
-                        <button
-                          type="button"
-                          disabled={loadingMoreScryfall}
-                          onClick={() => handleReplaceSingleProposal(s)}
-                          title="Genera una nuova proposta al posto di questa"
-                          className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-400/35 text-emerald-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer"
-                        >
-                          <RefreshCw className="w-2.5 h-2.5" /> Nuova
-                        </button>
+                      <div className="space-y-1 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
+                            title="Aggiungi questa carta al Mainboard"
+                            className="px-2 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer"
+                          >
+                            + Aggiungi
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'maybeboard')}
+                            title="Aggiungi questa carta alla Maybeboard"
+                            className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-slate-300 text-[10px] mobile-tablet:text-[11px] cursor-pointer"
+                          >
+                            + Maybe
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loadingMoreScryfall}
+                            onClick={() => handleReplaceSingleProposal(s)}
+                            title="Genera una nuova proposta al posto di questa"
+                            className="px-1.5 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-400/35 text-emerald-200 text-[10px] mobile-tablet:text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-2.5 h-2.5" /> Nuova
+                          </button>
+                        </div>
+                        {slotStatus.canOfferSwap && defaultSwapTarget && (
+                          <button
+                            type="button"
+                            disabled={mutatingDeck}
+                            onClick={() => openSuggestionModal(s.id, 'swap')}
+                            title={`Apri il selettore per sostituire "${defaultSwapTarget.card.name}" (o scegli un'altra carta del Mainboard)`}
+                            className="w-full px-2 py-1 mobile-tablet:py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 border border-amber-400/35 text-amber-200 text-[10px] mobile-tablet:text-[11px] font-semibold flex items-center justify-between gap-1.5 cursor-pointer text-left"
+                          >
+                            <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                              <ArrowRightLeft className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">
+                                {defaultSwapTarget.source === 'cut'
+                                  ? 'Sostituisci taglio: '
+                                  : 'Sostituisci: '}
+                                <strong className="text-white">{defaultSwapTarget.card.name}</strong>
+                              </span>
+                            </span>
+                            <span className="text-[9px] text-amber-300/85 shrink-0">scegli →</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

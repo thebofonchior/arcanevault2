@@ -25,7 +25,12 @@ import {
 import type { DeckCard, DeckRecord, DeckZone, PriceSettings } from '../types/mtg';
 import { FORMAT_RULES } from '../lib/analytics';
 import type { BalanceCategoryKey, DeckBalanceReport } from '../lib/deckBalance';
-import { getCardNameKeys, type SmartCardSuggestion } from '../lib/deckSuggestions';
+import {
+  buildSwapTargetGroups,
+  getDeckSlotStatus,
+  getDefaultSwapTarget,
+  type SmartCardSuggestion,
+} from '../lib/deckSuggestions';
 import {
   EXTENDED_ROLE_LABELS,
   RARITY_LABELS,
@@ -34,7 +39,6 @@ import {
   formatEur,
   getCardImageUrl,
   handleCardImgError,
-  matchesSearchQuery,
   sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import {
@@ -127,7 +131,10 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
-  const [modalTab, setModalTab] = useState<SuggestionModalTab>(initialTab);
+  const slotStatus = useMemo(() => getDeckSlotStatus(deck), [deck]);
+  const [modalTab, setModalTab] = useState<SuggestionModalTab>(
+    initialTab === 'swap' && !slotStatus.canOfferSwap ? 'details' : initialTab
+  );
   const [activePayload, setActivePayload] = useState<Omit<DeckCard, 'id'> | null>(
     suggestion?.deckCardPayload ?? null
   );
@@ -195,10 +202,17 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
   // Set initial tab only when caller explicitly opens the modal (not while browsing/rolling inside it)
   useEffect(() => {
     if (suggestion) {
-      setModalTab(initialTab);
+      setModalTab(initialTab === 'swap' && !slotStatus.canOfferSwap ? 'details' : initialTab);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openNonce]);
+
+  // If the deck drops below its format target (e.g. < 100 in Commander), exit the hidden swap tab
+  useEffect(() => {
+    if (!slotStatus.canOfferSwap && modalTab === 'swap') {
+      setModalTab('details');
+    }
+  }, [slotStatus.canOfferSwap, modalTab]);
 
   // Reset card-specific view state and fetch Scryfall printings (also enriching missing oracle/back face)
   useEffect(() => {
@@ -286,59 +300,21 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen, busy, hasPrev, hasNext, onPrev, onNext]);
 
-  // Build categorized Mainboard candidates for the Swap tab
+  // Build categorized Mainboard candidates for the Swap tab (shared logic with DeckBalanceTab)
   const swapGroups = useMemo(() => {
     if (!activePayload) {
       return { cuts: [], sameRole: [], others: [], all: [] as DeckCard[] };
     }
-    const incomingKeys = new Set(getCardNameKeys(activePayload.name));
-    const isSameCard = (c: DeckCard) => getCardNameKeys(c.name).some((k) => incomingKeys.has(k));
+    return buildSwapTargetGroups(deck, balanceReport, activeRole, activePayload.name, swapSearch);
+  }, [activePayload, deck, balanceReport, activeRole, swapSearch]);
 
-    const mainboardById = new Map<string, DeckCard>();
-    for (const c of deck.mainboard) {
-      if (!isSameCard(c)) mainboardById.set(c.id, c);
-    }
-
-    const q = swapSearch.trim();
-    const matchesFilter = (c: DeckCard) => {
-      if (!q) return true;
-      return matchesSearchQuery(
-        `${c.name} ${c.printedName || ''} ${c.typeLine || ''} ${c.oracleText || ''}`,
-        q
-      );
-    };
-
-    const usedIds = new Set<string>();
-    const cuts: Array<{ card: DeckCard; reasons: string[] }> = [];
-    for (const cand of balanceReport.cutCandidates) {
-      const liveCard = mainboardById.get(cand.card.id);
-      if (liveCard && !usedIds.has(liveCard.id) && matchesFilter(liveCard)) {
-        usedIds.add(liveCard.id);
-        cuts.push({ card: liveCard, reasons: cand.reasons });
-      }
-    }
-
-    const roleCat = balanceReport.categories.find((cat) => cat.key === activeRole);
-    const sameRole: DeckCard[] = [];
-    for (const rc of roleCat?.cards || []) {
-      const liveCard = mainboardById.get(rc.id);
-      if (liveCard && !usedIds.has(liveCard.id) && matchesFilter(liveCard)) {
-        usedIds.add(liveCard.id);
-        sameRole.push(liveCard);
-      }
-    }
-
-    const others: DeckCard[] = [];
-    for (const c of mainboardById.values()) {
-      if (!usedIds.has(c.id) && matchesFilter(c)) {
-        others.push(c);
-      }
-    }
-    others.sort((a, b) => (a.cmc ?? 0) - (b.cmc ?? 0) || a.name.localeCompare(b.name));
-
-    const all = [...cuts.map((x) => x.card), ...sameRole, ...others];
-    return { cuts, sameRole, others, all };
-  }, [activePayload, deck.mainboard, balanceReport, activeRole, swapSearch]);
+  const defaultSwapTarget = useMemo(
+    () =>
+      activePayload && slotStatus.canOfferSwap
+        ? getDefaultSwapTarget(deck, balanceReport, activeRole, activePayload.name)
+        : null,
+    [activePayload, slotStatus.canOfferSwap, deck, balanceReport, activeRole]
+  );
 
   // Keep a sensible default target selected in the Swap tab
   useEffect(() => {
@@ -635,6 +611,19 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                       {inDeckQty}x in lista{inMaybeQty > 0 ? ` • ${inMaybeQty}x Maybe` : ''}
                     </span>
                   </div>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">Slot mazzo:</span>
+                    <span
+                      className={`font-mono ${
+                        slotStatus.freeSlots > 0 ? 'text-emerald-300 font-semibold' : 'text-slate-300'
+                      }`}
+                    >
+                      {slotStatus.currentCount}/{slotStatus.targetCount}
+                      {slotStatus.freeSlots > 0
+                        ? ` (${slotStatus.freeSlots} ${slotStatus.freeSlots === 1 ? 'libero' : 'liberi'})`
+                        : ''}
+                    </span>
+                  </div>
                   {legalityBadge && (
                     <div className="flex items-center justify-between pt-1 border-t border-slate-800 text-[11px]">
                       <span className="text-slate-400">Formato ({deck.format}):</span>
@@ -684,7 +673,11 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
 
               {/* Right Column: Tabs (Dettagli & Azioni | Sostituisci nel Mazzo | Regole & Ruling) */}
               <div className="space-y-3.5 min-w-0">
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-900/90 border border-slate-800">
+                <div
+                  className={`grid gap-1 p-1 rounded-xl bg-slate-900/90 border border-slate-800 ${
+                    slotStatus.canOfferSwap ? 'grid-cols-3' : 'grid-cols-2'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => setModalTab('details')}
@@ -697,18 +690,20 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                     <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">Dettagli</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setModalTab('swap')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition cursor-pointer ${
-                      modalTab === 'swap'
-                        ? 'bg-amber-500/25 border border-amber-400/40 text-amber-200 shadow'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-white/5'
-                    }`}
-                  >
-                    <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">Sostituisci</span>
-                  </button>
+                  {slotStatus.canOfferSwap && (
+                    <button
+                      type="button"
+                      onClick={() => setModalTab('swap')}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition cursor-pointer ${
+                        modalTab === 'swap'
+                          ? 'bg-amber-500/25 border border-amber-400/40 text-amber-200 shadow'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Sostituisci</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setModalTab('rulings')}
@@ -860,9 +855,11 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                         autoFocus={!isTouchDevice}
                         disabled={busy}
                         onClick={() => onAddCard(activePayload, 'mainboard')}
-                        className="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white font-semibold flex items-center justify-center gap-1.5 shadow cursor-pointer"
+                        className={`py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white font-semibold flex items-center justify-center gap-1.5 shadow cursor-pointer ${
+                          !slotStatus.canOfferSwap ? 'sm:col-span-2' : ''
+                        }`}
                       >
-                        <Plus className="w-4 h-4" /> Aggiungi in Mainboard
+                        <Plus className="w-4 h-4" /> Aggiungi al mazzo (Mainboard)
                       </button>
                       <button
                         type="button"
@@ -872,14 +869,29 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                       >
                         <Plus className="w-4 h-4 text-slate-400" /> Aggiungi in Maybeboard
                       </button>
-                      <button
-                        type="button"
-                        disabled={busy || deck.mainboard.length === 0}
-                        onClick={() => setModalTab('swap')}
-                        className="py-2.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 disabled:opacity-45 text-amber-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <ArrowRightLeft className="w-4 h-4" /> Sostituisci carta nel Mazzo
-                      </button>
+                      {slotStatus.canOfferSwap && (
+                        <button
+                          type="button"
+                          disabled={busy || deck.mainboard.length === 0}
+                          onClick={() => setModalTab('swap')}
+                          title={
+                            defaultSwapTarget
+                              ? `Scegli quale carta sostituire (consigliata: ${defaultSwapTarget.card.name})`
+                              : 'Scegli quale carta sostituire nel Mainboard'
+                          }
+                          className="py-2 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 disabled:opacity-45 text-amber-200 font-semibold flex flex-col items-center justify-center gap-0.5 cursor-pointer min-w-0"
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <ArrowRightLeft className="w-4 h-4 shrink-0" /> Sostituisci nel Mazzo
+                          </span>
+                          {defaultSwapTarget && (
+                            <span className="text-[10px] font-normal text-amber-100/85 truncate max-w-full">
+                              {defaultSwapTarget.source === 'cut' ? 'Consigliata: ' : 'Es. '}
+                              <strong className="text-white">{defaultSwapTarget.card.name}</strong>
+                            </span>
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busy}
@@ -897,7 +909,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                   </div>
                 )}
 
-                {modalTab === 'swap' && (
+                {modalTab === 'swap' && slotStatus.canOfferSwap && (
                   <div className="space-y-3 text-xs">
                     {/* Swap Preview Header */}
                     <div className="p-3 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-2">
@@ -919,6 +931,9 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                           </span>
                         )}
                       </div>
+                      <p className="text-[10px] text-slate-400">
+                        Pre-selezionata la prima carta suggerita; clicca qualsiasi carta qui sotto per cambiare il taglio.
+                      </p>
 
                       <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-800 text-[11px]">
                         <span className="text-slate-400">Carta sostituita:</span>

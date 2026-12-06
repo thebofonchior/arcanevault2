@@ -1,6 +1,6 @@
 import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/mtg';
 import { FORMAT_RULES, getDeckColorIdentity } from './analytics';
-import type { BalanceCategoryKey } from './deckBalance';
+import type { BalanceCategoryKey, DeckBalanceReport } from './deckBalance';
 import {
   buildSynergyScryfallClauses,
   extractDeckSynergyProfile,
@@ -12,6 +12,7 @@ import {
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
+  matchesSearchQuery,
   normalizeCardName,
   parseColoredManaPips,
   type ExtendedStrategicRole,
@@ -894,4 +895,146 @@ export function applyDeckCardReplacement(
     addedCardName: incomingCard.name,
     movedToMaybeboard: moveToMaybe,
   };
+}
+
+export interface DeckSlotStatus {
+  currentCount: number;
+  targetCount: number;
+  isExactFormat: boolean;
+  freeSlots: number;
+  /** True only when the deck has reached or exceeded its format target size and has mainboard cards to swap */
+  canOfferSwap: boolean;
+}
+
+/**
+ * Computes how many main-deck cards (including Commander / Partner) the deck currently has
+ * relative to its format's target size (e.g. 100 for Commander, 60 for Brawl/Constructed).
+ */
+export function getDeckSlotStatus(deck: DeckRecord): DeckSlotStatus {
+  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const targetCount = rule.exactMain ?? rule.minMain;
+  const cmdCount = (deck.commander ? 1 : 0) + (deck.partnerCommander ? 1 : 0);
+  const mainCount = (deck.mainboard || []).reduce(
+    (sum, c) => sum + Math.max(1, Math.round(Number(c.qty) || 1)),
+    0
+  );
+  const currentCount = cmdCount + mainCount;
+  const freeSlots = Math.max(0, targetCount - currentCount);
+  return {
+    currentCount,
+    targetCount,
+    isExactFormat: Boolean(rule.exactMain),
+    freeSlots,
+    canOfferSwap: currentCount >= targetCount && (deck.mainboard?.length ?? 0) > 0,
+  };
+}
+
+export interface SwapTargetGroups {
+  cuts: Array<{ card: DeckCard; reasons: string[] }>;
+  sameRole: DeckCard[];
+  others: DeckCard[];
+  all: DeckCard[];
+}
+
+export interface SuggestedSwapTarget {
+  card: DeckCard;
+  source: 'cut' | 'sameRole' | 'other';
+  reasons: string[];
+}
+
+/**
+ * Categorizes eligible Mainboard replacement targets for a suggested incoming card:
+ * 1. Recommended cut candidates from the balance report
+ * 2. Mainboard cards sharing the active strategic role
+ * 3. All other Mainboard cards
+ */
+export function buildSwapTargetGroups(
+  deck: DeckRecord,
+  balanceReport: DeckBalanceReport,
+  activeRole: BalanceCategoryKey,
+  incomingCardName: string,
+  searchQuery = ''
+): SwapTargetGroups {
+  const incomingKeys = new Set(getCardNameKeys(incomingCardName));
+  const isSameCard = (c: DeckCard) => getCardNameKeys(c.name).some((k) => incomingKeys.has(k));
+
+  const mainboardById = new Map<string, DeckCard>();
+  for (const c of deck.mainboard) {
+    if (!isSameCard(c)) mainboardById.set(c.id, c);
+  }
+
+  const q = searchQuery.trim();
+  const matchesFilter = (c: DeckCard) => {
+    if (!q) return true;
+    return matchesSearchQuery(
+      `${c.name} ${c.printedName || ''} ${c.typeLine || ''} ${c.oracleText || ''}`,
+      q
+    );
+  };
+
+  const usedIds = new Set<string>();
+  const cuts: Array<{ card: DeckCard; reasons: string[] }> = [];
+  for (const cand of balanceReport.cutCandidates) {
+    const liveCard = mainboardById.get(cand.card.id);
+    if (liveCard && !usedIds.has(liveCard.id) && matchesFilter(liveCard)) {
+      usedIds.add(liveCard.id);
+      cuts.push({ card: liveCard, reasons: cand.reasons });
+    }
+  }
+
+  const roleCat = balanceReport.categories.find((cat) => cat.key === activeRole);
+  const sameRole: DeckCard[] = [];
+  for (const rc of roleCat?.cards || []) {
+    const liveCard = mainboardById.get(rc.id);
+    if (liveCard && !usedIds.has(liveCard.id) && matchesFilter(liveCard)) {
+      usedIds.add(liveCard.id);
+      sameRole.push(liveCard);
+    }
+  }
+
+  const others: DeckCard[] = [];
+  for (const c of mainboardById.values()) {
+    if (!usedIds.has(c.id) && matchesFilter(c)) {
+      others.push(c);
+    }
+  }
+  others.sort((a, b) => (a.cmc ?? 0) - (b.cmc ?? 0) || a.name.localeCompare(b.name));
+
+  const all = [...cuts.map((x) => x.card), ...sameRole, ...others];
+  return { cuts, sameRole, others, all };
+}
+
+/**
+ * Returns the primary default Mainboard card that would be pre-selected when replacing with
+ * `incomingCardName`, matching the exact priority order of `buildSwapTargetGroups`.
+ */
+export function getDefaultSwapTarget(
+  deck: DeckRecord,
+  balanceReport: DeckBalanceReport,
+  activeRole: BalanceCategoryKey,
+  incomingCardName: string
+): SuggestedSwapTarget | null {
+  const groups = buildSwapTargetGroups(deck, balanceReport, activeRole, incomingCardName);
+  if (groups.cuts.length > 0) {
+    return {
+      card: groups.cuts[0].card,
+      source: 'cut',
+      reasons: groups.cuts[0].reasons,
+    };
+  }
+  if (groups.sameRole.length > 0) {
+    return {
+      card: groups.sameRole[0],
+      source: 'sameRole',
+      reasons: [],
+    };
+  }
+  if (groups.others.length > 0) {
+    return {
+      card: groups.others[0],
+      source: 'other',
+      reasons: [],
+    };
+  }
+  return null;
 }
