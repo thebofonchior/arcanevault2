@@ -182,6 +182,9 @@ export function describeRoute(
   if (path.startsWith('/companion')) {
     return { section: 'Companion', detail: 'Segnapunti partita dal vivo' };
   }
+  if (path.startsWith('/friends')) {
+    return { section: 'Amici', detail: 'Lista amici e scambi' };
+  }
   if (path.startsWith('/stats')) {
     return { section: 'Statistiche', detail: 'Analisi valore e distribuzione' };
   }

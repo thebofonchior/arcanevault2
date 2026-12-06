@@ -17,6 +17,7 @@ import {
   Crown,
   Search,
   Wand2,
+  Users,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { DeckCard, DeckFolder, DeckFormat } from '../types/mtg';
@@ -797,7 +798,12 @@ export const DecksPage: React.FC = () => {
                       )}
                       {d.isPublic && (
                         <span className="px-2 py-0.5 rounded-md bg-emerald-600/80 text-[10px] font-bold text-white flex items-center gap-1">
-                          <Globe className="w-2.5 h-2.5" /> Pubblico
+                          <Globe className="w-2.5 h-2.5" aria-hidden="true" /> Pubblico
+                        </span>
+                      )}
+                      {d.shareWithFriends && !d.isPublic && (
+                        <span className="px-2 py-0.5 rounded-md bg-sky-600/85 text-[10px] font-bold text-white flex items-center gap-1">
+                          <Users className="w-2.5 h-2.5" aria-hidden="true" /> Amici
                         </span>
                       )}
                     </div>

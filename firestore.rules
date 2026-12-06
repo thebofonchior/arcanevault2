@@ -82,7 +82,7 @@
 //
 // Collection: users/{userId}/decks/{deckId}
 // Document ID: {deckId} (owner-only read/create/update/delete)
-// Fields (strict 18-key hasOnly allowlist matching DeckRecord):
+// Fields (strict 19-key hasOnly allowlist matching DeckRecord):
 //   - id: string (optional, 1..128 chars)
 //   - name: string (required, 1..150 chars)
 //   - format: string (optional, <= 40 chars)
@@ -98,6 +98,7 @@
 //   - customGroups: list (optional, <= 100 items)
 //   - versions: list (optional, <= 25 snapshots)
 //   - isPublic: bool (optional)
+//   - shareWithFriends: bool (optional)
 //   - shareId: string (optional, <= 64 chars)
 //   - createdAt: number (optional, >= 0)
 //   - updatedAt: number (optional, >= 0)
@@ -157,6 +158,73 @@
 //   - sessionId: string (required, 4..80 chars)
 //   - timestamp: number (required, numeric ms within [-10m, +5m] of request.time for orderBy/where)
 //   - expireAt: timestamp (required, TTL expiration: > request.time && <= request.time + 30d)
+//
+// Collection: friend_codes/{code}
+// Document ID: {code} (matches ^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$;
+//   get: verified user, list: denied to prevent enumeration;
+//   create/update: verified user & owner; delete: signed-in owner or admin for GDPR Art. 17)
+// Fields (strict allowlist, no PII):
+//   - code: string (required, immutable, must equal {code} and match friend code regex)
+//   - uid: string (required, immutable, must equal request.auth.uid)
+//   - displayName: string (required, 1..100 chars)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
+//
+// Collection: friendships/{pairId}
+// Document ID: {pairId} (deterministic sorted '<uidMin>_<uidMax>';
+//   get: participant or non-existent self-scoped pairId; list: participant via array-contains;
+//   create: verified requester with status == 'pending';
+//   update: verified participant with strict state machine: accept, block, or self-name sync;
+//   delete: admin or signed-in participant, except blocked user cannot delete another user's block)
+// Fields (strict allowlist, no PII):
+//   - pairId: string (required, immutable, must equal {pairId} == users[0] + '_' + users[1])
+//   - users: list (required, immutable, 2 distinct non-empty UIDs sorted users[0] < users[1])
+//   - requesterUid: string (required, immutable, must be in users)
+//   - recipientUid: string (required, immutable, must be in users and != requesterUid)
+//   - status: string (required, enum: 'pending' | 'accepted' | 'blocked')
+//   - blockedBy: string (required, '' when not blocked, or one of users when blocked)
+//   - requesterName: string (required, 1..100 chars)
+//   - recipientName: string (required, 1..100 chars)
+//   - createdAt: number (required, immutable, recent ms on create)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
+//
+// Collection: friend_profiles/{userId}
+// Document ID: {userId} (get: owner or accepted verified friend; list: denied;
+//   create/update: verified owner; delete: owner or admin)
+// Fields (strict allowlist, no PII):
+//   - uid: string (required, immutable, must equal userId)
+//   - displayName: string (required, 1..100 chars)
+//   - friendCode: string (required, matches friend code regex)
+//   - bio: string (required, <= 160 chars)
+//   - favoriteFormats: list (required, <= 10 items, allowed DeckFormat enum values)
+//   - shareDecks: bool (required)
+//   - shareTradeBinder: bool (required)
+//   - shareWishlist: bool (required)
+//   - tradeBinderAlbumId: string (required, 1..128 chars)
+//   - sharedDecksCount: int (required, 0..200)
+//   - sharedTradeCount: int (required, 0..5000)
+//   - sharedWishlistCount: int (required, 0..5000)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
+//
+// Collection: friend_shares/{userId}/payloads/{payloadType}
+// Document ID: 'trade_binder' | 'wishlist' | 'decks_index'
+//   (get: owner or accepted verified friend when matching friend_profiles privacy flag is true;
+//   list: denied; create/update: verified owner; delete: owner or admin)
+// Fields (strict per-payload allowlist, sanitized with private notes/cost fields stripped):
+//   - trade_binder: ownerUid (== userId), albumName (1..80), items (list <= 1500, elem 0 validated),
+//     totalCopies (int 0..1000000), truncated (optional bool), updatedAt (recent ms)
+//   - wishlist: ownerUid (== userId), items (list <= 1500, elem 0 validated),
+//     totalCopies (int 0..1000000), truncated (optional bool), updatedAt (recent ms)
+//   - decks_index: ownerUid (== userId), decks (list <= 100, elem 0 validated), updatedAt (recent ms)
+//
+// Collection: friend_shares/{userId}/decks/{deckId}
+// Document ID: {deckId} (1..128 chars; get: owner or accepted verified friend when shareDecks == true;
+//   list: owner or admin; create/update: verified owner; delete: owner or admin)
+// Fields (strict allowlist):
+//   - deckId: string (required, immutable, must equal {deckId}, 1..128 chars)
+//   - ownerUid: string (required, immutable, must equal userId)
+//   - ownerName: string (required, 1..100 chars)
+//   - deck: map (required, same 17-key sanitized deck schema as public_decks, optional shareId <= 64)
+//   - updatedAt: number (required, within [-10m, +5m] of request.time)
 //
 // ===============================================================
 
@@ -236,6 +304,80 @@ service cloud.firestore {
         && m.name.size() >= 1
         && m.name.size() <= 200
         && (!('qty' in m) || (m.qty is int && m.qty >= 1 && m.qty <= 999));
+    }
+
+    function isValidFriendCode(code) {
+      return code is string && code.matches('^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$');
+    }
+
+    function isAcceptedFriendPair(pairId) {
+      return exists(/databases/$(database)/documents/friendships/$(pairId))
+        && get(/databases/$(database)/documents/friendships/$(pairId)).data.status == 'accepted';
+    }
+
+    function isAcceptedFriend(ownerUid) {
+      return isVerifiedUser()
+        && request.auth.uid != ownerUid
+        && isAcceptedFriendPair(
+          request.auth.uid < ownerUid
+            ? request.auth.uid + '_' + ownerUid
+            : ownerUid + '_' + request.auth.uid
+        );
+    }
+
+    function friendProfileFlagTrue(profileData, flagName) {
+      return flagName in profileData && profileData[flagName] == true;
+    }
+
+    function friendProfileAllows(ownerUid, flagName) {
+      return exists(/databases/$(database)/documents/friend_profiles/$(ownerUid))
+        && friendProfileFlagTrue(get(/databases/$(database)/documents/friend_profiles/$(ownerUid)).data, flagName);
+    }
+
+    function isValidSanitizedDeckBody(deck) {
+      return deck is map
+        && deck.keys().hasOnly([
+          'id',
+          'name',
+          'format',
+          'description',
+          'coverImage',
+          'colorIdentity',
+          'commander',
+          'partnerCommander',
+          'mainboard',
+          'sideboard',
+          'maybeboard',
+          'customGroups',
+          'versions',
+          'isPublic',
+          'shareId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && deck.keys().hasAll(['name', 'format', 'mainboard'])
+        && (!('id' in deck) || (deck.id is string && deck.id.size() >= 1 && deck.id.size() <= 128))
+        && deck.name is string
+        && deck.name.size() >= 1
+        && deck.name.size() <= 150
+        && deck.format is string
+        && deck.format.size() >= 1
+        && deck.format.size() <= 40
+        && (!('description' in deck) || (deck.description is string && deck.description.size() <= 4000))
+        && (!('coverImage' in deck) || isValidOptionalHttpsUrl(deck.coverImage, 600))
+        && (!('colorIdentity' in deck) || (deck.colorIdentity is list && deck.colorIdentity.size() <= 10 && (deck.colorIdentity.size() == 0 || (deck.colorIdentity[0] is string && deck.colorIdentity[0].size() <= 10))))
+        && (!('commander' in deck) || deck.commander == null || isValidDeckCardMap(deck.commander))
+        && (!('partnerCommander' in deck) || deck.partnerCommander == null || isValidDeckCardMap(deck.partnerCommander))
+        && deck.mainboard is list
+        && deck.mainboard.size() <= 300
+        && (deck.mainboard.size() == 0 || isValidDeckCardMap(deck.mainboard[0]))
+        && (!('sideboard' in deck) || (deck.sideboard is list && deck.sideboard.size() <= 100 && (deck.sideboard.size() == 0 || isValidDeckCardMap(deck.sideboard[0]))))
+        && (!('maybeboard' in deck) || (deck.maybeboard is list && deck.maybeboard.size() == 0))
+        && (!('customGroups' in deck) || (deck.customGroups is list && deck.customGroups.size() <= 50))
+        && (!('versions' in deck) || (deck.versions is list && deck.versions.size() == 0))
+        && (!('isPublic' in deck) || deck.isPublic is bool)
+        && (!('createdAt' in deck) || (deck.createdAt is number && deck.createdAt >= 0))
+        && (!('updatedAt' in deck) || (deck.updatedAt is number && deck.updatedAt >= 0));
     }
 
     function profileMetaAllowedKeys() {
@@ -384,6 +526,7 @@ service cloud.firestore {
           'customGroups',
           'versions',
           'isPublic',
+          'shareWithFriends',
           'shareId',
           'createdAt',
           'updatedAt'
@@ -408,6 +551,7 @@ service cloud.firestore {
         && (!('customGroups' in data) || (data.customGroups is list && data.customGroups.size() <= 100))
         && (!('versions' in data) || (data.versions is list && data.versions.size() <= 25))
         && (!('isPublic' in data) || data.isPublic is bool)
+        && (!('shareWithFriends' in data) || data.shareWithFriends is bool)
         && (!('shareId' in data) || (data.shareId is string && data.shareId.size() <= 64))
         && (!('createdAt' in data) || (data.createdAt is number && data.createdAt >= 0))
         && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
@@ -571,50 +715,371 @@ service cloud.firestore {
         && data.ownerName is string
         && data.ownerName.size() <= 100
         && ((data.updatedAt is timestamp && data.updatedAt == request.time) || isRecentMillis(data.updatedAt))
-        && data.deck is map
-        && data.deck.keys().hasOnly([
+        && isValidSanitizedDeckBody(data.deck)
+        && (!('shareId' in data.deck) || (data.deck.shareId is string && data.deck.shareId == shareId));
+    }
+
+    function validFriendCodePayload(code) {
+      let data = request.resource.data;
+      return isValidFriendCode(code)
+        && data.keys().hasOnly(['code', 'uid', 'displayName', 'updatedAt'])
+        && data.keys().hasAll(['code', 'uid', 'displayName', 'updatedAt'])
+        && data.code is string
+        && data.code == code
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendship(pairId) {
+      let data = request.resource.data;
+      return pairId is string
+        && pairId.size() >= 3
+        && pairId.size() <= 260
+        && data.keys().hasOnly([
+          'pairId',
+          'users',
+          'requesterUid',
+          'recipientUid',
+          'status',
+          'blockedBy',
+          'requesterName',
+          'recipientName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'pairId',
+          'users',
+          'requesterUid',
+          'recipientUid',
+          'status',
+          'blockedBy',
+          'requesterName',
+          'recipientName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.pairId is string
+        && data.pairId == pairId
+        && data.users is list
+        && data.users.size() == 2
+        && data.users[0] is string
+        && data.users[0].size() >= 1
+        && data.users[0].size() <= 128
+        && data.users[1] is string
+        && data.users[1].size() >= 1
+        && data.users[1].size() <= 128
+        && data.users[0] < data.users[1]
+        && data.pairId == data.users[0] + '_' + data.users[1]
+        && data.requesterUid is string
+        && data.requesterUid in data.users
+        && data.recipientUid is string
+        && data.recipientUid in data.users
+        && data.recipientUid != data.requesterUid
+        && data.status is string
+        && data.status in ['pending', 'accepted', 'blocked']
+        && data.blockedBy is string
+        && (
+          (data.status == 'blocked' && data.blockedBy in data.users)
+          || (data.status != 'blocked' && data.blockedBy == '')
+        )
+        && data.requesterName is string
+        && data.requesterName.size() >= 1
+        && data.requesterName.size() <= 100
+        && data.recipientName is string
+        && data.recipientName.size() >= 1
+        && data.recipientName.size() <= 100
+        && data.createdAt is number
+        && data.createdAt > 0
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendProfile(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'friendCode',
+          'bio',
+          'favoriteFormats',
+          'shareDecks',
+          'shareTradeBinder',
+          'shareWishlist',
+          'tradeBinderAlbumId',
+          'sharedDecksCount',
+          'sharedTradeCount',
+          'sharedWishlistCount',
+          'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'uid',
+          'displayName',
+          'friendCode',
+          'bio',
+          'favoriteFormats',
+          'shareDecks',
+          'shareTradeBinder',
+          'shareWishlist',
+          'tradeBinderAlbumId',
+          'sharedDecksCount',
+          'sharedTradeCount',
+          'sharedWishlistCount',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && isValidFriendCode(data.friendCode)
+        && data.bio is string
+        && data.bio.size() <= 160
+        && data.favoriteFormats is list
+        && data.favoriteFormats.size() <= 10
+        && data.favoriteFormats.hasOnly([
+          'Commander',
+          'Standard',
+          'Modern',
+          'Pioneer',
+          'Pauper',
+          'Legacy',
+          'Vintage',
+          'Brawl',
+          'Oathbreaker',
+          'Casual'
+        ])
+        && data.shareDecks is bool
+        && data.shareTradeBinder is bool
+        && data.shareWishlist is bool
+        && data.tradeBinderAlbumId is string
+        && data.tradeBinderAlbumId.size() >= 1
+        && data.tradeBinderAlbumId.size() <= 128
+        && data.sharedDecksCount is int
+        && data.sharedDecksCount >= 0
+        && data.sharedDecksCount <= 200
+        && data.sharedTradeCount is int
+        && data.sharedTradeCount >= 0
+        && data.sharedTradeCount <= 5000
+        && data.sharedWishlistCount is int
+        && data.sharedWishlistCount >= 0
+        && data.sharedWishlistCount <= 5000
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendSharedCard(item) {
+      return item is map
+        && item.keys().hasOnly([
+          'id',
+          'scryfallId',
+          'oracleId',
+          'name',
+          'printedName',
+          'setCode',
+          'setName',
+          'collectorNumber',
+          'rarity',
+          'typeLine',
+          'image',
+          'foil',
+          'condition',
+          'language',
+          'qty',
+          'priceEur'
+        ])
+        && item.keys().hasAll(['id', 'name', 'setCode', 'foil', 'condition', 'qty', 'priceEur'])
+        && item.id is string
+        && item.id.size() <= 128
+        && (!('scryfallId' in item) || (item.scryfallId is string && item.scryfallId.size() <= 64))
+        && (!('oracleId' in item) || (item.oracleId is string && item.oracleId.size() <= 64))
+        && item.name is string
+        && item.name.size() >= 1
+        && item.name.size() <= 200
+        && (!('printedName' in item) || (item.printedName is string && item.printedName.size() <= 200))
+        && item.setCode is string
+        && item.setCode.size() >= 1
+        && item.setCode.size() <= 20
+        && (!('setName' in item) || (item.setName is string && item.setName.size() <= 150))
+        && (!('collectorNumber' in item) || (item.collectorNumber is string && item.collectorNumber.size() <= 30))
+        && (!('rarity' in item) || (item.rarity is string && item.rarity.size() <= 30))
+        && (!('typeLine' in item) || (item.typeLine is string && item.typeLine.size() <= 250))
+        && (!('image' in item) || isValidOptionalHttpsUrl(item.image, 600))
+        && item.foil is bool
+        && item.condition is string
+        && item.condition.size() >= 1
+        && item.condition.size() <= 16
+        && (!('language' in item) || (item.language is string && item.language.size() <= 20))
+        && item.qty is int
+        && item.qty >= 1
+        && item.qty <= 9999
+        && item.priceEur is number
+        && item.priceEur >= 0
+        && item.priceEur <= 10000000;
+    }
+
+    function isValidFriendSharedWishlistItem(item) {
+      return item is map
+        && item.keys().hasOnly([
+          'id',
+          'scryfallId',
+          'name',
+          'printedName',
+          'setCode',
+          'setName',
+          'rarity',
+          'typeLine',
+          'image',
+          'foil',
+          'condition',
+          'language',
+          'qty',
+          'priceEur',
+          'priority'
+        ])
+        && item.keys().hasAll(['id', 'name', 'qty', 'priceEur'])
+        && item.id is string
+        && item.id.size() <= 128
+        && (!('scryfallId' in item) || (item.scryfallId is string && item.scryfallId.size() <= 64))
+        && item.name is string
+        && item.name.size() >= 1
+        && item.name.size() <= 200
+        && (!('printedName' in item) || (item.printedName is string && item.printedName.size() <= 200))
+        && (!('setCode' in item) || (item.setCode is string && item.setCode.size() <= 20))
+        && (!('setName' in item) || (item.setName is string && item.setName.size() <= 150))
+        && (!('rarity' in item) || (item.rarity is string && item.rarity.size() <= 30))
+        && (!('typeLine' in item) || (item.typeLine is string && item.typeLine.size() <= 250))
+        && (!('image' in item) || isValidOptionalHttpsUrl(item.image, 600))
+        && (!('foil' in item) || item.foil is bool)
+        && (!('condition' in item) || (item.condition is string && item.condition.size() <= 16))
+        && (!('language' in item) || (item.language is string && item.language.size() <= 20))
+        && item.qty is int
+        && item.qty >= 1
+        && item.qty <= 9999
+        && item.priceEur is number
+        && item.priceEur >= 0
+        && item.priceEur <= 10000000
+        && (!('priority' in item) || (item.priority is string && item.priority in ['alta', 'media', 'bassa']));
+    }
+
+    function isValidFriendSharedDeckSummary(item) {
+      return item is map
+        && item.keys().hasOnly([
           'id',
           'name',
           'format',
           'description',
           'coverImage',
           'colorIdentity',
-          'commander',
-          'partnerCommander',
-          'mainboard',
-          'sideboard',
-          'maybeboard',
-          'customGroups',
-          'versions',
+          'commanderName',
+          'commanderImage',
+          'partnerCommanderName',
+          'totalCards',
+          'estimatedValueEur',
           'isPublic',
           'shareId',
-          'createdAt',
           'updatedAt'
         ])
-        && data.deck.keys().hasAll(['name', 'format', 'mainboard'])
-        && (!('id' in data.deck) || (data.deck.id is string && data.deck.id.size() >= 1 && data.deck.id.size() <= 128))
-        && data.deck.name is string
-        && data.deck.name.size() >= 1
-        && data.deck.name.size() <= 150
-        && data.deck.format is string
-        && data.deck.format.size() >= 1
-        && data.deck.format.size() <= 40
-        && (!('description' in data.deck) || (data.deck.description is string && data.deck.description.size() <= 4000))
-        && (!('coverImage' in data.deck) || isValidOptionalHttpsUrl(data.deck.coverImage, 600))
-        && (!('colorIdentity' in data.deck) || (data.deck.colorIdentity is list && data.deck.colorIdentity.size() <= 10 && (data.deck.colorIdentity.size() == 0 || (data.deck.colorIdentity[0] is string && data.deck.colorIdentity[0].size() <= 10))))
-        && (!('commander' in data.deck) || data.deck.commander == null || isValidDeckCardMap(data.deck.commander))
-        && (!('partnerCommander' in data.deck) || data.deck.partnerCommander == null || isValidDeckCardMap(data.deck.partnerCommander))
-        && data.deck.mainboard is list
-        && data.deck.mainboard.size() <= 300
-        && (data.deck.mainboard.size() == 0 || isValidDeckCardMap(data.deck.mainboard[0]))
-        && (!('sideboard' in data.deck) || (data.deck.sideboard is list && data.deck.sideboard.size() <= 100 && (data.deck.sideboard.size() == 0 || isValidDeckCardMap(data.deck.sideboard[0]))))
-        && (!('maybeboard' in data.deck) || (data.deck.maybeboard is list && data.deck.maybeboard.size() == 0))
-        && (!('customGroups' in data.deck) || (data.deck.customGroups is list && data.deck.customGroups.size() <= 50))
-        && (!('versions' in data.deck) || (data.deck.versions is list && data.deck.versions.size() == 0))
-        && (!('isPublic' in data.deck) || data.deck.isPublic is bool)
-        && (!('shareId' in data.deck) || (data.deck.shareId is string && data.deck.shareId == shareId))
-        && (!('createdAt' in data.deck) || (data.deck.createdAt is number && data.deck.createdAt >= 0))
-        && (!('updatedAt' in data.deck) || (data.deck.updatedAt is number && data.deck.updatedAt >= 0));
+        && item.keys().hasAll(['id', 'name', 'format', 'totalCards', 'estimatedValueEur', 'updatedAt'])
+        && item.id is string
+        && item.id.size() >= 1
+        && item.id.size() <= 128
+        && item.name is string
+        && item.name.size() >= 1
+        && item.name.size() <= 150
+        && item.format is string
+        && item.format.size() >= 1
+        && item.format.size() <= 40
+        && (!('description' in item) || (item.description is string && item.description.size() <= 400))
+        && (!('coverImage' in item) || isValidOptionalHttpsUrl(item.coverImage, 600))
+        && (!('colorIdentity' in item) || (item.colorIdentity is list && item.colorIdentity.size() <= 5 && item.colorIdentity.hasOnly(['W', 'U', 'B', 'R', 'G'])))
+        && (!('commanderName' in item) || (item.commanderName is string && item.commanderName.size() <= 200))
+        && (!('commanderImage' in item) || isValidOptionalHttpsUrl(item.commanderImage, 600))
+        && (!('partnerCommanderName' in item) || (item.partnerCommanderName is string && item.partnerCommanderName.size() <= 200))
+        && item.totalCards is int
+        && item.totalCards >= 0
+        && item.totalCards <= 9999
+        && item.estimatedValueEur is number
+        && item.estimatedValueEur >= 0
+        && item.estimatedValueEur <= 10000000
+        && (!('isPublic' in item) || item.isPublic is bool)
+        && (!('shareId' in item) || (item.shareId is string && item.shareId.size() <= 64))
+        && item.updatedAt is number
+        && item.updatedAt >= 0;
+    }
+
+    function isValidFriendTradeBinderPayload(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['ownerUid', 'albumName', 'items', 'totalCopies', 'truncated', 'updatedAt'])
+        && data.keys().hasAll(['ownerUid', 'albumName', 'items', 'totalCopies', 'updatedAt'])
+        && data.ownerUid is string
+        && data.ownerUid == userId
+        && data.albumName is string
+        && data.albumName.size() >= 1
+        && data.albumName.size() <= 80
+        && data.items is list
+        && data.items.size() <= 1500
+        && (data.items.size() == 0 || isValidFriendSharedCard(data.items[0]))
+        && data.totalCopies is int
+        && data.totalCopies >= 0
+        && data.totalCopies <= 1000000
+        && (!('truncated' in data) || data.truncated is bool)
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendWishlistPayload(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['ownerUid', 'items', 'totalCopies', 'truncated', 'updatedAt'])
+        && data.keys().hasAll(['ownerUid', 'items', 'totalCopies', 'updatedAt'])
+        && data.ownerUid is string
+        && data.ownerUid == userId
+        && data.items is list
+        && data.items.size() <= 1500
+        && (data.items.size() == 0 || isValidFriendSharedWishlistItem(data.items[0]))
+        && data.totalCopies is int
+        && data.totalCopies >= 0
+        && data.totalCopies <= 1000000
+        && (!('truncated' in data) || data.truncated is bool)
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendDecksIndexPayload(userId) {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['ownerUid', 'decks', 'updatedAt'])
+        && data.keys().hasAll(['ownerUid', 'decks', 'updatedAt'])
+        && data.ownerUid is string
+        && data.ownerUid == userId
+        && data.decks is list
+        && data.decks.size() <= 100
+        && (data.decks.size() == 0 || isValidFriendSharedDeckSummary(data.decks[0]))
+        && isRecentMillis(data.updatedAt);
+    }
+
+    function isValidFriendSharePayload(userId, payloadType) {
+      return (payloadType == 'trade_binder' && isValidFriendTradeBinderPayload(userId))
+        || (payloadType == 'wishlist' && isValidFriendWishlistPayload(userId))
+        || (payloadType == 'decks_index' && isValidFriendDecksIndexPayload(userId));
+    }
+
+    function isValidFriendDeckShare(userId, deckId) {
+      let data = request.resource.data;
+      return deckId is string
+        && deckId.size() >= 1
+        && deckId.size() <= 128
+        && data.keys().hasOnly(['deckId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
+        && data.keys().hasAll(['deckId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
+        && data.deckId is string
+        && data.deckId == deckId
+        && data.ownerUid is string
+        && data.ownerUid == userId
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 100
+        && isValidSanitizedDeckBody(data.deck)
+        && (!('shareId' in data.deck) || (data.deck.shareId is string && data.deck.shareId.size() <= 64))
+        && isRecentMillis(data.updatedAt);
     }
 
     // ===============================================================
@@ -689,6 +1154,135 @@ service cloud.firestore {
       allow read, delete: if isAdmin();
       allow create: if isVerifiedUser() && isValidActivityLog(eventId);
       allow update: if false;
+    }
+
+    // Lookup codici amico (solo lettura diretta per codice, vietata enumerazione)
+    match /friend_codes/{code} {
+      allow get: if isVerifiedUser();
+      allow list: if false;
+      allow create: if isVerifiedUser() && validFriendCodePayload(code);
+      allow update: if isVerifiedUser()
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.code == resource.data.code
+        && validFriendCodePayload(code);
+      allow delete: if (isSignedIn()
+        && (resource == null || resource.data.uid == request.auth.uid))
+        || isAdmin();
+    }
+
+    // Relazioni di amicizia / richieste / blocchi (pairId deterministico '<uidMin>_<uidMax>')
+    match /friendships/{pairId} {
+      allow get: if isSignedIn()
+        && (
+          (resource != null && request.auth.uid in resource.data.users)
+          || (resource == null && pairId.split('_').size() == 2 && request.auth.uid in pairId.split('_'))
+        );
+      allow list: if isSignedIn() && request.auth.uid in resource.data.users;
+      allow create: if isVerifiedUser()
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.blockedBy == ''
+        && isRecentMillis(request.resource.data.createdAt)
+        && isValidFriendship(pairId);
+      allow update: if isVerifiedUser()
+        && request.auth.uid in resource.data.users
+        && request.resource.data.pairId == resource.data.pairId
+        && request.resource.data.users == resource.data.users
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.requesterUid == resource.data.requesterUid
+        && request.resource.data.recipientUid == resource.data.recipientUid
+        && isValidFriendship(pairId)
+        && (
+          // a) Accept pending request (solo destinatario; requesterName immutabile)
+          (resource.data.status == 'pending'
+            && request.resource.data.status == 'accepted'
+            && resource.data.recipientUid == request.auth.uid
+            && request.resource.data.blockedBy == ''
+            && request.resource.data.requesterName == resource.data.requesterName)
+          // b) Block user (impossibile sovrascrivere un blocco già attivo; nomi immutabili)
+          || (resource.data.status != 'blocked'
+            && request.resource.data.status == 'blocked'
+            && request.resource.data.blockedBy == request.auth.uid
+            && request.resource.data.requesterName == resource.data.requesterName
+            && request.resource.data.recipientName == resource.data.recipientName)
+          // c) Update own displayName on non-blocked friendship
+          || (resource.data.status != 'blocked'
+            && request.resource.data.status == resource.data.status
+            && request.resource.data.blockedBy == resource.data.blockedBy
+            && (
+              (request.auth.uid == resource.data.requesterUid
+                && request.resource.data.recipientName == resource.data.recipientName)
+              || (request.auth.uid == resource.data.recipientUid
+                && request.resource.data.requesterName == resource.data.requesterName)
+            ))
+        );
+      allow delete: if isAdmin()
+        || (isSignedIn()
+          && (
+            (resource != null
+              && request.auth.uid in resource.data.users
+              && (resource.data.status != 'blocked' || resource.data.blockedBy == request.auth.uid))
+            || (resource == null
+              && pairId.split('_').size() == 2
+              && request.auth.uid in pairId.split('_'))
+          ));
+    }
+
+    // Profilo social opt-in (nessun PII; visibile solo al proprietario o ad amici accettati)
+    match /friend_profiles/{userId} {
+      allow get: if isOwner(userId) || isAcceptedFriend(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isVerifiedUser() && isValidFriendProfile(userId);
+      allow update: if isOwner(userId)
+        && isVerifiedUser()
+        && request.resource.data.uid == resource.data.uid
+        && isValidFriendProfile(userId);
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Snapshot sanitizzati condivisi con amici (Trade Binder, Wishlist, indice mazzi)
+    match /friend_shares/{userId}/payloads/{payloadType} {
+      allow get: if payloadType in ['trade_binder', 'wishlist', 'decks_index']
+        && (
+          isOwner(userId)
+          || (
+            isAcceptedFriend(userId)
+            && (
+              (payloadType == 'trade_binder' && friendProfileAllows(userId, 'shareTradeBinder'))
+              || (payloadType == 'wishlist' && friendProfileAllows(userId, 'shareWishlist'))
+              || (payloadType == 'decks_index' && friendProfileAllows(userId, 'shareDecks'))
+            )
+          )
+        );
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isVerifiedUser()
+        && payloadType in ['trade_binder', 'wishlist', 'decks_index']
+        && isValidFriendSharePayload(userId, payloadType);
+      allow update: if isOwner(userId)
+        && isVerifiedUser()
+        && payloadType in ['trade_binder', 'wishlist', 'decks_index']
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && isValidFriendSharePayload(userId, payloadType);
+      allow delete: if (isOwner(userId) || isAdmin())
+        && payloadType in ['trade_binder', 'wishlist', 'decks_index'];
+    }
+
+    // Dettaglio mazzi completi condivisi con amici (sanitizzati come public_decks)
+    match /friend_shares/{userId}/decks/{deckId} {
+      allow get: if isOwner(userId)
+        || (isAcceptedFriend(userId) && friendProfileAllows(userId, 'shareDecks'));
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId)
+        && isVerifiedUser()
+        && isValidFriendDeckShare(userId, deckId);
+      allow update: if isOwner(userId)
+        && isVerifiedUser()
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.deckId == resource.data.deckId
+        && isValidFriendDeckShare(userId, deckId);
+      allow delete: if isOwner(userId) || isAdmin();
     }
 
     // Default deny for all unspecified paths

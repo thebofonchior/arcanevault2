@@ -1,8 +1,9 @@
 import React, { Component, Suspense, lazy, useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
-import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { onAuthStateChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { auth, resolveGoogleRedirectResult } from './lib/firebase';
+import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
 import { useVaultStore } from './store/useVaultStore';
 import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
@@ -26,6 +27,9 @@ const WishlistPage = lazy(() =>
 );
 const CompanionPage = lazy(() =>
   import('./pages/CompanionPage').then((m) => ({ default: m.CompanionPage }))
+);
+const FriendsPage = lazy(() =>
+  import('./pages/FriendsPage').then((m) => ({ default: m.FriendsPage }))
 );
 const StatsPage = lazy(() => import('./pages/StatsPage').then((m) => ({ default: m.StatsPage })));
 const ImportExportPage = lazy(() =>
@@ -114,9 +118,22 @@ class AppErrorBoundary extends Component<
 }
 
 const ProtectedShell: React.FC = () => {
+  const location = useLocation();
   const authReady = useVaultStore((s) => s.authReady);
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
+
+  // Preserve friend invite code across login / Google OAuth redirect flows
+  useEffect(() => {
+    const code = parseInviteCodeFromSearch(location.search);
+    if (code && !user) {
+      try {
+        sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, code);
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
+  }, [location.search, user]);
 
   if (!authReady) {
     return (
@@ -239,6 +256,7 @@ export const App: React.FC = () => {
               <Route path="/search" element={<SearchPage />} />
               <Route path="/wishlist" element={<WishlistPage />} />
               <Route path="/companion" element={<CompanionPage />} />
+              <Route path="/friends" element={<FriendsPage />} />
               <Route path="/stats" element={<StatsPage />} />
               <Route path="/import-export" element={<ImportExportPage />} />
               <Route path="/admin" element={<AdminMonitorPage />} />

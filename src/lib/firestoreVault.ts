@@ -378,6 +378,7 @@ export function sanitizeDeckForFirestore(deck: DeckRecord): DeckRecord {
     customGroups: safeCustomGroups,
     versions: safeVersions,
     isPublic: deck.isPublic !== undefined ? Boolean(deck.isPublic) : undefined,
+    shareWithFriends: deck.shareWithFriends !== undefined ? Boolean(deck.shareWithFriends) : undefined,
     shareId: clampOptionalString(deck.shareId, 64),
     createdAt: clampFiniteNonNeg(deck.createdAt, Number.MAX_SAFE_INTEGER, Date.now()),
     updatedAt: clampFiniteNonNeg(deck.updatedAt, Number.MAX_SAFE_INTEGER, Date.now()),
@@ -1467,6 +1468,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       customGroups,
       versions,
       isPublic: false,
+      shareWithFriends: false,
       createdAt: Number(d.createdAt) || Date.now(),
       updatedAt: Date.now(),
     };

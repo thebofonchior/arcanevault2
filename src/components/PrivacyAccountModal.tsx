@@ -331,7 +331,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   <Trash2 className="w-4 h-4 text-rose-400" /> Elimina Account e Tutti i Dati (Art. 17 GDPR)
                 </div>
                 <p className="text-[11px] text-rose-200/80 leading-relaxed">
-                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, profilo, presenza e credenziali di accesso. Eventuali log diagnostici opzionali scadono automaticamente entro 14 giorni (TTL). Azione irreversibile.
+                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, lista amici, codice amico, snapshot condivisi, profilo, presenza e credenziali di accesso. Eventuali log diagnostici opzionali scadono automaticamente entro 14 giorni (TTL). Azione irreversibile.
                 </p>
               </div>
               {!showDeleteZone && (

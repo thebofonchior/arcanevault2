@@ -111,6 +111,9 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Mazzi condivisi pubblicamente:</strong> solo quando scegli esplicitamente di attivare la condivisione pubblica di un mazzo, il nome del mazzo, la lista (esclusa maybeboard, note personali delle carte e cronologia versioni) e il tuo nickname diventano accessibili a chiunque disponga del link univoco.
                   </li>
                   <li>
+                    <strong>Lista Amici, Codice Amico e condivisioni playgroup (Opt-In):</strong> se utilizzi la sezione Amici, viene generato un Codice Amico casuale e rigenerabile (senza mai esporre il tuo indirizzo email). Tutte le condivisioni verso gli amici accettati (mazzi abilitati, Trade Binder, Wishlist, bio e formati preferiti) sono disattivate per impostazione predefinita: vengono create e sincronizzate solo se attivate esplicitamente e rimosse subito alla disattivazione o alla cancellazione dell’account (art. 17 GDPR).
+                  </li>
+                  <li>
                     <strong>Diagnostica e presenza live (strettamente Opt-In — art. 6(1)(a) GDPR):</strong> disattivata per impostazione predefinita. Solo se attivi volontariamente l’opzione nelle impostazioni <em>Account &amp; Privacy</em> vengono registrati lo stato di sessione e log tecnici minimizzati (senza query di ricerca né titoli di mazzi privati), conservati per un massimo di 14 giorni (con pulizia periodica) e con rimozione immediata dello stato presenza alla revoca.
                   </li>
                 </ul>

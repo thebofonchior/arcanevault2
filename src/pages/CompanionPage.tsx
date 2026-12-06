@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Swords,
   Dices,
@@ -27,8 +28,11 @@ import {
   Layers,
   ChevronDown,
   ChevronUp,
+  Users,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { useFriendsStore } from '../store/useFriendsStore';
+import { getOtherFriendName, getOtherFriendUid } from '../lib/tradeMatch';
 import { formatShortDate, getCardImageUrl, resolveColorHex, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import {
@@ -77,6 +81,7 @@ interface CompanionTokens {
 interface CompanionPlayer {
   id: string;
   name: string;
+  friendUid?: string;
   color: string;
   deckId?: string;
   deckName?: string;
@@ -130,6 +135,7 @@ function buildPlayers(
     return {
       id: prev?.id || `p_${idx + 1}`,
       name: prev?.name || (idx === 0 ? ownerName || 'Giocatore 1' : `Giocatore ${idx + 1}`),
+      friendUid: prev?.friendUid,
       color: prev?.color || PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
       deckId: prev?.deckId,
       deckName: prev?.deckName,
@@ -174,6 +180,7 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
             ...p,
             id: typeof p?.id === 'string' && p.id ? p.id : `p_${idx + 1}`,
             name: typeof p?.name === 'string' && p.name ? p.name.slice(0, 60) : `Giocatore ${idx + 1}`,
+            friendUid: typeof p?.friendUid === 'string' && p.friendUid ? p.friendUid.slice(0, 128) : undefined,
             color: typeof p?.color === 'string' && p.color ? resolveColorHex(p.color) : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
             commanderImage: sanitizeExternalUrl(p?.commanderImage),
             life: Math.round(safeNum(p?.life, 40)),
@@ -262,6 +269,24 @@ export const CompanionPage: React.FC = () => {
   const recordMatchHistory = useVaultStore((s) => s.recordMatchHistory);
   const deleteMatchHistory = useVaultStore((s) => s.deleteMatchHistory);
   const addToast = useVaultStore((s) => s.addToast);
+
+  const friendships = useFriendsStore((s) => s.friendships);
+  const friendBundles = useFriendsStore((s) => s.friendBundles);
+  const loadFriendBundle = useFriendsStore((s) => s.loadFriendBundle);
+
+  const acceptedFriends = useMemo(() => {
+    if (isDemo || !user) return [];
+    return friendships
+      .filter((f) => f.status === 'accepted')
+      .map((f) => {
+        const uid = getOtherFriendUid(f, user.uid);
+        const bundle = friendBundles[uid];
+        const name = bundle?.profile?.displayName || getOtherFriendName(f, user.uid);
+        const sharedDecks =
+          bundle?.profile?.shareDecks && bundle.decksIndex?.decks ? bundle.decksIndex.decks : [];
+        return { uid, name, sharedDecks, shareDecksEnabled: Boolean(bundle?.profile?.shareDecks) };
+      });
+  }, [isDemo, user, friendships, friendBundles]);
 
   const storageKey = getCompanionStorageKey(user?.uid, isDemo);
   const ownerName = meta.displayName || 'Giocatore 1';
@@ -608,6 +633,35 @@ export const CompanionPage: React.FC = () => {
     });
   };
 
+  const linkFriendToPlayer = (playerId: string, friendUid: string) => {
+    if (!friendUid) {
+      updatePlayer(playerId, (p) => ({
+        ...p,
+        friendUid: undefined,
+      }));
+      return;
+    }
+    const friend = acceptedFriends.find((f) => f.uid === friendUid);
+    if (!friend) return;
+    void loadFriendBundle(friendUid);
+    updatePlayer(playerId, (p) => ({
+      ...p,
+      name: friend.name,
+      friendUid: friend.uid,
+      ...(p.friendUid !== friend.uid
+        ? { deckId: undefined, deckName: undefined, commanderImage: undefined }
+        : {}),
+    }));
+  };
+
+  useEffect(() => {
+    if (!openSettingsId || isDemo || !user) return;
+    const pl = state.players.find((x) => x.id === openSettingsId);
+    if (pl?.friendUid) {
+      void loadFriendBundle(pl.friendUid);
+    }
+  }, [openSettingsId, isDemo, user, state.players, loadFriendBundle]);
+
   const linkDeckToPlayer = (playerId: string, deckId: string) => {
     if (!deckId) {
       updatePlayer(playerId, (p) => ({
@@ -615,6 +669,20 @@ export const CompanionPage: React.FC = () => {
         deckId: undefined,
         deckName: undefined,
         commanderImage: undefined,
+      }));
+      return;
+    }
+    if (deckId.startsWith('friend:')) {
+      const parts = deckId.split(':');
+      const fUid = parts[1];
+      const fDeckId = parts.slice(2).join(':');
+      const fDeck = friendBundles[fUid]?.decksIndex?.decks?.find((d) => d.id === fDeckId);
+      if (!fDeck) return;
+      updatePlayer(playerId, (p) => ({
+        ...p,
+        deckId,
+        deckName: fDeck.name,
+        commanderImage: fDeck.commanderImage || fDeck.coverImage,
       }));
       return;
     }
@@ -1111,7 +1179,7 @@ export const CompanionPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setOpenSettingsId((cur) => (cur === p.id ? null : p.id))}
-                      title="Nome giocatore, colore e collegamento mazzo"
+                      title="Amico, nome giocatore, colore e collegamento mazzo"
                       aria-label={`Impostazioni ${p.name}`}
                       className={`p-1.5 mobile-tablet:p-2.5 rounded-xl border transition cursor-pointer shrink-0 ${
                         openSettingsId === p.id
@@ -1123,9 +1191,68 @@ export const CompanionPage: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Expandable Player Settings (Name, Vault Deck Link, Accent Color) */}
-                  {openSettingsId === p.id && (
+                  {/* Expandable Player Settings (Friend Picker, Name, Deck Link, Accent Color) */}
+                  {openSettingsId === p.id && (() => {
+                    const linkedFriend = p.friendUid
+                      ? acceptedFriends.find((f) => f.uid === p.friendUid) || null
+                      : null;
+                    const linkedFriendDecks = linkedFriend?.sharedDecks || [];
+                    const deckKnownInOptions =
+                      !p.deckId ||
+                      decks.some((d) => d.id === p.deckId) ||
+                      linkedFriendDecks.some((d) => `friend:${linkedFriend?.uid}:${d.id}` === p.deckId);
+                    return (
                     <div className="relative z-10 mx-4 my-1.5 p-3 rounded-xl bg-slate-950/90 border border-slate-700 space-y-2.5 text-xs">
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <label className="flex items-center gap-1 text-[10px] text-sky-300 font-semibold">
+                            <Users className="w-3 h-3" aria-hidden="true" />
+                            Scegli Amico dal Playgroup ({acceptedFriends.length})
+                          </label>
+                          {!isDemo && user && (
+                            <Link
+                              to="/friends"
+                              className="text-[10px] text-indigo-300 hover:text-indigo-200 hover:underline font-semibold"
+                            >
+                              {acceptedFriends.length > 0 ? 'Gestisci →' : 'Aggiungi amici →'}
+                            </Link>
+                          )}
+                        </div>
+                        {acceptedFriends.length > 0 ? (
+                          <select
+                            aria-label={`Seleziona amico per ${p.name}`}
+                            value={p.friendUid || ''}
+                            onChange={(e) => linkFriendToPlayer(p.id, e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-sky-500/40 text-white"
+                          >
+                            <option value="">— Giocatore personalizzato —</option>
+                            {acceptedFriends.map((f) => (
+                              <option key={f.uid} value={f.uid}>
+                                {f.name}
+                                {f.sharedDecks.length > 0 ? ` (${f.sharedDecks.length} mazzi)` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="px-2.5 py-2 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              {isDemo || !user
+                                ? 'Accedi con un account Firebase per selezionare amici dal tuo playgroup.'
+                                : !user.emailVerified
+                                ? 'Verifica la tua email per abilitare la Lista Amici.'
+                                : 'Nessun amico ancora in lista: aggiungine uno per caricare nome e mazzi qui.'}
+                            </span>
+                            {!isDemo && user && (
+                              <Link
+                                to="/friends"
+                                className="px-2.5 py-1 rounded-md bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 text-indigo-200 text-[10px] font-semibold shrink-0"
+                              >
+                                Apri Amici
+                              </Link>
+                            )}
+                          </div>
+                        )}
+                      </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <div>
                           <label className="block text-[10px] text-slate-400 mb-1">Nome Giocatore</label>
@@ -1139,7 +1266,9 @@ export const CompanionPage: React.FC = () => {
                         </div>
                         <div>
                           <label className="block text-[10px] text-slate-400 mb-1">
-                            Collega Mazzo dal Vault ({decks.length})
+                            {linkedFriend && linkedFriendDecks.length > 0
+                              ? `Mazzo di ${linkedFriend.name} o Vault`
+                              : `Collega Mazzo dal Vault (${decks.length})`}
                           </label>
                           <select
                             value={p.deckId || ''}
@@ -1147,16 +1276,27 @@ export const CompanionPage: React.FC = () => {
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                           >
                             <option value="">— Nessun mazzo collegato —</option>
-                            {p.deckId && !decks.some((d) => d.id === p.deckId) && (
+                            {p.deckId && !deckKnownInOptions && (
                               <option value={p.deckId}>
-                                {p.deckName || 'Mazzo rimosso'} (non più nel Vault)
+                                {p.deckName || 'Mazzo collegato'}
                               </option>
                             )}
-                            {decks.map((d) => (
-                              <option key={d.id} value={d.id}>
-                                {d.name} ({d.format})
-                              </option>
-                            ))}
+                            {linkedFriend && linkedFriendDecks.length > 0 && (
+                              <optgroup label={`Mazzi condivisi di ${linkedFriend.name}`}>
+                                {linkedFriendDecks.map((fd) => (
+                                  <option key={`friend:${linkedFriend.uid}:${fd.id}`} value={`friend:${linkedFriend.uid}:${fd.id}`}>
+                                    {fd.name} ({fd.format})
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            <optgroup label="I tuoi Mazzi del Vault">
+                              {decks.map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.name} ({d.format})
+                                </option>
+                              ))}
+                            </optgroup>
                           </select>
                         </div>
                       </div>
@@ -1185,7 +1325,8 @@ export const CompanionPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Center Life Total + Big Tactile Controls */}
                   <div className="relative z-10 px-4 max-lg:px-3 py-3 flex items-center justify-between gap-2 sm:gap-4 max-lg:md:gap-2">

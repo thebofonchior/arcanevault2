@@ -25,14 +25,17 @@ import {
   MoreHorizontal,
   Wand2,
   Shield,
+  Users,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { useFriendsStore } from '../store/useFriendsStore';
 import { logoutUser } from '../lib/firebase';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import { logUserActivity, markUserOffline } from '../lib/activityTracker';
 import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { ActivityPresenceTracker } from './ActivityPresenceTracker';
+import { FriendsSyncTracker } from './FriendsSyncTracker';
 import { CardAddModal } from './CardAddModal';
 import { CardmarketDealsModal } from './CardmarketDealsModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
@@ -62,6 +65,11 @@ export const Layout: React.FC = () => {
   const syncError = useVaultStore((s) => s.syncError);
   const exitDemoMode = useVaultStore((s) => s.exitDemoMode);
   const setNickname = useVaultStore((s) => s.setNickname);
+  const friendships = useFriendsStore((s) => s.friendships);
+  const pendingIncomingRequests = useMemo(() => {
+    if (isDemo || !user) return 0;
+    return friendships.filter((f) => f.status === 'pending' && f.recipientUid === user.uid).length;
+  }, [isDemo, user, friendships]);
 
   const [addOpen, setAddOpen] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
@@ -296,6 +304,7 @@ export const Layout: React.FC = () => {
   const isOverflowRouteActive =
     location.pathname.startsWith('/wishlist') ||
     location.pathname.startsWith('/companion') ||
+    location.pathname.startsWith('/friends') ||
     location.pathname.startsWith('/stats') ||
     location.pathname.startsWith('/import-export') ||
     location.pathname.startsWith('/admin');
@@ -398,6 +407,37 @@ export const Layout: React.FC = () => {
                   : 'Errore'}
               </span>
             </div>
+
+            {/* Dedicated Friends Icon Button with Live Pending Requests Badge */}
+            <NavLink
+              to="/friends"
+              aria-label={
+                pendingIncomingRequests > 0
+                  ? `Amici — ${pendingIncomingRequests} richieste di amicizia in attesa`
+                  : 'Lista Amici e Scambi'
+              }
+              title={
+                pendingIncomingRequests > 0
+                  ? `Amici (${pendingIncomingRequests} ${pendingIncomingRequests === 1 ? 'richiesta' : 'richieste'} in attesa)`
+                  : 'Amici & Playgroup'
+              }
+              className={({ isActive }) =>
+                `relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl border transition ${
+                  isActive
+                    ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200'
+                    : pendingIncomingRequests > 0
+                    ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25'
+                    : 'bg-slate-800/80 border-slate-700/80 text-slate-400 hover:text-white'
+                }`
+              }
+            >
+              <Users className="w-4 h-4" aria-hidden="true" />
+              {pendingIncomingRequests > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold flex items-center justify-center shadow">
+                  {pendingIncomingRequests}
+                </span>
+              )}
+            </NavLink>
 
             {/* Wishlist Price Drop Alert Bell */}
             <div ref={bellRef} className="relative">
@@ -687,6 +727,28 @@ export const Layout: React.FC = () => {
               ))}
 
               <NavLink
+                to="/friends"
+                onClick={() => closeDrawer(true)}
+                className={({ isActive }) =>
+                  `px-3.5 py-3 min-h-[46px] rounded-xl text-sm font-semibold flex items-center justify-between gap-3 transition ${
+                    isActive
+                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                      : 'text-slate-300 hover:bg-white/5 border border-transparent'
+                  }`
+                }
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Amici &amp; Scambi</span>
+                </span>
+                {pendingIncomingRequests > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold shrink-0">
+                    {pendingIncomingRequests}
+                  </span>
+                )}
+              </NavLink>
+
+              <NavLink
                 to="/decks/ai-builder"
                 onClick={() => closeDrawer(true)}
                 className={({ isActive }) =>
@@ -764,6 +826,7 @@ export const Layout: React.FC = () => {
         )}
 
         <ActivityPresenceTracker />
+        <FriendsSyncTracker />
 
         <Outlet />
       </main>

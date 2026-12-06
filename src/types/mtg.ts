@@ -201,6 +201,7 @@ export interface DeckRecord {
   customGroups?: CustomGroup[];
   versions?: DeckVersionSnapshot[];
   isPublic?: boolean;
+  shareWithFriends?: boolean;
   shareId?: string;
   createdAt: number;
   updatedAt: number;

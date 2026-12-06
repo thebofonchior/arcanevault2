@@ -64,6 +64,8 @@ import {
 } from '../lib/activityTracker';
 import { clearAiReviewCache, clearLocalGeminiKey } from '../lib/aiDeckCoach';
 import { clearPersistedBracketCombos } from '../lib/spellbookCombos';
+import { deleteUserSocialData, syncFriendDisplayName } from '../lib/friendsService';
+import { useFriendsStore } from './useFriendsStore';
 import type { ActivityCategory } from '../types/monitoring';
 
 const DEMO_STORAGE_KEY = 'arcane_vault_v2_demo_state_v1';
@@ -543,6 +545,7 @@ export interface VaultState {
   deleteDeckVersion: (deckId: string, versionId: string) => Promise<void>;
   publishDeck: (deckId: string) => Promise<string | null>;
   unpublishDeck: (deckId: string) => Promise<void>;
+  toggleDeckFriendsShare: (deckId: string, enabled?: boolean) => Promise<boolean>;
 
   // Backup / Restore / Reset
   restoreJsonBackup: (
@@ -686,6 +689,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           return;
         }
         cleanupClientSessionCaches();
+        useFriendsStore.getState().reset();
         set({
           authReady: true,
           metaHydrated: false,
@@ -706,6 +710,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const switchingAccount = prevState.isDemo || (prevUid !== null && prevUid !== user.uid);
       if (switchingAccount) {
         cleanupClientSessionCaches();
+        useFriendsStore.getState().reset();
       }
       const fallbackName = user.displayName || user.email?.split('@')[0] || 'Collezionista';
       const fallbackEmail = user.email || '';
@@ -772,6 +777,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     enterDemoMode: () => {
       const prevUnsub = get()._unsubscribeVault;
       if (prevUnsub) prevUnsub();
+      useFriendsStore.getState().reset();
       const demo = loadDemoState();
       set({
         authReady: true,
@@ -1594,6 +1600,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } catch {
         // Non-fatal: Firestore profile meta is already saved
       }
+      const currentUser = get().user;
+      if (currentUser?.emailVerified) {
+        void syncFriendDisplayName(currentUser.uid, clean);
+      }
       get().addToast(`Nickname impostato: ${clean}`, 'success');
       trackActivity('profile', 'nickname_change', 'Nickname aggiornato');
     },
@@ -1635,7 +1645,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       set({ _unsubscribeVault: null });
 
       setTelemetryConsentRuntime(false);
+      useFriendsStore.getState().stopListening();
       try {
+        await deleteUserSocialData(uid);
         await deleteUserProfileAndAccountData(uid, shareIds);
         await deleteCurrentAuthUser();
       } catch (err) {
@@ -2331,6 +2343,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         ...structuredClone(src),
         name: `${baseName} (Copia)`,
         isPublic: false,
+        shareWithFriends: false,
         shareId: undefined,
         versions: [],
       });
@@ -2539,6 +2552,75 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }));
       s.addToast('Condivisione pubblica disattivata.', 'info');
       trackActivity('deck', 'deck_unpublish', 'Disattivata condivisione mazzo', deck.format);
+    },
+
+    toggleDeckFriendsShare: async (deckId, enabled) => {
+      const s = get();
+      const deck = s.decks.find((d) => d.id === deckId);
+      if (!deck) return false;
+      if (!s.user) {
+        s.addToast('Accedi con un account Firebase per condividere mazzi con i tuoi amici.', 'warning');
+        return false;
+      }
+      if (!s.user.emailVerified) {
+        s.addToast('Verifica prima il tuo indirizzo email dalle impostazioni Account & Privacy per usare le funzioni Amici.', 'warning');
+        return false;
+      }
+      const next = enabled !== undefined ? Boolean(enabled) : !deck.shareWithFriends;
+      if (next && ((deck.mainboard || []).length > 300 || (deck.sideboard || []).length > 100)) {
+        s.addToast('Un mazzo condiviso con amici può contenere al massimo 300 righe in mainboard e 100 in sideboard.', 'warning');
+        return false;
+      }
+      const updatedDeck: DeckRecord = { ...deck, shareWithFriends: next, updatedAt: Date.now() };
+      await s.saveDeck(updatedDeck);
+
+      const latest = get();
+      const friendsState = useFriendsStore.getState();
+      if (next) {
+        const currentProfile =
+          friendsState.myProfile ||
+          (await friendsState.ensureProfile(s.user.uid, latest.meta.displayName));
+        if (!currentProfile.shareDecks) {
+          await friendsState.updatePrivacy({
+            uid: s.user.uid,
+            displayName: latest.meta.displayName,
+            patch: { shareDecks: true },
+            collection: latest.collection,
+            wishlist: latest.wishlist,
+            decks: latest.decks,
+            albums: latest.meta.albums,
+          });
+          s.addToast('Mazzo visibile ai tuoi amici! (Condivisione mazzi amici attivata)', 'success');
+        } else {
+          await friendsState.syncShares({
+            uid: s.user.uid,
+            collection: latest.collection,
+            wishlist: latest.wishlist,
+            decks: latest.decks,
+            albums: latest.meta.albums,
+            targets: { decks: true },
+          });
+          s.addToast('Mazzo condiviso con i tuoi amici!', 'success');
+        }
+      } else {
+        if (friendsState.myProfile?.shareDecks) {
+          await friendsState.syncShares({
+            uid: s.user.uid,
+            collection: latest.collection,
+            wishlist: latest.wishlist,
+            decks: latest.decks,
+            albums: latest.meta.albums,
+            targets: { decks: true },
+          });
+        }
+        s.addToast(
+          deck.isPublic
+            ? 'Spunta "Solo Amici" rimossa (il mazzo resta visibile finché è Pubblico).'
+            : 'Mazzo rimosso dalla condivisione con gli amici.',
+          'info'
+        );
+      }
+      return next;
     },
 
     restoreJsonBackup: async (rawJson, onProgress) => {

@@ -22,6 +22,7 @@ import {
   translateFirebaseAuthError,
 } from '../lib/firebase';
 import { MTG_LORE_QUOTES } from '../lib/mtgLoreQuotes';
+import { parseInviteCodeFromSearch } from '../lib/tradeMatch';
 import { useVaultStore } from '../store/useVaultStore';
 import { LegalFooter } from './LegalFooter';
 
@@ -59,6 +60,8 @@ export const AuthGate: React.FC = () => {
   const emailId = useId();
   const passwordId = useId();
   const confirmPasswordId = useId();
+  const pendingInviteCode =
+    typeof window !== 'undefined' ? parseInviteCodeFromSearch(window.location.search) : null;
 
   const currentQuote = MTG_LORE_QUOTES[quoteIdx];
   const nextQuote = () => {
@@ -160,6 +163,15 @@ export const AuthGate: React.FC = () => {
             </div>
           </button>
         </div>
+
+        {pendingInviteCode && (
+          <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-400/40 text-xs text-indigo-100 leading-relaxed flex items-start gap-2">
+            <UserPlus className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              Hai aperto un <strong>link invito Amico</strong> (<span className="font-mono text-indigo-200">{pendingInviteCode}</span>). Accedi o registrati per inviare la richiesta di amicizia.
+            </span>
+          </div>
+        )}
 
         {/* Mode tabs */}
         <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-900/90 border border-slate-800">

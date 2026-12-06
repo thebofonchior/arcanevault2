@@ -8,6 +8,10 @@ import type { DeckRecord } from '../types/mtg';
 interface DeckCompareModalProps {
   open: boolean;
   onClose: () => void;
+  externalDeck?: {
+    deck: DeckRecord;
+    ownerLabel: string;
+  } | null;
 }
 
 function summarizeDeck(deck?: DeckRecord) {
@@ -55,7 +59,9 @@ function summarizeDeck(deck?: DeckRecord) {
   };
 }
 
-export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClose }) => {
+const EXTERNAL_DECK_KEY = '__external_friend_deck__';
+
+export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClose, externalDeck }) => {
   const decks = useVaultStore((s) => s.decks);
   const [deckAId, setDeckAId] = useState(decks[0]?.id || '');
   const [deckBId, setDeckBId] = useState(decks[1]?.id || decks[0]?.id || '');
@@ -63,19 +69,31 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
 
   useEffect(() => {
     if (!open) return;
-    if ((!deckAId || !decks.some((d) => d.id === deckAId)) && decks[0]) setDeckAId(decks[0].id);
-    if ((!deckBId || !decks.some((d) => d.id === deckBId)) && (decks[1] || decks[0])) {
-      setDeckBId((decks[1] || decks[0]).id);
+    if (externalDeck) {
+      const sameFormat = decks.find((d) => d.format === externalDeck.deck.format);
+      setDeckAId((cur) => (cur && decks.some((d) => d.id === cur) ? cur : sameFormat?.id || decks[0]?.id || EXTERNAL_DECK_KEY));
+      setDeckBId(EXTERNAL_DECK_KEY);
+    } else {
+      if ((!deckAId || !decks.some((d) => d.id === deckAId)) && decks[0]) setDeckAId(decks[0].id);
+      if ((!deckBId || !decks.some((d) => d.id === deckBId)) && (decks[1] || decks[0])) {
+        setDeckBId((decks[1] || decks[0]).id);
+      }
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, decks, deckAId, deckBId, onClose]);
+  }, [open, decks, deckAId, deckBId, externalDeck, onClose]);
 
-  const deckA = decks.find((d) => d.id === deckAId);
-  const deckB = decks.find((d) => d.id === deckBId);
+  const deckA =
+    deckAId === EXTERNAL_DECK_KEY && externalDeck
+      ? externalDeck.deck
+      : decks.find((d) => d.id === deckAId);
+  const deckB =
+    deckBId === EXTERNAL_DECK_KEY && externalDeck
+      ? externalDeck.deck
+      : decks.find((d) => d.id === deckBId);
 
   const comparison = useMemo(() => {
     if (!open) return null;
@@ -138,11 +156,20 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
               onChange={(e) => setDeckAId(e.target.value)}
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
             >
-              {decks.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name} ({d.format})
-                </option>
-              ))}
+              {externalDeck && (
+                <optgroup label={`Mazzo di ${externalDeck.ownerLabel}`}>
+                  <option value={EXTERNAL_DECK_KEY}>
+                    [{externalDeck.ownerLabel}] {externalDeck.deck.name} ({externalDeck.deck.format})
+                  </option>
+                </optgroup>
+              )}
+              <optgroup label="I tuoi Mazzi">
+                {decks.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} ({d.format})
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </div>
           <div>
@@ -152,11 +179,20 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
               onChange={(e) => setDeckBId(e.target.value)}
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
             >
-              {decks.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name} ({d.format})
-                </option>
-              ))}
+              {externalDeck && (
+                <optgroup label={`Mazzo di ${externalDeck.ownerLabel}`}>
+                  <option value={EXTERNAL_DECK_KEY}>
+                    [{externalDeck.ownerLabel}] {externalDeck.deck.name} ({externalDeck.deck.format})
+                  </option>
+                </optgroup>
+              )}
+              <optgroup label="I tuoi Mazzi">
+                {decks.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} ({d.format})
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </div>
         </div>

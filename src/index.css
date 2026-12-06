@@ -239,6 +239,27 @@ dialog.av-drawer::backdrop {
   overscroll-behavior: contain;
 }
 
+dialog.av-native-modal:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.av-native-modal::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.av-tab-btn[aria-selected='true'] {
+  position: relative;
+}
+
+.av-tab-btn[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0.5rem 0 0.5rem;
+  border-block-end: 2px solid #818cf8;
+  border-radius: 999px;
+}
+
 .av-drawer-scroller {
   position: relative;
   display: grid;

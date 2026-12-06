@@ -34,6 +34,7 @@ import {
   Lightbulb,
   SlidersHorizontal,
   ChevronDown,
+  Users,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { DeckCard, DeckFormat, DeckZone } from '../types/mtg';
@@ -138,6 +139,7 @@ export const DeckDetailPage: React.FC = () => {
   const addWishlistBulk = useVaultStore((s) => s.addWishlistBulk);
   const publishDeck = useVaultStore((s) => s.publishDeck);
   const unpublishDeck = useVaultStore((s) => s.unpublishDeck);
+  const toggleDeckFriendsShare = useVaultStore((s) => s.toggleDeckFriendsShare);
   const addToast = useVaultStore((s) => s.addToast);
 
   const mountedRef = useRef(true);
@@ -1379,6 +1381,37 @@ export const DeckDetailPage: React.FC = () => {
               className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 flex items-center gap-1 cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" /> Duplica
+            </button>
+            <button
+              type="button"
+              disabled={deckBusy}
+              aria-pressed={Boolean(deck.shareWithFriends)}
+              title={
+                deck.shareWithFriends
+                  ? 'Visibile agli amici (clicca per rimuovere)'
+                  : deck.isPublic
+                  ? 'Già visibile agli amici perché Pubblico — clicca per mantenere visibile agli amici anche se disattivi il link pubblico'
+                  : 'Rendi questo mazzo visibile solo ai tuoi amici'
+              }
+              onClick={async () => {
+                if (deckBusy) return;
+                setDeckBusy(true);
+                try {
+                  await toggleDeckFriendsShare(deck.id);
+                } catch (err) {
+                  addToast((err as Error).message || 'Errore aggiornamento visibilità amici.', 'error');
+                } finally {
+                  if (mountedRef.current) setDeckBusy(false);
+                }
+              }}
+              className={`px-3 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold flex items-center gap-1 disabled:opacity-50 cursor-pointer border transition ${
+                deck.shareWithFriends
+                  ? 'bg-sky-600/25 border-sky-400/45 text-sky-200 hover:bg-sky-600/35'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700/80 text-slate-200'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" aria-hidden="true" />
+              {deck.shareWithFriends ? 'Solo Amici ✓' : 'Amici'}
             </button>
             <button
               type="button"

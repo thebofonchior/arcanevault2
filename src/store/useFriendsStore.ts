@@ -1,0 +1,281 @@
+import { create } from 'zustand';
+import {
+  acceptFriendRequest,
+  blockFriendshipUser,
+  deleteFriendshipDoc,
+  ensureUserFriendProfile,
+  fetchFriendBundle,
+  lookupFriendCode,
+  regenerateUserFriendCode,
+  sendFriendRequestToTarget,
+  subscribeFriendships,
+  subscribeMyFriendProfile,
+  syncFriendShareSnapshots,
+  updateFriendPrivacySettings,
+} from '../lib/friendsService';
+import { getOtherFriendUid } from '../lib/tradeMatch';
+import type { Album, CardRecord, DeckRecord, WishlistRecord } from '../types/mtg';
+import type {
+  FriendBundleData,
+  FriendCodeRecord,
+  FriendPrivacySettings,
+  FriendProfileRecord,
+  FriendshipRecord,
+} from '../types/friends';
+
+const BUNDLE_FRESH_MS = 60_000;
+
+interface FriendsStoreState {
+  listeningUid: string | null;
+  myProfile: FriendProfileRecord | null;
+  profileLoaded: boolean;
+  friendships: FriendshipRecord[];
+  friendshipsLoaded: boolean;
+  friendBundles: Record<string, FriendBundleData>;
+  loadingBundles: Record<string, boolean>;
+  error: string | null;
+  _unsub: (() => void) | null;
+
+  startListening: (uid: string) => void;
+  stopListening: () => void;
+  ensureProfile: (uid: string, displayName: string) => Promise<FriendProfileRecord>;
+  regenerateCode: (uid: string) => Promise<FriendProfileRecord>;
+  lookupCode: (code: string) => Promise<FriendCodeRecord | null>;
+  sendRequest: (params: {
+    myUid: string;
+    myDisplayName: string;
+    targetUid: string;
+    targetDisplayName: string;
+  }) => Promise<FriendshipRecord>;
+  acceptRequest: (friendship: FriendshipRecord, myUid: string, myDisplayName: string) => Promise<void>;
+  declineOrRemove: (pairId: string) => Promise<void>;
+  blockUser: (friendship: FriendshipRecord, myUid: string) => Promise<void>;
+  updatePrivacy: (params: {
+    uid: string;
+    displayName: string;
+    patch: Partial<FriendPrivacySettings>;
+    collection: CardRecord[];
+    wishlist: WishlistRecord[];
+    decks: DeckRecord[];
+    albums: Album[];
+  }) => Promise<FriendProfileRecord>;
+  syncShares: (params: {
+    uid: string;
+    collection: CardRecord[];
+    wishlist: WishlistRecord[];
+    decks: DeckRecord[];
+    albums: Album[];
+    targets?: { tradeBinder?: boolean; wishlist?: boolean; decks?: boolean };
+  }) => Promise<void>;
+  loadFriendBundle: (friendUid: string, force?: boolean) => Promise<FriendBundleData | null>;
+  loadAllAcceptedFriendBundles: (myUid: string, force?: boolean) => Promise<void>;
+  reset: () => void;
+}
+
+export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
+  listeningUid: null,
+  myProfile: null,
+  profileLoaded: false,
+  friendships: [],
+  friendshipsLoaded: false,
+  friendBundles: {},
+  loadingBundles: {},
+  error: null,
+  _unsub: null,
+
+  startListening: (uid) => {
+    const cur = get();
+    if (cur.listeningUid === uid && cur._unsub) return;
+    cur._unsub?.();
+
+    const unsubFriendships = subscribeFriendships(
+      uid,
+      (friendships) => {
+        set({ friendships, friendshipsLoaded: true, error: null });
+      },
+      (err) => {
+        set({ friendshipsLoaded: true, error: err.message || 'Errore sincronizzazione amici.' });
+      }
+    );
+
+    const unsubProfile = subscribeMyFriendProfile(
+      uid,
+      (myProfile) => {
+        set({ myProfile, profileLoaded: true });
+      },
+      () => {
+        set({ profileLoaded: true });
+      }
+    );
+
+    set({
+      listeningUid: uid,
+      profileLoaded: false,
+      friendshipsLoaded: false,
+      error: null,
+      _unsub: () => {
+        unsubFriendships();
+        unsubProfile();
+      },
+    });
+  },
+
+  stopListening: () => {
+    const prev = get()._unsub;
+    if (prev) prev();
+    set({
+      listeningUid: null,
+      myProfile: null,
+      profileLoaded: false,
+      friendships: [],
+      friendshipsLoaded: false,
+      friendBundles: {},
+      loadingBundles: {},
+      error: null,
+      _unsub: null,
+    });
+  },
+
+  ensureProfile: async (uid, displayName) => {
+    const profile = await ensureUserFriendProfile(uid, displayName);
+    set({ myProfile: profile, profileLoaded: true });
+    return profile;
+  },
+
+  regenerateCode: async (uid) => {
+    const current = get().myProfile;
+    if (!current) {
+      throw new Error('Profilo amici non inizializzato.');
+    }
+    const updated = await regenerateUserFriendCode(uid, current);
+    set({ myProfile: updated });
+    return updated;
+  },
+
+  lookupCode: async (code) => {
+    return lookupFriendCode(code);
+  },
+
+  sendRequest: async (params) => {
+    const created = await sendFriendRequestToTarget(params);
+    set((s) => {
+      const exists = s.friendships.some((f) => f.pairId === created.pairId);
+      return {
+        friendships: exists
+          ? s.friendships.map((f) => (f.pairId === created.pairId ? created : f))
+          : [created, ...s.friendships],
+      };
+    });
+    return created;
+  },
+
+  acceptRequest: async (friendship, myUid, myDisplayName) => {
+    await acceptFriendRequest(friendship, myUid, myDisplayName);
+    set((s) => ({
+      friendships: s.friendships.map((f) =>
+        f.pairId === friendship.pairId
+          ? { ...f, status: 'accepted', blockedBy: '', recipientName: myDisplayName, updatedAt: Date.now() }
+          : f
+      ),
+    }));
+  },
+
+  declineOrRemove: async (pairId) => {
+    const target = get().friendships.find((f) => f.pairId === pairId);
+    await deleteFriendshipDoc(pairId);
+    set((s) => {
+      const nextBundles = { ...s.friendBundles };
+      if (target && s.listeningUid) {
+        delete nextBundles[getOtherFriendUid(target, s.listeningUid)];
+      }
+      return {
+        friendships: s.friendships.filter((f) => f.pairId !== pairId),
+        friendBundles: nextBundles,
+      };
+    });
+  },
+
+  blockUser: async (friendship, myUid) => {
+    await blockFriendshipUser(friendship, myUid);
+    const otherUid = getOtherFriendUid(friendship, myUid);
+    set((s) => {
+      const nextBundles = { ...s.friendBundles };
+      delete nextBundles[otherUid];
+      return {
+        friendships: s.friendships.map((f) =>
+          f.pairId === friendship.pairId
+            ? { ...f, status: 'blocked', blockedBy: myUid, updatedAt: Date.now() }
+            : f
+        ),
+        friendBundles: nextBundles,
+      };
+    });
+  },
+
+  updatePrivacy: async ({ uid, displayName, patch, collection, wishlist, decks, albums }) => {
+    const base = get().myProfile || (await ensureUserFriendProfile(uid, displayName));
+    const updated = await updateFriendPrivacySettings({
+      uid,
+      currentProfile: base,
+      patch,
+      collection,
+      wishlist,
+      decks,
+      albums,
+    });
+    set({ myProfile: updated, profileLoaded: true });
+    return updated;
+  },
+
+  syncShares: async ({ uid, collection, wishlist, decks, albums, targets }) => {
+    const profile = get().myProfile;
+    if (!profile) return;
+    const updated = await syncFriendShareSnapshots({
+      uid,
+      profile,
+      collection,
+      wishlist,
+      decks,
+      albums,
+      targets,
+    });
+    set({ myProfile: updated });
+  },
+
+  loadFriendBundle: async (friendUid, force = false) => {
+    if (!friendUid) return null;
+    const s = get();
+    const existing = s.friendBundles[friendUid];
+    if (!force && existing && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
+      return existing;
+    }
+    if (s.loadingBundles[friendUid]) return existing || null;
+
+    set((st) => ({
+      loadingBundles: { ...st.loadingBundles, [friendUid]: true },
+    }));
+    try {
+      const bundle = await fetchFriendBundle(friendUid);
+      set((st) => ({
+        friendBundles: { ...st.friendBundles, [friendUid]: bundle },
+        loadingBundles: { ...st.loadingBundles, [friendUid]: false },
+      }));
+      return bundle;
+    } catch {
+      set((st) => ({
+        loadingBundles: { ...st.loadingBundles, [friendUid]: false },
+      }));
+      return existing || null;
+    }
+  },
+
+  loadAllAcceptedFriendBundles: async (myUid, force = false) => {
+    const accepted = get().friendships.filter((f) => f.status === 'accepted');
+    const otherUids = accepted.map((f) => getOtherFriendUid(f, myUid));
+    await Promise.all(otherUids.map((uid) => get().loadFriendBundle(uid, force)));
+  },
+
+  reset: () => {
+    get().stopListening();
+  },
+}));
