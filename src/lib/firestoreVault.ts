@@ -9,7 +9,7 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, LEGACY_V1_APP_ID, LEGACY_V1_DEFAULT_VAULT_ID } from './firebase';
+import { db } from './firebase';
 import { generateId, resolveColorHex, sanitizeExternalUrl } from './mtgUtils';
 import { DEFAULT_PRICE_SETTINGS, sanitizePricesSnapshot } from './scryfall';
 import type {
@@ -44,6 +44,7 @@ export const DEFAULT_PROFILE_META = (displayName = 'Collezionista', email = ''):
   deckFolders: [],
   valueHistory: [],
   priceSettings: { ...DEFAULT_PRICE_SETTINGS },
+  telemetryConsent: false,
   updatedAt: Date.now(),
 });
 
@@ -609,7 +610,7 @@ export async function fetchPublicDeck(shareId: string): Promise<PublicDeckShare 
       id: sanitizeFirestoreDocId(d.id, 'deck'),
       name: String(d.name || 'Mazzo Condiviso').slice(0, 150),
       format: normalizeV1Format(d.format),
-      description: typeof d.description === 'string' ? d.description.slice(0, 1000) : '',
+      description: typeof d.description === 'string' ? d.description.slice(0, 4000) : '',
       coverImage: sanitizeExternalUrl(d.coverImage) || commander?.image || mainboard[0]?.image || undefined,
       colorIdentity: Array.isArray(d.colorIdentity)
         ? d.colorIdentity.filter((c: unknown): c is string => typeof c === 'string' && ['W', 'U', 'B', 'R', 'G'].includes(c))
@@ -782,6 +783,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     Array.isArray(rawMeta.albums) && rawMeta.albums.length
       ? rawMeta.albums
           .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .slice(0, 100)
           .map((a: Record<string, unknown>) => ({
             id: dedupId(seenAlbumIds, a.id, 'album'),
             name: String(a.name || 'Album').slice(0, 80),
@@ -796,6 +798,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     Array.isArray(rawMeta.wishlists) && rawMeta.wishlists.length
       ? rawMeta.wishlists
           .filter((w: unknown): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
+          .slice(0, 100)
           .map((w: Record<string, unknown>) => ({
             id: dedupId(seenWishMetaIds, w.id, 'wish'),
             name: String(w.name || 'Wishlist').slice(0, 80),
@@ -809,6 +812,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   const deckFolders: DeckFolder[] = Array.isArray(rawMeta.deckFolders)
     ? rawMeta.deckFolders
         .filter((f: unknown): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .slice(0, 100)
         .map((f: Record<string, unknown>) => ({
           id: dedupId(seenFolderIds, f.id, 'folder'),
           name: String(f.name || 'Cartella').slice(0, 80),
@@ -831,6 +835,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
           totalCards: Number(p.totalCards ?? p.cards ?? 0) || 0,
         }))
         .filter((p: ValueHistoryPoint) => Boolean(p.date))
+        .slice(-365)
     : fallbackMeta.valueHistory;
 
   const defaultAlbumId = albums[0]?.id || 'album_main';
@@ -888,8 +893,8 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       edhrecUrl: sanitizeExternalUrl(c.edhrecUrl),
       legalities: c.legalities && typeof c.legalities === 'object' && !Array.isArray(c.legalities) ? c.legalities : undefined,
       albumId: safeAlbumId,
-      tags: Array.isArray(c.tags) ? c.tags.filter((t: unknown) => typeof t === 'string') : [],
-      notes: typeof c.notes === 'string' ? c.notes : '',
+      tags: Array.isArray(c.tags) ? c.tags.filter((t: unknown) => typeof t === 'string').slice(0, 30) : [],
+      notes: typeof c.notes === 'string' ? c.notes.slice(0, 1000) : '',
       addedAt: Number(c.addedAt) || Date.now(),
       updatedAt: Date.now(),
     };
@@ -932,10 +937,10 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       cardmarketUrl: sanitizeExternalUrl(w.cardmarketUrl),
       edhrecUrl: sanitizeExternalUrl(w.edhrecUrl),
       legalities: w.legalities && typeof w.legalities === 'object' && !Array.isArray(w.legalities) ? w.legalities : undefined,
-      tags: Array.isArray(w.tags) ? w.tags.filter((t: unknown) => typeof t === 'string') : [],
+      tags: Array.isArray(w.tags) ? w.tags.filter((t: unknown) => typeof t === 'string').slice(0, 30) : [],
       wishlistId: safeWishId,
       priority: (w.priority as WishlistRecord['priority']) || 'media',
-      notes: typeof w.notes === 'string' ? w.notes : '',
+      notes: typeof w.notes === 'string' ? w.notes.slice(0, 1000) : '',
       addedAt: Number(w.addedAt) || Date.now(),
     };
   });
@@ -946,9 +951,10 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     const customGroups: CustomGroup[] = Array.isArray(d.customGroups)
       ? d.customGroups
           .filter((g: unknown): g is Record<string, unknown> => Boolean(g && typeof g === 'object'))
+          .slice(0, 100)
           .map((g: Record<string, unknown>) => ({
             id: sanitizeFirestoreDocId(g.id, 'cg'),
-            name: String(g.name || 'Gruppo'),
+            name: String(g.name || 'Gruppo').slice(0, 60),
             color: resolveColorHex(g.color ? String(g.color) : '#818cf8'),
           }))
       : [];
@@ -972,13 +978,13 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     }
 
     const mainboard = Array.isArray(d.mainboard)
-      ? d.mainboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
+      ? d.mainboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).slice(0, 500).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
       : [];
     const sideboard = Array.isArray(d.sideboard)
-      ? d.sideboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
+      ? d.sideboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).slice(0, 150).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
       : [];
     const maybeboard = Array.isArray(d.maybeboard)
-      ? d.maybeboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
+      ? d.maybeboard.filter((c: unknown) => Boolean(c && typeof c === 'object')).slice(0, 300).map((c: unknown) => normalizeV1DeckCard(c, groupMap))
       : [];
 
     const versions = Array.isArray(d.versions)
@@ -1015,7 +1021,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       name: String(d.name || 'Mazzo Importato').slice(0, 150),
       format: normalizeV1Format(d.format),
       folderId: validFolderIds.has(rawFolderId) ? rawFolderId : undefined,
-      description: typeof (d.description || d.notes) === 'string' ? String(d.description || d.notes) : '',
+      description: typeof (d.description || d.notes) === 'string' ? String(d.description || d.notes).slice(0, 4000) : '',
       coverImage: sanitizeExternalUrl(d.coverImage) || commander?.image || mainboard[0]?.image || undefined,
       colorIdentity: Array.isArray(d.colorIdentity) ? d.colorIdentity.filter((c: unknown) => typeof c === 'string') : undefined,
       commander,
@@ -1092,111 +1098,48 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   };
 }
 
-export interface LegacyMigrationResult {
-  cardsCount: number;
-  wishlistCount: number;
-  decksCount: number;
-  albumsCount: number;
-  wishlistsCount: number;
-}
-
 /**
- * FIXED v1 -> v2 Migration:
- * Correctly reads `collectionChunkCount`, `wishlistChunkCount`, `decksChunkCount` (AND fallback `collectionChunks` etc.),
- * handles inline `data.decks` when `decksChunkCount === 0`, and converts all v1 fields accurately!
+ * GDPR Art. 17 self-service erasure: removes all user subcollections (cards, wishlist, decks),
+ * any published public_decks shares owned by this user, user_presence/{uid}, and users/{uid}/meta/profile.
  */
-export async function migrateLegacyV1VaultToUser(
+export async function deleteUserProfileAndAccountData(
   uid: string,
-  vaultId = LEGACY_V1_DEFAULT_VAULT_ID,
-  currentMeta: UserProfileMeta
-): Promise<LegacyMigrationResult> {
-  const cleanVaultId = (vaultId || LEGACY_V1_DEFAULT_VAULT_ID).trim();
-  if (!cleanVaultId || cleanVaultId.includes('/') || cleanVaultId === '.' || cleanVaultId === '..' || cleanVaultId.length > 128) {
-    throw new Error('ID archivio v1 non valido.');
-  }
-  const rootRef = doc(db, 'artifacts', LEGACY_V1_APP_ID, 'public', 'data', 'vaults', cleanVaultId);
-  const rootSnap = await getDoc(rootRef);
-  if (!rootSnap.exists()) {
-    throw new Error(`Archivio v1 "${cleanVaultId}" non trovato su Firestore.`);
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const data = rootSnap.data() as Record<string, any>;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let rawCards: any[] = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let rawWish: any[] = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let rawDecks: any[] = [];
-
-  if (data.storageVersion === 2) {
-    const chunksCol = collection(db, 'artifacts', LEGACY_V1_APP_ID, 'public', 'data', 'vault_chunks');
-    const colCount = Math.min(500, Math.max(0, Number(data.collectionChunkCount ?? data.collectionChunks ?? 0) || 0));
-    const wishCount = Math.min(500, Math.max(0, Number(data.wishlistChunkCount ?? data.wishlistChunks ?? 0) || 0));
-    const deckCount = Math.min(500, Math.max(0, Number(data.decksChunkCount ?? data.decksChunks ?? 0) || 0));
-
-    const readChunks = async (prefix: string, count: number) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const out: any[] = [];
-      const CONCURRENCY = 6;
-      for (let i = 0; i < count; i += CONCURRENCY) {
-        const batchIdx = Array.from({ length: Math.min(CONCURRENCY, count - i) }, (_, k) => i + k);
-        const snaps = await Promise.all(
-          batchIdx.map((idx) => getDoc(doc(chunksCol, `${cleanVaultId}__${prefix}_${idx}`)))
-        );
-        for (const cSnap of snaps) {
-          if (cSnap.exists()) {
-            const items = cSnap.data()?.items;
-            if (Array.isArray(items)) out.push(...items);
-          }
-        }
+  knownShareIds: string[] = []
+): Promise<void> {
+  if (!uid) return;
+  const shareIds = new Set<string>(knownShareIds.filter(Boolean));
+  try {
+    const decksSnap = await getDocs(collection(db, 'users', uid, 'decks'));
+    for (const d of decksSnap.docs) {
+      const sid = d.data()?.shareId;
+      if (typeof sid === 'string' && sid.trim()) {
+        shareIds.add(sid.trim());
       }
-      return out;
-    };
-
-    const [colItems, wishItems, deckChunkItems] = await Promise.all([
-      colCount > 0 ? readChunks('col', colCount) : Promise.resolve(Array.isArray(data.collection) ? data.collection : []),
-      wishCount > 0 ? readChunks('wish', wishCount) : Promise.resolve(Array.isArray(data.wishlist) ? data.wishlist : []),
-      deckCount > 0 ? readChunks('deck', deckCount) : Promise.resolve(Array.isArray(data.decks) ? data.decks : []),
-    ]);
-
-    rawCards = colItems;
-    rawWish = wishItems;
-    rawDecks = deckChunkItems;
-  } else {
-    rawCards = Array.isArray(data.collection) ? data.collection : [];
-    rawWish = Array.isArray(data.wishlist) ? data.wishlist : [];
-    rawDecks = Array.isArray(data.decks) ? data.decks : [];
+    }
+  } catch {
+    // Continue with known share IDs
   }
 
-  const normalized = normalizeBackupOrV1Data(
-    {
-      ...data,
-      collection: rawCards,
-      wishlist: rawWish,
-      decks: rawDecks,
-    },
-    currentMeta
-  );
+  for (const sid of shareIds) {
+    await deletePublicDeckShareDoc(sid, true);
+  }
 
-  if (normalized.cards.length) await upsertCardsBatch(uid, normalized.cards);
-  if (normalized.wishlist.length) await upsertWishlistBatch(uid, normalized.wishlist);
-  if (normalized.decks.length) await upsertDecksBatch(uid, normalized.decks);
+  await clearUserSubcollection(uid, 'cards');
+  await clearUserSubcollection(uid, 'wishlist');
+  await clearUserSubcollection(uid, 'decks');
 
-  // Mark migratedFromV1 only after all data batches succeeded
-  await saveProfileMeta(uid, {
-    ...normalized.meta,
-    migratedFromV1: true,
-    updatedAt: Date.now(),
-  });
+  try {
+    await deleteDoc(doc(db, 'user_presence', uid));
+  } catch {
+    // Presence doc may not exist if telemetry opt-in was never enabled
+  }
 
-  return {
-    cardsCount: normalized.cards.length,
-    wishlistCount: normalized.wishlist.length,
-    decksCount: normalized.decks.length,
-    albumsCount: normalized.meta.albums.length,
-    wishlistsCount: normalized.meta.wishlists.length,
-  };
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'meta', 'profile'));
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code !== 'not-found') throw err;
+  }
 }
 
 export async function getUserCardsCount(uid: string): Promise<number> {

@@ -441,36 +441,38 @@ describe('6. Spellbook Combos & Cloudflare Proxy Worker', () => {
   });
 
   it('enforces CORS allowlist, 403 on evil origin, 400 on invalid JSON, and 413 on oversized body', async () => {
-    const evilReq = new Request('https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/', {
+    const corsEnv = { ALLOWED_ORIGINS: 'https://test-3f434.web.app' };
+
+    const evilReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'OPTIONS',
       headers: { Origin: 'https://evil-attacker.example' },
     });
-    const evilRes = await worker.fetch(evilReq, {});
+    const evilRes = await worker.fetch(evilReq, corsEnv);
     assert.equal(evilRes.status, 403);
     assert.notEqual(evilRes.headers.get('Access-Control-Allow-Origin'), 'https://evil-attacker.example');
 
-    const okReq = new Request('https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/', {
+    const okReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'OPTIONS',
       headers: { Origin: 'https://test-3f434.web.app' },
     });
-    const okRes = await worker.fetch(okReq, {});
+    const okRes = await worker.fetch(okReq, corsEnv);
     assert.equal(okRes.status, 204);
     assert.equal(okRes.headers.get('Access-Control-Allow-Origin'), 'https://test-3f434.web.app');
 
-    const badJsonReq = new Request('https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/', {
+    const badJsonReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'POST',
       headers: { Origin: 'https://test-3f434.web.app', 'Content-Type': 'application/json' },
       body: '{not-valid-json',
     });
-    const badJsonRes = await worker.fetch(badJsonReq, {});
+    const badJsonRes = await worker.fetch(badJsonReq, corsEnv);
     assert.equal(badJsonRes.status, 400);
 
-    const bigReq = new Request('https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/', {
+    const bigReq = new Request('https://arcanevault.example/api/spellbook/find-my-combos/', {
       method: 'POST',
       headers: { Origin: 'https://test-3f434.web.app', 'Content-Type': 'application/json' },
       body: 'x'.repeat(130 * 1024),
     });
-    const bigRes = await worker.fetch(bigReq, {});
+    const bigRes = await worker.fetch(bigReq, corsEnv);
     assert.equal(bigRes.status, 413);
   });
 
@@ -1258,7 +1260,8 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.equal(parsed.entries[0].condition, 'MP');
     assert.equal(parsed.entries[0].priceEur, 12.5);
     assert.equal(parsed.entries[1].condition, 'HP');
-    assert.equal(parsed.entries[1].priceEur, 3);
+    // USD 3.00 is accurately converted to EUR at 0.92 (2.76 EUR)
+    assert.equal(parsed.entries[1].priceEur, 2.76);
     assert.equal(parsed.entries[2].condition, 'DMG');
 
     const exported = exportCollectionToCsv(

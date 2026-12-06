@@ -7,5 +7,20 @@
     "not_found_handling": "single-page-application",
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
-  }
+  },
+  // Production runtime vars (override in Cloudflare Dashboard or per-env):
+  "vars": {
+    "FIREBASE_PROJECT_ID": "arcane-vault-prod",
+    "FIREBASE_PROJECT_NUMBER": "1064792582936",
+    "ALLOWED_ORIGINS": "https://arcanevault2.arcanevault-app.workers.dev",
+    "AI_DAILY_LIMIT": "30",
+    "REQUIRE_APP_CHECK": "false"
+  },
+  // Cloudflare KV namespace for persistent rate limiting & daily AI quotas
+  "kv_namespaces": [
+    {
+      "binding": "RATE_LIMIT_KV",
+      "id": "705fe23f802b4cdd9274733da78c640e"
+    }
+  ]
 }

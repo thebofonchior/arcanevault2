@@ -159,10 +159,14 @@ export const CollectionPage: React.FC = () => {
   useEffect(() => {
     if (activeAlbum !== 'ALL') {
       setUnownedTargetAlbum(activeAlbum);
-    } else if (albums[0] && !albums.some((a) => a.id === unownedTargetAlbum)) {
-      setUnownedTargetAlbum(albums[0].id);
     }
-  }, [activeAlbum, albums, unownedTargetAlbum]);
+  }, [activeAlbum]);
+
+  useEffect(() => {
+    if (albums[0] && !albums.some((a) => a.id === unownedTargetAlbum)) {
+      setUnownedTargetAlbum(activeAlbum !== 'ALL' ? activeAlbum : albums[0].id);
+    }
+  }, [albums, activeAlbum, unownedTargetAlbum]);
 
   const albumStatsById = useMemo(() => {
     const map = new Map<string, { unique: number; copies: number; val: number; previews: CardRecord[] }>();
@@ -192,8 +196,13 @@ export const CollectionPage: React.FC = () => {
   const ownedQtyByName = useMemo(() => {
     const m = new Map<string, number>();
     for (const c of collection) {
+      const qty = c.qty || 1;
       const k = normalizeCardName(c.name);
-      m.set(k, (m.get(k) || 0) + (c.qty || 1));
+      m.set(k, (m.get(k) || 0) + qty);
+      if (k.includes('//')) {
+        const front = k.split('//')[0].trim();
+        if (front && front !== k) m.set(front, (m.get(front) || 0) + qty);
+      }
     }
     return m;
   }, [collection]);
@@ -359,6 +368,7 @@ export const CollectionPage: React.FC = () => {
 
   useEffect(() => {
     setBinderPage(0);
+    setPageSize(60);
   }, [
     search,
     activeAlbum,
@@ -492,9 +502,10 @@ export const CollectionPage: React.FC = () => {
     setBulkBusy(true);
     try {
       await saveDeck({ ...targetDeck, mainboard: nextMain });
+      setSelectedIds(new Set());
       addToast(`${chosen.length} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
-    } catch (err) {
-      addToast((err as Error).message || 'Errore aggiunta carte al mazzo.', 'error');
+    } catch {
+      // Error toast already emitted by useVaultStore.saveDeck
     } finally {
       setBulkBusy(false);
     }
@@ -1161,7 +1172,7 @@ export const CollectionPage: React.FC = () => {
                         <a
                           href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           onClick={(e) => e.stopPropagation()}
                           className="text-[10px] text-blue-300 hover:underline flex items-center gap-0.5 av-hit-expand"
                         >
@@ -1337,7 +1348,7 @@ export const CollectionPage: React.FC = () => {
                       <a
                         href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-blue-300 hover:underline inline-flex items-center gap-0.5 mobile-tablet:px-2 mobile-tablet:py-1.5"
                       >
                         CM <ExternalLink className="w-3 h-3" />
@@ -1349,20 +1360,22 @@ export const CollectionPage: React.FC = () => {
             </tbody>
           </table>
         </div>
-        {filtered.length > pageSize && (
+        {(filtered.length > pageSize || pageSize > 60) && (
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-1">
             <span>
               Visualizzate <strong className="text-white">{paginated.length}</strong> di{' '}
-              <strong className="text-white">{filtered.length}</strong> carte uniche
+              <strong className="text-white">{filtered.length}</strong> righe in collezione
             </span>
             <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setPageSize((s) => s + 100)}
-                className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 font-semibold text-slate-200 cursor-pointer"
-              >
-                + Altre 100 ({filtered.length - pageSize} rimanenti)
-              </button>
+              {filtered.length > pageSize && (
+                <button
+                  type="button"
+                  onClick={() => setPageSize((s) => s + 100)}
+                  className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 font-semibold text-slate-200 cursor-pointer"
+                >
+                  + Altre 100 ({filtered.length - pageSize} rimanenti)
+                </button>
+              )}
               {pageSize > 60 && (
                 <button
                   type="button"

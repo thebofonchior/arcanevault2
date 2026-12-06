@@ -6,13 +6,18 @@ import {
   getDeckColorIdentity,
 } from './analytics';
 import {
+  DEFAULT_CLIENT_GEMINI_MODELS,
+  GEMINI_API_REVISION,
+  GEMINI_INTERACTIONS_URL,
   checkAiBackendStatus,
+  extractInteractionsJsonText,
   getLocalGeminiKey,
   getLocalGeminiModel,
   resolveAiBaseUrl,
 } from './aiDeckCoach';
 import type { DeckArchetype } from './deckBalance';
 import {
+  createTimeoutSignal,
   generateId,
   inferCardStrategicRoles,
   isBasicLandName,
@@ -91,12 +96,7 @@ export interface WizardRefineResult {
   modelUsed: string;
 }
 
-const DEFAULT_CLIENT_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-];
+const DEFAULT_CLIENT_MODELS = [...DEFAULT_CLIENT_GEMINI_MODELS];
 
 const BASIC_LAND_BY_COLOR: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', string> = {
   W: 'Plains',
@@ -243,7 +243,7 @@ export function normalizeSlotDistribution(
 }
 
 function isEligibleCommanderForFormat(
-  card: { typeLine?: string; oracleText?: string; legalities?: Record<string, string> },
+  card: { name?: string; typeLine?: string; oracleText?: string; legalities?: Record<string, string> },
   format: DeckFormat
 ): boolean {
   const rule = FORMAT_RULES[format] || FORMAT_RULES.Casual;
@@ -253,6 +253,7 @@ function isEligibleCommanderForFormat(
   }
   const frontTl = (card.typeLine || '').split('//')[0].toLowerCase();
   const oracle = (card.oracleText || '').toLowerCase();
+  const normName = normalizeCardName(card.name || '');
   if (format === 'Oathbreaker') {
     return frontTl.includes('planeswalker');
   }
@@ -264,7 +265,12 @@ function isEligibleCommanderForFormat(
   }
   if (format === 'Commander') {
     return (
-      (frontTl.includes('legendary') && frontTl.includes('creature')) ||
+      (frontTl.includes('legendary') &&
+        (frontTl.includes('creature') ||
+          frontTl.includes('vehicle') ||
+          frontTl.includes('spacecraft'))) ||
+      (frontTl.includes('legendary') && frontTl.includes('background')) ||
+      normName === 'grist, the hunger tide' ||
       oracle.includes('can be your commander')
     );
   }
@@ -339,19 +345,19 @@ function buildVaultPoolForWizard(
 
 const CLIENT_SCHEMAS = {
   ideas: {
-    type: 'OBJECT',
+    type: 'object',
     properties: {
       ideas: {
-        type: 'ARRAY',
+        type: 'array',
         items: {
-          type: 'OBJECT',
+          type: 'object',
           properties: {
-            title: { type: 'STRING' },
-            commanderName: { type: 'STRING' },
-            colors: { type: 'ARRAY', items: { type: 'STRING' } },
-            archetype: { type: 'STRING' },
-            pitch: { type: 'STRING' },
-            keySynergies: { type: 'ARRAY', items: { type: 'STRING' } },
+            title: { type: 'string' },
+            commanderName: { type: 'string' },
+            colors: { type: 'array', items: { type: 'string' } },
+            archetype: { type: 'string' },
+            pitch: { type: 'string' },
+            keySynergies: { type: 'array', items: { type: 'string' } },
           },
           required: ['title', 'commanderName', 'colors', 'archetype', 'pitch', 'keySynergies'],
         },
@@ -360,24 +366,24 @@ const CLIENT_SCHEMAS = {
     required: ['ideas'],
   },
   blueprint: {
-    type: 'OBJECT',
+    type: 'object',
     properties: {
-      deckName: { type: 'STRING' },
-      commanderName: { type: 'STRING' },
-      colors: { type: 'ARRAY', items: { type: 'STRING' } },
-      winCondition: { type: 'STRING' },
-      playPattern: { type: 'STRING' },
-      keySynergies: { type: 'ARRAY', items: { type: 'STRING' } },
+      deckName: { type: 'string' },
+      commanderName: { type: 'string' },
+      colors: { type: 'array', items: { type: 'string' } },
+      winCondition: { type: 'string' },
+      playPattern: { type: 'string' },
+      keySynergies: { type: 'array', items: { type: 'string' } },
       slots: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          lands: { type: 'INTEGER' },
-          ramp: { type: 'INTEGER' },
-          draw: { type: 'INTEGER' },
-          removal: { type: 'INTEGER' },
-          wipe: { type: 'INTEGER' },
-          protection: { type: 'INTEGER' },
-          core: { type: 'INTEGER' },
+          lands: { type: 'integer' },
+          ramp: { type: 'integer' },
+          draw: { type: 'integer' },
+          removal: { type: 'integer' },
+          wipe: { type: 'integer' },
+          protection: { type: 'integer' },
+          core: { type: 'integer' },
         },
         required: ['lands', 'ramp', 'draw', 'removal', 'wipe', 'protection', 'core'],
       },
@@ -385,19 +391,19 @@ const CLIENT_SCHEMAS = {
     required: ['deckName', 'commanderName', 'colors', 'winCondition', 'playPattern', 'keySynergies', 'slots'],
   },
   generate: {
-    type: 'OBJECT',
+    type: 'object',
     properties: {
-      deckName: { type: 'STRING' },
-      commanderName: { type: 'STRING' },
-      strategyNotes: { type: 'STRING' },
+      deckName: { type: 'string' },
+      commanderName: { type: 'string' },
+      strategyNotes: { type: 'string' },
       cards: {
-        type: 'ARRAY',
+        type: 'array',
         items: {
-          type: 'OBJECT',
+          type: 'object',
           properties: {
-            name: { type: 'STRING' },
-            qty: { type: 'INTEGER' },
-            role: { type: 'STRING' },
+            name: { type: 'string' },
+            qty: { type: 'integer' },
+            role: { type: 'string' },
           },
           required: ['name', 'qty', 'role'],
         },
@@ -406,19 +412,19 @@ const CLIENT_SCHEMAS = {
     required: ['deckName', 'commanderName', 'strategyNotes', 'cards'],
   },
   refine: {
-    type: 'OBJECT',
+    type: 'object',
     properties: {
-      summary: { type: 'STRING' },
+      summary: { type: 'string' },
       replacements: {
-        type: 'ARRAY',
+        type: 'array',
         items: {
-          type: 'OBJECT',
+          type: 'object',
           properties: {
-            remove: { type: 'STRING' },
-            add: { type: 'STRING' },
-            qty: { type: 'INTEGER' },
-            role: { type: 'STRING' },
-            reason: { type: 'STRING' },
+            remove: { type: 'string' },
+            add: { type: 'string' },
+            qty: { type: 'integer' },
+            role: { type: 'string' },
+            reason: { type: 'string' },
           },
           required: ['remove', 'add', 'qty', 'role', 'reason'],
         },
@@ -479,6 +485,13 @@ function buildDirectClientPrompt(
   };
 }
 
+class NonRetryableWizardError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableWizardError';
+  }
+}
+
 async function callWizardAi<T>(
   mode: keyof typeof CLIENT_SCHEMAS,
   payload: Record<string, unknown>
@@ -499,19 +512,22 @@ async function callWizardAi<T>(
       if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
       let res: Response | null = null;
+      const { signal, cleanup } = createTimeoutSignal(60000);
       try {
         res = await fetch(`${base}/deck-wizard`, {
           method: 'POST',
           headers,
           body: JSON.stringify(fullPayload),
-          signal: AbortSignal.timeout(60000),
+          signal,
         });
       } catch {
         if (!localKey) {
           throw new Error(
-            'Errore di rete/CORS verso il proxy AI Cloudflare. Verifica che il Worker sia stato aggiornato con `wrangler deploy`.'
+            'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
           );
         }
+      } finally {
+        cleanup();
       }
 
       if (res) {
@@ -519,32 +535,41 @@ async function callWizardAi<T>(
         if (res.ok && contentType.includes('application/json')) {
           const json = (await res.json().catch(() => null)) as { model?: string; result?: T } | null;
           if (json?.result && typeof json.result === 'object') {
-            return { data: json.result, modelUsed: json.model || 'gemini-flash' };
+            return { data: json.result, modelUsed: json.model || 'gemini-3.5-flash-lite' };
           }
           if (!localKey) {
-            throw new Error('Risposta AI incompleta dal server proxy. Riprova tra poco.');
+            throw new Error('Risposta AI incompleta dal server. Riprova tra poco.');
           }
         } else if (res.status === 429) {
+          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
           throw new Error(
-            'RATE_LIMITED: Quota gratuita Gemini momentaneamente raggiunta. Attendi ~1 minuto e riprova.'
+            `RATE_LIMITED: ${errJson?.message || 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.'}`
           );
+        } else if (res.status === 403) {
+          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+          if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
+            throw new Error(
+              'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per utilizzare l’AI Deck Builder.'
+            );
+          }
+          throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
         } else if ((res.status === 401 || res.status === 503) && localKey) {
-          // Fall through to local key below
+          // Fall through to in-memory test key below
         } else if (res.status === 401) {
           const errJson = contentType.includes('application/json')
             ? await res.json().catch(() => ({}))
             : {};
           if (errJson?.error === 'UNAUTHORIZED') {
             throw new Error(
-              'Accedi con il tuo account Firebase (oppure configura una chiave Gemini personale in Modalità Demo) per usare il Wizard AI.'
+              'Accedi con un account registrato e verificato per utilizzare l’AI Deck Builder.'
             );
           }
           throw new Error(
-            errJson?.message || 'Configurazione chiave AI non valida sul server proxy.'
+            errJson?.message || 'Servizio AI non disponibile sul server.'
           );
         } else if (!localKey) {
           const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
-          throw new Error(errJson?.message || `Errore proxy AI (${res.status})`);
+          throw new Error(errJson?.message || `Servizio AI non disponibile (${res.status}).`);
         }
       }
     }
@@ -552,7 +577,7 @@ async function callWizardAi<T>(
 
   if (!localKey) {
     throw new Error(
-      'GEMINI_NOT_CONFIGURED: Configura la chiave Gemini su Cloudflare Workers o nel browser per usare il Wizard AI.'
+      'GEMINI_NOT_CONFIGURED: Il servizio AI non è attualmente attivo su questo ambiente. Riprova più tardi.'
     );
   }
 
@@ -561,32 +586,39 @@ async function callWizardAi<T>(
     new Set([...(customModel ? [customModel] : []), ...DEFAULT_CLIENT_MODELS])
   );
   const { systemInstruction, userPrompt } = buildDirectClientPrompt(mode, payload);
+  const deadlineMs = Date.now() + 55000;
 
   let sawRateLimit = false;
   let lastError = 'Errore durante la chiamata a Gemini API';
   for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs < 3000) break;
+    const { signal, cleanup } = createTimeoutSignal(Math.min(30000, remainingMs));
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(GEMINI_INTERACTIONS_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          'Api-Revision': GEMINI_API_REVISION,
           'x-goog-api-key': localKey,
         },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.4,
-            maxOutputTokens: 8192,
-            responseMimeType: 'application/json',
-            responseSchema: CLIENT_SCHEMAS[mode],
+          model,
+          store: false,
+          system_instruction: systemInstruction,
+          input: userPrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: CLIENT_SCHEMAS[mode],
+          },
+          generation_config: {
+            thinking_level: 'low',
+            max_output_tokens: 16384,
           },
         }),
-        signal: AbortSignal.timeout(60000),
+        signal,
       });
 
       if (!res.ok) {
@@ -609,19 +641,12 @@ async function callWizardAi<T>(
           res.status === 403 ||
           (res.status === 400 && /api[_\s]?key/i.test(apiMsg))
         ) {
-          throw new Error('INVALID_KEY: Chiave Gemini non valida o bloccata.');
+          throw new NonRetryableWizardError('INVALID_KEY: Chiave Gemini non valida o bloccata.');
         }
-        throw new Error(apiMsg);
+        throw new NonRetryableWizardError(apiMsg);
       }
       const json = await res.json();
-      const parts = json?.candidates?.[0]?.content?.parts;
-      const rawText = Array.isArray(parts)
-        ? parts
-            .filter((p: { thought?: boolean; text?: string }) => !p?.thought && typeof p?.text === 'string')
-            .map((p: { text?: string }) => p.text || '')
-            .join('')
-            .trim()
-        : '';
+      const rawText = extractInteractionsJsonText(json);
       if (!rawText) continue;
       const cleaned = rawText
         .replace(/^```(?:json)?\s*/i, '')
@@ -631,15 +656,16 @@ async function callWizardAi<T>(
       if (!parsed || typeof parsed !== 'object') continue;
       return { data: parsed, modelUsed: model };
     } catch (err) {
-      const msg = (err as Error)?.message || '';
-      if (msg.startsWith('INVALID_KEY:')) throw err;
-      lastError = msg || 'Timeout o risposta JSON non valida da Gemini';
+      if (err instanceof NonRetryableWizardError) throw err;
+      lastError = (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
+    } finally {
+      cleanup();
     }
   }
 
   if (sawRateLimit) {
     throw new Error(
-      'RATE_LIMITED: Quota gratuita Gemini momentaneamente raggiunta. Attendi ~1 minuto e riprova.'
+      'RATE_LIMITED: Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.'
     );
   }
   throw new Error(lastError);
@@ -971,11 +997,12 @@ export async function generateVerifiedAiDeck(params: {
   ).filter((c): c is 'W' | 'U' | 'B' | 'R' | 'G' => ['W', 'U', 'B', 'R', 'G'].includes(c));
   const allowedFinalColorSet = new Set(finalColors);
 
+  const clampedStrategyNotes = (data.strategyNotes || params.winCondition || '').slice(0, 4000);
   const tempDeckShell: DeckRecord = {
     id: generateId('deck'),
     name: (params.deckName || data.deckName || commander?.name || `Mazzo ${params.format} AI`).trim().slice(0, 150),
     format: params.format,
-    description: data.strategyNotes || params.winCondition || '',
+    description: clampedStrategyNotes,
     colorIdentity: finalColors,
     commander,
     partnerCommander,
@@ -1172,7 +1199,7 @@ export async function generateVerifiedAiDeck(params: {
 
   return {
     deck: tempDeckShell,
-    strategyNotes: data.strategyNotes || params.winCondition || '',
+    strategyNotes: clampedStrategyNotes,
     modelUsed,
     stats: {
       requestedCards,
@@ -1291,6 +1318,11 @@ export async function refineDraftDeckWithAi(params: {
     const addDeckCard = { ...scryfallToDeckCard(sc, 1, priceSettings), id: generateId('dc') };
     const addNorm = normalizeCardName(addDeckCard.name);
     const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
+    // Skip meaningless self-swap (removing and adding the same card)
+    if (matchesCardName(addDeckCard.name, remNorm)) {
+      skippedCount++;
+      continue;
+    }
     // Never duplicate a Commander / Partner Commander into the mainboard
     if (commanderNorms.has(addNorm) || commanderNorms.has(addFront)) {
       skippedCount++;

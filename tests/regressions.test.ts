@@ -639,12 +639,12 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
     }
   });
 
-  it('resolves Cloudflare Worker URL on Firebase Hosting and prunes ALL expired AI review cache entries', async () => {
+  it('resolves same-origin /api/ai URL and prunes ALL expired AI review cache entries', async () => {
     const origWindow = (globalThis as Record<string, unknown>).window;
-    (globalThis as Record<string, unknown>).window = { location: { origin: 'https://test-3f434.web.app' } };
+    (globalThis as Record<string, unknown>).window = { location: { origin: 'https://arcanevault.example' } };
     try {
       const base = resolveAiBaseUrl();
-      assert.ok(base.includes('workers.dev/api/ai'), `Expected Worker URL on web.app, got ${base}`);
+      assert.equal(base, 'https://arcanevault.example/api/ai');
     } finally {
       (globalThis as Record<string, unknown>).window = origWindow;
     }
@@ -663,24 +663,24 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
       if (url.includes('/api/ai/status')) {
         return new Response(JSON.stringify({ configured: false }), { status: 200 });
       }
-      if (url.includes('generativelanguage.googleapis.com')) {
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
         return new Response(
           JSON.stringify({
-            candidates: [
+            steps: [
               {
-                content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        verdict: 'ok',
-                        strategySummary: 'ok',
-                        strengths: [],
-                        weaknesses: [],
-                        swaps: [],
-                      }),
-                    },
-                  ],
-                },
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      verdict: 'ok',
+                      strategySummary: 'ok',
+                      strengths: [],
+                      weaknesses: [],
+                      swaps: [],
+                    }),
+                  },
+                ],
               },
             ],
           }),
@@ -719,23 +719,23 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
       if (url.includes('/api/ai/status')) {
         return new Response(JSON.stringify({ configured: false }), { status: 200 });
       }
-      if (url.includes('generativelanguage.googleapis.com')) {
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
         return new Response(
           JSON.stringify({
-            candidates: [
+            steps: [
               {
-                content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        deckName: 'AI Pick',
-                        commanderName: 'Kinnan, Bonder Prodigy',
-                        strategyNotes: 'notes',
-                        cards: [{ name: 'Sol Ring', qty: 1, role: 'Ramp' }],
-                      }),
-                    },
-                  ],
-                },
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      deckName: 'AI Pick',
+                      commanderName: 'Kinnan, Bonder Prodigy',
+                      strategyNotes: 'notes',
+                      cards: [{ name: 'Sol Ring', qty: 1, role: 'Ramp' }],
+                    }),
+                  },
+                ],
               },
             ],
           }),
@@ -841,23 +841,23 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
       if (url.includes('/api/ai/status')) {
         return new Response(JSON.stringify({ configured: false }), { status: 200 });
       }
-      if (url.includes('generativelanguage.googleapis.com')) {
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
         return new Response(
           JSON.stringify({
-            candidates: [
+            steps: [
               {
-                content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        deckName: 'Mono Red',
-                        commanderName: '',
-                        strategyNotes: 'aggro',
-                        cards: [{ name: 'Negate', qty: 4, role: 'Rimozioni' }],
-                      }),
-                    },
-                  ],
-                },
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      deckName: 'Mono Red',
+                      commanderName: '',
+                      strategyNotes: 'aggro',
+                      cards: [{ name: 'Negate', qty: 4, role: 'Rimozioni' }],
+                    }),
+                  },
+                ],
               },
             ],
           }),
@@ -919,11 +919,16 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
       if (url.includes('/api/ai/status')) {
         return new Response(JSON.stringify({ configured: false }), { status: 200 });
       }
-      if (url.includes('generativelanguage.googleapis.com')) {
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
         sentPrompt = String(init?.body || '');
         return new Response(
           JSON.stringify({
-            candidates: [{ content: { parts: [{ text: JSON.stringify({ ideas: [] }) }] } }],
+            steps: [
+              {
+                type: 'model_output',
+                content: [{ type: 'text', text: JSON.stringify({ ideas: [] }) }],
+              },
+            ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -980,23 +985,23 @@ describe('15. Scryfall, AI Coach & AI Wizard Regressions', () => {
       if (url.includes('/api/ai/status')) {
         return new Response(JSON.stringify({ configured: false }), { status: 200 });
       }
-      if (url.includes('generativelanguage.googleapis.com')) {
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
         return new Response(
           JSON.stringify({
-            candidates: [
+            steps: [
               {
-                content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        summary: 'Add bolt',
-                        replacements: [
-                          { remove: 'Shock', add: 'Lightning Bolt', qty: 3, role: 'Rimozioni', reason: 'Better burn' },
-                        ],
-                      }),
-                    },
-                  ],
-                },
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      summary: 'Add bolt',
+                      replacements: [
+                        { remove: 'Shock', add: 'Lightning Bolt', qty: 3, role: 'Rimozioni', reason: 'Better burn' },
+                      ],
+                    }),
+                  },
+                ],
               },
             ],
           }),

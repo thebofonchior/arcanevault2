@@ -47,16 +47,12 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
   // Properly aggregates total needed across Commander + Mainboard + Sideboard BEFORE subtracting owned copies!
   const missingItems = useMemo(() => {
     if (!open) return [];
-    const ownedMap = new Map<string, number>();
-    const ownedFrontMap = new Map<string, number>();
+    const ownedByFront = new Map<string, number>();
     for (const c of collection) {
       const k = normalizeCardName(c.name);
+      const front = k.includes('//') ? k.split('//')[0].trim() : k;
       const q = c.qty || 1;
-      ownedMap.set(k, (ownedMap.get(k) || 0) + q);
-      if (k.includes('//')) {
-        const front = k.split('//')[0].trim();
-        ownedFrontMap.set(front, (ownedFrontMap.get(front) || 0) + q);
-      }
+      ownedByFront.set(front, (ownedByFront.get(front) || 0) + q);
     }
 
     const targetDecks = scope === 'ALL' ? decks : decks.filter((d) => d.id === scope);
@@ -75,27 +71,25 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
       for (const c of all) {
         if (excludeBasics && isBasicLandName(c.name)) continue;
         const k = normalizeCardName(c.name);
-        if (!neededMap.has(k)) {
-          neededMap.set(k, {
+        const canonicalKey = k.includes('//') ? k.split('//')[0].trim() : k;
+        if (!neededMap.has(canonicalKey)) {
+          neededMap.set(canonicalKey, {
             name: c.name,
             setCode: c.setCode,
             qty: 0,
             unitPrice: c.priceEur || 0,
           });
         }
-        const entry = neededMap.get(k)!;
+        const entry = neededMap.get(canonicalKey)!;
+        if (c.name.includes('//') && !entry.name.includes('//')) entry.name = c.name;
         entry.qty += c.qty || 1;
         if (!entry.unitPrice && c.priceEur) entry.unitPrice = c.priceEur;
       }
     }
 
     const out: Array<{ name: string; setCode?: string; missingQty: number; totalEur: number }> = [];
-    for (const [k, entry] of neededMap) {
-      const front = k.includes('//') ? k.split('//')[0].trim() : k;
-      const owned =
-        ownedMap.get(k) ??
-        (k.includes('//') ? ownedMap.get(front) : ownedFrontMap.get(front)) ??
-        0;
+    for (const [canonicalKey, entry] of neededMap) {
+      const owned = ownedByFront.get(canonicalKey) || 0;
       const miss = Math.max(0, entry.qty - owned);
       if (miss > 0) {
         out.push({

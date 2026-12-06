@@ -28,8 +28,7 @@ interface GoldfishState {
   commandZone: GoldfishCardInstance[];
   mulligans: number;
   turn: number;
-  landPlayedThisTurn: boolean;
-  landPlayedUid: string | null;
+  landPlayedUidsThisTurn: string[];
 }
 
 function isMdfcLand(card: DeckCard): boolean {
@@ -84,8 +83,7 @@ function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
     commandZone,
     mulligans: safeMull,
     turn: 1,
-    landPlayedThisTurn: false,
-    landPlayedUid: null,
+    landPlayedUidsThisTurn: [],
   };
 }
 
@@ -108,12 +106,12 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   };
 
   const drawOne = () => {
-    let emptyDeck = false;
+    if (!sim.library.length) {
+      addToast('Grimorio esaurito!', 'warning');
+      return;
+    }
     setSim((prev) => {
-      if (!prev.library.length) {
-        emptyDeck = true;
-        return prev;
-      }
+      if (!prev.library.length) return prev;
       const nextCard = prev.library[0];
       return {
         ...prev,
@@ -124,23 +122,18 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ],
       };
     });
-    if (emptyDeck) {
-      addToast('Grimorio esaurito!', 'warning');
-    }
   };
 
   const nextTurn = () => {
-    let emptyDeck = false;
+    const isEmpty = !sim.library.length;
     setSim((prev) => {
       const untappedBf = prev.battlefield.map((p) => ({ ...p, tapped: false }));
       if (!prev.library.length) {
-        emptyDeck = true;
         return {
           ...prev,
           battlefield: untappedBf,
           turn: prev.turn + 1,
-          landPlayedThisTurn: false,
-          landPlayedUid: null,
+          landPlayedUidsThisTurn: [],
         };
       }
       const nextCard = prev.library[0];
@@ -148,8 +141,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ...prev,
         battlefield: untappedBf,
         turn: prev.turn + 1,
-        landPlayedThisTurn: false,
-        landPlayedUid: null,
+        landPlayedUidsThisTurn: [],
         library: prev.library.slice(1),
         hand: [
           ...prev.hand,
@@ -157,38 +149,31 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ],
       };
     });
-    if (emptyDeck) {
+    if (isEmpty) {
       addToast('Grimorio esaurito!', 'warning');
     }
   };
 
   const playFromHand = (uid: string, forceLand = false) => {
-    let toastMsg: { msg: string; type: 'info' | 'warning' } | null = null;
+    const entrySnapshot = sim.hand.find((x) => x.uid === uid);
+    if (!entrySnapshot) return;
+    const asLandSnap = forceLand || isLandCard(entrySnapshot.card.typeLine);
+    const typeLabelSnap = getPrimaryCardTypeLabel(entrySnapshot.card.typeLine);
+    const alreadyPlayedLand = sim.landPlayedUidsThisTurn.length > 0;
+
     setSim((prev) => {
       const entry = prev.hand.find((x) => x.uid === uid);
       if (!entry) return prev;
       const asLand = forceLand || isLandCard(entry.card.typeLine);
       const typeLabel = getPrimaryCardTypeLabel(entry.card.typeLine);
-
-      let nextLandPlayed = prev.landPlayedThisTurn;
-      let nextLandUid = prev.landPlayedUid;
-      if (asLand) {
-        if (prev.landPlayedThisTurn) {
-          toastMsg = { msg: 'Nota: hai già giocato una terra in questo turno!', type: 'warning' };
-        }
-        nextLandPlayed = true;
-        nextLandUid = entry.uid;
-      }
-
+      const nextLandUids = asLand ? [...prev.landPlayedUidsThisTurn, entry.uid] : prev.landPlayedUidsThisTurn;
       const nextHand = prev.hand.filter((x) => x.uid !== uid);
       if (!asLand && (typeLabel === 'Istantanei' || typeLabel === 'Stregonerie')) {
-        toastMsg = { msg: `Lanciata "${entry.card.name}" → Cimitero`, type: 'info' };
         return {
           ...prev,
           hand: nextHand,
           graveyard: [entry, ...prev.graveyard],
-          landPlayedThisTurn: nextLandPlayed,
-          landPlayedUid: nextLandUid,
+          landPlayedUidsThisTurn: nextLandUids,
         };
       }
       return {
@@ -198,13 +183,14 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           ...prev.battlefield,
           { uid: entry.uid, card: entry.card, tapped: false, playedAsLand: asLand },
         ],
-        landPlayedThisTurn: nextLandPlayed,
-        landPlayedUid: nextLandUid,
+        landPlayedUidsThisTurn: nextLandUids,
       };
     });
-    if (toastMsg) {
-      const { msg, type } = toastMsg as { msg: string; type: 'info' | 'warning' };
-      addToast(msg, type);
+
+    if (asLandSnap && alreadyPlayedLand) {
+      addToast('Nota: hai già giocato una terra in questo turno!', 'warning');
+    } else if (!asLandSnap && (typeLabelSnap === 'Istantanei' || typeLabelSnap === 'Stregonerie')) {
+      addToast(`Lanciata "${entrySnapshot.card.name}" → Cimitero`, 'info');
     }
   };
 
@@ -235,7 +221,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
       const target = prev.battlefield.find((p) => p.uid === uid);
       if (!target) return prev;
       const nextBf = prev.battlefield.filter((p) => p.uid !== uid);
-      const resetLandDrop = prev.landPlayedUid === uid;
+      const nextLandUids = prev.landPlayedUidsThisTurn.filter((id) => id !== uid);
       if (target.isCommander) {
         return {
           ...prev,
@@ -247,8 +233,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ...prev,
         battlefield: nextBf,
         hand: [...prev.hand, { uid: target.uid, card: target.card }],
-        landPlayedThisTurn: resetLandDrop ? false : prev.landPlayedThisTurn,
-        landPlayedUid: resetLandDrop ? null : prev.landPlayedUid,
+        landPlayedUidsThisTurn: nextLandUids,
       };
     });
   };
@@ -280,9 +265,10 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   const nonLandsOnBoard = battlefield.length - landsOnBoard;
   const landsInHand = hand.filter((h) => isLandCard(h.card.typeLine) || isMdfcLand(h.card)).length;
   const spellsInHand = hand.length - landsInHand;
+  const totalDeckPool = library.length + hand.length + battlefield.length + graveyard.length;
   const nextPenalty = isCommanderFormat ? Math.max(0, mulligans) : mulligans + 1;
-  const nextMullSize = Math.max(1, 7 - nextPenalty);
-  const canMulligan = hand.length > 1 || (isCommanderFormat && mulligans === 0);
+  const nextMullSize = Math.min(totalDeckPool, Math.max(1, 7 - nextPenalty));
+  const canMulligan = totalDeckPool > 0 && (hand.length > 1 || (isCommanderFormat && mulligans === 0));
 
   return (
     <div className="space-y-4">
@@ -460,6 +446,8 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
               <div key={perm.uid} className="relative group flex flex-col gap-1 items-center">
                 <button
                   type="button"
+                  aria-pressed={perm.tapped}
+                  aria-label={`${perm.card.name} — ${perm.tapped ? 'STAPpa' : 'TAPpa'}`}
                   onClick={() => toggleTap(perm.uid)}
                   className={`w-full rounded-xl overflow-hidden border transition duration-200 cursor-pointer ${
                     perm.tapped
@@ -476,7 +464,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                     className="w-full aspect-[5/7] object-cover"
                   />
                 </button>
-                <div className="absolute top-1 right-1 flex gap-1 opacity-85 sm:opacity-0 sm:group-hover:opacity-100 av-touch-reveal transition">
+                <div className="absolute top-1 right-1 flex gap-1 opacity-85 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 av-touch-reveal transition">
                   <button
                     type="button"
                     aria-label={perm.isCommander ? 'Rimetti in Zona di Comando' : 'Riprendi in mano'}

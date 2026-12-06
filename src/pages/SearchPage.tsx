@@ -38,7 +38,6 @@ import {
   sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
-import { logUserActivity, setLiveContextDetail } from '../lib/activityTracker';
 import { ManaCost, ManaPip } from '../components/ManaSymbol';
 import { CardAddModal } from '../components/CardAddModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -106,8 +105,8 @@ const SCRYFALL_LANG_MAP: Record<string, string> = {
   ja: 'JP',
   ko: 'KR',
   ru: 'RU',
-  zhs: 'CN',
-  zht: 'CN',
+  zhs: 'ZH',
+  zht: 'ZH',
 };
 
 function mapScryfallLang(lang?: string, fallback = 'EN'): string {
@@ -191,6 +190,12 @@ export const SearchPage: React.FC = () => {
   const lastQueryRef = useRef('');
   const lastItalianOnlyRef = useRef(false);
   const resultsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
   const [mobileAdvancedOpen, setMobileAdvancedOpen] = useState(true);
   const { isCompactViewport } = useDeviceMode();
   const advancedFilterCount =
@@ -355,20 +360,7 @@ export const SearchPage: React.FC = () => {
     if (!append) {
       lastQueryRef.current = queryToRun;
       lastItalianOnlyRef.current = italianOnlyToRun;
-      const cleanLabel = queryToRun.replace(/^game:paper\s*/i, '').trim() || 'Tutte le carte';
-      setLiveContextDetail('/search', `Ricerca: ${cleanLabel}`);
-      const st = useVaultStore.getState();
-      if (st.user && !st.isDemo) {
-        void logUserActivity({
-          uid: st.user.uid,
-          email: st.user.email || '',
-          displayName: st.meta.displayName || st.user.displayName || st.user.email?.split('@')[0] || 'Collezionista',
-          category: 'search',
-          action: 'scryfall_search',
-          summary: `Ricerca Scryfall: ${cleanLabel}`,
-          path: '/search',
-        });
-      }
+      setFlippedIds(new Set());
     }
     setLoading(true);
     setError(null);
@@ -513,7 +505,8 @@ export const SearchPage: React.FC = () => {
             e.preventDefault();
             if (isCompactViewport) {
               setMobileAdvancedOpen(false);
-              window.setTimeout(() => {
+              if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+              scrollTimerRef.current = window.setTimeout(() => {
                 resultsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }, 80);
             }
@@ -1039,7 +1032,8 @@ export const SearchPage: React.FC = () => {
                     <a
                       href={sanitizeExternalUrl(c.purchase_uris?.cardmarket) || buildCardmarketSearchUrl(c.name)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
+                      aria-label={`Apri ${c.name} su Cardmarket`}
                       className="text-blue-300 hover:underline inline-flex items-center mobile-tablet:px-1 mobile-tablet:py-1"
                     >
                       CM<ExternalLink className="w-2.5 h-2.5" />
@@ -1047,7 +1041,8 @@ export const SearchPage: React.FC = () => {
                     <a
                       href={sanitizeExternalUrl(c.related_uris?.edhrec) || buildEdhrecUrl(c.name)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
+                      aria-label={`Apri ${c.name} su EDHREC`}
                       className="text-purple-300 hover:underline inline-flex items-center mobile-tablet:px-1 mobile-tablet:py-1"
                     >
                       EDH<ExternalLink className="w-2.5 h-2.5" />

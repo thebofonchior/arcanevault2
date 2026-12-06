@@ -1,34 +1,34 @@
 /**
- * Cloudflare Worker (integrato via wrangler.jsonc su arcanevault2.ricfio90.workers.dev
- * oppure deployabile anche come Worker standalone) per fare da proxy server-side
- * verso https://backend.commanderspellbook.com e Google Gemini API.
+ * Cloudflare Worker (integrato via wrangler.jsonc con Static Assets same-origin
+ * oppure deployabile come Worker standalone) per fare da proxy server-side
+ * verso https://backend.commanderspellbook.com e Google Gemini Interactions API.
  *
- * Sicurezza:
- * - Autenticazione Firebase ID Token (RS256 JWKS) obbligatoria su /api/ai/*
- * - Rate limiting sliding-window per UID / IP
- * - CORS allowlist rigorosa (localhost consentito solo in dev locale)
+ * Sicurezza & Conformità:
+ * - Autenticazione Firebase ID Token (RS256 JWKS) + `email_verified` obbligatori su /api/ai/*
+ * - Supporto opzionale Firebase App Check (`REQUIRE_APP_CHECK=true`)
+ * - Rate limiting persistente su Cloudflare KV (`RATE_LIMIT_KV`) con fallback in-memory + quota giornaliera per utente
+ * - Gemini Interactions API (`POST /v1/interactions`, `store: false`, `Api-Revision: 2026-05-20`)
+ * - CORS allowlist rigorosa (same-origin automatico, `ALLOWED_ORIGINS` configurabile, localhost solo in dev)
  * - Lettura body in streaming con limite byte (protezione Chunked DoS)
  * - Gemini API Key passata via header `x-goog-api-key` (mai nella query string)
- * - Separazione `systemInstruction` + validazione rigorosa input contro Prompt Injection
  */
-
-const DEFAULT_ALLOWED_ORIGINS = [
-  'https://arcanevault2.ricfio90.workers.dev',
-  'https://test-3f434.web.app',
-  'https://test-3f434.firebaseapp.com',
-];
 
 const DEFAULT_FIREBASE_PROJECT_ID = 'test-3f434';
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const FIREBASE_APPCHECK_JWKS_URL = 'https://firebaseappcheck.googleapis.com/v1/jwks';
+const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
+const GEMINI_API_REVISION = '2026-05-20';
 
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
 const MAX_BODY_BYTES = 128 * 1024; // 128 KB max payload for Spellbook
 const MAX_AI_BODY_BYTES = 180 * 1024; // 180 KB max payload for AI requests
 const UPSTREAM_TIMEOUT_MS = 15000;
 const AI_OVERALL_BUDGET_MS = 48000;
-const AI_PER_ATTEMPT_TIMEOUT_MS = 22000;
+const AI_PER_ATTEMPT_TIMEOUT_MS = 24000;
 const JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
+const DEFAULT_AI_DAILY_LIMIT = 30;
+const DAY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const ALLOWED_FORMATS = new Set([
   'Commander',
@@ -50,19 +50,17 @@ const ALLOWED_COLORS = new Set(['W', 'U', 'B', 'R', 'G']);
 
 const DEFAULT_GEMINI_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-4-hydrogen',
 ];
 
 // ============================================================
-// In-Memory Sliding Window Rate Limiter & JWKS Cache
+// Persistent KV + In-Memory Sliding Window Rate Limiter & JWKS Cache
 // ============================================================
 
 const rateLimitStore = new Map();
 const MAX_RATE_BUCKETS = 2000;
 
-function checkRateLimit(bucketKey, limit, windowMs) {
+function checkInMemoryRateLimit(bucketKey, limit, windowMs) {
   const now = Date.now();
   const cutoff = now - windowMs;
   let timestamps = rateLimitStore.get(bucketKey);
@@ -73,7 +71,11 @@ function checkRateLimit(bucketKey, limit, windowMs) {
   }
   if (timestamps.length >= limit) {
     rateLimitStore.set(bucketKey, timestamps);
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((timestamps[0] + windowMs - now) / 1000)) };
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSec: Math.max(1, Math.ceil((timestamps[0] + windowMs - now) / 1000)),
+    };
   }
   timestamps.push(now);
   rateLimitStore.set(bucketKey, timestamps);
@@ -95,13 +97,50 @@ function checkRateLimit(bucketKey, limit, windowMs) {
       }
     }
   }
-  return { allowed: true, retryAfterSec: 0 };
+  return { allowed: true, remaining: Math.max(0, limit - timestamps.length), retryAfterSec: 0 };
+}
+
+/**
+ * Uses Cloudflare KV (`env.RATE_LIMIT_KV`) when bound for cross-isolate persistent limiting,
+ * and falls back cleanly to bounded in-memory sliding-window limiting in local dev/tests.
+ */
+async function checkRateLimit(env, bucketKey, limit, windowMs) {
+  const kv = env?.RATE_LIMIT_KV;
+  if (kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
+    const now = Date.now();
+    const slot = Math.floor(now / windowMs);
+    const kvKey = `rl:${bucketKey}:${slot}`;
+    const slotResetMs = (slot + 1) * windowMs;
+    try {
+      const raw = await kv.get(kvKey);
+      const current = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+      if (current >= limit) {
+        return {
+          allowed: false,
+          remaining: 0,
+          retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
+        };
+      }
+      const next = current + 1;
+      const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
+      await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
+      return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0 };
+    } catch {
+      // Fail over to in-memory limiter if KV experiences transient errors
+    }
+  }
+  return checkInMemoryRateLimit(bucketKey, limit, windowMs);
 }
 
 let cachedJwks = null;
 let cachedJwksExpiresAt = 0;
 let lastJwksForcedRefreshAt = 0;
 let jwksInFlight = null;
+
+let cachedAppCheckJwks = null;
+let cachedAppCheckJwksExpiresAt = 0;
+let lastAppCheckForcedRefreshAt = 0;
+let appCheckJwksInFlight = null;
 
 function base64UrlToUint8Array(b64url) {
   const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
@@ -152,18 +191,122 @@ async function getFirebaseJwks(forceRefresh = false) {
   return jwksInFlight;
 }
 
+async function getAppCheckJwks(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedAppCheckJwks && now < cachedAppCheckJwksExpiresAt) {
+    return cachedAppCheckJwks;
+  }
+  if (
+    forceRefresh &&
+    cachedAppCheckJwks &&
+    now - lastAppCheckForcedRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS
+  ) {
+    return cachedAppCheckJwks;
+  }
+  if (appCheckJwksInFlight) {
+    return appCheckJwksInFlight;
+  }
+  if (forceRefresh) {
+    lastAppCheckForcedRefreshAt = now;
+  }
+  appCheckJwksInFlight = (async () => {
+    const res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      throw new Error(`AppCheck JWKS HTTP ${res.status}`);
+    }
+    const json = await res.json();
+    const keys = Array.isArray(json?.keys) ? json.keys : [];
+    cachedAppCheckJwks = keys;
+    cachedAppCheckJwksExpiresAt = Date.now() + 6 * 3600 * 1000;
+    return keys;
+  })().finally(() => {
+    appCheckJwksInFlight = null;
+  });
+  return appCheckJwksInFlight;
+}
+
+async function verifyFirebaseAppCheckToken(request, env) {
+  if (String(env?.REQUIRE_APP_CHECK || '').toLowerCase() !== 'true') {
+    return { ok: true };
+  }
+  const token = (request.headers.get('X-Firebase-AppCheck') || '').trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, error: 'Verifica App Check mancante o non valida.' };
+  }
+  let header;
+  let claims;
+  try {
+    header = decodeBase64UrlJson(parts[0]);
+    claims = decodeBase64UrlJson(parts[1]);
+  } catch {
+    return { ok: false, error: 'Token App Check malformato.' };
+  }
+  const projectNumber = String(env?.FIREBASE_PROJECT_NUMBER || '').trim();
+  const projectId = String(env?.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const audList = Array.isArray(claims?.aud) ? claims.aud : [];
+  const validAud =
+    (projectNumber && audList.includes(`projects/${projectNumber}`)) ||
+    audList.includes(`projects/${projectId}`);
+  const validIss =
+    typeof claims?.iss === 'string' &&
+    claims.iss.startsWith('https://firebaseappcheck.googleapis.com/') &&
+    (!projectNumber || claims.iss === `https://firebaseappcheck.googleapis.com/${projectNumber}`);
+
+  if (
+    header?.alg !== 'RS256' ||
+    typeof header?.kid !== 'string' ||
+    !header.kid ||
+    !validAud ||
+    !validIss ||
+    typeof claims?.exp !== 'number' ||
+    claims.exp <= nowSec
+  ) {
+    return { ok: false, error: 'Token App Check scaduto o non autorizzato.' };
+  }
+
+  try {
+    let keys = await getAppCheckJwks(false);
+    let jwk = keys.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      keys = await getAppCheckJwks(true);
+      jwk = keys.find((k) => k.kid === header.kid);
+    }
+    if (!jwk) {
+      return { ok: false, error: 'Chiave App Check non riconosciuta.' };
+    }
+    const cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const sigBytes = base64UrlToUint8Array(parts[2]);
+    const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
+    return valid ? { ok: true } : { ok: false, error: 'Firma App Check non valida.' };
+  } catch {
+    return { ok: false, error: 'Impossibile verificare il token App Check.' };
+  }
+}
+
 async function verifyFirebaseIdToken(request, env) {
   if (String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() === 'true') {
     return { ok: true, uid: 'unauthenticated-dev' };
   }
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
-    return { ok: false, error: 'Autenticazione richiesta per utilizzare gli strumenti AI.' };
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Autenticazione richiesta per utilizzare gli strumenti AI.' };
   }
   const token = authHeader.slice(7).trim();
   const parts = token.split('.');
   if (parts.length !== 3) {
-    return { ok: false, error: 'Token di autenticazione non valido.' };
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Token di autenticazione non valido.' };
   }
 
   let header;
@@ -172,7 +315,7 @@ async function verifyFirebaseIdToken(request, env) {
     header = decodeBase64UrlJson(parts[0]);
     claims = decodeBase64UrlJson(parts[1]);
   } catch {
-    return { ok: false, error: 'Token di autenticazione malformato.' };
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Token di autenticazione malformato.' };
   }
 
   const projectId = String(env?.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
@@ -194,7 +337,7 @@ async function verifyFirebaseIdToken(request, env) {
     typeof claims?.auth_time !== 'number' ||
     claims.auth_time > nowSec + 300
   ) {
-    return { ok: false, error: 'Sessione scaduta o non autorizzata. Riaccedi al tuo account.' };
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Sessione scaduta o non autorizzata. Riaccedi al tuo account.' };
   }
 
   try {
@@ -205,7 +348,7 @@ async function verifyFirebaseIdToken(request, env) {
       jwk = keys.find((k) => k.kid === header.kid);
     }
     if (!jwk) {
-      return { ok: false, error: 'Chiave firma token non riconosciuta.' };
+      return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Chiave firma token non riconosciuta.' };
     }
 
     const cryptoKey = await crypto.subtle.importKey(
@@ -219,11 +362,20 @@ async function verifyFirebaseIdToken(request, env) {
     const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
     if (!valid) {
-      return { ok: false, error: 'Firma token non valida.' };
+      return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Firma token non valida.' };
+    }
+    const allowUnverified = String(env?.ALLOW_UNVERIFIED_EMAIL_AI || '').toLowerCase() === 'true';
+    if (!allowUnverified && claims.email_verified !== true) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        error: 'Verifica il tuo indirizzo email per utilizzare gli strumenti AI.',
+      };
     }
     return { ok: true, uid: claims.sub };
   } catch {
-    return { ok: false, error: 'Impossibile verificare il token di autenticazione.' };
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Impossibile verificare il token di autenticazione.' };
   }
 }
 
@@ -332,28 +484,28 @@ function sanitizeBudget(raw) {
 // ============================================================
 
 const DECK_REVIEW_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
-    verdict: { type: 'STRING' },
-    strategySummary: { type: 'STRING' },
+    verdict: { type: 'string' },
+    strategySummary: { type: 'string' },
     strengths: {
-      type: 'ARRAY',
-      items: { type: 'STRING' },
+      type: 'array',
+      items: { type: 'string' },
     },
     weaknesses: {
-      type: 'ARRAY',
-      items: { type: 'STRING' },
+      type: 'array',
+      items: { type: 'string' },
     },
     swaps: {
-      type: 'ARRAY',
+      type: 'array',
       items: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          cut: { type: 'STRING' },
-          add: { type: 'STRING' },
-          category: { type: 'STRING' },
-          priority: { type: 'STRING' },
-          reason: { type: 'STRING' },
+          cut: { type: 'string' },
+          add: { type: 'string' },
+          category: { type: 'string' },
+          priority: { type: 'string' },
+          reason: { type: 'string' },
         },
         required: ['cut', 'add', 'category', 'priority', 'reason'],
       },
@@ -437,13 +589,30 @@ function getGeminiModelChain(env) {
 }
 
 function extractGeminiJsonText(apiJson) {
-  const parts = apiJson?.candidates?.[0]?.content?.parts;
-  if (!Array.isArray(parts)) return '';
-  return parts
-    .filter((p) => !p?.thought && typeof p?.text === 'string')
-    .map((p) => p.text)
-    .join('')
-    .trim();
+  if (!apiJson || typeof apiJson !== 'object') return '';
+  if (Array.isArray(apiJson.steps)) {
+    const texts = [];
+    for (const step of apiJson.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const item of step.content) {
+          if (item?.type === 'text' && typeof item.text === 'string') {
+            texts.push(item.text);
+          }
+        }
+      }
+    }
+    const joined = texts.join('').trim();
+    if (joined) return joined;
+  }
+  if (Array.isArray(apiJson.outputs)) {
+    const joined = apiJson.outputs
+      .filter((o) => o?.type === 'text' && typeof o.text === 'string')
+      .map((o) => o.text)
+      .join('')
+      .trim();
+    if (joined) return joined;
+  }
+  return '';
 }
 
 async function callGeminiStructured(apiKey, models, systemInstruction, userPrompt, responseSchema) {
@@ -460,28 +629,29 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
       break;
     }
     const attemptTimeoutMs = Math.min(AI_PER_ATTEMPT_TIMEOUT_MS, remainingMs);
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
 
     try {
-      const upstream = await fetch(endpoint, {
+      const upstream = await fetch(GEMINI_INTERACTIONS_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          'Api-Revision': GEMINI_API_REVISION,
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemInstruction }],
+          model,
+          store: false,
+          system_instruction: systemInstruction,
+          input: userPrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: responseSchema,
           },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.4,
-            maxOutputTokens: 8192,
-            responseMimeType: 'application/json',
-            responseSchema,
+          generation_config: {
+            thinking_level: 'low',
+            max_output_tokens: 16384,
           },
         }),
         signal: AbortSignal.timeout(attemptTimeoutMs),
@@ -558,19 +728,19 @@ async function callGeminiStructured(apiKey, models, systemInstruction, userPromp
 }
 
 const WIZARD_IDEAS_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
     ideas: {
-      type: 'ARRAY',
+      type: 'array',
       items: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          title: { type: 'STRING' },
-          commanderName: { type: 'STRING' },
-          colors: { type: 'ARRAY', items: { type: 'STRING' } },
-          archetype: { type: 'STRING' },
-          pitch: { type: 'STRING' },
-          keySynergies: { type: 'ARRAY', items: { type: 'STRING' } },
+          title: { type: 'string' },
+          commanderName: { type: 'string' },
+          colors: { type: 'array', items: { type: 'string' } },
+          archetype: { type: 'string' },
+          pitch: { type: 'string' },
+          keySynergies: { type: 'array', items: { type: 'string' } },
         },
         required: ['title', 'commanderName', 'colors', 'archetype', 'pitch', 'keySynergies'],
       },
@@ -580,24 +750,24 @@ const WIZARD_IDEAS_SCHEMA = {
 };
 
 const WIZARD_BLUEPRINT_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
-    deckName: { type: 'STRING' },
-    commanderName: { type: 'STRING' },
-    colors: { type: 'ARRAY', items: { type: 'STRING' } },
-    winCondition: { type: 'STRING' },
-    playPattern: { type: 'STRING' },
-    keySynergies: { type: 'ARRAY', items: { type: 'STRING' } },
+    deckName: { type: 'string' },
+    commanderName: { type: 'string' },
+    colors: { type: 'array', items: { type: 'string' } },
+    winCondition: { type: 'string' },
+    playPattern: { type: 'string' },
+    keySynergies: { type: 'array', items: { type: 'string' } },
     slots: {
-      type: 'OBJECT',
+      type: 'object',
       properties: {
-        lands: { type: 'INTEGER' },
-        ramp: { type: 'INTEGER' },
-        draw: { type: 'INTEGER' },
-        removal: { type: 'INTEGER' },
-        wipe: { type: 'INTEGER' },
-        protection: { type: 'INTEGER' },
-        core: { type: 'INTEGER' },
+        lands: { type: 'integer' },
+        ramp: { type: 'integer' },
+        draw: { type: 'integer' },
+        removal: { type: 'integer' },
+        wipe: { type: 'integer' },
+        protection: { type: 'integer' },
+        core: { type: 'integer' },
       },
       required: ['lands', 'ramp', 'draw', 'removal', 'wipe', 'protection', 'core'],
     },
@@ -606,19 +776,19 @@ const WIZARD_BLUEPRINT_SCHEMA = {
 };
 
 const WIZARD_GENERATE_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
-    deckName: { type: 'STRING' },
-    commanderName: { type: 'STRING' },
-    strategyNotes: { type: 'STRING' },
+    deckName: { type: 'string' },
+    commanderName: { type: 'string' },
+    strategyNotes: { type: 'string' },
     cards: {
-      type: 'ARRAY',
+      type: 'array',
       items: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          name: { type: 'STRING' },
-          qty: { type: 'INTEGER' },
-          role: { type: 'STRING' },
+          name: { type: 'string' },
+          qty: { type: 'integer' },
+          role: { type: 'string' },
         },
         required: ['name', 'qty', 'role'],
       },
@@ -628,19 +798,19 @@ const WIZARD_GENERATE_SCHEMA = {
 };
 
 const WIZARD_REFINE_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
-    summary: { type: 'STRING' },
+    summary: { type: 'string' },
     replacements: {
-      type: 'ARRAY',
+      type: 'array',
       items: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          remove: { type: 'STRING' },
-          add: { type: 'STRING' },
-          qty: { type: 'INTEGER' },
-          role: { type: 'STRING' },
-          reason: { type: 'STRING' },
+          remove: { type: 'string' },
+          add: { type: 'string' },
+          qty: { type: 'integer' },
+          role: { type: 'string' },
+          reason: { type: 'string' },
         },
         required: ['remove', 'add', 'qty', 'role', 'reason'],
       },
@@ -809,8 +979,6 @@ function isOriginAllowed(origin, requestUrl, env, method) {
     requestUrl.hostname === '127.0.0.1';
   if (allowLocalhost && LOCALHOST_ORIGIN_RE.test(origin)) return true;
 
-  if (DEFAULT_ALLOWED_ORIGINS.includes(origin)) return true;
-
   const extra = String(env?.ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim())
@@ -821,9 +989,10 @@ function isOriginAllowed(origin, requestUrl, env, method) {
 function buildCorsHeaders(origin) {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, X-Firebase-AppCheck',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
@@ -949,7 +1118,7 @@ export default {
       }
 
       const clientIp = getClientIp(request);
-      const preRl = checkRateLimit(`ai:pre:${clientIp}`, 30, 60_000);
+      const preRl = await checkRateLimit(env, `ai:pre:${clientIp}`, 30, 60_000);
       if (!preRl.allowed) {
         return jsonResponse(
           { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
@@ -958,9 +1127,22 @@ export default {
         );
       }
 
+      const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
+      if (!appCheckRes.ok) {
+        return jsonResponse(
+          { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
+          401,
+          corsHeaders
+        );
+      }
+
       const authRes = await verifyFirebaseIdToken(request, env);
       if (!authRes.ok) {
-        return jsonResponse({ error: 'UNAUTHORIZED', message: authRes.error }, 401, corsHeaders);
+        return jsonResponse(
+          { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
+          authRes.status || 401,
+          corsHeaders
+        );
       }
 
       const apiKey = String(env?.GEMINI_API_KEY || '').trim();
@@ -975,34 +1157,43 @@ export default {
         );
       }
 
-      const rlUid = checkRateLimit(`ai:uid:${authRes.uid}`, 12, 60_000);
-      const rlIp = checkRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
-      if (!rlUid.allowed || !rlIp.allowed) {
-        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
+      const dailyLimit = Math.max(1, parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT);
+      const rlUid = await checkRateLimit(env, `ai:uid:${authRes.uid}`, 12, 60_000);
+      const rlIp = await checkRateLimit(env, `ai:ip:${clientIp}`, 20, 60_000);
+      const rlDay = await checkRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
+      if (!rlUid.allowed || !rlIp.allowed || !rlDay.allowed) {
+        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec, rlDay.retryAfterSec);
+        const msg = !rlDay.allowed
+          ? `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`
+          : 'Troppe richieste AI ravvicinate. Riprova tra poco.';
         return jsonResponse(
-          { error: 'RATE_LIMITED', message: 'Troppe richieste AI ravvicinate. Riprova tra poco.' },
+          { error: 'RATE_LIMITED', message: msg },
           429,
-          { ...corsHeaders, 'Retry-After': String(retryAfter) }
+          { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
         );
       }
+      const aiHeaders = {
+        ...corsHeaders,
+        'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
+      };
 
       const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
       if (!bodyRes.ok) {
-        return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+        return jsonResponse({ error: bodyRes.error }, bodyRes.status, aiHeaders);
       }
 
       let payload;
       try {
         payload = JSON.parse(bodyRes.text);
       } catch {
-        return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+        return jsonResponse({ error: 'Invalid JSON payload' }, 400, aiHeaders);
       }
       const spec = payload && typeof payload === 'object' ? buildDeckWizardRequest(payload) : null;
       if (!spec) {
         return jsonResponse(
           { error: 'Invalid wizard mode (expected ideas, blueprint, generate, or refine)' },
           400,
-          corsHeaders
+          aiHeaders
         );
       }
 
@@ -1027,13 +1218,13 @@ export default {
               message: result.error,
             },
             result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
-            corsHeaders
+            aiHeaders
           );
         }
 
-        return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, corsHeaders);
+        return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, aiHeaders);
       } catch {
-        return jsonResponse({ error: 'Upstream AI error' }, 502, corsHeaders);
+        return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
       }
     }
 
@@ -1044,7 +1235,7 @@ export default {
       }
 
       const clientIp = getClientIp(request);
-      const preRl = checkRateLimit(`ai:pre:${clientIp}`, 30, 60_000);
+      const preRl = await checkRateLimit(env, `ai:pre:${clientIp}`, 30, 60_000);
       if (!preRl.allowed) {
         return jsonResponse(
           { error: 'RATE_LIMITED', message: 'Troppe richieste ravvicinate. Riprova tra poco.' },
@@ -1053,9 +1244,22 @@ export default {
         );
       }
 
+      const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
+      if (!appCheckRes.ok) {
+        return jsonResponse(
+          { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
+          401,
+          corsHeaders
+        );
+      }
+
       const authRes = await verifyFirebaseIdToken(request, env);
       if (!authRes.ok) {
-        return jsonResponse({ error: 'UNAUTHORIZED', message: authRes.error }, 401, corsHeaders);
+        return jsonResponse(
+          { error: authRes.code || 'UNAUTHORIZED', message: authRes.error },
+          authRes.status || 401,
+          corsHeaders
+        );
       }
 
       const apiKey = String(env?.GEMINI_API_KEY || '').trim();
@@ -1070,30 +1274,39 @@ export default {
         );
       }
 
-      const rlUid = checkRateLimit(`ai:uid:${authRes.uid}`, 12, 60_000);
-      const rlIp = checkRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
-      if (!rlUid.allowed || !rlIp.allowed) {
-        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
+      const dailyLimit = Math.max(1, parseInt(String(env?.AI_DAILY_LIMIT || DEFAULT_AI_DAILY_LIMIT), 10) || DEFAULT_AI_DAILY_LIMIT);
+      const rlUid = await checkRateLimit(env, `ai:uid:${authRes.uid}`, 12, 60_000);
+      const rlIp = await checkRateLimit(env, `ai:ip:${clientIp}`, 20, 60_000);
+      const rlDay = await checkRateLimit(env, `ai:day:${authRes.uid}`, dailyLimit, DAY_WINDOW_MS);
+      if (!rlUid.allowed || !rlIp.allowed || !rlDay.allowed) {
+        const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec, rlDay.retryAfterSec);
+        const msg = !rlDay.allowed
+          ? `Limite giornaliero AI raggiunto (${dailyLimit} richieste/giorno). Riprova domani.`
+          : 'Troppe richieste AI ravvicinate. Riprova tra poco.';
         return jsonResponse(
-          { error: 'RATE_LIMITED', message: 'Troppe richieste AI ravvicinate. Riprova tra poco.' },
+          { error: 'RATE_LIMITED', message: msg },
           429,
-          { ...corsHeaders, 'Retry-After': String(retryAfter) }
+          { ...corsHeaders, 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' }
         );
       }
+      const aiHeaders = {
+        ...corsHeaders,
+        'X-RateLimit-Remaining': String(Math.min(rlUid.remaining, rlDay.remaining)),
+      };
 
       const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
       if (!bodyRes.ok) {
-        return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+        return jsonResponse({ error: bodyRes.error }, bodyRes.status, aiHeaders);
       }
 
       let payload;
       try {
         payload = JSON.parse(bodyRes.text);
       } catch {
-        return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+        return jsonResponse({ error: 'Invalid JSON payload' }, 400, aiHeaders);
       }
       if (!payload || typeof payload !== 'object' || !payload.deck || !Array.isArray(payload.deck.cards)) {
-        return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, corsHeaders);
+        return jsonResponse({ error: 'Expected deck payload with cards array' }, 400, aiHeaders);
       }
 
       try {
@@ -1118,13 +1331,13 @@ export default {
               message: result.error,
             },
             result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
-            corsHeaders
+            aiHeaders
           );
         }
 
-        return jsonResponse({ ok: true, model: result.model, review: result.data }, 200, corsHeaders);
+        return jsonResponse({ ok: true, model: result.model, review: result.data }, 200, aiHeaders);
       } catch {
-        return jsonResponse({ error: 'Upstream AI error' }, 502, corsHeaders);
+        return jsonResponse({ error: 'Upstream AI error' }, 502, aiHeaders);
       }
     }
 
@@ -1133,7 +1346,7 @@ export default {
       if (request.method !== 'GET') {
         return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
       }
-      const rl = checkRateLimit(`sb:${getClientIp(request)}`, 30, 60_000);
+      const rl = await checkRateLimit(env, `sb:${getClientIp(request)}`, 30, 60_000);
       if (!rl.allowed) {
         return jsonResponse(
           { error: 'Rate limit exceeded' },
@@ -1180,7 +1393,7 @@ export default {
       return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
     }
 
-    const rl = checkRateLimit(`sb:${getClientIp(request)}`, 30, 60_000);
+    const rl = await checkRateLimit(env, `sb:${getClientIp(request)}`, 30, 60_000);
     if (!rl.allowed) {
       return jsonResponse(
         { error: 'Rate limit exceeded' },

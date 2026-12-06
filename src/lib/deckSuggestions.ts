@@ -59,6 +59,8 @@ function getCardColorIdentityLoose(card: {
   colorIdentity?: string[];
   colors?: string[];
   manaCost?: string;
+  oracleText?: string;
+  typeLine?: string;
 }): string[] {
   if (card.colorIdentity && card.colorIdentity.length > 0) {
     return card.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c));
@@ -71,6 +73,20 @@ function getCardColorIdentityLoose(card: {
   for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
     if (pips[k] > 0) set.add(k);
   }
+  // Scan oracle text mana symbols (strip reminder text in parentheses per MTG CR 903.4c)
+  const cleanOracle = (card.oracleText || '').replace(/\([^)]*\)/g, '');
+  const oracleSymbols = cleanOracle.match(/\{([^}]+)\}/g) || [];
+  for (const rawSym of oracleSymbols) {
+    for (const part of rawSym.slice(1, -1).toUpperCase().split('/')) {
+      if (['W', 'U', 'B', 'R', 'G'].includes(part)) set.add(part);
+    }
+  }
+  const tl = (card.typeLine || '').toLowerCase();
+  if (/\bplains\b/.test(tl)) set.add('W');
+  if (/\bisland\b/.test(tl)) set.add('U');
+  if (/\bswamp\b/.test(tl)) set.add('B');
+  if (/\bmountain\b/.test(tl)) set.add('R');
+  if (/\bforest\b/.test(tl)) set.add('G');
   return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
 }
 
@@ -761,7 +777,7 @@ export function applyDeckCardReplacement(
 
   // Optionally move 1 copy of the replaced card to maybeboard (merging duplicates)
   const moveToMaybe = (options?.cutDestination ?? 'maybeboard') !== 'remove';
-  const nextMaybe = [...deck.maybeboard];
+  const nextMaybe = [...(deck.maybeboard || [])];
   if (moveToMaybe) {
     const existingMaybeIdx = nextMaybe.findIndex((c) =>
       getCardNameKeys(c.name).some((k) => targetKeys.has(k))

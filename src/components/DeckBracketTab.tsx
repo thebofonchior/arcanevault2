@@ -82,12 +82,16 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
 
   const extraMultiCardCombosCount = useMemo(() => {
     const included = comboScan?.included || [];
-    return included.filter((c) => c.cards.length !== 2 || (c.requiresCount ?? 0) > 0).length;
+    return included.filter((c) => c.cards.length + (c.requiresCount ?? 0) >= 3).length;
   }, [comboScan]);
 
   const mountedRef = useRef(true);
   const deckIdRef = useRef(deck.id);
-  deckIdRef.current = deck.id;
+  const refreshReqRef = useRef(0);
+
+  useEffect(() => {
+    deckIdRef.current = deck.id;
+  }, [deck.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -99,20 +103,21 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
   const handleForceRefresh = async () => {
     if (refreshing) return;
     const startDeckId = deck.id;
+    const reqId = ++refreshReqRef.current;
     setRefreshing(true);
     try {
-      const [nextGc, nextScan] = await Promise.all([
+      const [gcRes, scanRes] = await Promise.allSettled([
         fetchOfficialGameChangers(true),
         findDeckCombosSpellbook(deck, true),
       ]);
-      if (!mountedRef.current || deckIdRef.current !== startDeckId) return;
-      onRefreshGc(nextGc);
-      if (onRefreshCombos) onRefreshCombos(nextScan);
-      else setLocalComboScan(nextScan);
-    } catch {
-      // Non-fatal: retain current cached Bracket evaluation
+      if (!mountedRef.current || deckIdRef.current !== startDeckId || refreshReqRef.current !== reqId) return;
+      if (gcRes.status === 'fulfilled') onRefreshGc(gcRes.value);
+      if (scanRes.status === 'fulfilled') {
+        if (onRefreshCombos) onRefreshCombos(scanRes.value);
+        else setLocalComboScan(scanRes.value);
+      }
     } finally {
-      if (mountedRef.current) setRefreshing(false);
+      if (mountedRef.current && refreshReqRef.current === reqId) setRefreshing(false);
     }
   };
 
@@ -135,7 +140,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              Classificazione Ufficiale WotC Commander Brackets
+              Stima Commander Brackets (linee guida WotC — non ufficiale)
             </div>
             <h2
               className="font-display text-2xl sm:text-3xl font-bold"
@@ -360,7 +365,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
                       <a
                         href={sanitizeExternalUrl(cb.url)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="font-semibold hover:text-white inline-flex items-center gap-1 leading-snug"
                       >
                         {cb.cards.join(' + ')}

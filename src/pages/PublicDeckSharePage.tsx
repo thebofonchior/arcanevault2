@@ -3,12 +3,13 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Sparkles, Trophy, Copy, Layers, ArrowLeft, Loader2, Crown, X, RotateCw } from 'lucide-react';
 import { fetchPublicDeck } from '../lib/firestoreVault';
 import type { DeckCard, PublicDeckShare } from '../types/mtg';
-import { computeDeckPlayabilityReport, evaluateCommanderBracket } from '../lib/analytics';
+import { computeDeckPlayabilityReport, evaluateCommanderBracket, fetchOfficialGameChangers } from '../lib/analytics';
 import { formatEur, generateId, getCardImageUrl, getFallbackCardSvg, getPrimaryCardTypeLabel, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
 import { ManaCost, OracleText } from '../components/ManaSymbol';
 import { StackedBarChart } from '../components/SvgCharts';
+import { LegalFooter } from '../components/LegalFooter';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 export const PublicDeckSharePage: React.FC = () => {
@@ -23,6 +24,9 @@ export const PublicDeckSharePage: React.FC = () => {
   const [share, setShare] = useState<PublicDeckShare | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+  const [gcSet, setGcSet] = useState<Set<string> | undefined>(undefined);
   const [copiedTxt, setCopiedTxt] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
@@ -30,20 +34,40 @@ export const PublicDeckSharePage: React.FC = () => {
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    let alive = true;
+    fetchOfficialGameChangers()
+      .then((s) => {
+        if (alive) setGcSet(s);
+      })
+      .catch(() => {});
     return () => {
+      alive = false;
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
+    if (!previewCard) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewCard(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewCard]);
+
+  useEffect(() => {
+    setPreviewCard(null);
+    setPreviewFlipped(false);
     if (!shareId) {
       setLoading(false);
       setNotFound(true);
+      setLoadError(false);
       return;
     }
     let alive = true;
     setLoading(true);
     setNotFound(false);
+    setLoadError(false);
     setShare(null);
     fetchPublicDeck(shareId)
       .then((res) => {
@@ -52,7 +76,7 @@ export const PublicDeckSharePage: React.FC = () => {
         else setShare(res);
       })
       .catch(() => {
-        if (alive) setNotFound(true);
+        if (alive) setLoadError(true);
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -60,15 +84,36 @@ export const PublicDeckSharePage: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, [shareId]);
+  }, [shareId, retryTick]);
 
   const report = useMemo(() => (share ? computeDeckPlayabilityReport(share.deck) : null), [share]);
-  const bracket = useMemo(() => (share ? evaluateCommanderBracket(share.deck) : null), [share]);
+  const bracket = useMemo(() => (share ? evaluateCommanderBracket(share.deck, gcSet) : null), [share, gcSet]);
 
   if (loading) {
     return (
       <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex items-center justify-center text-slate-300 gap-2">
         <Loader2 className="w-5 h-5 animate-spin text-indigo-400" /> Caricamento mazzo condiviso...
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] flex flex-col items-center justify-center p-6 text-center space-y-4">
+        <h1 className="font-display text-2xl font-bold text-white">Errore di connessione</h1>
+        <p className="text-sm text-slate-400">Impossibile caricare il mazzo condiviso in questo momento. Controlla la connessione e riprova.</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRetryTick((t) => t + 1)}
+            className="px-4 py-2 mobile-tablet:py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+          >
+            Riprova
+          </button>
+          <Link to="/" className="px-4 py-2 mobile-tablet:py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold">
+            Vai ad Arcane Vault 2.0
+          </Link>
+        </div>
       </div>
     );
   }
@@ -149,10 +194,10 @@ export const PublicDeckSharePage: React.FC = () => {
   };
 
   const openPreviewOnTouch = (card: DeckCard) => {
-    if (!isMobileOrTablet) return;
     setPreviewCard(card);
     setPreviewFlipped(false);
   };
+  void isMobileOrTablet;
 
   return (
     <div className="min-h-screen mobile-tablet:min-h-dvh av-safe-all bg-[#0a0b10] text-slate-100 p-4 sm:p-6">
@@ -199,6 +244,7 @@ export const PublicDeckSharePage: React.FC = () => {
           <img
             src={sanitizeExternalUrl(deck.coverImage) || sanitizeExternalUrl(deck.commander?.image) || getFallbackCardSvg(deck.name)}
             alt={deck.name}
+            referrerPolicy="no-referrer"
             onError={(e) =>
               handleCardImgError(
                 e,
@@ -343,8 +389,8 @@ export const PublicDeckSharePage: React.FC = () => {
         </div>
       </div>
 
-      {/* Touch Quick Card Preview Modal (mobile/tablet only) */}
-      {previewCard && isMobileOrTablet && (() => {
+      {/* Quick Card Preview Modal (desktop & mobile/tablet) */}
+      {previewCard && (() => {
         const backUrl = sanitizeExternalUrl(previewCard.imageBack);
         return (
           <div
@@ -373,6 +419,7 @@ export const PublicDeckSharePage: React.FC = () => {
               <img
                 src={previewFlipped && backUrl ? backUrl : getCardImageUrl(previewCard)}
                 alt={previewCard.name}
+                referrerPolicy="no-referrer"
                 onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
                 className="w-full max-w-[260px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
               />
@@ -401,6 +448,10 @@ export const PublicDeckSharePage: React.FC = () => {
           </div>
         );
       })()}
+
+      <div className="max-w-6xl mx-auto">
+        <LegalFooter compact />
+      </div>
     </div>
   );
 };

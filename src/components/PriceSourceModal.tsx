@@ -101,7 +101,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
               className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-100"
             >
               <option value="hybrid">Ibrido (Cardmarket EUR + Fallback TCGplayer USD → EUR)</option>
-              <option value="cardmarket_live">Solo Cardmarket EUR (Live via Scryfall Partner)</option>
+              <option value="cardmarket_live">Solo Cardmarket EUR (dati Scryfall)</option>
               <option value="tcgplayer">TCGplayer (USD convertito in EUR)</option>
             </select>
           </div>
@@ -118,8 +118,8 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
               onChange={(e) => setRate(e.target.value)}
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
             />
-            <p className="text-[11px] text-slate-500 mt-1">
-              Usato quando il prezzo Cardmarket EUR non è disponibile per una specifica stampa o foil.
+            <p className="text-[11px] text-slate-400 mt-1">
+              Usato quando il prezzo Cardmarket EUR non è disponibile per una specifica stampa o foil. Quotazioni indicative fornite da terze parti (Scryfall), non offerte vincolanti.
             </p>
           </div>
 

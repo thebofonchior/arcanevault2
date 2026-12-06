@@ -32,6 +32,33 @@ export function sanitizeExternalUrl(url?: string | null): string | undefined {
   return undefined;
 }
 
+export function sanitizeHttpsUrl(url?: string | null): string | undefined {
+  const raw = (url || '').trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return undefined;
+}
+
+/** Browser-safe AbortSignal timeout helper (fallback for Safari < 16 where AbortSignal.timeout is absent) */
+export function createTimeoutSignal(ms: number): { signal: AbortSignal; cleanup: () => void } {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(ms), cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException('Timeout', 'TimeoutError')), ms);
+  return {
+    signal: ctrl.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
 export function normalizeCardName(name: string): string {
   return (name || '')
     .trim()
@@ -90,12 +117,14 @@ const BASIC_LAND_NAMES = new Set([
   'montagna',
   'foresta',
   'lande',
+  'distese',
   'pianura innevata',
   'isola innevata',
   'palude innevata',
   'montagna innevata',
   'foresta innevata',
   'lande innevate',
+  'distese innevate',
 ]);
 
 export function isBasicLandName(name?: string): boolean {
@@ -283,7 +312,6 @@ const KNOWN_RAMP_NAMES = new Set([
   'hedron archive',
   'mind stone',
   'thought vessel',
-  'commander’s sphere',
   "commander's sphere",
   'dark ritual',
   'cabal ritual',
@@ -311,13 +339,10 @@ const KNOWN_PROTECTION_NAMES = new Set([
   'swiftfoot boots',
   'boros charm',
   'clever concealment',
-  'akroma’s will',
   "akroma's will",
   'grand crescendo',
   'and they shall know no fear',
-  'tamiyo’s safekeeping',
   "tamiyo's safekeeping",
-  'tyvar’s stand',
   "tyvar's stand",
   'veil of summer',
   'mother of runes',
@@ -384,6 +409,9 @@ export function inferCardStrategicRoles(card: {
     /(destroy|exile|return) all (creatures|nonland permanents|artifacts|enchantments|permanents|non-?[a-z]+ creatures)/.test(
       text
     ) ||
+    /put all creatures on the bottom of their owners' libraries/.test(text) ||
+    /return all nonland permanents target player controls to their owner's hand/.test(text) ||
+    /each player sacrifices all creatures they control, then/.test(text) ||
     /(each|all) creatures? get[s]? -[x\d]+\/-[x\d]+/.test(text) ||
     /deals (\d+|x) damage to each creature/.test(text) ||
     /each player sacrifices (all|half|two|three|x|\d+) /.test(text) ||
@@ -404,15 +432,19 @@ export function inferCardStrategicRoles(card: {
     roles.add('counter');
   }
 
-  // 3. Single-target Removal / Disruption
+  // 3. Single-target Removal / Disruption (exclude self-blink/flicker spells like Ephemerate/Cloudshift)
+  const isSelfBlinkOnly =
+    /exile target (creature|permanent) you control[^.\n]*then return (it|that card) to the battlefield/.test(text);
   if (
-    /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(text) ||
-    /(destroy|exile) up to (one|two|three|\d+) target (creature|artifact|enchantment|permanent|nonland|planeswalker)/.test(
-      text
-    ) ||
+    (!isSelfBlinkOnly &&
+      /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(text)) ||
+    (!isSelfBlinkOnly &&
+      /(destroy|exile) up to (one|two|three|\d+) target (creature|artifact|enchantment|permanent|nonland|planeswalker)/.test(
+        text
+      )) ||
     /target creature gets -[x\d]+\/-[x\d]+/.test(text) ||
     /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]* to its owner's hand/.test(text) ||
-    /shuffles? it into (its|their) owner's library/.test(text) ||
+    /shuffles? it into (its|their)( owner's)? library/.test(text) ||
     /put target [^.\n]* on (top|the bottom) of its owner's library/.test(text) ||
     /target (opponent|player) sacrifices (a|an|two) (creature|permanent|nonland)/.test(text) ||
     /each opponent sacrifices (a|an) (creature|permanent|nonland)/.test(text) ||
@@ -484,6 +516,7 @@ export function inferCardStrategicRoles(card: {
   // 6. Protection / Defensive utility
   if (
     KNOWN_PROTECTION_NAMES.has(normName) ||
+    isSelfBlinkOnly ||
     /gain(s)? (hexproof|indestructible|shroud|protection from)/.test(text) ||
     /phases out/.test(text) ||
     /prevent all (combat )?damage that would be dealt to/.test(text) ||
@@ -552,21 +585,29 @@ export function getCardCustomGroups(card: Pick<DeckCard, 'customGroup' | 'custom
 }
 
 export function buildCardmarketSearchUrl(cardName: string, setName?: string): string {
-  const query = encodeURIComponent(cardName.split('//')[0].trim());
+  const cleanName = cardName.split('//')[0].trim();
+  const fullQuery = setName && setName.trim() ? `${cleanName} ${setName.trim()}` : cleanName;
+  const query = encodeURIComponent(fullQuery);
   const base = `https://www.cardmarket.com/it/Magic/Products/Search?searchString=${query}`;
   return setName ? `${base}&mode=gallery` : base;
 }
 
 export function buildEdhrecUrl(cardName: string, layout?: string): string {
   const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
+  const firstWord0 = parts[0]?.split(/\s+/)[0]?.toLowerCase() || '';
+  const firstWord1 = parts[1]?.split(/\s+/)[0]?.toLowerCase() || '';
+  const looksLikeClassicSplit =
+    parts.length === 2 &&
+    parts[0].length <= 12 &&
+    parts[1].length <= 12 &&
+    !parts[0].includes(',') &&
+    !parts[1].includes(',') &&
+    parts[0].split(/\s+/).length <= 2 &&
+    parts[1].split(/\s+/).length <= 2 &&
+    firstWord0 !== firstWord1;
   const useBothHalves =
     parts.length === 2 &&
-    (layout === 'split' ||
-      (!layout &&
-        parts[0].length <= 16 &&
-        parts[1].length <= 16 &&
-        !parts[0].includes(',') &&
-        !parts[1].includes(',')));
+    (layout === 'split' || layout === 'aftermath' || (!layout && looksLikeClassicSplit));
   const raw = useBothHalves ? `${parts[0]} ${parts[1]}` : parts[0] || '';
   const slug = raw
     .normalize('NFD')

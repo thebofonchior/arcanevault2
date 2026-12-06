@@ -599,7 +599,7 @@ export const StatsPage: React.FC = () => {
                           const exists = prev.find((x) => x.card.id === c.id);
                           if (exists) {
                             return prev.map((x) =>
-                              x.card.id === c.id ? { ...x, qty: Math.min(c.qty, x.qty + 1) } : x
+                              x.card.id === c.id ? { ...x, qty: Math.min(c.qty || 1, x.qty + 1) } : x
                             );
                           }
                           return [...prev, { card: c, qty: 1 }];
@@ -640,7 +640,7 @@ export const StatsPage: React.FC = () => {
                       onClick={() =>
                         setGivenRows((p) =>
                           p.map((x) =>
-                            x.card.id === row.card.id ? { ...x, qty: Math.max(1, row.qty - 1) } : x
+                            x.card.id === row.card.id ? { ...x, qty: Math.max(1, x.qty - 1) } : x
                           )
                         )
                       }
@@ -656,7 +656,7 @@ export const StatsPage: React.FC = () => {
                         setGivenRows((p) =>
                           p.map((x) =>
                             x.card.id === row.card.id
-                              ? { ...x, qty: Math.min(row.card.qty || 1, row.qty + 1) }
+                              ? { ...x, qty: Math.min(row.card.qty || 1, x.qty + 1) }
                               : x
                           )
                         )

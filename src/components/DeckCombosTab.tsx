@@ -178,7 +178,7 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
       if (bracketFilter === 'b1') return bInfo.allowedBrackets.includes(1);
       if (bracketFilter === 'b2') return bInfo.allowedBrackets.includes(2);
       if (bracketFilter === 'b3') return bInfo.allowedBrackets.includes(3);
-      if (bracketFilter === 'b4plus') return bInfo.minBracket === 4;
+      if (bracketFilter === 'b4plus') return bInfo.minBracket === 4 || bInfo.code === 'B';
       return true;
     });
 
@@ -305,7 +305,7 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
             <a
               href={safeComboUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="px-2.5 py-1 mobile-tablet:py-2 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 border border-purple-400/30 text-purple-200 text-[11px] font-semibold flex items-center gap-1 shrink-0"
             >
               Spellbook <ExternalLink className="w-3 h-3" />
@@ -577,14 +577,16 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
           </div>
           <button
             type="button"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(exportDeckToTxt(deck));
-                addToast('Lista copiata! Incollala su Commander Spellbook Find My Combos.', 'info');
-              } catch {
-                addToast('Apro Commander Spellbook (copia la lista dal tab Esporta se gli appunti sono bloccati).', 'warning');
-              }
+            onClick={() => {
               window.open('https://commanderspellbook.com/find-my-combos/', '_blank', 'noopener,noreferrer');
+              navigator.clipboard
+                ?.writeText(exportDeckToTxt(deck))
+                .then(() => {
+                  addToast('Lista copiata! Incollala su Commander Spellbook Find My Combos.', 'info');
+                })
+                .catch(() => {
+                  addToast('Apro Commander Spellbook (copia la lista dal tab Esporta se gli appunti sono bloccati).', 'warning');
+                });
             }}
             className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
           >

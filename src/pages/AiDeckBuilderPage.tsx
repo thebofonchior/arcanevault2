@@ -295,7 +295,12 @@ export const AiDeckBuilderPage: React.FC = () => {
     return map;
   }, [collection]);
 
-  // Step 4 Live Analytics & Economy on draftDeck
+  // Step 4 Live Analytics & Economy on draftDeck (ignore name-only edits to avoid recomputing on every keystroke)
+  const draftStructureKey = useMemo(() => {
+    if (!draftDeck) return '';
+    return `${draftDeck.format}|${draftDeck.commander?.id || ''}|${draftDeck.partnerCommander?.id || ''}|${draftDeck.mainboard.map((c) => `${c.id}:${c.qty}:${c.name}`).join(',')}`;
+  }, [draftDeck]);
+
   const draftAnalytics = useMemo(() => {
     if (!draftDeck) return null;
     const playability = computeDeckPlayabilityReport(draftDeck);
@@ -375,7 +380,8 @@ export const AiDeckBuilderPage: React.FC = () => {
       missingCards,
       grouped,
     };
-  }, [draftDeck, archetype, ownedByName]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftStructureKey, archetype, ownedByName]);
 
   const selectCommanderCard = (dc: DeckCard) => {
     const cmd: DeckCard = { ...dc, qty: 1, isCommander: true };
@@ -667,6 +673,7 @@ export const AiDeckBuilderPage: React.FC = () => {
   };
 
   const isLargeDeck = targetMainSize >= 90;
+  const isSmallDeck = targetMainSize <= 45;
   const slotMeta: Array<{
     key: keyof WizardSlotDistribution;
     label: string;
@@ -674,13 +681,13 @@ export const AiDeckBuilderPage: React.FC = () => {
     min: number;
     max: number;
   }> = [
-    { key: 'lands', label: 'Terre', icon: '🏔️', min: isLargeDeck ? 24 : 12, max: isLargeDeck ? 48 : 30 },
+    { key: 'lands', label: 'Terre', icon: '🏔️', min: isLargeDeck ? 24 : isSmallDeck ? 10 : 12, max: isLargeDeck ? 48 : 30 },
     { key: 'ramp', label: 'Ramp / Mana', icon: '💎', min: 0, max: isLargeDeck ? 22 : 14 },
     { key: 'draw', label: 'Pescata / Card Adv.', icon: '📖', min: 0, max: isLargeDeck ? 20 : 14 },
     { key: 'removal', label: 'Rimozioni & Counter', icon: '🗡️', min: 0, max: isLargeDeck ? 20 : 16 },
     { key: 'wipe', label: 'Board Wipe', icon: '💥', min: 0, max: isLargeDeck ? 10 : 6 },
     { key: 'protection', label: 'Protezione', icon: '✨', min: 0, max: isLargeDeck ? 12 : 8 },
-    { key: 'core', label: 'Core & Sinergie', icon: '⚔️', min: 6, max: isLargeDeck ? 55 : 42 },
+    { key: 'core', label: 'Core & Sinergie', icon: '⚔️', min: isSmallDeck ? 4 : 6, max: isLargeDeck ? 55 : 42 },
   ];
 
   return (
@@ -701,6 +708,13 @@ export const AiDeckBuilderPage: React.FC = () => {
             <p className="text-xs text-slate-400">
               Costruisci un mazzo completo, bilanciato e <strong>100% verificato su Scryfall</strong> partendo da un Comandante, un’idea o dalle carte già nel tuo Vault.
             </p>
+            <p className="text-[10px] text-slate-500 leading-relaxed">
+              Informativa AI: le preferenze del mazzo (e le carte idonee del Vault se abilitato) vengono elaborate tramite Google Gemini via proxy server-side senza salvataggio lato provider (<code className="text-slate-400">store: false</code>). Richiede account autenticato con email verificata.{' '}
+              <Link to="/privacy" className="text-indigo-400 hover:text-indigo-300 underline">
+                Privacy Policy
+              </Link>
+              .
+            </p>
           </div>
 
           <div className="text-xs">
@@ -710,15 +724,14 @@ export const AiDeckBuilderPage: React.FC = () => {
               </span>
             ) : aiStatus.workerConfigured ? (
               <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-semibold inline-flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" /> Gemini Worker Attivo
-              </span>
-            ) : aiStatus.hasLocalKey ? (
-              <span className="px-3 py-1.5 rounded-xl bg-indigo-500/20 border border-indigo-400/35 text-indigo-200 font-semibold inline-flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" /> Gemini Attivo (Chiave Locale)
+                <Sparkles className="w-3.5 h-3.5" /> Servizio AI Attivo
               </span>
             ) : (
-              <span className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-semibold inline-flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5" /> Gemini non rilevato
+              <span
+                title="Il servizio AI richiede un account verificato con backend proxy configurato."
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-semibold inline-flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" /> Servizio AI non disponibile
               </span>
             )}
           </div>
@@ -864,16 +877,19 @@ export const AiDeckBuilderPage: React.FC = () => {
                           label: '👑 Comandante',
                           card: commander,
                           clear: () => {
-                            setCommander(null);
-                            setPickingPartner(false);
                             if (partnerCommander) {
+                              setCommander(partnerCommander);
+                              setPartnerCommander(null);
                               setColors(
                                 (partnerCommander.colorIdentity || partnerCommander.colors || []).filter(
                                   (x): x is 'W' | 'U' | 'B' | 'R' | 'G' =>
                                     ['W', 'U', 'B', 'R', 'G'].includes(x)
                                 )
                               );
+                            } else {
+                              setCommander(null);
                             }
+                            setPickingPartner(false);
                           },
                         },
                         {

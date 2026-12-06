@@ -252,6 +252,8 @@ export interface UserProfileMeta {
   valueHistory: ValueHistoryPoint[];
   matchHistory?: MatchHistoryEntry[];
   priceSettings: PriceSettings;
+  telemetryConsent?: boolean;
+  telemetryConsentUpdatedAt?: number;
   migratedFromV1?: boolean;
   updatedAt: number;
 }

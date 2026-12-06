@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { User } from 'firebase/auth';
-import { updateAuthDisplayName } from '../lib/firebase';
+import { deleteCurrentAuthUser, updateAuthDisplayName } from '../lib/firebase';
 import type {
   Album,
   CardRecord,
@@ -27,12 +27,14 @@ import {
   deleteDeckDoc,
   deleteObsoleteSubcollectionDocs,
   deletePublicDeckShareDoc,
+  deleteUserProfileAndAccountData,
   deleteWishlistItem,
   normalizeBackupOrV1Data,
   publishDeckShare,
   sanitizeFirestoreDocId,
   saveProfileMeta,
   saveProfileMetaPatch,
+  stripUndefined,
   subscribeUserVault,
   unpublishDeckShare,
   upsertCard,
@@ -45,7 +47,14 @@ import {
 } from '../lib/firestoreVault';
 import { generateId, normalizeCardName } from '../lib/mtgUtils';
 import { syncAllVaultPrices } from '../lib/scryfall';
-import { logUserActivity } from '../lib/activityTracker';
+import {
+  deleteOwnUserPresence,
+  logUserActivity,
+  resetTabSession,
+  setTelemetryConsentRuntime,
+} from '../lib/activityTracker';
+import { clearAiReviewCache, clearLocalGeminiKey } from '../lib/aiDeckCoach';
+import { clearPersistedBracketCombos } from '../lib/spellbookCombos';
 import type { ActivityCategory } from '../types/monitoring';
 
 const DEMO_STORAGE_KEY = 'arcane_vault_v2_demo_state_v1';
@@ -377,12 +386,16 @@ export function createDemoSeed(): DemoSeedPayload {
 
   const today = new Date(now).toISOString().slice(0, 10);
   const dayMinus = (days: number) => new Date(now - days * 86400000).toISOString().slice(0, 10);
+  const demoTotalValue = Number(
+    demoCards.reduce((sum, c) => sum + (c.priceEur || 0) * (c.qty || 1), 0).toFixed(2)
+  );
+  const demoTotalCards = demoCards.reduce((sum, c) => sum + (c.qty || 1), 0);
   const meta: UserProfileMeta = {
     ...DEFAULT_PROFILE_META('Modalità Demo', 'demo@arcanevault.local'),
     valueHistory: [
       { date: dayMinus(30), totalValue: 64.5, totalCards: 11 },
-      { date: dayMinus(14), totalValue: 70.1, totalCards: 13 },
-      { date: today, totalValue: 74.1, totalCards: 13 },
+      { date: dayMinus(14), totalValue: 70.1, totalCards: demoTotalCards },
+      { date: today, totalValue: demoTotalValue, totalCards: demoTotalCards },
     ],
   };
 
@@ -481,9 +494,11 @@ export interface VaultState {
     received: Array<Omit<CardRecord, 'id' | 'addedAt'>>
   ) => Promise<void>;
 
-  // Albums / Wishlists / Folders / Meta
+  // Albums / Wishlists / Folders / Meta / Privacy
   saveMeta: (patch: Partial<UserProfileMeta>) => Promise<void>;
   setNickname: (nickname: string) => Promise<void>;
+  setTelemetryConsent: (enabled: boolean) => Promise<void>;
+  deleteUserAccount: () => Promise<void>;
   addAlbum: (album: Omit<Album, 'id'>) => Promise<Album>;
   updateAlbum: (album: Album) => Promise<void>;
   clearAlbumCards: (albumId: string) => Promise<void>;
@@ -528,6 +543,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
   const inFlightMoveIds = new Set<string>();
   const deckSaveLogTimestamps = new Map<string, number>();
 
+  const cleanupClientSessionCaches = () => {
+    clearLocalGeminiKey();
+    clearAiReviewCache();
+    clearPersistedBracketCombos();
+    resetTabSession();
+    setTelemetryConsentRuntime(false);
+    deckSaveLogTimestamps.clear();
+  };
+
   const trackActivity = (
     category: ActivityCategory,
     action: string,
@@ -535,7 +559,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     detail?: string
   ) => {
     const s = get();
-    if (!s.user || s.isDemo) return;
+    if (!s.user || s.isDemo || !s.metaHydrated || s.meta.telemetryConsent !== true) return;
     const displayName =
       s.meta.displayName ||
       s.user.displayName ||
@@ -615,6 +639,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           set({ authReady: true, user: null, _unsubscribeVault: null });
           return;
         }
+        cleanupClientSessionCaches();
         set({
           authReady: true,
           metaHydrated: false,
@@ -633,6 +658,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevState = get();
       const prevUid = prevState.user?.uid ?? null;
       const switchingAccount = prevState.isDemo || (prevUid !== null && prevUid !== user.uid);
+      if (switchingAccount) {
+        cleanupClientSessionCaches();
+      }
       const fallbackName = user.displayName || user.email?.split('@')[0] || 'Collezionista';
       const fallbackEmail = user.email || '';
 
@@ -659,26 +687,30 @@ export const useVaultStore = create<VaultState>((set, get) => {
         fallbackEmail,
         {
           onMeta: (meta) =>
-            set((st) => ({
+            set({
               meta,
               metaHydrated: true,
-              syncStatus: st.syncError ? st.syncStatus : 'synced',
-            })),
+              syncStatus: 'synced',
+              syncError: null,
+            }),
           onCards: (collection) =>
-            set((st) => ({
+            set({
               collection,
-              syncStatus: st.syncError ? st.syncStatus : 'synced',
-            })),
+              syncStatus: 'synced',
+              syncError: null,
+            }),
           onWishlist: (wishlist) =>
-            set((st) => ({
+            set({
               wishlist,
-              syncStatus: st.syncError ? st.syncStatus : 'synced',
-            })),
+              syncStatus: 'synced',
+              syncError: null,
+            }),
           onDecks: (decks) =>
-            set((st) => ({
+            set({
               decks,
-              syncStatus: st.syncError ? st.syncStatus : 'synced',
-            })),
+              syncStatus: 'synced',
+              syncError: null,
+            }),
           onError: (err) => {
             set({
               syncStatus: 'error',
@@ -712,10 +744,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     exitDemoMode: () => {
+      cleanupClientSessionCaches();
       set({
         isDemo: false,
         metaHydrated: false,
         syncStatus: 'idle',
+        syncError: null,
         collection: [],
         wishlist: [],
         decks: [],
@@ -1494,7 +1528,73 @@ export const useVaultStore = create<VaultState>((set, get) => {
         // Non-fatal: Firestore profile meta is already saved
       }
       get().addToast(`Nickname impostato: ${clean}`, 'success');
-      trackActivity('profile', 'nickname_change', `Nickname aggiornato in "${clean}"`);
+      trackActivity('profile', 'nickname_change', 'Nickname aggiornato');
+    },
+
+    setTelemetryConsent: async (enabled) => {
+      const s = get();
+      const next = Boolean(enabled);
+      await s.saveMeta({
+        telemetryConsent: next,
+        telemetryConsentUpdatedAt: Date.now(),
+      });
+      setTelemetryConsentRuntime(next);
+      if (!next && s.user) {
+        await deleteOwnUserPresence(s.user.uid);
+      }
+      get().addToast(
+        next
+          ? 'Diagnostica e presenza live attivate.'
+          : 'Diagnostica disattivata e stato presenza rimosso.',
+        'info'
+      );
+    },
+
+    deleteUserAccount: async () => {
+      const s = get();
+      if (!s.user) {
+        throw new Error('Devi essere autenticato per eliminare l’account.');
+      }
+      // Guard against Firebase auth/requires-recent-login BEFORE wiping Firestore data
+      const lastSignInRaw = s.user.metadata?.lastSignInTime;
+      if (lastSignInRaw) {
+        const lastSignInMs = Date.parse(lastSignInRaw);
+        if (Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs > 4.5 * 60 * 1000) {
+          const err = new Error(
+            'Per sicurezza, esci e accedi nuovamente negli ultimi 4 minuti prima di eliminare definitivamente l’account.'
+          ) as Error & { code?: string };
+          err.code = 'auth/requires-recent-login';
+          throw err;
+        }
+      }
+
+      const uid = s.user.uid;
+      const shareIds = s.decks
+        .map((d) => d.shareId)
+        .filter((id): id is string => Boolean(id));
+
+      const prevUnsub = s._unsubscribeVault;
+      if (prevUnsub) prevUnsub();
+      set({ _unsubscribeVault: null });
+
+      setTelemetryConsentRuntime(false);
+      await deleteUserProfileAndAccountData(uid, shareIds);
+      await deleteCurrentAuthUser();
+      cleanupClientSessionCaches();
+
+      set({
+        authReady: true,
+        metaHydrated: false,
+        user: null,
+        isDemo: false,
+        syncStatus: 'idle',
+        syncError: null,
+        meta: DEFAULT_PROFILE_META(),
+        collection: [],
+        wishlist: [],
+        decks: [],
+        _unsubscribeVault: null,
+      });
     },
 
     addAlbum: async (album) => {
@@ -1685,11 +1785,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const wlId = raw.wishlistId || s.meta.wishlists[0]?.id || 'wish_main';
       const cond = raw.condition || 'NM';
       const lang = (raw.language || 'IT').toUpperCase();
+      const cn = (raw.collectorNumber || '').trim().toLowerCase();
       const existing = s.wishlist.find(
         (w) =>
           w.wishlistId === wlId &&
           normalizeCardName(w.name) === normalizeCardName(raw.name) &&
           (w.setCode || '').toUpperCase() === (raw.setCode || '').toUpperCase() &&
+          (w.collectorNumber || '').trim().toLowerCase() === cn &&
           Boolean(w.foil) === Boolean(raw.foil) &&
           (w.condition || 'NM') === cond &&
           (w.language || 'IT').toUpperCase() === lang
@@ -1746,7 +1848,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const existingIds = new Set(nextWishlist.map((w) => w.id));
       const firstIndexByKey = new Map<string, number>();
       const makeKey = (w: WishlistRecord) =>
-        `${w.wishlistId}|${normalizeCardName(w.name)}|${(w.setCode || '').toUpperCase()}|${w.foil ? 1 : 0}|${w.condition || 'NM'}|${(w.language || 'IT').toUpperCase()}`;
+        `${w.wishlistId}|${normalizeCardName(w.name)}|${(w.setCode || '').toUpperCase()}|${(w.collectorNumber || '').trim().toLowerCase()}|${w.foil ? 1 : 0}|${w.condition || 'NM'}|${(w.language || 'IT').toUpperCase()}`;
       for (let i = 0; i < nextWishlist.length; i++) {
         const k = makeKey(nextWishlist[i]);
         if (!firstIndexByKey.has(k)) firstIndexByKey.set(k, i);
@@ -1766,7 +1868,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           nextWishlist[existingIdx] = merged;
           changedById.set(merged.id, merged);
         } else {
-          const freshId = inc.id && !existingIds.has(inc.id) ? inc.id : generateId('wish');
+          const candidateId = inc.id ? sanitizeFirestoreDocId(inc.id, 'wish') : '';
+          const freshId = candidateId && !existingIds.has(candidateId) ? candidateId : generateId('wish');
           existingIds.add(freshId);
           const fresh = {
             ...inc,
@@ -1939,11 +2042,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const wlId = wishlistId || s.meta.wishlists[0]?.id || 'wish_main';
         const cond = c.condition || 'NM';
         const lang = (c.language || 'IT').toUpperCase();
+        const cn = (c.collectorNumber || '').trim().toLowerCase();
         const existing = s.wishlist.find(
           (w) =>
             w.wishlistId === wlId &&
             normalizeCardName(w.name) === normalizeCardName(c.name) &&
             (w.setCode || '').toUpperCase() === (c.setCode || '').toUpperCase() &&
+            (w.collectorNumber || '').trim().toLowerCase() === cn &&
             Boolean(w.foil) === Boolean(c.foil) &&
             (w.condition || 'NM') === cond &&
             (w.language || 'IT').toUpperCase() === lang
@@ -2051,7 +2156,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } else {
         syncDemoIfNeeded();
       }
-      trackActivity('deck', 'deck_create', `Creato mazzo: ${deck.name}`, deck.format);
+      trackActivity('deck', 'deck_create', 'Creato nuovo mazzo', deck.format);
       return deck;
     },
 
@@ -2094,7 +2199,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         trackActivity(
           'deck',
           'deck_save',
-          `Modificato mazzo: ${updated.name}`,
+          'Aggiornato mazzo',
           `${updated.format} · ${totalCards} carte`
         );
       }
@@ -2136,7 +2241,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       } else {
         syncDemoIfNeeded();
       }
-      trackActivity('deck', 'deck_delete', `Eliminato mazzo: ${deck?.name || deckId}`);
+      trackActivity('deck', 'deck_delete', 'Eliminato mazzo', deck?.format);
     },
 
     addCardToDeck: async (deckId, rawCard, zone = 'mainboard') => {
@@ -2183,13 +2288,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
         commander: DeckCard | null | undefined,
         partner: DeckCard | null | undefined,
         mainboard: DeckCard[],
-        sideboard: DeckCard[]
+        sideboard: DeckCard[],
+        maybeboard: DeckCard[] = []
       ) => {
         const out = new Map<string, { qty: number; label: string }>();
         const cmds = [...(commander ? [commander] : []), ...(partner ? [partner] : [])];
         for (const [k, v] of toMap(cmds, '[CMD] ')) out.set(k, v);
         for (const [k, v] of toMap(mainboard)) out.set(k, v);
         for (const [k, v] of toMap(sideboard, '[SB] ')) out.set(k, v);
+        for (const [k, v] of toMap(maybeboard, '[MB] ')) out.set(k, v);
         return out;
       };
 
@@ -2197,10 +2304,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
         deck.commander,
         deck.partnerCommander,
         deck.mainboard,
-        deck.sideboard
+        deck.sideboard,
+        deck.maybeboard
       );
       const prevMap = last
-        ? mergeZoneMaps(last.commander, last.partnerCommander, last.mainboard, last.sideboard)
+        ? mergeZoneMaps(
+            last.commander,
+            last.partnerCommander,
+            last.mainboard,
+            last.sideboard,
+            last.maybeboard || []
+          )
         : new Map<string, { qty: number; label: string }>();
       const added: string[] = [];
       const removed: string[] = [];
@@ -2285,12 +2399,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
         s.addToast('Accedi con il tuo account Firebase per generare un link pubblico condivisibile.', 'warning');
         return null;
       }
+      if (!s.user.emailVerified) {
+        s.addToast('Verifica prima il tuo indirizzo email dalle impostazioni Account & Privacy per condividere un mazzo pubblicamente.', 'warning');
+        return null;
+      }
       const shareId = await publishDeckShare(s.user.uid, s.meta.displayName, deck);
       set((st) => ({
         decks: st.decks.map((d) => (d.id === deckId ? { ...d, isPublic: true, shareId } : d)),
       }));
       s.addToast('Link pubblico generato e aggiornato!', 'success');
-      trackActivity('deck', 'deck_publish', `Pubblicato link mazzo: ${deck.name}`, deck.format);
+      trackActivity('deck', 'deck_publish', 'Pubblicato link mazzo', deck.format);
       return shareId;
     },
 
@@ -2303,7 +2421,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         decks: st.decks.map((d) => (d.id === deckId ? { ...d, isPublic: false, shareId: undefined } : d)),
       }));
       s.addToast('Condivisione pubblica disattivata.', 'info');
-      trackActivity('deck', 'deck_unpublish', `Disattivata condivisione mazzo: ${deck.name}`);
+      trackActivity('deck', 'deck_unpublish', 'Disattivata condivisione mazzo', deck.format);
     },
 
     restoreJsonBackup: async (rawJson) => {
@@ -2365,11 +2483,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
+      const cleanMeta = stripUndefined(normalized.meta);
+      const cleanCards = stripUndefined(normalized.cards);
+      const cleanWishlist = stripUndefined(normalized.wishlist);
+      const cleanDecks = stripUndefined(normalized.decks);
+
       set({
-        ...(hasMeta ? { meta: normalized.meta } : {}),
-        ...(hasCollection ? { collection: normalized.cards } : {}),
-        ...(hasWishlist ? { wishlist: normalized.wishlist } : {}),
-        ...(hasDecks ? { decks: normalized.decks } : {}),
+        ...(hasMeta ? { meta: cleanMeta } : {}),
+        ...(hasCollection ? { collection: cleanCards } : {}),
+        ...(hasWishlist ? { wishlist: cleanWishlist } : {}),
+        ...(hasDecks ? { decks: cleanDecks } : {}),
       });
       if (!s.user) {
         syncDemoIfNeeded();

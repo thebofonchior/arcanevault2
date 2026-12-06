@@ -218,7 +218,9 @@ export const DeckDetailPage: React.FC = () => {
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
-    onConfirm: () => void;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => void | Promise<void>;
   } | null>(null);
 
   // Deck Settings form
@@ -261,6 +263,8 @@ export const DeckDetailPage: React.FC = () => {
     setProxyOpen(false);
     setExportOpen(false);
     setHyperInfoOpen(false);
+    setCommanderPreview(null);
+    setShowMobileFilters(false);
     setConfirmState(null);
     setBalanceArchetype('balanced');
   }, [deckId]);
@@ -279,10 +283,11 @@ export const DeckDetailPage: React.FC = () => {
 
   // Escape handler for inline modals
   useEffect(() => {
-    if (!settingsOpen && !importOpen && !exportOpen && !proxyOpen && !hyperInfoOpen) return;
+    if (!settingsOpen && !importOpen && !exportOpen && !proxyOpen && !hyperInfoOpen && !commanderPreview) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (hyperInfoOpen) setHyperInfoOpen(false);
+      if (commanderPreview) setCommanderPreview(null);
+      else if (hyperInfoOpen) setHyperInfoOpen(false);
       else if (proxyOpen) setProxyOpen(false);
       else if (exportOpen) setExportOpen(false);
       else if (importOpen && !importing) {
@@ -296,7 +301,7 @@ export const DeckDetailPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [settingsOpen, savingSettings, importOpen, importing, exportOpen, proxyOpen, hyperInfoOpen]);
+  }, [settingsOpen, savingSettings, importOpen, importing, exportOpen, proxyOpen, hyperInfoOpen, commanderPreview]);
 
   useEffect(() => {
     if (!wishlists.some((w) => w.id === bulkWishlistId) && wishlists[0]) {
@@ -307,7 +312,17 @@ export const DeckDetailPage: React.FC = () => {
   // Live Game Changers sync for Bracket
   const [gcSet, setGcSet] = useState<Set<string> | undefined>(undefined);
   useEffect(() => {
-    fetchOfficialGameChangers().then((s) => setGcSet(s));
+    let alive = true;
+    fetchOfficialGameChangers()
+      .then((s) => {
+        if (alive) setGcSet(s);
+      })
+      .catch(() => {
+        // Non-fatal: fallback to local GC list
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   // Automatic live Commander Spellbook combo scan for Bracket & Combos (tagged by deckComboSig to prevent cross-deck leaks)
@@ -333,19 +348,23 @@ export const DeckDetailPage: React.FC = () => {
     }
     let alive = true;
     const targetSig = deckComboSig;
-    setComboLoading(true);
-    findDeckCombosSpellbook(deck, false)
-      .then((res) => {
-        if (alive) setComboScanState({ sig: targetSig, result: res });
-      })
-      .catch(() => {
-        if (alive) setComboScanState((prev) => (prev?.sig === targetSig ? null : prev));
-      })
-      .finally(() => {
-        if (alive) setComboLoading(false);
-      });
+    const timer = window.setTimeout(() => {
+      if (!alive) return;
+      setComboLoading(true);
+      findDeckCombosSpellbook(deck, false)
+        .then((res) => {
+          if (alive) setComboScanState({ sig: targetSig, result: res });
+        })
+        .catch(() => {
+          if (alive) setComboScanState((prev) => (prev?.sig === targetSig ? null : prev));
+        })
+        .finally(() => {
+          if (alive) setComboLoading(false);
+        });
+    }, 550);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckComboSig, deck?.format]);
@@ -395,8 +414,13 @@ export const DeckDetailPage: React.FC = () => {
   const { ownedByName, deckUsageMap } = useMemo(() => {
     const owned = new Map<string, number>();
     for (const c of collection) {
+      const qty = c.qty || 1;
       const k = normalizeCardName(c.name);
-      owned.set(k, (owned.get(k) || 0) + (c.qty || 1));
+      owned.set(k, (owned.get(k) || 0) + qty);
+      if (k.includes('//')) {
+        const front = k.split('//')[0].trim();
+        if (front && front !== k) owned.set(front, (owned.get(front) || 0) + qty);
+      }
     }
     const usage = new Map<string, { total: number; decks: Array<{ id: string; name: string; qty: number }> }>();
     for (const d of decks) {
@@ -710,6 +734,33 @@ export const DeckDetailPage: React.FC = () => {
         });
   }, [exportOpen, exportMode, deck, report, bracketReport]);
 
+  const hoveredCard = useMemo(() => {
+    if (!deck || !hoveredCardId) return null;
+    if (deck.commander?.id === hoveredCardId) return deck.commander;
+    if (deck.partnerCommander?.id === hoveredCardId) return deck.partnerCommander;
+    return (
+      deck.mainboard.find((c) => c.id === hoveredCardId) ||
+      deck.sideboard.find((c) => c.id === hoveredCardId) ||
+      deck.maybeboard.find((c) => c.id === hoveredCardId) ||
+      null
+    );
+  }, [hoveredCardId, deck]);
+
+  const actionCard = useMemo(
+    () => (actionCardId ? zoneCards.find((c) => c.id === actionCardId) || null : null),
+    [actionCardId, zoneCards]
+  );
+
+  // Pre-compute per-card legality issues once per deck update instead of per-row on every mouse hover
+  const legalityIssuesById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getCardLegalityIssues>>();
+    if (!deck) return map;
+    for (const c of zoneCards) {
+      map.set(c.id, getCardLegalityIssues(c, deck));
+    }
+    return map;
+  }, [deck, zoneCards]);
+
   if (!deck || !report || !bracketReport || !validation || !balanceReport) {
     return (
       <div className="vault-panel rounded-2xl p-10 text-center space-y-3">
@@ -740,28 +791,11 @@ export const DeckDetailPage: React.FC = () => {
   const supportsCommander =
     deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
 
-  const hoveredCard = useMemo(() => {
-    if (!hoveredCardId) return null;
-    if (deck.commander?.id === hoveredCardId) return deck.commander;
-    if (deck.partnerCommander?.id === hoveredCardId) return deck.partnerCommander;
-    return (
-      deck.mainboard.find((c) => c.id === hoveredCardId) ||
-      deck.sideboard.find((c) => c.id === hoveredCardId) ||
-      deck.maybeboard.find((c) => c.id === hoveredCardId) ||
-      null
-    );
-  }, [hoveredCardId, deck]);
-
-  const actionCard = useMemo(
-    () => (actionCardId ? zoneCards.find((c) => c.id === actionCardId) || null : null),
-    [actionCardId, zoneCards]
-  );
-
   const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]) => {
     try {
       await saveDeck({ ...deck, [activeZone]: updater(deck[activeZone] || []) });
-    } catch (err) {
-      addToast((err as Error).message || 'Errore salvataggio modifiche al mazzo.', 'error');
+    } catch {
+      // Error toast already emitted by useVaultStore.saveDeck
     }
   };
 
@@ -1169,7 +1203,7 @@ export const DeckDetailPage: React.FC = () => {
         .join('');
       pages.push(`<div class="page">${imgs}</div>`);
     }
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Proxy A4 - ${escHtml(deck.name)}</title><style>@page{size:A4;margin:6mm}body{margin:0;background:#fff}.page{display:grid;grid-template-columns:repeat(3,63mm);gap:1.5mm;justify-content:center;page-break-after:always;padding-top:4mm}img{width:63mm;height:88mm;object-fit:cover;border:0.25mm dashed #94a3b8;box-sizing:border-box}</style></head><body>${pages.join('')}</body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Proxy A4 - ${escHtml(deck.name)}</title><style>@page{size:A4;margin:6mm}body{margin:0;background:#fff}.page{display:grid;grid-template-columns:repeat(3,63mm);gap:1.5mm;justify-content:center;page-break-after:always;padding-top:4mm}.page:last-child{page-break-after:auto}img{width:63mm;height:88mm;object-fit:cover;border:0.25mm dashed #94a3b8;box-sizing:border-box}</style></head><body>${pages.join('')}</body></html>`;
     const safeFileName = (deck.name || 'mazzo').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^_+|_+$/g, '') || 'mazzo';
     downloadTextFile(`proxy-${safeFileName}.html`, html, 'text/html;charset=utf-8');
     addToast('File HTML A4 pronto per la stampa scaricato!', 'success');
@@ -1349,21 +1383,31 @@ export const DeckDetailPage: React.FC = () => {
                   }
                   return;
                 }
-                setDeckBusy(true);
-                try {
-                  const sid = await publishDeck(deck.id);
-                  if (sid) {
+                setConfirmState({
+                  title: 'Condividi Mazzo Pubblicamente',
+                  message:
+                    'Generando un link pubblico, il nome del mazzo, la lista carte (mainboard e sideboard), la descrizione e il tuo nickname saranno visibili a chiunque disponga del link.\n\nMaybeboard, note personali delle singole carte e cronologia versioni restano privati. Puoi revocare il link in qualsiasi momento.',
+                  confirmLabel: 'Pubblica e Copia Link',
+                  danger: false,
+                  onConfirm: async () => {
+                    setConfirmState(null);
+                    setDeckBusy(true);
                     try {
-                      await navigator.clipboard.writeText(`${window.location.origin}/share/${sid}`);
-                    } catch {
-                      // publishDeck already shows success toast; ignore clipboard block
+                      const sid = await publishDeck(deck.id);
+                      if (sid) {
+                        try {
+                          await navigator.clipboard.writeText(`${window.location.origin}/share/${sid}`);
+                        } catch {
+                          // publishDeck already shows success toast; ignore clipboard block
+                        }
+                      }
+                    } catch (err) {
+                      addToast((err as Error).message || 'Errore condivisione pubblica mazzo.', 'error');
+                    } finally {
+                      if (mountedRef.current) setDeckBusy(false);
                     }
-                  }
-                } catch (err) {
-                  addToast((err as Error).message || 'Errore condivisione pubblica mazzo.', 'error');
-                } finally {
-                  if (mountedRef.current) setDeckBusy(false);
-                }
+                  },
+                });
               }}
               className={`px-3 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold flex items-center gap-1 disabled:opacity-50 cursor-pointer ${
                 deck.isPublic
@@ -1437,7 +1481,7 @@ export const DeckDetailPage: React.FC = () => {
           </div>
           {deck.isPublic && shareUrl && (
             <div className="flex flex-wrap items-center gap-2 text-[11px] min-w-0 max-w-full">
-              <a href={shareUrl} target="_blank" rel="noreferrer" className="underline text-emerald-300 font-mono break-all">
+              <a href={shareUrl} target="_blank" rel="noopener noreferrer" className="underline text-emerald-300 font-mono break-all">
                 /share/{deck.shareId}
               </a>
               <button
@@ -2337,7 +2381,7 @@ export const DeckDetailPage: React.FC = () => {
                             usage.total > owned &&
                             otherDecks.length > 0;
                           const isOwnedOk = owned >= (c.qty || 1);
-                          const legalIssue = getCardLegalityIssues(c, deck);
+                          const legalIssue = legalityIssuesById.get(c.id) || getCardLegalityIssues(c, deck);
                           const cGroups = getCardCustomGroups(c);
                           const isSel = selectedIds.has(c.id);
 
@@ -2377,21 +2421,21 @@ export const DeckDetailPage: React.FC = () => {
                                     onClick={() =>
                                       updateZoneCards((cards) =>
                                         cards
-                                          .map((x) => (x.id === c.id ? { ...x, qty: x.qty - 1 } : x))
-                                          .filter((x) => x.qty > 0)
+                                          .map((x) => (x.id === c.id ? { ...x, qty: (x.qty || 1) - 1 } : x))
+                                          .filter((x) => (x.qty || 0) > 0)
                                       )
                                     }
                                     className="w-4 h-4 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
                                   >
                                     -
                                   </button>
-                                  <span className="w-4 mobile-tablet:w-5 text-center font-bold text-slate-100">{c.qty}</span>
+                                  <span className="w-4 mobile-tablet:w-5 text-center font-bold text-slate-100">{c.qty || 1}</span>
                                   <button
                                     type="button"
                                     aria-label={`Aumenta quantità ${c.name}`}
                                     onClick={() =>
                                       updateZoneCards((cards) =>
-                                        cards.map((x) => (x.id === c.id ? { ...x, qty: x.qty + 1 } : x))
+                                        cards.map((x) => (x.id === c.id ? { ...x, qty: Math.min(999, (x.qty || 1) + 1) } : x))
                                       )
                                     }
                                     className="w-4 h-4 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300"
@@ -2921,18 +2965,27 @@ export const DeckDetailPage: React.FC = () => {
               if (savingSettings) return;
               setSavingSettings(true);
               try {
+                const nextSupportsCmd =
+                  sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker';
+                const nextSupportsPartner = sFormat === 'Commander';
+                const nextCommander = nextSupportsCmd ? deck.commander : null;
+                const nextPartner = nextSupportsPartner ? deck.partnerCommander : null;
+                const sameAsDerived =
+                  sCi.length === deckCi.length && sCi.every((c, i) => c === deckCi[i]);
                 await saveDeck({
                   ...deck,
                   name: (sName.trim() || deck.name).slice(0, 150),
                   format: sFormat,
                   folderId: sFolder || undefined,
-                  description: sDesc.trim(),
-                  colorIdentity: sCi.length ? sCi : undefined,
+                  description: sDesc.trim().slice(0, 4000),
+                  commander: nextCommander,
+                  partnerCommander: nextPartner,
+                  colorIdentity: nextCommander && sameAsDerived ? deck.colorIdentity : (sCi.length ? sCi : undefined),
                 });
                 setSettingsOpen(false);
                 addToast('Impostazioni mazzo salvate!', 'success');
-              } catch (err) {
-                addToast((err as Error).message || 'Errore salvataggio impostazioni mazzo.', 'error');
+              } catch {
+                // Error toast already emitted by useVaultStore.saveDeck
               } finally {
                 if (mountedRef.current) setSavingSettings(false);
               }
@@ -3248,7 +3301,7 @@ export const DeckDetailPage: React.FC = () => {
                     🖨️ Generatore Proxy A4 (63×88mm)
                   </h3>
                   <div className="text-[11px] text-slate-400">
-                    {proxyCards.length} carte • {Math.max(1, Math.ceil(proxyCards.length / 9))} fogli A4 (9 carte/foglio)
+                    {proxyCards.length} carte • {Math.ceil(proxyCards.length / 9)} fogli A4 (9 carte/foglio)
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 text-xs">
@@ -3264,7 +3317,7 @@ export const DeckDetailPage: React.FC = () => {
                     type="button"
                     disabled={!proxyCards.length}
                     onClick={() => window.print()}
-                    className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white font-semibold cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold cursor-pointer"
                   >
                     Stampa Ora
                   </button>
@@ -3306,6 +3359,8 @@ export const DeckDetailPage: React.FC = () => {
                   key={`${c.name}_${idx}`}
                   src={getCardImageUrl(c)}
                   alt={c.name}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
                   onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                   className="proxy-card-print w-full aspect-[63/88] object-cover rounded border border-dashed border-slate-400"
                 />
@@ -3422,7 +3477,8 @@ export const DeckDetailPage: React.FC = () => {
         open={Boolean(confirmState)}
         title={confirmState?.title || ''}
         message={confirmState?.message || ''}
-        confirmLabel="Conferma"
+        confirmLabel={confirmState?.confirmLabel || 'Conferma'}
+        danger={confirmState?.danger ?? true}
         onConfirm={() => confirmState?.onConfirm()}
         onCancel={() => setConfirmState(null)}
       />

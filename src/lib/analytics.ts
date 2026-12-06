@@ -47,12 +47,13 @@ export function hypergeomExact(N: number, K: number, n: number, k: number): numb
 
 export function hypergeomAtLeast(N: number, K: number, n: number, k: number): number {
   if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
+  const sN = Math.min(MAX_FACTORIAL_N, Math.floor(N));
+  const sK = Math.min(sN, Math.floor(K));
+  const sn = Math.min(sN, Math.floor(n));
+  if (sN <= 0 || sn < 0 || sK < 0) return 0;
   const minK = Math.ceil(k);
   if (minK <= 0) return 1;
-  const sN = Math.floor(N);
-  const sK = Math.floor(K);
-  const sn = Math.floor(n);
-  if (sK < minK || sn < minK || sN <= 0) return 0;
+  if (sK < minK || sn < minK) return 0;
   let sum = 0;
   const maxK = Math.min(sK, sn);
   for (let i = minK; i <= maxK; i++) {
@@ -65,9 +66,9 @@ export function hypergeomAtMost(N: number, K: number, n: number, k: number): num
   if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
   const maxK = Math.floor(k);
   if (maxK < 0) return 0;
-  const sN = Math.floor(N);
-  const sK = Math.floor(K);
-  const sn = Math.floor(n);
+  const sN = Math.min(MAX_FACTORIAL_N, Math.floor(N));
+  const sK = Math.min(sN, Math.floor(K));
+  const sn = Math.min(sN, Math.floor(n));
   if (sN <= 0 || sn < 0 || sK < 0) return 0;
   let sum = 0;
   for (let i = 0; i <= Math.min(maxK, sK, sn); i++) {
@@ -167,6 +168,7 @@ const UNLIMITED_COPIES_NAMES = new Set([
   'slime against humanity',
   'hare apparent',
   'tempest hawk',
+  'templar knight',
   'cid, timeless artificer',
 ]);
 
@@ -246,6 +248,29 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
 
   if (rule.requiresCommander && cmdCount === 0) {
     errors.push(`Manca il Comandante (richiesto in formato ${deck.format}).`);
+  }
+  if (rule.requiresCommander) {
+    const checkCommanderEligibility = (cmd: DeckCard | null | undefined, label: string) => {
+      if (!cmd) return;
+      const tl = (cmd.typeLine || '').split('//')[0].toLowerCase();
+      const ot = (cmd.oracleText || '').toLowerCase();
+      if (!tl && !ot) return; // Unhydrated card metadata: skip strict check
+      const isLeg = tl.includes('legendary');
+      const isCreature = tl.includes('creature');
+      const isPw = tl.includes('planeswalker');
+      const isBg = tl.includes('background');
+      const isVehicleOrSpacecraft = tl.includes('vehicle') || tl.includes('spacecraft');
+      const canBeCmd = ot.includes('can be your commander') || normalizeCardName(cmd.name) === 'grist, the hunger tide';
+      let ok = false;
+      if (deck.format === 'Oathbreaker') ok = isPw;
+      else if (deck.format === 'Brawl') ok = isLeg && (isCreature || isPw);
+      else ok = canBeCmd || (isLeg && (isCreature || isBg || isVehicleOrSpacecraft));
+      if (!ok) {
+        errors.push(`${label} "${cmd.name}" non è un Comandante legale per il formato ${deck.format}.`);
+      }
+    };
+    checkCommanderEligibility(deck.commander, 'Comandante');
+    checkCommanderEligibility(deck.partnerCommander, 'Partner');
   }
   if (rule.exactMain && mainCount !== rule.exactMain) {
     errors.push(`Mainboard ha ${mainCount} carte (richieste esattamente ${rule.exactMain} in ${deck.format}).`);
@@ -622,7 +647,9 @@ function getCardProducedColors(
   const extractFetchedLandColors = (
     landText: string
   ): Array<'W' | 'U' | 'B' | 'R' | 'G'> => {
-    const searchMatch = landText.match(/search your library for (?:a|an) ([^.\n]+)/);
+    // Exclude land-destruction lands that let players search a replacement basic (Demolition Field, Field of Ruin, Ghost Quarter)
+    if (/\bdestroy target (?:nonbasic )?land\b/.test(landText)) return [];
+    const searchMatch = landText.match(/search your library for (?:a|an|up to two) ([^.\n]+)/);
     if (!searchMatch) return [];
     const clause = searchMatch[1];
     const allowColor = (col: 'W' | 'U' | 'B' | 'R' | 'G') =>
@@ -1165,13 +1192,23 @@ export function computeDeckPlayabilityReport(
           }
         }
 
+        // Conditional probability given we drew card c: remaining library has N-1 cards and cardsSeen-1 other cards
+        const drawPoolN = !isCmd && N > 1 ? N - 1 : N;
+        const drawPoolSeen = !isCmd && cardsSeen > 1 ? cardsSeen - 1 : cardsSeen;
+
         // Correlated castability: colored mana sources ARE mana sources (never square landProb * colorProb on mono-color pips!)
-        const totalManaK = Math.min(N, Math.round(totalLandsInLibrary + (includeNonLandRamp ? eligibleNonLandProducers : 0)));
+        const totalManaK = Math.min(drawPoolN, Math.round(totalLandsInLibrary + (includeNonLandRamp ? eligibleNonLandProducers : 0)));
         const landProb =
-          effectiveManaNeeded > 0 ? hypergeomAtLeast(N, totalManaK, cardsSeen, effectiveManaNeeded) : 1;
+          effectiveManaNeeded > 0 ? hypergeomAtLeast(drawPoolN, totalManaK, drawPoolSeen, effectiveManaNeeded) : 1;
 
         const colorProbs: number[] = [];
+        const requiredColors = new Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>();
+        let totalRequiredColoredPips = 0;
+
         for (const { c1, c2, count } of hybridGroups.values()) {
+          requiredColors.add(c1);
+          requiredColors.add(c2);
+          totalRequiredColoredPips += count;
           // Exact union count without double-counting dual/rainbow lands
           let unionSources = 0;
           for (const entry of eligibleEntries) {
@@ -1179,19 +1216,34 @@ export function computeDeckPlayabilityReport(
               unionSources += entry.qty;
             }
           }
-          colorProbs.push(hypergeomAtLeast(N, Math.min(N, unionSources), cardsSeen, count));
+          colorProbs.push(hypergeomAtLeast(drawPoolN, Math.min(drawPoolN, unionSources), drawPoolSeen, count));
         }
 
         for (const col of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
           const req = Math.round(strictPips[col]);
           if (req > 0) {
+            requiredColors.add(col);
+            totalRequiredColoredPips += req;
             const pCol = hypergeomAtLeast(
-              N,
-              Math.min(N, Math.round(eligibleColorSources[col])),
-              cardsSeen,
+              drawPoolN,
+              Math.min(drawPoolN, Math.round(eligibleColorSources[col])),
+              drawPoolSeen,
               req
             );
             colorProbs.push(pCol);
+          }
+        }
+
+        // Simultaneous multi-pip upper bound: N distinct colored pips require at least N distinct mana sources capable of those colors
+        let unionRequiredSources = 0;
+        if (requiredColors.size > 1 && totalRequiredColoredPips > 1) {
+          for (const entry of eligibleEntries) {
+            for (const rc of requiredColors) {
+              if (entry.prodSet.has(rc)) {
+                unionRequiredSources += entry.qty;
+                break;
+              }
+            }
           }
         }
 
@@ -1200,9 +1252,18 @@ export function computeDeckPlayabilityReport(
           // Single color requirement is a strict subset of having enough mana sources -> exact Fréchet upper bound min(landProb, pCol)
           rawProb = Math.min(landProb, colorProbs[0]);
         } else if (colorProbs.length > 1) {
-          // Multi-color requirement: combine distinct colors without double-counting the shared total-mana condition
-          const multiColorProb = colorProbs.reduce((acc, p) => acc * p, 1);
-          rawProb = Math.min(landProb, multiColorProb);
+          if (unionRequiredSources < totalRequiredColoredPips) {
+            rawProb = 0;
+          } else {
+            const unionBound = hypergeomAtLeast(
+              drawPoolN,
+              Math.min(drawPoolN, unionRequiredSources),
+              drawPoolSeen,
+              totalRequiredColoredPips
+            );
+            const multiColorProb = colorProbs.reduce((acc, p) => acc * p, 1);
+            rawProb = Math.min(landProb, unionBound, multiColorProb);
+          }
         }
         combined = Math.round(Math.max(0, Math.min(1, rawProb)) * 1000) / 10;
       }
@@ -1439,7 +1500,7 @@ const EXTRA_TURNS = new Set(
     'time warp', 'temporal manipulation', 'capture of jingzhou', 'nexus of fate', 'expropriate',
     'time stretch', 'temporal mastery', 'walk the aeons', 'beacon of tomorrows', "alrund's epiphany",
     "karn's temporal sundering", 'part the waterveil', 'savor the moment', 'temporal trespass',
-    'time sieve', 'emrakul, the promised end', 'medomai the ageless', 'ichormoon gauntlet',
+    'time sieve', 'medomai the ageless', 'ichormoon gauntlet',
     'sage of hours', 'final fortune', 'last chance', "warrior's oath", 'notorious throng',
     'stitch in time', 'plea for power', 'timesifter', "ugin's nexus", 'lighthouse chronologist',
     'magosi, the waterveil', 'gonti\'s aether heart', 'second chance', 'seedtime',

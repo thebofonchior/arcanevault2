@@ -61,11 +61,13 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
           w.initialPrice !== undefined && Number.isFinite(w.initialPrice) && w.initialPrice >= 0
             ? w.initialPrice
             : w.priceEur;
-        const unitSaving = hasValidPrice ? Math.max(0, baseline - w.priceEur) : 0;
+        const unitDiff = hasValidPrice ? baseline - w.priceEur : 0;
+        const unitSaving = Math.max(0, unitDiff);
         const totalSaving = unitSaving * (w.qty || 1);
         const pctDrop = hasValidPrice && baseline > 0 ? (unitSaving / baseline) * 100 : 0;
+        const pctRise = hasValidPrice && baseline > 0 && unitDiff < 0 ? (Math.abs(unitDiff) / baseline) * 100 : 0;
         const underTarget = Boolean(hasValidPrice && w.targetPriceEur && w.targetPriceEur > 0 && w.priceEur <= w.targetPriceEur);
-        return { ...w, baseline, unitSaving, totalSaving, pctDrop, underTarget };
+        return { ...w, baseline, unitSaving, totalSaving, pctDrop, pctRise, underTarget };
       })
       .sort((a, b) => {
         if (sortBy === 'pct') return b.pctDrop - a.pctDrop || b.totalSaving - a.totalSaving;
@@ -175,7 +177,7 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                 />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-white truncate">
-                    {r.qty}x {r.printedName || r.name}
+                    {r.qty || 1}x {r.printedName || r.name}
                   </div>
                   <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-1 gap-y-0.5">
                     <span className="font-mono uppercase">{r.setCode || 'ANY'}</span> •{' '}
@@ -196,14 +198,18 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                     <div className="text-[10px] font-bold text-emerald-400">
                       -{r.pctDrop.toFixed(1)}% (risparmi {formatEur(r.totalSaving)})
                     </div>
+                  ) : r.pctRise >= 1 ? (
+                    <div className="text-[10px] font-bold text-rose-400">
+                      +{r.pctRise.toFixed(1)}% rispetto al salvataggio
+                    </div>
                   ) : (
-                    <div className="text-[10px] text-slate-500">In linea</div>
+                    <div className="text-[10px] text-slate-400">In linea</div>
                   )}
                 </div>
                 <a
                   href={sanitizeExternalUrl(r.cardmarketUrl) || buildCardmarketSearchUrl(r.name, r.setName)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-400/30 text-blue-200 text-[11px] font-semibold flex items-center gap-1"
                 >
                   Cardmarket <ExternalLink className="w-3 h-3" />

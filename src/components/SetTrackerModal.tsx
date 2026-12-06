@@ -68,8 +68,8 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
       }
       const entry = map.get(code)!;
       if (c.setName && entry.name === code) entry.name = c.setName;
-      const cn = (c.collectorNumber || '').trim().toLowerCase();
-      entry.uniqueNames.add(cn ? `#${cn}` : normalizeCardName(c.name));
+      const normName = normalizeCardName(c.name);
+      entry.uniqueNames.add(normName);
       const qty = c.qty || 1;
       entry.totalCopies += qty;
       entry.totalValue += (c.priceEur || 0) * qty;

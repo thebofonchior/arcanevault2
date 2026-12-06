@@ -419,7 +419,14 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           </div>
 
           {entryMode === 'manual' ? (
-            <div className="space-y-3.5">
+            <form
+              id="manual-card-add-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleConfirmAdd();
+              }}
+              className="space-y-3.5"
+            >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">Nome Carta *</label>
@@ -488,7 +495,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   />
                 </div>
               </div>
-            </div>
+            </form>
           ) : (
             <>
               {/* Search box */}
@@ -685,6 +692,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   <div className="flex items-center rounded-xl bg-slate-900 border border-slate-700 overflow-hidden">
                     <button
                       type="button"
+                      aria-label="Riduci quantità"
                       onClick={() => setQty((q) => Math.max(1, q - 1))}
                       className="px-3 py-2 text-slate-300 hover:bg-white/10 font-bold cursor-pointer"
                     >
@@ -692,14 +700,17 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                     </button>
                     <input
                       type="number"
+                      aria-label="Quantità"
                       min={1}
+                      max={9999}
                       value={qty}
-                      onChange={(e) => setQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-full text-center bg-transparent text-sm text-white focus:outline-none"
+                      onChange={(e) => setQty(Math.min(9999, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                      className="w-full text-center bg-transparent text-sm text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                     />
                     <button
                       type="button"
-                      onClick={() => setQty((q) => q + 1)}
+                      aria-label="Aumenta quantità"
+                      onClick={() => setQty((q) => Math.min(9999, q + 1))}
                       className="px-3 py-2 text-slate-300 hover:bg-white/10 font-bold cursor-pointer"
                     >
                       +
@@ -834,9 +845,10 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   Annulla
                 </button>
                 <button
-                  type="button"
+                  type={entryMode === 'manual' ? 'submit' : 'button'}
+                  form={entryMode === 'manual' ? 'manual-card-add-form' : undefined}
                   disabled={saving}
-                  onClick={handleConfirmAdd}
+                  onClick={entryMode === 'manual' ? undefined : handleConfirmAdd}
                   className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />

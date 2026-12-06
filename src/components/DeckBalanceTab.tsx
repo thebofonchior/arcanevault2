@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,12 +7,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Copy,
-  ExternalLink,
   Eye,
   Filter,
   Info,
-  KeyRound,
   LayoutGrid,
   Library,
   List,
@@ -23,7 +21,6 @@ import {
   Scissors,
   ShieldCheck,
   Sparkles,
-  Wrench,
 } from 'lucide-react';
 import type {
   CardRecord,
@@ -55,10 +52,7 @@ import {
 } from '../lib/deckSuggestions';
 import {
   checkAiBackendStatus,
-  clearLocalGeminiKey,
-  getLocalGeminiKey,
   runAiDeckReview,
-  setLocalGeminiKey,
   type AiBackendStatus,
   type AiDeckReviewResult,
   type AiReviewGoal,
@@ -570,10 +564,8 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     }
   };
 
-  // Level 3: Gemini AI Coach state
+  // Level 3: Gemini AI Coach state (backend-only via protected proxy)
   const [aiStatus, setAiStatus] = useState<AiBackendStatus | null>(null);
-  const [aiSetupOpen, setAiSetupOpen] = useState(false);
-  const [localKeyDraft, setLocalKeyDraft] = useState(() => getLocalGeminiKey());
   const [aiGoal, setAiGoal] = useState<AiReviewGoal>('balance');
   const [aiTargetBracket, setAiTargetBracket] = useState<1 | 2 | 3 | 4 | 5>(
     bracketReport?.bracket || 3
@@ -622,25 +614,6 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deck.id, deck.format]);
 
-  const handleSaveLocalKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLocalGeminiKey(localKeyDraft);
-    try {
-      const st = await checkAiBackendStatus(true);
-      if (mountedRef.current) setAiStatus(st);
-    } catch {
-      // keep previous status
-    }
-    setAiError(null);
-    onNotify(
-      localKeyDraft.trim()
-        ? 'Chiave Gemini salvata in questo browser! Ora puoi avviare la revisione AI.'
-        : 'Chiave Gemini locale rimossa.',
-      'success'
-    );
-    if (localKeyDraft.trim()) setAiSetupOpen(false);
-  };
-
   const handleRunAiReview = async (forceRefresh = false) => {
     const reqId = ++aiReqIdRef.current;
     const reqDeckId = deck.id;
@@ -675,9 +648,6 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       if (!mountedRef.current || reqId !== aiReqIdRef.current) return;
       const msg = (err as Error).message || 'Errore durante la revisione AI.';
       setAiError(msg);
-      if (msg.startsWith('GEMINI_NOT_CONFIGURED')) {
-        setAiSetupOpen(true);
-      }
     } finally {
       if (mountedRef.current && reqId === aiReqIdRef.current) {
         setAiLoading(false);
@@ -1651,124 +1621,30 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-display text-base font-bold text-white flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-indigo-400" /> 4. Coach Sinergie & Swap AI (Gemini)
+                <Sparkles className="w-4 h-4 text-indigo-400" /> 4. Coach Sinergie & Swap AI
               </h3>
               {aiStatus?.workerConfigured ? (
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[10px] font-bold">
-                  ✓ Attivo via Cloudflare Worker
-                </span>
-              ) : aiStatus?.hasLocalKey ? (
-                <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/35 text-indigo-200 text-[10px] font-bold">
-                  ✓ Attivo (Chiave Browser Locale)
+                  ✓ Servizio AI Attivo
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[10px] font-bold">
-                  ⚙ Da configurare (Gratis)
+                  Servizio AI non attivo su questo ambiente
                 </span>
               )}
             </div>
             <p className="text-[11px] text-slate-400">
-              Analizza le vere sinergie del tuo {deck.commander ? `Comandante (${deck.commander.name})` : 'mazzo'}, propone swap <strong>Esce X → Entra Y</strong> e verifica ogni carta su Scryfall (legalità, colori, prezzo e possesso in Vault).
+              Analizza le sinergie del tuo {deck.commander ? `Comandante (${deck.commander.name})` : 'mazzo'}, propone swap <strong>Esce X → Entra Y</strong> e verifica ogni carta su Scryfall (legalità, colori, prezzo e possesso in Vault).
+            </p>
+            <p className="text-[10px] text-slate-500 leading-relaxed">
+              Informativa AI: avviando l’analisi, la lista carte del mazzo (e le carte idonee del Vault se abilitato) vengono inviate in modo sicuro a Google Gemini tramite proxy server-side senza salvataggio lato provider (<code className="text-slate-400">store: false</code>). Richiede account autenticato con email verificata.{' '}
+              <Link to="/privacy" className="text-indigo-400 hover:text-indigo-300 underline">
+                Privacy Policy
+              </Link>
+              .
             </p>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setAiSetupOpen((v) => !v)}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <KeyRound className="w-3.5 h-3.5 text-amber-300" />
-            {aiSetupOpen ? 'Chiudi Configurazione' : 'Configura Gemini'}
-          </button>
         </div>
-
-        {/* Guided Gemini Free-Tier Setup Panel */}
-        {aiSetupOpen && (
-          <div className="p-4 rounded-2xl bg-slate-950/90 border border-indigo-500/35 space-y-4 text-xs">
-            <div className="flex items-start justify-between gap-2">
-              <div className="space-y-1">
-                <div className="font-bold text-indigo-200 flex items-center gap-1.5">
-                  <Wrench className="w-3.5 h-3.5" /> Come attivare Gemini API Gratis (senza carta di credito)
-                </div>
-                <ol className="list-decimal pl-5 space-y-1 text-slate-300 text-[11px] leading-relaxed">
-                  <li>
-                    Apri{' '}
-                    <a
-                      href="https://aistudio.google.com/apikey"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-indigo-300 underline inline-flex items-center gap-0.5"
-                    >
-                      Google AI Studio <ExternalLink className="w-3 h-3" />
-                    </a>{' '}
-                    e accedi con il tuo account Google.
-                  </li>
-                  <li>
-                    Clicca <strong>Create API key</strong> (piano gratuito sui modelli Gemini Flash — nessuna carta richiesta) e copia la chiave (<code className="text-amber-200">AIza...</code>).
-                  </li>
-                  <li>
-                    <strong>Test immediato qui nel browser</strong>: incollala nel campo qui sotto (resta salvata solo nel tuo browser locale).
-                  </li>
-                  <li>
-                    <strong>Per la produzione online su Cloudflare Workers</strong> (consigliato, chiave sicura lato server): esegui dal terminale del progetto:
-                  </li>
-                </ol>
-                <div className="mt-2 p-2.5 rounded-xl bg-slate-900 border border-slate-800 font-mono text-[11px] text-emerald-300 flex flex-wrap items-center justify-between gap-2 overflow-x-auto">
-                  <span className="break-all">npx wrangler secret put GEMINI_API_KEY &amp;&amp; npx wrangler deploy</span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(
-                          'npx wrangler secret put GEMINI_API_KEY && npx wrangler deploy'
-                        );
-                        onNotify('Comando copiato negli appunti!', 'success');
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <Copy className="w-3 h-3" /> Copia
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleSaveLocalKey}
-              className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800"
-            >
-              <input
-                type="password"
-                value={localKeyDraft}
-                onChange={(e) => setLocalKeyDraft(e.target.value)}
-                placeholder="Incolla qui la chiave Gemini (AIza...) per uso immediato nel browser"
-                className="flex-1 min-w-[240px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
-              />
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
-              >
-                Salva Chiave Locale
-              </button>
-              {aiStatus?.hasLocalKey && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    clearLocalGeminiKey();
-                    setLocalKeyDraft('');
-                    setAiStatus(await checkAiBackendStatus(true));
-                    onNotify('Chiave locale rimossa.', 'info');
-                  }}
-                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 cursor-pointer"
-                >
-                  Rimuovi
-                </button>
-              )}
-            </form>
-          </div>
-        )}
 
         {/* AI Controls */}
         <div className="flex flex-wrap items-center gap-2.5 text-xs">

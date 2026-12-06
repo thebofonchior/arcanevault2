@@ -9,6 +9,7 @@ import {
 } from './analytics';
 import type { DeckArchetype, DeckBalanceReport } from './deckBalance';
 import {
+  createTimeoutSignal,
   inferCardStrategicRoles,
   isBasicLandName,
   normalizeCardName,
@@ -85,35 +86,36 @@ export interface AiBackendStatus {
   ready: boolean;
 }
 
-const LOCAL_KEY_STORAGE = 'arcane_vault_gemini_api_key';
-const LOCAL_MODEL_STORAGE = 'arcane_vault_gemini_model';
+const LEGACY_LOCAL_KEY_STORAGE = 'arcane_vault_gemini_api_key';
+const LEGACY_LOCAL_MODEL_STORAGE = 'arcane_vault_gemini_model';
 const CACHE_PREFIX = 'arcane_vault_ai_review_v1_';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-const DEFAULT_CLIENT_GEMINI_MODELS = [
+export const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
+export const GEMINI_API_REVISION = '2026-05-20';
+
+export const DEFAULT_CLIENT_GEMINI_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-];
+  'gemini-4-hydrogen',
+] as const;
 
 const DECK_REVIEW_SCHEMA = {
-  type: 'OBJECT',
+  type: 'object',
   properties: {
-    verdict: { type: 'STRING' },
-    strategySummary: { type: 'STRING' },
-    strengths: { type: 'ARRAY', items: { type: 'STRING' } },
-    weaknesses: { type: 'ARRAY', items: { type: 'STRING' } },
+    verdict: { type: 'string' },
+    strategySummary: { type: 'string' },
+    strengths: { type: 'array', items: { type: 'string' } },
+    weaknesses: { type: 'array', items: { type: 'string' } },
     swaps: {
-      type: 'ARRAY',
+      type: 'array',
       items: {
-        type: 'OBJECT',
+        type: 'object',
         properties: {
-          cut: { type: 'STRING' },
-          add: { type: 'STRING' },
-          category: { type: 'STRING' },
-          priority: { type: 'STRING' },
-          reason: { type: 'STRING' },
+          cut: { type: 'string' },
+          add: { type: 'string' },
+          category: { type: 'string' },
+          priority: { type: 'string' },
+          reason: { type: 'string' },
         },
         required: ['cut', 'add', 'category', 'priority', 'reason'],
       },
@@ -146,31 +148,54 @@ function safeStorageRemove(key: string): void {
   }
 }
 
+// Ephemeral in-memory only (NEVER persisted to localStorage for XSS/credential safety)
+let inMemoryGeminiKey = '';
+let inMemoryGeminiModel = '';
+
+// Scrub any legacy plaintext Gemini keys left in localStorage from older versions
+safeStorageRemove(LEGACY_LOCAL_KEY_STORAGE);
+safeStorageRemove(LEGACY_LOCAL_MODEL_STORAGE);
+
 export function getLocalGeminiKey(): string {
-  return safeStorageGet(LOCAL_KEY_STORAGE).trim();
+  return inMemoryGeminiKey;
 }
 
 export function setLocalGeminiKey(key: string): void {
-  const clean = key.trim();
-  if (clean) safeStorageSet(LOCAL_KEY_STORAGE, clean);
-  else safeStorageRemove(LOCAL_KEY_STORAGE);
+  inMemoryGeminiKey = key.trim();
+  safeStorageRemove(LEGACY_LOCAL_KEY_STORAGE);
 }
 
 export function clearLocalGeminiKey(): void {
-  safeStorageRemove(LOCAL_KEY_STORAGE);
+  inMemoryGeminiKey = '';
+  inMemoryGeminiModel = '';
+  safeStorageRemove(LEGACY_LOCAL_KEY_STORAGE);
+  safeStorageRemove(LEGACY_LOCAL_MODEL_STORAGE);
 }
 
 export function getLocalGeminiModel(): string {
-  return safeStorageGet(LOCAL_MODEL_STORAGE).trim();
+  return inMemoryGeminiModel;
 }
 
 export function setLocalGeminiModel(model: string): void {
-  const clean = model.trim();
-  if (clean) safeStorageSet(LOCAL_MODEL_STORAGE, clean);
-  else safeStorageRemove(LOCAL_MODEL_STORAGE);
+  inMemoryGeminiModel = model.trim();
+  safeStorageRemove(LEGACY_LOCAL_MODEL_STORAGE);
 }
 
-const DEFAULT_CLOUDFLARE_AI_BASE = 'https://arcanevault2.ricfio90.workers.dev/api/ai';
+export function clearAiReviewCache(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CACHE_PREFIX)) keys.push(k);
+    }
+    for (const k of keys) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function resolveAiBaseUrlCandidates(): string[] {
   const candidates: string[] = [];
@@ -181,6 +206,11 @@ export function resolveAiBaseUrlCandidates(): string[] {
 
   const envAi = (import.meta.env?.VITE_AI_PROXY_URL as string | undefined)?.trim();
   if (envAi) push(envAi);
+
+  const envApiBase = (import.meta.env?.VITE_API_BASE_URL as string | undefined)?.trim();
+  if (envApiBase) {
+    push(`${envApiBase.replace(/\/+$/, '')}/api/ai`);
+  }
 
   const envSpellbook = (import.meta.env?.VITE_SPELLBOOK_PROXY_URL as string | undefined)?.trim();
   if (envSpellbook) {
@@ -193,26 +223,23 @@ export function resolveAiBaseUrlCandidates(): string[] {
   }
 
   if (typeof window !== 'undefined' && window.location?.origin) {
-    const origin = window.location.origin;
-    // Prefer Cloudflare Worker directly on Firebase Hosting (where /api/* rewrites to index.html)
-    if (/\.web\.app$|\.firebaseapp\.com$/i.test(new URL(origin).hostname)) {
-      push(DEFAULT_CLOUDFLARE_AI_BASE);
-      push(`${origin}/api/ai`);
-    } else {
-      push(`${origin}/api/ai`);
-      push(DEFAULT_CLOUDFLARE_AI_BASE);
-    }
+    push(`${window.location.origin}/api/ai`);
   } else {
-    push(DEFAULT_CLOUDFLARE_AI_BASE);
+    push('/api/ai');
   }
   return candidates;
 }
 
 let activeAiBaseUrl: string | null = null;
 
+export function resetAiBaseUrlCache(): void {
+  activeAiBaseUrl = null;
+  cachedStatus = null;
+}
+
 export function resolveAiBaseUrl(): string {
   if (activeAiBaseUrl) return activeAiBaseUrl;
-  return resolveAiBaseUrlCandidates()[0] || DEFAULT_CLOUDFLARE_AI_BASE;
+  return resolveAiBaseUrlCandidates()[0] || '/api/ai';
 }
 
 let cachedStatus: { ts: number; ok: boolean; status: Omit<AiBackendStatus, 'hasLocalKey' | 'ready'> } | null =
@@ -231,11 +258,12 @@ export async function checkAiBackendStatus(force = false): Promise<AiBackendStat
   }
 
   for (const base of resolveAiBaseUrlCandidates()) {
+    const { signal, cleanup } = createTimeoutSignal(5000);
     try {
       const res = await fetch(`${base}/status`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(5000),
+        signal,
       });
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (res.ok && ct.includes('application/json')) {
@@ -259,12 +287,47 @@ export async function checkAiBackendStatus(force = false): Promise<AiBackendStat
       }
     } catch {
       // Try next candidate
+    } finally {
+      cleanup();
     }
   }
 
   const fallback = { workerReachable: false, workerConfigured: false };
   cachedStatus = { ts: now, ok: false, status: fallback };
   return { ...fallback, hasLocalKey, ready: hasLocalKey };
+}
+
+/**
+ * Extracts text payload from a Gemini Interactions API response (`steps[].content[]` or `outputs[]`).
+ */
+export function extractInteractionsJsonText(apiJson: unknown): string {
+  if (!apiJson || typeof apiJson !== 'object') return '';
+  const obj = apiJson as {
+    steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+    outputs?: Array<{ type?: string; text?: string }>;
+  };
+  if (Array.isArray(obj.steps)) {
+    const texts: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const item of step.content) {
+          if (item?.type === 'text' && typeof item.text === 'string') {
+            texts.push(item.text);
+          }
+        }
+      }
+    }
+    const joined = texts.join('').trim();
+    if (joined) return joined;
+  }
+  if (Array.isArray(obj.outputs)) {
+    const texts = obj.outputs
+      .filter((o) => o?.type === 'text' && typeof o.text === 'string')
+      .map((o) => o.text || '');
+    const joined = texts.join('').trim();
+    if (joined) return joined;
+  }
+  return '';
 }
 
 function buildCompactVaultShortlist(
@@ -389,7 +452,7 @@ function buildClientPromptParts(payload: ReturnType<typeof buildCompactAiDeckPay
     balance: 'Bilanciare il mazzo correggendo manabase, curva, ramp, pescata e interazione mantenendo la sua identità',
     upgrade: 'Potenziare le sinergie, la qualità media delle carte e la chiusura del mazzo',
     budget: 'Migliorare il bilanciamento usando solo carte economiche (budget-friendly)',
-    bracket: `Allineare il mazzo al Commander Bracket ${payload.targetBracket || 3} ufficiale WotC`,
+    bracket: `Allineare il mazzo al Commander Bracket ${payload.targetBracket || 3} (linee guida WotC)`,
   };
   const goalDesc = goalLabels[payload.goal] || goalLabels.balance;
   const budgetNote =
@@ -416,6 +479,13 @@ function buildClientPromptParts(payload: ReturnType<typeof buildCompactAiDeckPay
   return { systemInstruction, userPrompt: JSON.stringify(payload) };
 }
 
+class NonRetryableGeminiError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableGeminiError';
+  }
+}
+
 async function callGeminiDirectFromBrowser(
   apiKey: string,
   payload: ReturnType<typeof buildCompactAiDeckPayload>
@@ -425,34 +495,41 @@ async function callGeminiDirectFromBrowser(
     new Set([...(customModel ? [customModel] : []), ...DEFAULT_CLIENT_GEMINI_MODELS])
   );
   const { systemInstruction, userPrompt } = buildClientPromptParts(payload);
+  const deadlineMs = Date.now() + 45000;
 
   let sawRateLimit = false;
   let lastMessage = 'Impossibile contattare Gemini API';
 
   for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs < 3000) break;
+    const { signal, cleanup } = createTimeoutSignal(Math.min(25000, remainingMs));
 
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(GEMINI_INTERACTIONS_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          'Api-Revision': GEMINI_API_REVISION,
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.4,
-            maxOutputTokens: 8192,
-            responseMimeType: 'application/json',
-            responseSchema: DECK_REVIEW_SCHEMA,
+          model,
+          store: false,
+          system_instruction: systemInstruction,
+          input: userPrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: DECK_REVIEW_SCHEMA,
+          },
+          generation_config: {
+            thinking_level: 'low',
+            max_output_tokens: 16384,
           },
         }),
-        signal: AbortSignal.timeout(45000),
+        signal,
       });
 
       if (!res.ok) {
@@ -471,20 +548,13 @@ async function callGeminiDirectFromBrowser(
         }
         const errText = JSON.stringify(errJson || '').toUpperCase();
         if (res.status === 401 || res.status === 403 || errText.includes('API_KEY_INVALID')) {
-          throw new Error('INVALID_KEY: Chiave Gemini non valida o bloccata.');
+          throw new NonRetryableGeminiError('INVALID_KEY: Chiave Gemini non valida o bloccata.');
         }
-        throw new Error(lastMessage || 'Errore durante la comunicazione con Gemini API.');
+        throw new NonRetryableGeminiError(lastMessage || 'Errore durante la comunicazione con Gemini API.');
       }
 
       const data = await res.json();
-      const parts = data?.candidates?.[0]?.content?.parts;
-      const rawText = Array.isArray(parts)
-        ? parts
-            .filter((p: { thought?: boolean; text?: string }) => !p?.thought && typeof p?.text === 'string')
-            .map((p: { text?: string }) => p.text || '')
-            .join('')
-            .trim()
-        : '';
+      const rawText = extractInteractionsJsonText(data);
       if (!rawText) continue;
 
       const cleaned = rawText
@@ -495,15 +565,16 @@ async function callGeminiDirectFromBrowser(
       if (!review || typeof review !== 'object') continue;
       return { model, review };
     } catch (err) {
-      const msg = (err as Error)?.message || '';
-      if (msg.startsWith('INVALID_KEY:')) throw err;
-      lastMessage = msg || 'Timeout o risposta JSON non valida da Gemini';
+      if (err instanceof NonRetryableGeminiError) throw err;
+      lastMessage = (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
+    } finally {
+      cleanup();
     }
   }
 
   if (sawRateLimit) {
     throw new Error(
-      'RATE_LIMITED: Quota gratuita Gemini momentaneamente raggiunta (troppi invii ravvicinati). Riprova tra ~1 minuto.'
+      'RATE_LIMITED: Quota AI momentaneamente raggiunta (troppi invii ravvicinati). Riprova tra ~1 minuto.'
     );
   }
   throw new Error(lastMessage);
@@ -576,6 +647,18 @@ async function verifySwapsWithScryfall(
     const finalAddName = addDeckCard?.name || addName;
     const addNorm = normalizeCardName(finalAddName);
     const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
+
+    const cleanCut = cutName
+      .replace(/^\d+\s*[xX×]?\s+/, '')
+      .replace(/\s*\(CMC\s+\d+[^)]*\)\s*$/i, '')
+      .trim();
+    const cutNorm = normalizeCardName(cleanCut);
+    const cutFront = cutNorm.includes('//') ? cutNorm.split('//')[0].trim() : cutNorm;
+    // Skip meaningless self-swap (cutting and adding the exact same card)
+    if (cutNorm && (cutNorm === addNorm || cutFront === addFront)) {
+      return;
+    }
+
     const ownedQty =
       ownedMap.get(addNorm) ??
       (addNorm.includes('//') ? ownedMap.get(addFront) : ownedFrontMap.get(addFront)) ??
@@ -598,7 +681,6 @@ async function verifySwapsWithScryfall(
         legalityOk = false;
         legalityWarning = `Non legale in ${deck.format}`;
       }
-      // Check unlimited/special-copy override via getCardLegalityIssues at 10 copies
       const probeMany = getCardLegalityIssues({ ...addDeckCard, id: `ai_probe_${idx}`, qty: 10 }, deck);
       if (!probeMany.tooManyCopies) maxCopiesForCard = Infinity;
     } else {
@@ -610,12 +692,6 @@ async function verifySwapsWithScryfall(
     const maxAllowed = isBasicLandName(finalAddName) ? Infinity : isRestricted ? 1 : maxCopiesForCard;
     const alreadyInDeck = !isBasicLandName(finalAddName) && existingQty >= maxAllowed;
 
-    const cleanCut = cutName
-      .replace(/^\d+\s*[xX×]?\s+/, '')
-      .replace(/\s*\(CMC\s+\d+[^)]*\)\s*$/i, '')
-      .trim();
-    const cutNorm = normalizeCardName(cleanCut);
-    const cutFront = cutNorm.includes('//') ? cutNorm.split('//')[0].trim() : cutNorm;
     const cutCard = cutNorm ? mainByNorm.get(cutNorm) || mainByNorm.get(cutFront) : undefined;
     const rawPrio = (s.priority || '').toLowerCase();
     const priority: 'alta' | 'media' | 'bassa' =
@@ -664,7 +740,6 @@ function pruneReviewCache(): void {
   try {
     if (typeof localStorage === 'undefined') return;
     const now = Date.now();
-    // Snapshot matching keys first so removeItem() never shifts indices during iteration
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
@@ -744,10 +819,10 @@ export async function runAiDeckReview(
   const status = await checkAiBackendStatus();
 
   let rawReview: RawAiReview | null = null;
-  let modelUsed = 'gemini-flash';
+  let modelUsed = 'gemini-3.5-flash-lite';
   let source: 'worker' | 'local-key' = 'worker';
 
-  // Prefer Cloudflare Worker if configured and user is authenticated; fallback to browser-local key if provided
+  // Prefer protected backend proxy if configured; in-memory key is only for dev/tests
   if (status.workerConfigured) {
     const needsAuth = Boolean(status.workerRequiresAuth);
     const idToken = needsAuth ? await getCurrentAuthToken() : null;
@@ -760,19 +835,22 @@ export async function runAiDeckReview(
       if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
       let res: Response | null = null;
+      const { signal, cleanup } = createTimeoutSignal(55000);
       try {
         res = await fetch(`${base}/deck-review`, {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(55000),
+          signal,
         });
       } catch {
         if (!localKey) {
           throw new Error(
-            'Errore di rete/CORS verso il proxy AI Cloudflare. Verifica che il Worker sia stato aggiornato con `wrangler deploy`.'
+            'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
           );
         }
+      } finally {
+        cleanup();
       }
 
       if (res) {
@@ -784,23 +862,29 @@ export async function runAiDeckReview(
             modelUsed = json.model || modelUsed;
             source = 'worker';
           } else if (!localKey) {
-            throw new Error('Risposta non valida dal proxy AI. Riprova tra qualche secondo.');
+            throw new Error('Risposta non valida dal servizio AI. Riprova tra qualche secondo.');
           }
         } else if (res.status === 429) {
+          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
           throw new Error(
-            'RATE_LIMITED: Quota gratuita Gemini momentaneamente raggiunta. Riprova tra ~1 minuto.'
+            `RATE_LIMITED: ${errJson?.message || 'Quota AI momentaneamente raggiunta. Riprova tra ~1 minuto.'}`
           );
         } else {
           const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+          if (res.status === 403 && errJson?.error === 'EMAIL_NOT_VERIFIED') {
+            throw new Error(
+              'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
+            );
+          }
           const isFirebaseAuthError = res.status === 401 && (!errJson?.error || errJson.error === 'UNAUTHORIZED');
           if ((isFirebaseAuthError || res.status === 503) && localKey) {
-            // Fall through to local key below
+            // Fall through to in-memory test key below
           } else if (isFirebaseAuthError) {
             throw new Error(
-              'Accedi con il tuo account Firebase (oppure configura una chiave Gemini personale in Modalità Demo) per usare il Deck Coach AI.'
+              'Accedi con un account registrato e verificato per utilizzare il Deck Coach AI.'
             );
           } else if (!localKey) {
-            throw new Error(errJson?.message || `Errore proxy AI (${res.status})`);
+            throw new Error(errJson?.message || `Servizio AI non disponibile (${res.status}).`);
           }
         }
       }
@@ -810,7 +894,7 @@ export async function runAiDeckReview(
   if (!rawReview) {
     if (!localKey) {
       throw new Error(
-        'GEMINI_NOT_CONFIGURED: Nessuna chiave Gemini configurata. Apri "Configura Gemini" qui sopra per attivarla gratis in 1 minuto.'
+        'GEMINI_NOT_CONFIGURED: Il servizio AI non è attualmente attivo su questo ambiente. Riprova più tardi.'
       );
     }
     const direct = await callGeminiDirectFromBrowser(localKey, payload);

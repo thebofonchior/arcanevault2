@@ -366,10 +366,10 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           oracleText: active.oracleText,
           image: activeImage,
           imageBack: activeImageBack,
-          priceEur: parseFloat(priceEur.replace(',', '.')) || 0,
+          priceEur: Math.max(0, parseFloat(priceEur.replace(',', '.')) || 0),
           qty: 1,
           foil,
-          legalities: active.legalities,
+          legalities: activeLegalities,
         },
         'mainboard'
       );
@@ -569,7 +569,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <a
                   href={sanitizeExternalUrl(activeCardmarketUrl) || buildCardmarketSearchUrl(active.name, activeSetName)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-xs font-medium text-center hover:bg-blue-500/25 flex items-center justify-center gap-1"
                 >
                   Cardmarket <ExternalLink className="w-3 h-3" />
@@ -577,7 +577,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 <a
                   href={sanitizeExternalUrl(activeEdhrecUrl) || buildEdhrecUrl(active.name)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-purple-500/15 border border-purple-400/30 text-purple-200 text-xs font-medium text-center hover:bg-purple-500/25 flex items-center justify-center gap-1"
                 >
                   EDHREC <ExternalLink className="w-3 h-3" />

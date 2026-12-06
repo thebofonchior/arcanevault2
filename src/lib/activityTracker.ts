@@ -14,7 +14,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { stripUndefined } from './firestoreVault';
-import { generateId, sanitizeExternalUrl } from './mtgUtils';
+import { generateId, sanitizeHttpsUrl } from './mtgUtils';
 import type {
   ActivityCategory,
   ActivityLogRecord,
@@ -26,6 +26,7 @@ import type {
 export const PRESENCE_HEARTBEAT_MS = 45_000;
 export const PRESENCE_IDLE_AFTER_MS = 180_000; // 3 minutes without interaction -> idle
 export const PRESENCE_OFFLINE_THRESHOLD_MS = 115_000; // > 2.5 heartbeats without update -> offline
+export const ACTIVITY_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day retention TTL
 
 let tabSessionId = generateId('sess');
 let tabSessionStartedAt = Date.now();
@@ -33,6 +34,19 @@ let lastPresenceSnapshot: UserPresenceRecord | null = null;
 let lastActivitySignature = '';
 let lastActivitySignatureAt = 0;
 let liveDetailOverride: { path: string; detail: string } | null = null;
+let telemetryConsentEnabled = false;
+
+export function setTelemetryConsentRuntime(enabled: boolean): void {
+  telemetryConsentEnabled = Boolean(enabled);
+  if (!telemetryConsentEnabled) {
+    lastPresenceSnapshot = null;
+    liveDetailOverride = null;
+  }
+}
+
+export function isTelemetryConsentEnabled(): boolean {
+  return telemetryConsentEnabled;
+}
 
 export function getTabSessionId(): string {
   return tabSessionId;
@@ -48,6 +62,7 @@ export function resetTabSession(): void {
 }
 
 export function setLiveContextDetail(path: string, detail?: string): void {
+  if (!telemetryConsentEnabled) return;
   const clean = clampOptionalString(detail, 250);
   if (!clean) {
     if (liveDetailOverride?.path === path) liveDetailOverride = null;
@@ -149,13 +164,11 @@ export function describeRoute(
       // Keep raw segment if URL contains malformed percent-encoding
     }
     const deck = decks.find((d) => d.id === deckId);
-    if (deck) {
-      return {
-        section: `Mazzo: ${deck.name}`,
-        detail: deck.format ? `Sta visualizzando mazzo ${deck.format}` : 'Editor mazzo',
-      };
-    }
-    return { section: 'Dettaglio Mazzo', detail: deckId ? `ID ${deckId}` : undefined };
+    // Data minimization (GDPR Art. 5(1)(c)): never expose private deck names or raw IDs in telemetry
+    return {
+      section: 'Dettaglio Mazzo',
+      detail: deck?.format ? `Editor mazzo (${deck.format})` : 'Editor mazzo',
+    };
   }
   if (path.startsWith('/decks')) {
     return { section: 'Mazzi', detail: 'Elenco mazzi e cartelle' };
@@ -260,14 +273,18 @@ export function buildSafePresencePayload(
   input: PresenceWriteInput,
   nowMs = Date.now()
 ): UserPresenceRecord {
-  const safePhoto = sanitizeExternalUrl(input.photoUrl || undefined);
+  const safePhoto = sanitizeHttpsUrl(input.photoUrl || undefined);
+  // Normalize private deck/share path segments so raw IDs are minimized in presence records
+  const normalizedPath = input.currentPath.startsWith('/decks/') && input.currentPath !== '/decks/ai-builder'
+    ? '/decks/[redacted]'
+    : input.currentPath || '/';
   return {
     uid: clampString(input.uid, 128),
     email: clampString(input.email, 200),
     displayName: clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100),
     photoUrl: safePhoto ? clampOptionalString(safePhoto, 500) : undefined,
     status: input.status,
-    currentPath: clampString(input.currentPath || '/', 200) || '/',
+    currentPath: clampString(normalizedPath, 200) || '/',
     currentSection: clampString(input.currentSection || 'Home', 150) || 'Home',
     currentDetail: clampOptionalString(input.currentDetail, 250),
     lastAction: clampOptionalString(
@@ -289,7 +306,7 @@ export function buildSafePresencePayload(
 }
 
 export async function writeUserPresence(input: PresenceWriteInput): Promise<void> {
-  if (!input.uid) return;
+  if (!telemetryConsentEnabled || !input.uid) return;
   const payload = buildSafePresencePayload(input);
   lastPresenceSnapshot = payload;
   try {
@@ -300,6 +317,7 @@ export async function writeUserPresence(input: PresenceWriteInput): Promise<void
 }
 
 export async function markUserOffline(uid?: string): Promise<void> {
+  if (!telemetryConsentEnabled) return;
   const targetUid = uid || lastPresenceSnapshot?.uid;
   if (!targetUid || !lastPresenceSnapshot || lastPresenceSnapshot.uid !== targetUid) return;
   const now = Date.now();
@@ -314,6 +332,18 @@ export async function markUserOffline(uid?: string): Promise<void> {
     await setDoc(doc(db, 'user_presence', targetUid), stripUndefined(offlinePayload));
   } catch {
     // Non-fatal best-effort offline transition
+  }
+}
+
+export async function deleteOwnUserPresence(uid: string): Promise<void> {
+  if (!uid) return;
+  if (lastPresenceSnapshot?.uid === uid) {
+    lastPresenceSnapshot = null;
+  }
+  try {
+    await deleteDoc(doc(db, 'user_presence', uid));
+  } catch {
+    // Ignore if document does not exist or rules disallow
   }
 }
 
@@ -335,6 +365,10 @@ export function buildSafeActivityPayload(
   eventId = generateId('evt'),
   nowMs = Date.now()
 ): ActivityLogRecord {
+  const rawPath = input.path || getCurrentPathname();
+  const safePath = rawPath.startsWith('/decks/') && rawPath !== '/decks/ai-builder'
+    ? '/decks/[redacted]'
+    : rawPath;
   return {
     id: clampString(eventId, 80),
     uid: clampString(input.uid, 128),
@@ -344,14 +378,15 @@ export function buildSafeActivityPayload(
     action: clampString(input.action, 60) || 'event',
     summary: clampString(input.summary, 250) || 'Attività utente',
     detail: clampOptionalString(input.detail, 300),
-    path: clampString(input.path || getCurrentPathname(), 200) || '/',
+    path: clampString(safePath, 200) || '/',
     sessionId: clampString(tabSessionId, 80),
     timestamp: nowMs,
+    expireAt: new Date(nowMs + ACTIVITY_LOG_TTL_MS),
   };
 }
 
 export async function logUserActivity(input: LogActivityInput): Promise<void> {
-  if (!input.uid) return;
+  if (!telemetryConsentEnabled || !input.uid) return;
   const now = Date.now();
 
   // Deduplicate identical rapid-fire events (e.g., double navigation or repeated clicks within 2s)
@@ -407,7 +442,7 @@ export function subscribeAllUserPresence(
           uid: raw.uid || d.id,
           email: String(raw.email || ''),
           displayName: String(raw.displayName || raw.email?.split('@')[0] || 'Utente'),
-          photoUrl: sanitizeExternalUrl(raw.photoUrl),
+          photoUrl: sanitizeHttpsUrl(raw.photoUrl),
           status:
             raw.status === 'online' || raw.status === 'idle' || raw.status === 'offline'
               ? raw.status

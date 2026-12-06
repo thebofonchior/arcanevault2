@@ -53,7 +53,20 @@ export function useDeviceMode(): DeviceMode {
       window.matchMedia(DEVICE_MEDIA_QUERIES.touchDevice),
       window.matchMedia(DEVICE_MEDIA_QUERIES.landscape),
     ];
-    const update = () => setMode(getSnapshot());
+    const update = () =>
+      setMode((prev) => {
+        const next = getSnapshot();
+        if (
+          prev.isPhone === next.isPhone &&
+          prev.isCompactViewport === next.isCompactViewport &&
+          prev.isTouchDevice === next.isTouchDevice &&
+          prev.isMobileOrTablet === next.isMobileOrTablet &&
+          prev.isLandscape === next.isLandscape
+        ) {
+          return prev;
+        }
+        return next;
+      });
     update();
     for (const mq of queries) {
       if (typeof mq.addEventListener === 'function') {
@@ -102,8 +115,9 @@ export function useHorizontalTouchSwipe({
       startRef.current = null;
       return;
     }
-    const target = e.target as HTMLElement | null;
-    if (target && target.closest('input, select, textarea, [data-no-swipe="true"]')) {
+    const rawTarget = e.target;
+    const targetEl = rawTarget instanceof Element ? rawTarget : (rawTarget as Node | null)?.parentElement ?? null;
+    if (targetEl && targetEl.closest('input, select, textarea, [data-no-swipe="true"]')) {
       startRef.current = null;
       return;
     }

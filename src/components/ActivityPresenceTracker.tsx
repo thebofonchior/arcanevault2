@@ -9,18 +9,23 @@ import {
   logUserActivity,
   markUserOffline,
   resetTabSession,
+  setTelemetryConsentRuntime,
   writeUserPresence,
 } from '../lib/activityTracker';
 import type { PresenceStatus } from '../types/monitoring';
 
 /**
  * Headless component mounted inside Layout that keeps the authenticated user's
- * live presence document and navigation activity stream up to date in Firestore.
+ * live presence document and navigation activity stream up to date in Firestore
+ * ONLY when the user has explicitly opted in (`meta.telemetryConsent === true`).
  */
 export const ActivityPresenceTracker: React.FC = () => {
   const location = useLocation();
   const user = useVaultStore((s) => s.user);
+  const userUid = user?.uid ?? null;
   const isDemo = useVaultStore((s) => s.isDemo);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
+  const telemetryConsent = useVaultStore((s) => Boolean(s.meta.telemetryConsent));
   const metaDisplayName = useVaultStore((s) => s.meta.displayName);
   const decks = useVaultStore((s) => s.decks);
   const cardsCount = useVaultStore((s) =>
@@ -29,12 +34,16 @@ export const ActivityPresenceTracker: React.FC = () => {
   const decksCount = useVaultStore((s) => s.decks.length);
   const wishlistCount = useVaultStore((s) => s.wishlist.length);
 
+  const trackingActive = Boolean(userUid && !isDemo && metaHydrated && telemetryConsent);
+
   const lastInteractionRef = useRef<number>(Date.now());
   const sessionLoggedUidRef = useRef<string | null>(null);
   const lastLoggedPathRef = useRef<string>('');
+  const lastSentStatusRef = useRef<PresenceStatus | null>(null);
   const latestStateRef = useRef({
     user,
     isDemo,
+    trackingActive,
     metaDisplayName,
     decks,
     cardsCount,
@@ -43,20 +52,29 @@ export const ActivityPresenceTracker: React.FC = () => {
     pathname: location.pathname,
   });
 
-  latestStateRef.current = {
-    user,
-    isDemo,
-    metaDisplayName,
-    decks,
-    cardsCount,
-    decksCount,
-    wishlistCount,
-    pathname: location.pathname,
-  };
+  // Keep latest state synced inside an effect (never mutate refs during render)
+  useEffect(() => {
+    latestStateRef.current = {
+      user,
+      isDemo,
+      trackingActive,
+      metaDisplayName,
+      decks,
+      cardsCount,
+      decksCount,
+      wishlistCount,
+      pathname: location.pathname,
+    };
+  }, [user, isDemo, trackingActive, metaDisplayName, decks, cardsCount, decksCount, wishlistCount, location.pathname]);
+
+  // Synchronize runtime opt-in gate with store consent
+  useEffect(() => {
+    setTelemetryConsentRuntime(trackingActive);
+  }, [trackingActive]);
 
   const pushPresence = (forcedStatus?: PresenceStatus) => {
     const st = latestStateRef.current;
-    if (!st.user || st.isDemo) return;
+    if (!st.user || st.isDemo || !st.trackingActive) return;
 
     const now = Date.now();
     const isHidden =
@@ -64,6 +82,12 @@ export const ActivityPresenceTracker: React.FC = () => {
     const isIdleByTime = now - lastInteractionRef.current >= PRESENCE_IDLE_AFTER_MS;
     const status: PresenceStatus =
       forcedStatus ?? (isHidden || isIdleByTime ? 'idle' : 'online');
+
+    // Avoid repeated idle heartbeat writes when user is already marked idle
+    if (!forcedStatus && status === 'idle' && lastSentStatusRef.current === 'idle') {
+      return;
+    }
+    lastSentStatusRef.current = status;
 
     const routeInfo = describeRoute(st.pathname, st.decks);
     const liveDetail = getLiveContextDetailForPath(st.pathname) || routeInfo.detail;
@@ -88,37 +112,41 @@ export const ActivityPresenceTracker: React.FC = () => {
     });
   };
 
-  // Session lifecycle + user interaction + visibility + heartbeat
+  // Session lifecycle + user interaction + visibility + heartbeat (opt-in only)
   useEffect(() => {
-    if (!user || isDemo) {
+    if (!trackingActive || !userUid) {
       sessionLoggedUidRef.current = null;
       lastLoggedPathRef.current = '';
+      lastSentStatusRef.current = null;
       return;
     }
 
-    const uid = user.uid;
+    setTelemetryConsentRuntime(true);
+    const uid = userUid;
     if (sessionLoggedUidRef.current !== uid) {
       resetTabSession();
       sessionLoggedUidRef.current = uid;
-      lastLoggedPathRef.current = '';
+      lastLoggedPathRef.current = latestStateRef.current.pathname;
+      lastSentStatusRef.current = null;
       lastInteractionRef.current = Date.now();
 
+      const st = latestStateRef.current;
       const displayName =
-        latestStateRef.current.metaDisplayName ||
-        user.displayName ||
-        user.email?.split('@')[0] ||
+        st.metaDisplayName ||
+        st.user?.displayName ||
+        st.user?.email?.split('@')[0] ||
         'Collezionista';
 
       pushPresence('online');
       void logUserActivity({
         uid,
-        email: user.email || '',
+        email: st.user?.email || '',
         displayName,
         category: 'auth',
         action: 'session_start',
         summary: 'Accesso ad Arcane Vault',
-        detail: describeRoute(latestStateRef.current.pathname, latestStateRef.current.decks).section,
-        path: latestStateRef.current.pathname,
+        detail: describeRoute(st.pathname, st.decks).section,
+        path: st.pathname,
         syncPresenceAction: true,
       });
     }
@@ -127,8 +155,7 @@ export const ActivityPresenceTracker: React.FC = () => {
       const prev = lastInteractionRef.current;
       const now = Date.now();
       lastInteractionRef.current = now;
-      // If user was idle and starts interacting again, flip back to online promptly
-      if (now - prev >= PRESENCE_IDLE_AFTER_MS) {
+      if (now - prev >= PRESENCE_IDLE_AFTER_MS || lastSentStatusRef.current === 'idle') {
         pushPresence('online');
       }
     };
@@ -154,7 +181,6 @@ export const ActivityPresenceTracker: React.FC = () => {
 
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        // Don't burn Firestore writes while tab is in background
         return;
       }
       pushPresence();
@@ -168,20 +194,20 @@ export const ActivityPresenceTracker: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [user, isDemo]);
+  }, [trackingActive, userUid]);
 
-  // Route changes -> update presence immediately and log navigation event (short debounce for deck hydration)
+  // Route changes -> update presence and log navigation event
   useEffect(() => {
-    if (!user || isDemo) return;
+    if (!trackingActive || !userUid) return;
     lastInteractionRef.current = Date.now();
 
     const timer = window.setTimeout(() => {
       const st = latestStateRef.current;
-      if (!st.user || st.isDemo) return;
-      pushPresence('online');
+      if (!st.user || st.isDemo || !st.trackingActive) return;
 
       if (lastLoggedPathRef.current === st.pathname) return;
       lastLoggedPathRef.current = st.pathname;
+      pushPresence('online');
 
       const routeInfo = describeRoute(st.pathname, st.decks);
       const displayName =
@@ -204,17 +230,17 @@ export const ActivityPresenceTracker: React.FC = () => {
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [location.pathname, user, isDemo]);
+  }, [location.pathname, trackingActive, userUid]);
 
-  // Sync updated vault stats / displayName / deck title into presence (debounced)
+  // Sync updated vault stats / displayName into presence (debounced)
   useEffect(() => {
-    if (!user || isDemo) return;
+    if (!trackingActive || !userUid) return;
     const timer = window.setTimeout(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       pushPresence();
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [metaDisplayName, cardsCount, decksCount, wishlistCount, user, isDemo]);
+  }, [metaDisplayName, cardsCount, decksCount, wishlistCount, trackingActive, userUid]);
 
   return null;
 };

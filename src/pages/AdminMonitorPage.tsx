@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { isAdminUser } from '../lib/adminConfig';
+import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import {
   computeEffectivePresenceStatus,
   deleteActivityLogsBatch,
@@ -173,7 +173,34 @@ export const AdminMonitorPage: React.FC = () => {
   const isDemo = useVaultStore((s) => s.isDemo);
   const addToast = useVaultStore((s) => s.addToast);
 
-  const authorized = !isDemo && isAdminUser(user);
+  const [authorized, setAuthorized] = useState<boolean>(() => !isDemo && isAdminUser(user));
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(!isDemo && user));
+
+  useEffect(() => {
+    let alive = true;
+    if (isDemo || !user) {
+      setAuthorized(false);
+      setCheckingAuth(false);
+      return;
+    }
+    setCheckingAuth(true);
+    checkIsAdminUser(user)
+      .then((ok) => {
+        if (alive) {
+          setAuthorized(ok);
+          setCheckingAuth(false);
+        }
+      })
+      .catch(() => {
+        if (alive) {
+          setAuthorized(false);
+          setCheckingAuth(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isDemo, user]);
 
   const [tab, setTab] = useState<AdminTab>('live');
   const [presenceList, setPresenceList] = useState<UserPresenceRecord[]>([]);
@@ -455,6 +482,14 @@ export const AdminMonitorPage: React.FC = () => {
     }
   };
 
+  if (checkingAuth) {
+    return (
+      <div className="min-h-[60vh] flex items-center justify-center p-4 text-xs text-slate-400">
+        Verifica autorizzazioni amministratore...
+      </div>
+    );
+  }
+
   if (!authorized) {
     return (
       <div className="min-h-[60vh] flex items-center justify-center p-4">
@@ -464,7 +499,7 @@ export const AdminMonitorPage: React.FC = () => {
           </div>
           <h1 className="font-display text-lg font-bold text-white">Accesso Riservato</h1>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Questa sezione è riservata esclusivamente all&apos;amministratore di Arcane Vault autenticato con account Google autorizzato.
+            Questa sezione è riservata esclusivamente agli amministratori autorizzati tramite Firebase Custom Claims (<code className="text-slate-300">admin: true</code>).
           </p>
         </div>
       </div>
@@ -500,7 +535,7 @@ export const AdminMonitorPage: React.FC = () => {
                 )}
               </div>
               <p className="text-xs text-slate-400">
-                Presenza in tempo reale, sezione aperta e stream cronologico delle azioni degli utenti.
+                Presenza in tempo reale e log diagnostici minimizzati solo per gli utenti che hanno attivato volontariamente il consenso opt-in (TTL 14 giorni).
               </p>
             </div>
           </div>
@@ -556,8 +591,7 @@ export const AdminMonitorPage: React.FC = () => {
             Errore sincronizzazione Admin Firestore
           </div>
           <p className="text-rose-200/90">
-            {presenceError || logsError} — assicurati di aver pubblicato le nuove regole con{' '}
-            <code className="px-1.5 py-0.5 rounded bg-black/40">firebase deploy --only firestore:rules</code>.
+            {presenceError || logsError} — verifica le autorizzazioni dell’account amministratore o riprova tra poco.
           </p>
         </div>
       )}

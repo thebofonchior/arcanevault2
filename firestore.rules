@@ -4,9 +4,16 @@
 //
 // This security rules file assumes the following data structures:
 //
+// Auth / Role Model:
+//   - Authenticated user: request.auth != null (isSignedIn)
+//   - Verified user: isSignedIn() && request.auth.token.email_verified == true (isVerifiedUser)
+//   - Admin user: isSignedIn() && request.auth.token.email_verified == true
+//     && request.auth.token.admin == true (Firebase Auth Custom Claim; no hardcoded emails)
+//
 // Collection: users/{userId}/meta/profile
-// Document ID: 'profile' (singleton per authenticated user; owner-only)
-// Fields (merge patches supported; max 30 keys):
+// Document ID: 'profile' (singleton per authenticated user; owner-only read/create/update/delete,
+//   supporting GDPR Art. 17 self-deletion)
+// Fields (strict hasOnly allowlist, merge-patch friendly):
 //   - displayName: string (optional, <= 100 chars)
 //   - nicknameConfirmed: bool (optional)
 //   - email: string (optional, <= 200 chars)
@@ -15,34 +22,53 @@
 //   - deckFolders: list (optional, <= 100 items)
 //   - valueHistory: list (optional, <= 365 items)
 //   - matchHistory: list (optional, <= 250 items)
-//   - priceSettings: map (optional)
+//   - priceSettings: map (optional, <= 10 keys)
+//   - telemetryConsent: bool (optional)
+//   - telemetryConsentUpdatedAt: number (optional, >= 0)
 //   - migratedFromV1: bool (optional)
-//   - updatedAt: number (optional)
+//   - updatedAt: number (optional, >= 0)
 //
 // Collection: users/{userId}/cards/{cardId}
 // Collection: users/{userId}/wishlist/{itemId}
-// Document ID: {cardId} / {itemId} (owner-only)
-// Fields (max 45 keys; legacy-compatible):
+// Document ID: {cardId} / {itemId} (owner-only read/create/update/delete)
+// Fields (max 45 keys; compatible with all CardRecord and WishlistRecord fields):
 //   - name: string (required, 1..200 chars)
 //   - qty: int (required, 1..9999)
 //   - priceEur: number (optional, 0..10000000)
+//   - initialPrice: number (optional, 0..10000000)
+//   - previousPriceEur: number (optional, 0..10000000)
+//   - targetPriceEur: number (optional, 0..10000000)
+//   - foil: bool (optional)
+//   - notes: string (optional, <= 2000 chars)
+//   - tags: list (optional, <= 50 items)
+//   - addedAt: number (optional, >= 0)
+//   - updatedAt: number (optional, >= 0)
 //   - [additional MTG card metadata fields]
 //
 // Collection: users/{userId}/decks/{deckId}
-// Document ID: {deckId} (owner-only)
-// Fields (max 30 keys; legacy-compatible):
+// Document ID: {deckId} (owner-only read/create/update/delete)
+// Fields (max 30 keys; compatible with all DeckRecord fields):
 //   - name: string (required, 1..150 chars)
 //   - format: string (optional, <= 40 chars)
 //   - description: string (optional, <= 4000 chars)
+//   - coverImage: string (optional, '' or http/https URL <= 500 chars)
+//   - colorIdentity: list (optional, <= 10 items)
+//   - commander: map | null (optional)
+//   - partnerCommander: map | null (optional)
 //   - mainboard: list (required, <= 500 items)
 //   - sideboard: list (optional, <= 150 items)
 //   - maybeboard: list (optional, <= 300 items)
 //   - customGroups: list (optional, <= 100 items)
 //   - versions: list (optional, <= 25 snapshots)
+//   - isPublic: bool (optional)
+//   - shareId: string (optional, <= 64 chars)
+//   - createdAt: number (optional, >= 0)
+//   - updatedAt: number (optional, >= 0)
 //   - [additional deck metadata fields]
 //
 // Collection: public_decks/{shareId}
-// Document ID: {shareId} (matches ^[A-Za-z0-9_-]{6,64}$; public get, list forbidden)
+// Document ID: {shareId} (matches ^[A-Za-z0-9_-]{6,64}$; public get, list forbidden;
+//   create/update: verified user & owner; delete: owner or admin)
 // Fields (strict allowlist):
 //   - shareId: string (required, immutable, must equal shareId)
 //   - ownerUid: string (required, immutable, must equal request.auth.uid)
@@ -55,7 +81,8 @@
 //   - Disabled (legacy v1 archive; all reads/writes denied)
 //
 // Collection: user_presence
-// Document ID: {userId} (matches authenticated user's UID; get: owner/admin, list/delete: admin)
+// Document ID: {userId} (matches authenticated user's UID; get: owner/admin, list: admin,
+//   create/update: owner, delete: owner/admin for GDPR Art. 7(3) opt-out & Art. 17 erasure)
 // Fields (strict allowlist):
 //   - uid: string (required, immutable, must equal userId)
 //   - email: string (required, <= 200 chars, matches auth token email or '' if absent)
@@ -78,7 +105,8 @@
 //   - updatedAt: number (required, within [-10m, +5m] of request.time)
 //
 // Collection: activity_logs
-// Document ID: {eventId} (matches ^[A-Za-z0-9_-]{6,80}$; read/delete: admin, create: signed-in, update: denied)
+// Document ID: {eventId} (matches ^[A-Za-z0-9_-]{6,80}$; read/delete: admin,
+//   create: verified user, update: denied)
 // Fields (append-only, strict allowlist):
 //   - id: string (required, must equal eventId)
 //   - uid: string (required, must equal request.auth.uid)
@@ -91,6 +119,7 @@
 //   - path: string (required, <= 200 chars)
 //   - sessionId: string (required, 4..80 chars)
 //   - timestamp: number (required, within [-10m, +5m] of request.time)
+//   - expireAt: timestamp (optional, TTL expiration: > request.time && <= request.time + 30d)
 //
 // ===============================================================
 
@@ -105,6 +134,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true;
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -113,9 +148,8 @@ service cloud.firestore {
       return isSignedIn()
         && 'email_verified' in request.auth.token
         && request.auth.token.email_verified == true
-        && 'email' in request.auth.token
-        && request.auth.token.email is string
-        && request.auth.token.email.lower() == 'ricfio90@gmail.com';
+        && 'admin' in request.auth.token
+        && request.auth.token.admin == true;
     }
 
     function matchesAuthEmail(email) {
@@ -154,14 +188,34 @@ service cloud.firestore {
 
     function isValidProfileMeta() {
       let data = request.resource.data;
-      return data.keys().size() <= 30
+      return data.keys().hasOnly([
+          'displayName',
+          'nicknameConfirmed',
+          'email',
+          'albums',
+          'wishlists',
+          'deckFolders',
+          'valueHistory',
+          'matchHistory',
+          'priceSettings',
+          'telemetryConsent',
+          'telemetryConsentUpdatedAt',
+          'migratedFromV1',
+          'updatedAt'
+        ])
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && (!('nicknameConfirmed' in data) || data.nicknameConfirmed is bool)
         && (!('email' in data) || (data.email is string && data.email.size() <= 200))
         && (!('albums' in data) || (data.albums is list && data.albums.size() <= 100))
         && (!('wishlists' in data) || (data.wishlists is list && data.wishlists.size() <= 100))
         && (!('deckFolders' in data) || (data.deckFolders is list && data.deckFolders.size() <= 100))
         && (!('valueHistory' in data) || (data.valueHistory is list && data.valueHistory.size() <= 365))
-        && (!('matchHistory' in data) || (data.matchHistory is list && data.matchHistory.size() <= 250));
+        && (!('matchHistory' in data) || (data.matchHistory is list && data.matchHistory.size() <= 250))
+        && (!('priceSettings' in data) || (data.priceSettings is map && data.priceSettings.keys().size() <= 10))
+        && (!('telemetryConsent' in data) || data.telemetryConsent is bool)
+        && (!('telemetryConsentUpdatedAt' in data) || (data.telemetryConsentUpdatedAt is number && data.telemetryConsentUpdatedAt >= 0))
+        && (!('migratedFromV1' in data) || data.migratedFromV1 is bool)
+        && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
     }
 
     function isValidVaultCardItem() {
@@ -174,7 +228,15 @@ service cloud.firestore {
         && data.qty is int
         && data.qty >= 1
         && data.qty <= 9999
-        && (!('priceEur' in data) || (data.priceEur is number && data.priceEur >= 0 && data.priceEur <= 10000000));
+        && (!('priceEur' in data) || (data.priceEur is number && data.priceEur >= 0 && data.priceEur <= 10000000))
+        && (!('initialPrice' in data) || (data.initialPrice is number && data.initialPrice >= 0 && data.initialPrice <= 10000000))
+        && (!('previousPriceEur' in data) || (data.previousPriceEur is number && data.previousPriceEur >= 0 && data.previousPriceEur <= 10000000))
+        && (!('targetPriceEur' in data) || (data.targetPriceEur is number && data.targetPriceEur >= 0 && data.targetPriceEur <= 10000000))
+        && (!('foil' in data) || data.foil is bool)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 50))
+        && (!('addedAt' in data) || (data.addedAt is number && data.addedAt >= 0))
+        && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
     }
 
     function isValidDeck() {
@@ -186,12 +248,20 @@ service cloud.firestore {
         && data.name.size() <= 150
         && (!('format' in data) || (data.format is string && data.format.size() <= 40))
         && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
+        && (!('coverImage' in data) || isValidOptionalHttpUrl(data.coverImage, 500))
+        && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
+        && (!('commander' in data) || data.commander == null || data.commander is map)
+        && (!('partnerCommander' in data) || data.partnerCommander == null || data.partnerCommander is map)
         && data.mainboard is list
         && data.mainboard.size() <= 500
         && (!('sideboard' in data) || (data.sideboard is list && data.sideboard.size() <= 150))
         && (!('maybeboard' in data) || (data.maybeboard is list && data.maybeboard.size() <= 300))
         && (!('customGroups' in data) || (data.customGroups is list && data.customGroups.size() <= 100))
-        && (!('versions' in data) || (data.versions is list && data.versions.size() <= 25));
+        && (!('versions' in data) || (data.versions is list && data.versions.size() <= 25))
+        && (!('isPublic' in data) || data.isPublic is bool)
+        && (!('shareId' in data) || (data.shareId is string && data.shareId.size() <= 64))
+        && (!('createdAt' in data) || (data.createdAt is number && data.createdAt >= 0))
+        && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
     }
 
     function isValidUserPresence(userId) {
@@ -286,7 +356,8 @@ service cloud.firestore {
           'detail',
           'path',
           'sessionId',
-          'timestamp'
+          'timestamp',
+          'expireAt'
         ])
         && data.keys().hasAll([
           'id',
@@ -332,7 +403,12 @@ service cloud.firestore {
         && data.sessionId is string
         && data.sessionId.size() >= 4
         && data.sessionId.size() <= 80
-        && isRecentMillis(data.timestamp);
+        && isRecentMillis(data.timestamp)
+        && (!('expireAt' in data) || (
+          data.expireAt is timestamp
+          && data.expireAt > request.time
+          && data.expireAt <= request.time + duration.value(30, 'd')
+        ));
     }
 
     function validPublicSharePayload(shareId) {
@@ -400,24 +476,22 @@ service cloud.firestore {
     match /users/{userId}/meta/profile {
       allow read: if isOwner(userId);
       allow create, update: if isOwner(userId) && isValidProfileMeta();
+      allow delete: if isOwner(userId);
     }
 
     match /users/{userId}/cards/{cardId} {
-      allow read: if isOwner(userId);
+      allow read, delete: if isOwner(userId);
       allow create, update: if isOwner(userId) && isValidVaultCardItem();
-      allow delete: if isOwner(userId);
     }
 
     match /users/{userId}/wishlist/{itemId} {
-      allow read: if isOwner(userId);
+      allow read, delete: if isOwner(userId);
       allow create, update: if isOwner(userId) && isValidVaultCardItem();
-      allow delete: if isOwner(userId);
     }
 
     match /users/{userId}/decks/{deckId} {
-      allow read: if isOwner(userId);
+      allow read, delete: if isOwner(userId);
       allow create, update: if isOwner(userId) && isValidDeck();
-      allow delete: if isOwner(userId);
     }
 
     // Mazzi condivisi pubblicamente tramite link /share/{shareId}
@@ -425,19 +499,18 @@ service cloud.firestore {
     match /public_decks/{shareId} {
       allow get: if true;
       allow list: if false;
-      allow create: if isSignedIn() && validPublicSharePayload(shareId);
-      allow update: if isSignedIn()
+      allow create: if isVerifiedUser() && validPublicSharePayload(shareId);
+      allow update: if isVerifiedUser()
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.shareId == resource.data.shareId
         && validPublicSharePayload(shareId);
-      allow delete: if isSignedIn()
-        && (resource == null || resource.data.ownerUid == request.auth.uid);
+      allow delete: if (isSignedIn()
+        && (resource == null || resource.data.ownerUid == request.auth.uid))
+        || isAdmin();
     }
 
     // Archivio legacy v1 disabilitato per prevenire esposizione cross-utente.
-    // Se fosse necessaria una migrazione futura, sostituire `false` con:
-    // `request.auth != null && request.auth.uid == '<TUO_UID_PROPRIETARIO>'` solo su `allow get`.
     match /artifacts/{appId}/public/data/{document=**} {
       allow read, write: if false;
     }
@@ -454,15 +527,14 @@ service cloud.firestore {
           || request.resource.data.sessionStartedAt == resource.data.sessionStartedAt
         )
         && isValidUserPresence(userId);
-      allow delete: if isAdmin();
+      allow delete: if isOwner(userId) || isAdmin();
     }
 
     // Feed append-only delle attività utente per la dashboard admin live
     match /activity_logs/{eventId} {
-      allow read: if isAdmin();
-      allow create: if isSignedIn() && isValidActivityLog(eventId);
+      allow read, delete: if isAdmin();
+      allow create: if isVerifiedUser() && isValidActivityLog(eventId);
       allow update: if false;
-      allow delete: if isAdmin();
     }
 
     // Default deny for all unspecified paths

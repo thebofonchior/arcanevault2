@@ -368,7 +368,7 @@ export const WishlistPage: React.FC = () => {
                     <a
                       href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       aria-label={`Cerca ${item.name} su Cardmarket`}
                       title="Cerca su Cardmarket"
                       className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-blue-500/15 text-blue-300 hover:bg-blue-500/25"

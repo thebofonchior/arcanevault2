@@ -530,7 +530,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
           className="overflow-x-auto max-h-[460px] mobile-tablet:max-h-none av-table-scroll"
         >
           <table className="w-full text-xs text-left">
-            <thead className="border-b border-slate-800 text-slate-400 sticky top-0 bg-[#121521]">
+            <thead className="border-b border-slate-800 text-slate-400 sticky top-0 z-[4] bg-[#121521]">
               <tr>
                 <th className="py-2 pr-2 whitespace-nowrap">Qtà</th>
                 <th className="py-2 px-2 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>
@@ -550,8 +550,8 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                 </tr>
               ) : (
                 filteredRows.map((r) => {
-                  const frontCost = (r.manaCost || '').split('//')[0];
-                  const costTokens = (frontCost.match(/\{([^}]+)\}/g) || []).map((t) =>
+                  const fullCost = r.manaCost || '';
+                  const costTokens = (fullCost.match(/\{([^}]+)\}/g) || []).map((t) =>
                     t.slice(1, -1).toUpperCase()
                   );
                   const hasStrictColorOrHybrid = (sym: 'W' | 'U' | 'B' | 'R' | 'G' | 'C') =>
@@ -626,7 +626,9 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
                               );
                             })}
                           {r.pips.C > 0 && (() => {
-                            const realC = Math.round(report.landSources.C || 0);
+                            const realC = Math.round(
+                              (report.landSources.C || 0) + (includeNonLandRamp ? report.nonLandManaProducers || 0 : 0)
+                            );
                             const recC = karstenForC(r.pips.C, r.turnToCast);
                             const optionalOnly = !hasStrictColorOrHybrid('C');
                             const okC = optionalOnly || realC >= recC;

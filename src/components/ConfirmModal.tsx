@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 interface ConfirmModalProps {
   open: boolean;
@@ -23,7 +24,9 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) {
@@ -61,7 +64,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       }}
       className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 av-modal-panel">
+      <div ref={panelRef} tabIndex={-1} className="vault-panel max-w-md w-full rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div

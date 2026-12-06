@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { isAdminEmail, isAdminUser } from '../src/lib/adminConfig';
+import { checkIsAdminUser, isAdminClaims, isAdminEmail, isAdminUser } from '../src/lib/adminConfig';
 import {
   PRESENCE_OFFLINE_THRESHOLD_MS,
   buildSafeActivityPayload,
@@ -55,23 +55,39 @@ const ACTIVITY_REQUIRED_KEYS = [
   'timestamp',
 ];
 
-const ACTIVITY_ALLOWED_KEYS = new Set([...ACTIVITY_REQUIRED_KEYS, 'detail']);
+const ACTIVITY_ALLOWED_KEYS = new Set([...ACTIVITY_REQUIRED_KEYS, 'detail', 'expireAt']);
 
 describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
-  it('authorizes only verified admin email (case-insensitive) and blocks unverified/other accounts', () => {
-    assert.equal(isAdminEmail('ricfio90@gmail.com'), true);
-    assert.equal(isAdminEmail('RICFIO90@GMAIL.COM'), true);
+  it('authorizes admin strictly via verified Custom Claims without hardcoded personal emails', async () => {
+    // Zero personal emails hardcoded by default
+    assert.equal(isAdminEmail('ricfio90@gmail.com'), false);
     assert.equal(isAdminEmail('other@gmail.com'), false);
     assert.equal(isAdminEmail(null), false);
 
-    assert.equal(isAdminUser({ email: 'ricfio90@gmail.com', emailVerified: true }), true);
-    assert.equal(isAdminUser({ email: 'RICFIO90@gmail.com', emailVerified: true }), true);
-    assert.equal(isAdminUser({ email: 'ricfio90@gmail.com', emailVerified: false }), false);
+    assert.equal(isAdminClaims({ admin: true }), true);
+    assert.equal(isAdminClaims({ admin: false }), false);
+    assert.equal(isAdminClaims(null), false);
+
+    assert.equal(isAdminUser({ email: 'admin@example.com', emailVerified: true, adminClaim: true }), true);
+    assert.equal(isAdminUser({ email: 'admin@example.com', emailVerified: false, adminClaim: true }), false);
     assert.equal(isAdminUser({ email: 'someone@gmail.com', emailVerified: true }), false);
     assert.equal(isAdminUser(null), false);
+
+    const mockAdminUser = {
+      email: 'admin@example.com',
+      emailVerified: true,
+      getIdTokenResult: async () => ({ claims: { admin: true } }),
+    } as never;
+    const mockRegularUser = {
+      email: 'user@example.com',
+      emailVerified: true,
+      getIdTokenResult: async () => ({ claims: {} }),
+    } as never;
+    assert.equal(await checkIsAdminUser(mockAdminUser), true);
+    assert.equal(await checkIsAdminUser(mockRegularUser), false);
   });
 
-  it('describes app routes and resolves deck name & format for /decks/:deckId', () => {
+  it('describes app routes with GDPR data minimization (redacts private deck names on /decks/:deckId)', () => {
     const decks = [{ id: 'deck_atraxa', name: 'Atraxa Superfriends', format: 'Commander' }];
 
     assert.equal(describeRoute('/', decks).section, 'Home');
@@ -79,8 +95,9 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
     assert.equal(describeRoute('/decks/ai-builder', decks).section, 'AI Deck Builder');
 
     const detail = describeRoute('/decks/deck_atraxa', decks);
-    assert.equal(detail.section, 'Mazzo: Atraxa Superfriends');
-    assert.equal(detail.detail, 'Sta visualizzando mazzo Commander');
+    assert.equal(detail.section, 'Dettaglio Mazzo');
+    assert.equal(detail.detail, 'Editor mazzo (Commander)');
+    assert.equal(detail.section.includes('Atraxa'), false);
 
     assert.equal(describeRoute('/search', decks).section, 'Ricerca Scryfall');
     assert.equal(describeRoute('/companion', decks).section, 'Companion');
@@ -110,14 +127,14 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
     );
   });
 
-  it('builds presence payloads strictly matching firestore.rules schema, clamping lengths/numbers and stripping unsafe URLs', () => {
+  it('builds presence payloads strictly matching firestore.rules schema, clamping lengths/numbers and enforcing HTTPS photoUrl', () => {
     const payload = stripUndefined(
       buildSafePresencePayload(
         {
           uid: 'uid_123',
           email: 'player@example.com',
           displayName: 'A'.repeat(180),
-          photoUrl: 'javascript:alert(1)',
+          photoUrl: 'http://insecure.example/avatar.png',
           status: 'online',
           currentPath: '/' + 'x'.repeat(260),
           currentSection: 'S'.repeat(220),
@@ -152,7 +169,7 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
     assert.ok(payload.sessionId.length >= 4 && payload.sessionId.length <= 80);
   });
 
-  it('builds activity log payloads strictly matching firestore.rules schema and ID regex', () => {
+  it('builds activity log payloads strictly matching firestore.rules schema, TTL expireAt, and ID regex', () => {
     const payload = stripUndefined(
       buildSafeActivityPayload(
         {
@@ -179,9 +196,12 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
       assert.ok(ACTIVITY_ALLOWED_KEYS.has(key), `Unexpected activity key: ${key}`);
     }
 
+    assert.equal(payload.path, '/decks/[redacted]');
     assert.equal(payload.summary.length, 250);
     assert.equal(payload.detail?.length, 300);
     assert.ok(payload.timestamp > 0);
+    assert.ok(payload.expireAt instanceof Date);
+    assert.ok(payload.expireAt.getTime() > payload.timestamp);
   });
 
   it('formats Italian relative timestamps, session durations, and device types cleanly', () => {

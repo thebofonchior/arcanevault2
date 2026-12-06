@@ -30,11 +30,19 @@
 
 @layer base {
   html, body {
+    color-scheme: dark;
     background-color: #0a0b10;
     color: #e2e8f0;
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     min-height: 100vh;
+    scrollbar-color: #2a3046 #0d0f17;
+    scrollbar-width: thin;
+  }
+
+  :focus-visible {
+    outline: 2px solid #818cf8;
+    outline-offset: 2px;
   }
 
   ::-webkit-scrollbar {
@@ -50,6 +58,15 @@
   }
   ::-webkit-scrollbar-thumb:hover {
     background: #434d70;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -252,7 +269,7 @@ dialog.av-drawer::backdrop {
 .av-drawer-sheet {
   display: flex;
   flex-direction: column;
-  height: 100svh;
+  height: 100dvh;
   max-height: 100dvh;
   background: linear-gradient(180deg, rgba(16, 19, 30, 0.99) 0%, rgba(10, 11, 16, 0.99) 100%);
   border-left: 1px solid rgba(148, 163, 184, 0.16);
@@ -391,10 +408,14 @@ dialog.av-drawer::backdrop {
   @supports (animation-timeline: scroll()) {
     .av-scroll-tabs {
       --av-fade-size: 1.75rem;
-      mask:
-        linear-gradient(black, black) no-clip subtract,
-        linear-gradient(to right, black, transparent) 0 0 / var(--av-fade-start) 100% no-repeat no-clip,
-        linear-gradient(to right, transparent, black) 100% 0 / var(--av-fade-end) 100% no-repeat no-clip;
+      mask-image:
+        linear-gradient(black, black),
+        linear-gradient(to right, black, transparent),
+        linear-gradient(to right, transparent, black);
+      mask-position: 0 0, 0 0, 100% 0;
+      mask-size: 100% 100%, var(--av-fade-start) 100%, var(--av-fade-end) 100%;
+      mask-repeat: no-repeat;
+      mask-composite: subtract, add;
       animation: av-reveal-fade-start linear both, av-hide-fade-end linear both;
       animation-timeline: scroll(self inline);
       animation-range: 0 var(--av-fade-size), calc(100% - var(--av-fade-size)) 100%;

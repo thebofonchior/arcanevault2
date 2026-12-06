@@ -18,7 +18,11 @@ const mockUser = () => ({
 export const signInWithEmailAndPassword = async () => ({ user: mockUser() });
 export const createUserWithEmailAndPassword = async () => ({ user: mockUser() });
 export const signInWithPopup = async () => ({ user: mockUser() });
+export const signInWithRedirect = async () => {};
+export const getRedirectResult = async () => null;
 export const sendPasswordResetEmail = async () => {};
+export const sendEmailVerification = async () => {};
+export const deleteUser = async () => {};
 export const updateProfile = async () => {};
 export const signOut = async () => {};
 export const initializeFirestore = () => ({});

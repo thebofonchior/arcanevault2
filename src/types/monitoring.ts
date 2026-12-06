@@ -48,4 +48,5 @@ export interface ActivityLogRecord {
   path: string;
   sessionId: string;
   timestamp: number;
+  expireAt?: Date;
 }

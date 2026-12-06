@@ -24,10 +24,11 @@ import {
   Radio,
   MoreHorizontal,
   Wand2,
+  Shield,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { logoutUser } from '../lib/firebase';
-import { isAdminUser } from '../lib/adminConfig';
+import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import { logUserActivity, markUserOffline } from '../lib/activityTracker';
 import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -35,7 +36,9 @@ import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { CardAddModal } from './CardAddModal';
 import { CardmarketDealsModal } from './CardmarketDealsModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
+import { LegalFooter } from './LegalFooter';
 import { NicknameModal } from './NicknameModal';
+import { PrivacyAccountModal } from './PrivacyAccountModal';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, end: true },
@@ -65,11 +68,13 @@ export const Layout: React.FC = () => {
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [dealsModalOpen, setDealsModalOpen] = useState(false);
   const [editNicknameOpen, setEditNicknameOpen] = useState(false);
+  const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLDialogElement | null>(null);
   const drawerScrollerRef = useRef<HTMLDivElement | null>(null);
   const drawerSheetRef = useRef<HTMLElement | null>(null);
   const drawerOpeningRef = useRef(false);
+  const drawerTimerRef = useRef<number | null>(null);
   const { isCompactViewport } = useDeviceMode();
 
   const openDrawer = () => {
@@ -92,10 +97,22 @@ export const Layout: React.FC = () => {
         scroller.scrollTo({ left: sheet.offsetWidth, behavior: 'auto' });
       });
     });
-    window.setTimeout(() => {
+    if (drawerTimerRef.current !== null) {
+      window.clearTimeout(drawerTimerRef.current);
+    }
+    drawerTimerRef.current = window.setTimeout(() => {
       drawerOpeningRef.current = false;
+      drawerTimerRef.current = null;
     }, 400);
   };
+
+  useEffect(() => {
+    return () => {
+      if (drawerTimerRef.current !== null) {
+        window.clearTimeout(drawerTimerRef.current);
+      }
+    };
+  }, []);
 
   const closeDrawer = (instant = false) => {
     const dialog = drawerRef.current;
@@ -204,9 +221,10 @@ export const Layout: React.FC = () => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], .fixed.inset-0.z-50')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"], .fixed.inset-0.z-50')) return;
       const input = document.querySelector<HTMLInputElement>('main input[type="text"], main input[type="search"]');
       if (input) {
         e.preventDefault();
@@ -219,7 +237,27 @@ export const Layout: React.FC = () => {
   }, []);
 
   const addToast = useVaultStore((s) => s.addToast);
-  const isAdmin = !isDemo && isAdminUser(user);
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => !isDemo && isAdminUser(user));
+
+  useEffect(() => {
+    let alive = true;
+    if (isDemo || !user) {
+      setIsAdmin(false);
+      return;
+    }
+    checkIsAdminUser(user)
+      .then((ok) => {
+        if (alive) setIsAdmin(ok);
+      })
+      .catch(() => {
+        if (alive) setIsAdmin(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isDemo, user]);
+
+  const unverifiedEmail = !isDemo && Boolean(user) && !user?.emailVerified;
 
   const navItems = useMemo(
     () =>
@@ -297,14 +335,14 @@ export const Layout: React.FC = () => {
           </div>
 
           {/* Desktop Nav */}
-          <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 min-w-0 touch-device:overflow-x-auto touch-device:py-1">
+          <nav className="hidden lg:flex items-center gap-0.5 2xl:gap-1 min-w-0 overflow-x-auto py-1">
             {navItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `px-2 xl:px-3 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] xl:text-xs font-semibold flex items-center gap-1 xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                  `px-2 2xl:px-3 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
                     isActive
                       ? to === '/admin'
                         ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
@@ -322,7 +360,7 @@ export const Layout: React.FC = () => {
           </nav>
 
           {/* Actions */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
             <div
               title={
                 syncStatus === 'demo'
@@ -449,7 +487,8 @@ export const Layout: React.FC = () => {
                           <a
                             href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
+                            aria-label={`Apri ${item.name} su Cardmarket`}
                             className="p-1.5 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 shrink-0"
                             title="Apri su Cardmarket"
                           >
@@ -493,6 +532,19 @@ export const Layout: React.FC = () => {
               <span className="hidden sm:inline">
                 {defaultAddTarget === 'wishlist' ? 'Wishlist' : 'Carta'}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPrivacyModalOpen(true)}
+              aria-label="Impostazioni Account e Privacy"
+              title={unverifiedEmail ? 'Account & Privacy — Verifica email consigliata' : 'Account & Privacy'}
+              className="relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-sm:hidden"
+            >
+              <Shield className="w-4 h-4" />
+              {unverifiedEmail && (
+                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 border border-[#0d0f17]" aria-hidden="true" />
+              )}
             </button>
 
             <button
@@ -667,6 +719,22 @@ export const Layout: React.FC = () => {
                 type="button"
                 onClick={() => {
                   closeDrawer(true);
+                  setPrivacyModalOpen(true);
+                }}
+                className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/40 text-slate-200 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Shield className="w-4 h-4 text-indigo-300" />
+                <span>Account &amp; Privacy</span>
+                {unverifiedEmail && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                    Verifica email
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeDrawer(true);
                   handleLogout();
                 }}
                 className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
@@ -685,18 +753,24 @@ export const Layout: React.FC = () => {
           <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2 no-print">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              <strong>Errore Firebase:</strong> {syncError} — verifica le regole in <code>firestore.rules</code> su Firebase Console.
+              <strong>Errore sincronizzazione Cloud:</strong> {syncError}. Controlla la connessione o ricarica la pagina.
             </span>
           </div>
         )}
 
         {/* Persistent Global 5-Card KPI Bar (hidden on Companion tabletop and Admin dashboard for max vertical room) */}
-        {location.pathname !== '/companion' && location.pathname !== '/admin' && <GlobalKpiBar />}
+        {location.pathname !== '/companion' && location.pathname !== '/admin' && (
+          <GlobalKpiBar onOpenDeals={() => setDealsModalOpen(true)} />
+        )}
 
         <ActivityPresenceTracker />
 
         <Outlet />
       </main>
+
+      {location.pathname !== '/companion' && (
+        <LegalFooter onOpenPrivacySettings={() => setPrivacyModalOpen(true)} />
+      )}
 
       {/* Fixed Bottom Navigation Bar (mobile & portrait tablet < 1024px only; never rendered on PC desktop) */}
       <nav
@@ -770,6 +844,11 @@ export const Layout: React.FC = () => {
         isFirstLogin={needsFirstNickname}
         onSave={setNickname}
         onClose={() => setEditNicknameOpen(false)}
+      />
+
+      <PrivacyAccountModal
+        open={privacyModalOpen}
+        onClose={() => setPrivacyModalOpen(false)}
       />
     </div>
   );

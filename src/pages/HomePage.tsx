@@ -20,6 +20,7 @@ import {
   buildEdhrecUrl,
   computePriceDelta,
   formatEur,
+  generateId,
   getCardImageUrl,
   getFallbackCardSvg,
   handleCardImgError,
@@ -48,7 +49,6 @@ import { ColorIdentityPips, ManaCost, OracleText } from '../components/ManaSymbo
 import { CardDetailModal } from '../components/CardDetailModal';
 import { CardAddModal } from '../components/CardAddModal';
 import type { WishlistRecord } from '../types/mtg';
-import { generateId } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 export const HomePage: React.FC = () => {
@@ -82,14 +82,29 @@ export const HomePage: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
-    loadDailyCardPool(priceSettings).then((pool) => alive && setCardPool(pool));
-    loadDailyComboPool().then((pool) => alive && setComboPool(pool));
+    loadDailyCardPool(priceSettings)
+      .then((pool) => {
+        if (alive) setCardPool(pool);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
     // Re-load daily card pricing only when pricing source/rate changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [priceSettings.priceSource, priceSettings.usdToEurRate]);
+
+  useEffect(() => {
+    let alive = true;
+    loadDailyComboPool()
+      .then((pool) => {
+        if (alive) setComboPool(pool);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const dailyCard = useMemo(() => pickDailyCard(cardPool, cardOffset), [cardPool, cardOffset]);
   const rawCombo = useMemo(() => pickDailyCombo(comboPool, comboOffset), [comboPool, comboOffset]);
@@ -106,6 +121,7 @@ export const HomePage: React.FC = () => {
       .then((hydrated) => {
         if (alive) setActiveCombo(hydrated);
       })
+      .catch(() => {})
       .finally(() => {
         if (alive) setHydratingCombo(false);
       });
@@ -312,10 +328,20 @@ export const HomePage: React.FC = () => {
     if (!comboStats.missing.length || addingComboBusy || hydratingCombo) return;
     setAddingComboBusy(true);
     try {
-      const existingWishNames = new Set(wishlist.map((w) => normalizeCardName(w.name)));
-      const toAdd = comboStats.missing.filter(
-        (c) => !existingWishNames.has(normalizeCardName(c.name))
-      );
+      const existingWishNames = new Set<string>();
+      for (const w of wishlist) {
+        const k = normalizeCardName(w.name);
+        existingWishNames.add(k);
+        if (k.includes('//')) {
+          const front = k.split('//')[0].trim();
+          if (front) existingWishNames.add(front);
+        }
+      }
+      const toAdd = comboStats.missing.filter((c) => {
+        const k = normalizeCardName(c.name);
+        const front = k.includes('//') ? k.split('//')[0].trim() : k;
+        return !existingWishNames.has(k) && !existingWishNames.has(front);
+      });
       if (toAdd.length === 0) {
         addToast('Tutte le carte mancanti di questa combo sono già nella tua Wishlist!', 'info');
         return;
@@ -628,11 +654,12 @@ export const HomePage: React.FC = () => {
                 >
                   <img
                     src={
-                      dailyCardFlipped && dailyCard.imageBack
-                        ? dailyCard.imageBack
-                        : dailyCard.image || getFallbackCardSvg(dailyCard.name)
+                      dailyCardFlipped && sanitizeExternalUrl(dailyCard.imageBack)
+                        ? sanitizeExternalUrl(dailyCard.imageBack)
+                        : sanitizeExternalUrl(dailyCard.image) || getFallbackCardSvg(dailyCard.name)
                     }
                     alt={dailyCard.name}
+                    referrerPolicy="no-referrer"
                     onError={(e) => handleCardImgError(e, dailyCard.name, dailyCard.id)}
                     className="w-full aspect-[5/7] object-cover rounded-xl shadow-2xl border border-slate-700/80 group-hover:scale-[1.02] transition"
                   />
@@ -715,7 +742,7 @@ export const HomePage: React.FC = () => {
                   <a
                     href={buildEdhrecUrl(dailyCard.name)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
                   >
                     EDHREC <ExternalLink className="w-3 h-3" />
@@ -723,7 +750,7 @@ export const HomePage: React.FC = () => {
                   <a
                     href={buildCardmarketSearchUrl(dailyCard.name)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
                   >
                     MKM <ExternalLink className="w-3 h-3" />
@@ -800,8 +827,9 @@ export const HomePage: React.FC = () => {
                     >
                       <div className="relative w-full">
                         <img
-                          src={cc.image || getFallbackCardSvg(cc.name)}
+                          src={sanitizeExternalUrl(cc.image) || getFallbackCardSvg(cc.name)}
                           alt={cc.name}
+                          referrerPolicy="no-referrer"
                           onError={(e) => handleCardImgError(e, cc.name, cc.scryfallId)}
                           className={`w-full aspect-[5/7] object-cover rounded-lg shadow ${
                             hydratingCombo && !cc.image ? 'opacity-60 animate-pulse' : ''
@@ -881,7 +909,7 @@ export const HomePage: React.FC = () => {
                   <a
                     href={buildEdhrecCombosUrl(activeCombo.identity)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-indigo-300 hover:underline flex items-center gap-1 mobile-tablet:py-1.5 mobile-tablet:px-1"
                   >
                     EDHREC Combos <ExternalLink className="w-3 h-3" />
@@ -890,7 +918,7 @@ export const HomePage: React.FC = () => {
                     <a
                       href={sanitizeExternalUrl(activeCombo.url)!}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="text-purple-300 hover:underline flex items-center gap-1 mobile-tablet:py-1.5 mobile-tablet:px-1"
                     >
                       Spellbook <ExternalLink className="w-3 h-3" />

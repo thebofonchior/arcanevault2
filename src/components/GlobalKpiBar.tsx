@@ -9,7 +9,11 @@ import { CardmarketDealsModal } from './CardmarketDealsModal';
 const AUTO_SYNC_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const AUTO_SYNC_RETRY_BACKOFF_MS = 10 * 60 * 1000; // 10 min backoff on failure
 
-export const GlobalKpiBar: React.FC = () => {
+interface GlobalKpiBarProps {
+  onOpenDeals?: () => void;
+}
+
+export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
   const decks = useVaultStore((s) => s.decks);
@@ -32,12 +36,27 @@ export const GlobalKpiBar: React.FC = () => {
     runGlobalPriceSync,
   });
 
-  autoSyncStateRef.current = {
-    hasItems: collection.length > 0 || wishlist.length > 0 || decks.length > 0,
-    autoSyncEnabled: Boolean(priceSettings.autoSyncEnabled),
-    lastSyncedAt: priceSettings.lastSyncedAt || 0,
+  useEffect(() => {
+    autoSyncStateRef.current = {
+      hasItems: collection.length > 0 || wishlist.length > 0 || decks.length > 0,
+      autoSyncEnabled: Boolean(priceSettings.autoSyncEnabled),
+      lastSyncedAt: priceSettings.lastSyncedAt || 0,
+      priceSyncRunning,
+      runGlobalPriceSync,
+    };
+  }, [
+    collection.length,
+    wishlist.length,
+    decks.length,
+    priceSettings.autoSyncEnabled,
+    priceSettings.lastSyncedAt,
     priceSyncRunning,
     runGlobalPriceSync,
+  ]);
+
+  const handleOpenDeals = () => {
+    if (onOpenDeals) onOpenDeals();
+    else setDealsModalOpen(true);
   };
 
   // Refresh countdown clock immediately whenever a sync completes so it doesn't show "2h 1m"
@@ -230,7 +249,7 @@ export const GlobalKpiBar: React.FC = () => {
                   </span>
                   <button
                     type="button"
-                    onClick={() => setDealsModalOpen(true)}
+                    onClick={handleOpenDeals}
                     className="px-2 py-1 rounded-lg bg-amber-500/15 text-[11px] text-amber-300 font-semibold cursor-pointer"
                   >
                     Vedi tutte ↗
@@ -243,7 +262,7 @@ export const GlobalKpiBar: React.FC = () => {
                         key={d.id}
                         href={sanitizeExternalUrl(d.cardmarketUrl) || buildCardmarketSearchUrl(d.name, d.setName)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="flex items-center justify-between gap-1.5 py-1 text-[11px] rounded hover:bg-white/5"
                       >
                         <span className="text-slate-200 truncate">{d.name}</span>
@@ -346,7 +365,7 @@ export const GlobalKpiBar: React.FC = () => {
             </span>
             <button
               type="button"
-              onClick={() => setDealsModalOpen(true)}
+              onClick={handleOpenDeals}
               className="text-[10px] text-amber-300 hover:underline font-semibold cursor-pointer touch-device:px-2 touch-device:py-1 touch-device:rounded-lg touch-device:bg-amber-500/10"
             >
               Vedi tutte ↗
@@ -367,7 +386,7 @@ export const GlobalKpiBar: React.FC = () => {
                     <a
                       href={sanitizeExternalUrl(d.cardmarketUrl) || buildCardmarketSearchUrl(d.name, d.setName)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       aria-label={`Apri ${d.name} su Cardmarket`}
                       className="text-blue-300 hover:text-blue-200 touch-device:p-1.5"
                     >
@@ -423,7 +442,9 @@ export const GlobalKpiBar: React.FC = () => {
       )}
 
       <PriceSourceModal open={priceModalOpen} onClose={() => setPriceModalOpen(false)} />
-      <CardmarketDealsModal open={dealsModalOpen} onClose={() => setDealsModalOpen(false)} />
+      {!onOpenDeals && (
+        <CardmarketDealsModal open={dealsModalOpen} onClose={() => setDealsModalOpen(false)} />
+      )}
     </>
   );
 };

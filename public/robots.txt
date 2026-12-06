@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /api/
+
+Sitemap: https://arcanevault2.arcanevault-app.workers.dev/sitemap.xml

@@ -111,7 +111,7 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
           <a
             href={scryfallSearchUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="text-[11px] text-indigo-300 hover:text-indigo-200 inline-flex items-center gap-1 shrink-0 mobile-tablet:py-1.5 mobile-tablet:px-2"
           >
             Scryfall <ExternalLink className="w-3 h-3" />

@@ -198,7 +198,7 @@ const LOCAL_CURATED_COMBOS: CuratedLocalCombo[] = [
   { id: 'loc_karmic_reveillark', cards: ['Karmic Guide', 'Reveillark', 'Viscera Seer'], identity: ['W', 'B'], results: ['ETB infiniti', 'Scry infinito'], bracketTag: 'E', steps: 'Sacrifica Karmic Guide e poi Reveillark: Reveillark riporta Karmic Guide, che riporta Reveillark in loop infinito.' },
   { id: 'loc_heliod_triskelion', cards: ['Heliod, Sun-Crowned', 'Triskelion'], identity: ['W'], results: ['Danni infiniti', 'Punti vita infiniti'], manaNeeded: '{1}{W}', bracketTag: 'S', steps: 'Dai Legame Vitale a Triskelion con Heliod: ogni segnalino rimosso per fare 1 danno fa guadagnare 1 vita e rimette un segnalino +1/+1.' },
   { id: 'loc_chatterfang_pitiless', cards: ['Chatterfang, Squirrel General', 'Pitiless Plunderer'], identity: ['B', 'G'], results: ['Tesori infiniti', 'Pedine Scoiattolo infinite', 'Rimozione infinita'], manaNeeded: '{B}', bracketTag: 'S', steps: 'Sacrifica uno Scoiattolo con Chatterfang: Pitiless Plunderer crea un Tesoro e Chatterfang crea un nuovo Scoiattolo.' },
-  { id: 'loc_marath_ashnod', cards: ['Ghave, Guru of Spores', "Ashnod's Altar", 'Hardened Scales'], identity: ['W', 'B', 'G'], results: ['Mana infinito', 'Pedine infinite', 'Segnalini +1/+1 infiniti'], bracketTag: 'E', steps: 'Crea un Saproling con Ghave, sacrificalo ad Ashnod’s Altar per {2}, rimetti segnalini su Ghave potenziati da Hardened Scales.' },
+  { id: 'loc_ghave_ashnod', cards: ['Ghave, Guru of Spores', "Ashnod's Altar", 'Hardened Scales'], identity: ['W', 'B', 'G'], results: ['Trigger ETB/morte infiniti', 'Sacrifici infiniti'], bracketTag: 'E', steps: 'Crea un Saproling con Ghave, sacrificalo ad Ashnod’s Altar per {2} e paga {1} + {1} per riattivare in loop neutro ETB/morte (con un pay-off come Blood Artist vince sul colpo).' },
   { id: 'loc_bolas_top_aetherflux', cards: ["Bolas's Citadel", "Sensei's Divining Top", 'Aetherflux Reservoir'], identity: ['B'], results: ['Pesca infinita', 'Punti vita infiniti', 'Danni infiniti'], bracketTag: 'P', steps: "Attiva Top per pescare e metterlo in cima al mazzo, rilancialo dalla cima con Bolas's Citadel pagando 1 vita mentre Aetherflux guadagna vita esponenziale." },
   { id: 'loc_curio_cloudstone', cards: ['Worldgorger Dragon', 'Animate Dead'], identity: ['B', 'R'], results: ['Mana infinito', 'ETB infiniti'], bracketTag: 'R', steps: 'Rianima Worldgorger Dragon con Animate Dead: esilia tutti gli altri permanenti incluso Animate Dead, il Drago muore e tutto rientra stappato in loop.' },
   { id: 'loc_god_helm', cards: ['Godo, Bandit Warlord', 'Helm of the Host'], identity: ['R'], results: ['Fasi di combattimento infinite'], manaNeeded: '{5}', bracketTag: 'R', steps: 'Equipaggia Helm of the Host su Godo: ogni combattimento crea una copia di Godo che genera una nuova fase di combattimento.' },
@@ -282,13 +282,18 @@ export function getDeckComboSignature(deck: DeckRecord): string {
   const parts = [
     deck.commander ? `C:${normalizeCardName(deck.commander.name)}` : '',
     deck.partnerCommander ? `P:${normalizeCardName(deck.partnerCommander.name)}` : '',
-    ...deck.mainboard.map((c) => normalizeCardName(c.name)).sort(),
+    ...deck.mainboard.map((c) => `${normalizeCardName(c.name)}#${c.qty || 1}`).sort(),
   ].filter(Boolean);
   return `${deck.id}|${parts.join('|')}`;
 }
 
-const DEFAULT_CLOUDFLARE_SPELLBOOK_PROXY =
-  'https://arcanevault2.ricfio90.workers.dev/api/spellbook/find-my-combos/';
+export function clearPersistedBracketCombos(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(BRACKET_COMBOS_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 function normalizeProxyEndpoint(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -306,6 +311,7 @@ function normalizeProxyEndpoint(rawUrl: string): string {
 
 export function getSpellbookEndpoints(): Array<{ url: string; usingProxy: boolean }> {
   const envProxy = (import.meta.env.VITE_SPELLBOOK_PROXY_URL as string | undefined)?.trim();
+  const envApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
   const list: Array<{ url: string; usingProxy: boolean }> = [];
   const seen = new Set<string>();
   const origin =
@@ -328,14 +334,10 @@ export function getSpellbookEndpoints(): Array<{ url: string; usingProxy: boolea
   if (envProxy) {
     push(normalizeProxyEndpoint(envProxy), true);
   }
-  const onFirebaseHosting = Boolean(origin && /\.web\.app$|\.firebaseapp\.com$/i.test(origin));
-  if (onFirebaseHosting) {
-    push(DEFAULT_CLOUDFLARE_SPELLBOOK_PROXY, true);
-    push('/api/spellbook/find-my-combos/', true);
-  } else {
-    push('/api/spellbook/find-my-combos/', true);
-    push(DEFAULT_CLOUDFLARE_SPELLBOOK_PROXY, true);
+  if (envApiBase) {
+    push(`${envApiBase.replace(/\/+$/, '')}/api/spellbook/find-my-combos/`, true);
   }
+  push('/api/spellbook/find-my-combos/', true);
   push('https://backend.commanderspellbook.com/find-my-combos/', false);
   return list;
 }
@@ -594,6 +596,10 @@ export async function findDeckCombosSpellbook(
       }
     }
 
+    if (scanGeneration.get(sig) === myGen && !scanCache.has(sig)) {
+      scanGeneration.delete(sig);
+    }
+
     const proxyMsg = (lastProxyFailure?.error as Error)?.message || '';
     const msg = (lastError as Error)?.message || '';
     const effectiveMsg = proxyMsg.startsWith('HTTP_') ? proxyMsg : msg;
@@ -602,7 +608,7 @@ export async function findDeckCombosSpellbook(
     const isInvalidContentType = effectiveMsg === 'INVALID_CONTENT_TYPE';
     const isCorsLikely = !isHttpError && !isInvalidContentType && !lastUsingProxy;
     const notice = isCorsLikely
-      ? `Commander Spellbook blocca le richieste dirette da questo dominio online per policy CORS (autorizza solo localhost). Mostro le combo del database locale integrato (${LOCAL_CURATED_COMBOS.length} combo principali): assicurati che il Worker proxy /api/spellbook/find-my-combos sia attivo su Cloudflare (wrangler.jsonc).`
+      ? `Scansione live Commander Spellbook temporaneamente non disponibile. Mostro le combo del database locale integrato (${LOCAL_CURATED_COMBOS.length} combo principali).`
       : isInvalidContentType
       ? `Il proxy Commander Spellbook (${effectiveUrl}) non ha restituito JSON valido: verifica che sul Worker Cloudflare sia deployato il codice di proxy/spellbook-worker.js.`
       : isHttpError

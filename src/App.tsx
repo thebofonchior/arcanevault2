@@ -1,8 +1,8 @@
-import React, { Component, Suspense, lazy, useEffect, type ErrorInfo, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { Component, Suspense, lazy, useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
+import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
 import { onAuthStateChanged } from 'firebase/auth';
-import { AlertTriangle, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { auth } from './lib/firebase';
+import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { auth, resolveGoogleRedirectResult } from './lib/firebase';
 import { useVaultStore } from './store/useVaultStore';
 import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
@@ -37,11 +37,32 @@ const PublicDeckSharePage = lazy(() =>
 const AdminMonitorPage = lazy(() =>
   import('./pages/AdminMonitorPage').then((m) => ({ default: m.AdminMonitorPage }))
 );
+const LegalPage = lazy(() => import('./pages/LegalPage').then((m) => ({ default: m.LegalPage })));
 
 const PageLoader: React.FC = () => (
   <div className="min-h-[45vh] flex items-center justify-center gap-2 text-xs text-slate-400">
     <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
     Caricamento sezione...
+  </div>
+);
+
+const NotFoundPage: React.FC = () => (
+  <div className="min-h-[55vh] flex items-center justify-center p-4">
+    <div className="max-w-md w-full vault-panel rounded-2xl p-6 text-center space-y-4">
+      <div className="mx-auto w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center">
+        <Compass className="w-6 h-6 text-indigo-300" />
+      </div>
+      <h1 className="font-display text-xl font-bold text-white">Pagina non trovata</h1>
+      <p className="text-xs text-slate-400 leading-relaxed">
+        Il percorso richiesto non esiste o è stato spostato.
+      </p>
+      <Link
+        to="/"
+        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition"
+      >
+        Torna alla Home
+      </Link>
+    </div>
   </div>
 );
 
@@ -61,8 +82,8 @@ class AppErrorBoundary extends Component<
     };
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Handled gracefully by fallback UI
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[ArcaneVault ErrorBoundary]', error, info.componentStack);
   }
 
   render() {
@@ -121,12 +142,30 @@ const ProtectedShell: React.FC = () => {
 const GlobalToastStack: React.FC = () => {
   const toasts = useVaultStore((s) => s.toasts);
   const removeToast = useVaultStore((s) => s.removeToast);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Promote toasts into browser Top Layer via Popover API when available so they stay above native <dialog> modals
+  useEffect(() => {
+    const el = popoverRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el || typeof el.showPopover !== 'function') return;
+    try {
+      if (toasts.length > 0) {
+        if (!el.matches(':popover-open')) el.showPopover();
+      } else if (el.matches(':popover-open')) {
+        el.hidePopover();
+      }
+    } catch {
+      // Ignore environments without Popover API support
+    }
+  }, [toasts.length]);
 
   if (!toasts.length) return null;
 
   return (
     <div
-      className="fixed bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print"
+      ref={popoverRef}
+      popover="manual"
+      className="fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible"
       aria-live="polite"
     >
       {toasts.map((t) => (
@@ -155,11 +194,17 @@ export const App: React.FC = () => {
   const setAuthUser = useVaultStore((s) => s.setAuthUser);
 
   useEffect(() => {
+    void resolveGoogleRedirectResult();
     const unsub = onAuthStateChanged(auth, (u) => {
       setAuthUser(u);
     });
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      console.error('[ArcaneVault UnhandledRejection]', event.reason);
+    };
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
     return () => {
       unsub();
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
       useVaultStore.getState()._unsubscribeVault?.();
     };
   }, [setAuthUser]);
@@ -169,8 +214,11 @@ export const App: React.FC = () => {
       <BrowserRouter>
         <Suspense fallback={<PageLoader />}>
           <Routes>
-            {/* Public shared deck route (no login required) */}
+            {/* Public routes (no login required) */}
             <Route path="/share/:shareId" element={<PublicDeckSharePage />} />
+            <Route path="/privacy" element={<LegalPage initialTab="privacy" />} />
+            <Route path="/terms" element={<LegalPage initialTab="terms" />} />
+            <Route path="/legal" element={<LegalPage initialTab="legal" />} />
 
             {/* Authenticated / Demo App */}
             <Route element={<ProtectedShell />}>
@@ -185,7 +233,7 @@ export const App: React.FC = () => {
               <Route path="/stats" element={<StatsPage />} />
               <Route path="/import-export" element={<ImportExportPage />} />
               <Route path="/admin" element={<AdminMonitorPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
+              <Route path="*" element={<NotFoundPage />} />
             </Route>
           </Routes>
         </Suspense>

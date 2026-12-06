@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles, User, X, Check } from 'lucide-react';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 interface NicknameModalProps {
   open: boolean;
@@ -20,7 +21,9 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
   const [value, setValue] = useState(initialName);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (open) {
@@ -80,7 +83,7 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
       }}
       className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel w-full max-w-md rounded-2xl p-6 space-y-5 shadow-2xl border-indigo-500/35 av-modal-panel">
+      <div ref={panelRef} tabIndex={-1} className="vault-panel w-full max-w-md rounded-2xl p-6 space-y-5 shadow-2xl border-indigo-500/35 av-modal-panel">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-2xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shrink-0">

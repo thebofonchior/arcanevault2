@@ -374,7 +374,7 @@ export const ImportExportPage: React.FC = () => {
               const f = e.dataTransfer.files?.[0];
               if (f) readFileIntoImport(f);
             }}
-            className={`block p-5 rounded-2xl border-2 border-dashed text-center transition ${
+            className={`block p-5 rounded-2xl border-2 border-dashed text-center transition focus-within:ring-2 focus-within:ring-indigo-400 ${
               anyBusy
                 ? 'border-slate-800 bg-slate-900/40 opacity-50 pointer-events-none'
                 : dragOver
@@ -384,13 +384,14 @@ export const ImportExportPage: React.FC = () => {
           >
             <input
               type="file"
+              aria-label="Seleziona file CSV o TXT da importare"
               accept=".csv,.txt,.dec,text/csv,text/plain"
               disabled={anyBusy}
               onChange={(e) => {
                 if (e.target.files?.[0]) readFileIntoImport(e.target.files[0]);
                 e.target.value = '';
               }}
-              className="hidden"
+              className="sr-only"
             />
             <FolderUp className="w-6 h-6 text-indigo-300 mx-auto mb-1.5" />
             <div className="font-semibold text-slate-200">
@@ -407,9 +408,18 @@ export const ImportExportPage: React.FC = () => {
 
           <textarea
             rows={6}
+            aria-label="Incolla lista carte in formato CSV o TXT"
             disabled={anyBusy}
             value={bulkText}
-            onChange={(e) => setBulkText(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              if (new Blob([nextVal]).size > MAX_IMPORT_FILE_BYTES) {
+                addToast('Testo incollato troppo grande (limite massimo 10 MB).', 'error');
+                return;
+              }
+              if (fileName) setFileName('');
+              setBulkText(nextVal);
+            }}
             placeholder={`Oppure incolla qui CSV o lista carte...\nEs:\n1 Atraxa, Praetors' Voice (2XM)\n2 Sol Ring (CMM) *F*`}
             className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100 disabled:opacity-50"
           />
@@ -470,24 +480,26 @@ export const ImportExportPage: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <button
                 type="button"
+                disabled={anyBusy}
                 onClick={handleExportJsonBackup}
-                className="p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-left space-y-1 cursor-pointer"
+                className="p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-left space-y-1 cursor-pointer disabled:opacity-50"
               >
                 <div className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
                   <FileJson className="w-4 h-4" /> Esporta Backup JSON
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  Collezione + Mazzi + Wishlist + Storico
+                  Collezione + Mazzi + Wishlist + Storico (contiene dati profilo: non condividere pubblicamente)
                 </div>
               </button>
 
               <label
-                className={`p-3.5 rounded-xl bg-slate-900 border border-indigo-500/40 text-left space-y-1 block ${
+                className={`p-3.5 rounded-xl bg-slate-900 border border-indigo-500/40 text-left space-y-1 block focus-within:ring-2 focus-within:ring-indigo-400 ${
                   anyBusy ? 'opacity-50 pointer-events-none' : 'hover:bg-slate-800 cursor-pointer'
                 }`}
               >
                 <input
                   type="file"
+                  aria-label="Seleziona file di backup JSON da ripristinare"
                   accept=".json,application/json"
                   disabled={anyBusy}
                   onChange={(e) => {
@@ -495,7 +507,7 @@ export const ImportExportPage: React.FC = () => {
                     if (f) handleJsonRestoreFile(f);
                     e.target.value = '';
                   }}
-                  className="hidden"
+                  className="sr-only"
                 />
                 <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
                   {restoringJson ? <Loader2 className="w-4 h-4 animate-spin" /> : <FolderUp className="w-4 h-4" />}

@@ -651,7 +651,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                       buildCardmarketSearchUrl(activePayload.name, activePayload.setName)
                     }
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="py-1.5 px-1.5 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-[11px] font-medium hover:bg-blue-500/25 flex items-center justify-center gap-1"
                   >
                     CM <ExternalLink className="w-3 h-3" />
@@ -662,7 +662,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                       buildEdhrecUrl(activePayload.name)
                     }
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="py-1.5 px-1.5 rounded-lg bg-purple-500/15 border border-purple-400/30 text-purple-200 text-[11px] font-medium hover:bg-purple-500/25 flex items-center justify-center gap-1"
                   >
                     EDHREC <ExternalLink className="w-3 h-3" />
@@ -670,7 +670,7 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
                   <a
                     href={scryfallSearchUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="py-1.5 px-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-medium hover:bg-slate-700 flex items-center justify-center gap-1"
                   >
                     Scryfall <ExternalLink className="w-3 h-3" />

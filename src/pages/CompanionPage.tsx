@@ -29,7 +29,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { formatShortDate, getCardImageUrl, sanitizeExternalUrl } from '../lib/mtgUtils';
+import { formatShortDate, getCardImageUrl, resolveColorHex, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import {
   QuickCardLookupModal,
@@ -154,11 +154,8 @@ function safeNum(val: unknown, fallback: number): number {
 
 function loadInitialState(ownerName: string, storageKey: string): CompanionSavedState {
   try {
-    const raw =
-      localStorage.getItem(storageKey) ||
-      (storageKey !== LEGACY_STORAGE_KEY && !storageKey.endsWith('_demo')
-        ? localStorage.getItem(LEGACY_STORAGE_KEY)
-        : null);
+    // Strictly isolate state per account/demo key (no cross-account fallback to global legacy key)
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       const parsed = JSON.parse(raw) as CompanionSavedState;
       if (parsed && Array.isArray(parsed.players) && parsed.players.length >= 2) {
@@ -176,8 +173,8 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
           return {
             ...p,
             id: typeof p?.id === 'string' && p.id ? p.id : `p_${idx + 1}`,
-            name: typeof p?.name === 'string' && p.name ? p.name : `Giocatore ${idx + 1}`,
-            color: typeof p?.color === 'string' && p.color ? p.color : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
+            name: typeof p?.name === 'string' && p.name ? p.name.slice(0, 60) : `Giocatore ${idx + 1}`,
+            color: typeof p?.color === 'string' && p.color ? resolveColorHex(p.color) : PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length],
             commanderImage: sanitizeExternalUrl(p?.commanderImage),
             life: Math.round(safeNum(p?.life, 40)),
             poison: Math.max(0, Math.round(safeNum(p?.poison, 0))),
@@ -313,19 +310,34 @@ export const CompanionPage: React.FC = () => {
 
   const preset = FORMAT_PRESETS.find((f) => f.key === state.presetKey) || FORMAT_PRESETS[0];
 
-  // Persist live tabletop state automatically (scoped per user/demo + flushed on pagehide/unmount)
+  // Persist live tabletop state automatically without 1Hz localStorage thrashing while timer runs
   const latestStateRef = useRef(state);
-  latestStateRef.current = state;
   const latestKeyRef = useRef(storageKey);
-  latestKeyRef.current = storageKey;
+
+  useEffect(() => {
+    latestStateRef.current = state;
+  }, [state]);
 
   useEffect(() => {
     if (prevStorageKeyRef.current !== storageKey) {
+      // Flush previous user's state under the previous key before switching
+      try {
+        localStorage.setItem(prevStorageKeyRef.current, JSON.stringify(latestStateRef.current));
+      } catch {
+        // Ignore storage quota errors
+      }
       prevStorageKeyRef.current = storageKey;
+      latestKeyRef.current = storageKey;
       setTimerRunning(false);
       setState(loadInitialState(ownerName, storageKey));
     }
   }, [storageKey, ownerName]);
+
+  // Persist immediately on gameplay mutations (debounced 800ms), or every 15s during active timer
+  const stateWithoutTimer = useMemo(() => {
+    const { timerSeconds: _ts, ...rest } = state;
+    return rest;
+  }, [state]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -336,7 +348,18 @@ export const CompanionPage: React.FC = () => {
       }
     }, 800);
     return () => window.clearTimeout(t);
-  }, [state]);
+  }, [stateWithoutTimer, timerRunning]);
+
+  useEffect(() => {
+    if (!timerRunning) return;
+    if (state.timerSeconds > 0 && state.timerSeconds % 15 === 0) {
+      try {
+        localStorage.setItem(latestKeyRef.current, JSON.stringify(latestStateRef.current));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, [timerRunning, state.timerSeconds]);
 
   useEffect(() => {
     const flush = () => {
@@ -1809,9 +1832,8 @@ export const CompanionPage: React.FC = () => {
           if (!idToDel) return;
           try {
             await deleteMatchHistory(idToDel);
-            addToast('Partita rimossa dallo storico.', 'info');
-          } catch (err) {
-            addToast((err as Error).message || 'Errore rimozione partita dallo storico.', 'error');
+          } catch {
+            // Error toast already emitted by useVaultStore.deleteMatchHistory
           }
         }}
         onCancel={() => setDeleteMatchId(null)}

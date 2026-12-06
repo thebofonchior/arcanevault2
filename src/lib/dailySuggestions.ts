@@ -312,17 +312,22 @@ function scryfallToDailyCard(c: ScryfallCard, priceSettings?: PriceSettings): Da
   };
 }
 
+let memoryCardPoolKey = '';
+
 export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<DailyCardItem[]> {
-  if (memoryCardPool.length >= 20) return memoryCardPool;
-  if (Date.now() - lastCardPoolFailAt < FAIL_BACKOFF_MS) return FALLBACK_CARDS;
-  if (inFlightCardPool) return inFlightCardPool;
+  const effectivePs = priceSettings || DEFAULT_PRICE_SETTINGS;
+  const cacheKey = `${DAILY_CARD_POOL_CACHE_KEY}_${effectivePs.priceSource}_${effectivePs.usdToEurRate}`;
+  if (memoryCardPool.length >= 20 && memoryCardPoolKey === cacheKey) return memoryCardPool;
+  if (Date.now() - lastCardPoolFailAt < FAIL_BACKOFF_MS && memoryCardPoolKey === cacheKey) return FALLBACK_CARDS;
+  if (inFlightCardPool && memoryCardPoolKey === cacheKey) return inFlightCardPool;
 
   try {
-    const raw = sessionStorage.getItem(DAILY_CARD_POOL_CACHE_KEY);
+    const raw = sessionStorage.getItem(cacheKey);
     if (raw) {
       const parsed = JSON.parse(raw) as DailyCardItem[];
       if (Array.isArray(parsed) && parsed.length >= 20) {
         memoryCardPool = parsed;
+        memoryCardPoolKey = cacheKey;
         return memoryCardPool;
       }
     }
@@ -330,6 +335,7 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
     // ignore
   }
 
+  memoryCardPoolKey = cacheKey;
   inFlightCardPool = (async () => {
     try {
       const collected: DailyCardItem[] = [];
@@ -337,13 +343,13 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
       for (const p of [1, 2, 3]) {
         const res = await fetch(
           `https://api.scryfall.com/cards/search?q=game%3Apaper+f%3Acommander+-t%3Aland+eur%3E%3D0.5&order=edhrec&page=${p}`,
-          { signal: AbortSignal.timeout(12000) }
+          { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
         );
         if (!res.ok) break;
         const json = await res.json();
         if (Array.isArray(json.data)) {
           for (const sc of json.data as ScryfallCard[]) {
-            const item = scryfallToDailyCard(sc, priceSettings);
+            const item = scryfallToDailyCard(sc, effectivePs);
             if (item) collected.push(item);
           }
         }
@@ -352,9 +358,10 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
       }
       if (collected.length >= 20) {
         memoryCardPool = collected;
+        memoryCardPoolKey = cacheKey;
         try {
           sessionStorage.setItem(
-            DAILY_CARD_POOL_CACHE_KEY,
+            cacheKey,
             JSON.stringify(collected.slice(0, 450).map(({ rawScryfall: _r, ...rest }) => rest))
           );
         } catch {
@@ -411,20 +418,17 @@ function getVariantsProxyBases(): string[] {
       // ignore
     }
   }
-  const onFirebaseHosting = Boolean(origin && /\.web\.app$|\.firebaseapp\.com$/i.test(origin));
-  if (onFirebaseHosting) {
-    push('https://arcanevault2.ricfio90.workers.dev/api/spellbook/variants/');
-    push('/api/spellbook/variants/');
-  } else {
-    push('/api/spellbook/variants/');
-    push('https://arcanevault2.ricfio90.workers.dev/api/spellbook/variants/');
+  const envApiBase = (import.meta.env?.VITE_API_BASE_URL as string | undefined)?.trim();
+  if (envApiBase) {
+    push(`${envApiBase.replace(/\/+$/, '')}/api/spellbook/variants/`);
   }
+  push('/api/spellbook/variants/');
   push('https://backend.commanderspellbook.com/variants/');
   return bases;
 }
 
 export async function loadDailyComboPool(): Promise<DailyComboItem[]> {
-  if (memoryComboPool.length >= 20) return memoryComboPool;
+  if (memoryComboPool.length >= 5) return memoryComboPool;
   if (Date.now() - lastComboPoolFailAt < FAIL_BACKOFF_MS) return FALLBACK_COMBOS;
   if (inFlightComboPool) return inFlightComboPool;
 
@@ -432,7 +436,7 @@ export async function loadDailyComboPool(): Promise<DailyComboItem[]> {
     const raw = sessionStorage.getItem(DAILY_COMBO_POOL_CACHE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as DailyComboItem[];
-      if (Array.isArray(parsed) && parsed.length >= 20) {
+      if (Array.isArray(parsed) && parsed.length >= 5) {
         memoryComboPool = parsed;
         return memoryComboPool;
       }
