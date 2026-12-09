@@ -139,8 +139,16 @@ export const CollectionPage: React.FC = () => {
     const a = searchParams.get('album');
     const v = searchParams.get('view');
     setActiveAlbum(a || 'ALL');
-    if (v === 'binder') setViewMode('binder');
+    if (v === 'binder' || v === 'table' || v === 'grid') setViewMode(v);
   }, [searchParams]);
+
+  const handleChangeViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    const next = new URLSearchParams(searchParams);
+    if (mode === 'grid') next.delete('view');
+    else next.set('view', mode);
+    setSearchParams(next, { replace: true });
+  };
 
   useEffect(() => {
     if (metaHydrated && activeAlbum !== 'ALL' && !albums.some((x) => x.id === activeAlbum)) {
@@ -417,7 +425,7 @@ export const CollectionPage: React.FC = () => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (inspectCard || addOpen || setTrackerOpen || duplicatesOpen || albumModalOpen || confirmState) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]')) return;
       if (e.key === 'ArrowRight') setBinderPage((p) => Math.min(binderTotalPages - 1, Math.min(p, binderTotalPages - 1) + 1));
       if (e.key === 'ArrowLeft') setBinderPage((p) => Math.max(0, Math.min(p, binderTotalPages - 1) - 1));
     };
@@ -1001,7 +1009,7 @@ export const CollectionPage: React.FC = () => {
           <div className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800 phone:w-full phone:grid phone:grid-cols-3">
             <button
               type="button"
-              onClick={() => setViewMode('grid')}
+              onClick={() => handleChangeViewMode('grid')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
@@ -1010,7 +1018,7 @@ export const CollectionPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('table')}
+              onClick={() => handleChangeViewMode('table')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'table' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
@@ -1019,7 +1027,7 @@ export const CollectionPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('binder')}
+              onClick={() => handleChangeViewMode('binder')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'binder' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}

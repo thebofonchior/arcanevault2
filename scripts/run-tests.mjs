@@ -10,6 +10,7 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const testsDir = path.join(rootDir, 'tests');
 const firebaseStub = path.join(testsDir, 'helpers', 'firebase-stub.js');
+const cloudflareWorkersStub = path.join(testsDir, 'helpers', 'cloudflare-workers-stub.js');
 
 function collectTestFiles(dir) {
   const out = [];
@@ -54,6 +55,7 @@ try {
         'firebase/app': firebaseStub,
         'firebase/auth': firebaseStub,
         'firebase/firestore': firebaseStub,
+        'cloudflare:workers': cloudflareWorkersStub,
       },
       define: {
         'import.meta.env': '{}',

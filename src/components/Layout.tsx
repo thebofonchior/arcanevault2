@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   Home,
@@ -38,11 +38,66 @@ import { useDeviceMode } from '../lib/useDeviceMode';
 import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { FriendsSyncTracker } from './FriendsSyncTracker';
 import { CardAddModal } from './CardAddModal';
-import { CardmarketDealsModal } from './CardmarketDealsModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
 import { LegalFooter } from './LegalFooter';
 import { NicknameModal } from './NicknameModal';
-import { PrivacyAccountModal } from './PrivacyAccountModal';
+
+const CardmarketDealsModal = lazy(() =>
+  import('./CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
+);
+const PrivacyAccountModal = lazy(() =>
+  import('./PrivacyAccountModal').then((m) => ({ default: m.PrivacyAccountModal }))
+);
+
+class RouteErrorBoundary extends React.Component<
+  { routeKey: string; children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { routeKey: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Errore imprevisto nella sezione.' };
+  }
+  componentDidUpdate(prevProps: { routeKey: string }) {
+    if (prevProps.routeKey !== this.props.routeKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="vault-panel rounded-2xl p-6 my-4 text-center space-y-3 border border-rose-500/35">
+          <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" aria-hidden="true" />
+          <h2 className="font-display text-lg font-bold text-white">
+            Errore nel caricamento di questa sezione
+          </h2>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            {this.state.message} Puoi riprovare o navigare in un&apos;altra sezione dal menu in alto.
+          </p>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              Riprova sezione
+            </button>
+            <Link
+              to="/"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold"
+            >
+              Torna alla Home
+            </Link>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const NAV_ITEMS = [
   { to: '/', label: 'Home', icon: Home, end: true },
@@ -957,7 +1012,9 @@ export const Layout: React.FC = () => {
         <ActivityPresenceTracker />
         <FriendsSyncTracker />
 
-        <Outlet />
+        <RouteErrorBoundary routeKey={location.pathname}>
+          <Outlet />
+        </RouteErrorBoundary>
       </main>
 
       {location.pathname !== '/companion' && (
@@ -1021,27 +1078,39 @@ export const Layout: React.FC = () => {
         </div>
       </nav>
 
-      {/* Global Add Modal (context-aware!) */}
-      <CardAddModal
-        open={addOpen}
-        onClose={() => setAddOpen(false)}
-        defaultTarget={defaultAddTarget}
-      />
+      {/* Global Add Modal (context-aware, mounted only while open) */}
+      {addOpen && (
+        <CardAddModal
+          open={addOpen}
+          onClose={() => setAddOpen(false)}
+          defaultTarget={defaultAddTarget}
+        />
+      )}
 
-      <CardmarketDealsModal open={dealsModalOpen} onClose={() => setDealsModalOpen(false)} />
+      {dealsModalOpen && (
+        <Suspense fallback={null}>
+          <CardmarketDealsModal open={dealsModalOpen} onClose={() => setDealsModalOpen(false)} />
+        </Suspense>
+      )}
 
-      <NicknameModal
-        open={needsFirstNickname || editNicknameOpen}
-        initialName={meta.displayName || user?.displayName || user?.email?.split('@')[0] || ''}
-        isFirstLogin={needsFirstNickname}
-        onSave={setNickname}
-        onClose={() => setEditNicknameOpen(false)}
-      />
+      {(needsFirstNickname || editNicknameOpen) && (
+        <NicknameModal
+          open={needsFirstNickname || editNicknameOpen}
+          initialName={meta.displayName || user?.displayName || user?.email?.split('@')[0] || ''}
+          isFirstLogin={needsFirstNickname}
+          onSave={setNickname}
+          onClose={() => setEditNicknameOpen(false)}
+        />
+      )}
 
-      <PrivacyAccountModal
-        open={privacyModalOpen}
-        onClose={() => setPrivacyModalOpen(false)}
-      />
+      {privacyModalOpen && (
+        <Suspense fallback={null}>
+          <PrivacyAccountModal
+            open={privacyModalOpen}
+            onClose={() => setPrivacyModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

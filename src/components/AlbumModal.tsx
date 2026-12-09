@@ -6,6 +6,7 @@ import { ACCENT_COLORS, generateId, resolveColorHex } from '../lib/mtgUtils';
 import { parseImportContentAuto } from '../lib/parsers';
 import { findResolvedCard, resolveScryfallEntriesBatch, scryfallToCardBase } from '../lib/scryfall';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
 
@@ -32,6 +33,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState('');
   const createdAlbumIdRef = useRef<string | null>(null);
+  const panelRef = useRef<HTMLFormElement | null>(null);
+  useModalFocusTrap(open, panelRef);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
@@ -171,7 +174,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
       }}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <form onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4 av-modal-panel">
+      <form ref={panelRef} onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <h3 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <BookOpen className="w-5 h-5 text-indigo-400 shrink-0" />

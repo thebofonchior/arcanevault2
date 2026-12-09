@@ -6,6 +6,7 @@ import {
   inferCardStrategicRole,
   isBasicLandName,
   isLandCard,
+  isModalDfcLandHeuristic,
   normalizeCardName,
   parseColoredManaPips,
   sanitizeExternalUrl,
@@ -262,7 +263,11 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     errors.push(`Manca il Comandante (richiesto in formato ${deck.format}).`);
   }
   if (rule.requiresCommander) {
-    const checkCommanderEligibility = (cmd: DeckCard | null | undefined, label: string) => {
+    const checkCommanderEligibility = (
+      cmd: DeckCard | null | undefined,
+      label: string,
+      isPartnerSlot: boolean
+    ) => {
       if (!cmd) return;
       const tl = (cmd.typeLine || '').split('//')[0].toLowerCase();
       const ot = (cmd.oracleText || '').toLowerCase();
@@ -271,18 +276,30 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
       const isCreature = tl.includes('creature');
       const isPw = tl.includes('planeswalker');
       const isBg = tl.includes('background');
+      const isInstantOrSorcery = tl.includes('instant') || tl.includes('sorcery');
       const isVehicleOrSpacecraft = tl.includes('vehicle') || tl.includes('spacecraft');
       const canBeCmd = ot.includes('can be your commander') || normalizeCardName(cmd.name) === 'grist, the hunger tide';
       let ok = false;
-      if (deck.format === 'Oathbreaker') ok = isPw;
-      else if (deck.format === 'Brawl') ok = isLeg && (isCreature || isPw);
-      else ok = canBeCmd || (isLeg && (isCreature || isBg || isVehicleOrSpacecraft));
+      if (deck.format === 'Oathbreaker') {
+        // In Oathbreaker, slot 1 is the Planeswalker and slot 2 (`partnerCommander`) is the Signature Spell (Instant or Sorcery)
+        ok = isPartnerSlot ? isInstantOrSorcery : isPw;
+      } else if (deck.format === 'Brawl') {
+        ok = isLeg && (isCreature || isPw);
+      } else {
+        // In Commander, a Legendary Background is ONLY legal in the partner slot paired with a primary commander
+        const bgAllowed = isBg && isPartnerSlot && Boolean(deck.commander);
+        ok = canBeCmd || (isLeg && (isCreature || bgAllowed || isVehicleOrSpacecraft));
+      }
       if (!ok) {
-        errors.push(`${label} "${cmd.name}" non è un Comandante legale per il formato ${deck.format}.`);
+        errors.push(
+          deck.format === 'Oathbreaker' && isPartnerSlot
+            ? `Signature Spell "${cmd.name}" deve essere un Istantaneo o una Stregoneria in formato Oathbreaker.`
+            : `${label} "${cmd.name}" non è un Comandante legale per il formato ${deck.format}.`
+        );
       }
     };
-    checkCommanderEligibility(deck.commander, 'Comandante');
-    checkCommanderEligibility(deck.partnerCommander, 'Partner');
+    checkCommanderEligibility(deck.commander, 'Comandante', false);
+    checkCommanderEligibility(deck.partnerCommander, 'Partner', true);
   }
   if (rule.exactMain && mainCount !== rule.exactMain) {
     errors.push(`Mainboard ha ${mainCount} carte (richieste esattamente ${rule.exactMain} in ${deck.format}).`);
@@ -492,22 +509,7 @@ export function scoreOnCurve(value: number, curve: number[], weight = 1): number
 }
 
 function isMdfcLandCard(card: DeckCard): boolean {
-  // Transforming DFCs (e.g. Ojer Axonil // Temple of Power, Growing Rites // Itlimoc, Search for Azcanta)
-  // are NOT playable as lands from hand — only true modal_dfc cards are MDFC lands!
-  if (card.layout && card.layout !== 'modal_dfc') return false;
-  const tl = (card.typeLine || '').toLowerCase();
-  if (!tl.includes('//')) return false;
-  const parts = tl.split('//');
-  const hasBackLand = parts.slice(1).some((p) => /\bland\b/.test(p));
-  if (!hasBackLand) return false;
-  if (card.layout === 'modal_dfc') return true;
-  // Fallback heuristic when Scryfall layout is unhydrated: exclude cards with transform/craft/battle text
-  const frontType = parts[0] || '';
-  const text = (card.oracleText || '').toLowerCase();
-  if (/\bbattle\b/.test(frontType) || /\btransform\b|\bcraft with\b|\bconvert\b/.test(text)) {
-    return false;
-  }
-  return true;
+  return isModalDfcLandHeuristic(card);
 }
 
 function isLandOrMdfcLand(card: DeckCard): boolean {
@@ -621,12 +623,12 @@ export function computeInteractiveFloodScrew(
   _unusedExcessTurn?: number,
   onTheDraw = true
 ): { screwPct: number; sweetSpotPct: number; floodPct: number; screwTurns: number } {
-  const safeN = Math.max(1, N);
-  const K = Math.min(safeN, Math.max(0, Math.round(totalLands)));
+  const safeN = Number.isFinite(N) ? Math.max(1, Math.round(N)) : 99;
+  const K = Number.isFinite(totalLands) ? Math.min(safeN, Math.max(0, Math.round(totalLands))) : 0;
   const baseHand = onTheDraw ? 7 : 6;
-  const target = Math.max(1, Math.round(targetLands));
-  const sTol = Math.max(1, Math.round(screwTolerance));
-  const fTol = Math.max(1, Math.round(floodTolerance));
+  const target = Number.isFinite(targetLands) ? Math.max(1, Math.round(targetLands)) : 3;
+  const sTol = Number.isFinite(screwTolerance) ? Math.max(1, Math.round(screwTolerance)) : 2;
+  const fTol = Number.isFinite(floodTolerance) ? Math.max(1, Math.round(floodTolerance)) : 2;
 
   // Screw: failing to draw `target` lands within `target + sTol - 1` turns (missing sTol+ land drops)
   const screwTurns = target + sTol - 1;
@@ -683,6 +685,26 @@ function getCardProducedColors(
     return [];
   };
 
+  // Exclude one-shot Instants/Sorceries (Dark Ritual, Mana Drain, Deadly Dispute) and non-tap Treasure triggers
+  // (Ragavan, Smothering Tithe) from repeatable permanent color sources so manabase stats aren't inflated.
+  const isLand = isLandOrMdfcLand(c);
+  const rawType = (c.typeLine || '').split('//')[0].toLowerCase();
+  const rawText = (c.oracleText || '').toLowerCase();
+  const isNonLandPermanentSource = (() => {
+    if (isLand) return true;
+    if (/\b(instant|sorcery)\b/.test(rawType)) return false;
+    if (!rawText) return true;
+    const hasDirectManaAdd = /\badd\s+(?:\{|one|two|three|x|\d+|an additional)/.test(rawText);
+    if (hasDirectManaAdd) return true;
+    // Treasure-only triggers without direct mana-add (e.g. Ragavan, Smothering Tithe) are NOT reliable fixing sources
+    if (/treasure token/.test(rawText)) return false;
+    return true;
+  })();
+
+  if (!isLand && !isNonLandPermanentSource) {
+    return [];
+  }
+
   // Prefer official Scryfall produced_mana when present, filtered by deck identity so rainbow sources
   // (Command Tower, Arcane Signet, Birds of Paradise) never inflate off-color percentages!
   if (Array.isArray(c.producedMana)) {
@@ -693,9 +715,9 @@ function getCardProducedColors(
       deckColors.size > 0 || hasExplicitIdentity
         ? valid.filter((col) => col === 'C' || deckColors.has(col))
         : valid;
-    const landText = (c.oracleText || '').toLowerCase();
+    const landText = rawText;
     // Augment fetchlands (Capenna fetches with [], MH3 Landscapes / Panoramas with ['C']) with their fetched basic colors!
-    const fetchedColors = isLandOrMdfcLand(c) ? extractFetchedLandColors(landText) : [];
+    const fetchedColors = isLand ? extractFetchedLandColors(landText) : [];
     if (fetchedColors.length > 0) {
       return Array.from(new Set([...filteredValid, ...fetchedColors]));
     }
@@ -989,7 +1011,8 @@ export function computeDeckPlayabilityReport(
   const commanderSet = new Set(commanders.map((c) => normalizeCardName(c.name)));
   const allCards: DeckCard[] = [...commanders, ...main];
 
-  const totalDeckCards = main.reduce((s, c) => s + (c.qty || 1), 0);
+  const safeQty = (c: DeckCard) => Math.max(1, Math.round(Number(c.qty) || 1));
+  const totalDeckCards = main.reduce((s, c) => s + safeQty(c), 0);
   const N = Math.max(totalDeckCards, 1);
 
   const deckColorSet = new Set(getDeckColorIdentity(deck));
@@ -1150,19 +1173,20 @@ export function computeDeckPlayabilityReport(
     card: prodCard,
     isLand: isLandOrMdfcLand(prodCard),
     cmc: getEffectiveCmc(prodCard),
-    qty: prodCard.qty || 1,
+    qty: safeQty(prodCard),
     prodSet,
   }));
 
   for (const { card: c, isCmd } of evalCards) {
     const land = isLandOrMdfcLand(c);
     const cmc = getEffectiveCmc(c);
-    const turnTarget = Math.max(1, cmc);
-    const cardsSeen = Math.min(N, baseHand + turnTarget);
     const primaryCost = getPrimarySpellManaCost(c);
     const pips = parseFrontFaceManaPips(c.manaCost, c.layout);
     const { strictPips, hybridGroups, requiredLandsCmcReduction } = parseCastabilityRequirements(primaryCost);
     const effectiveManaNeeded = Math.max(0, cmc - requiredLandsCmcReduction);
+    // For Phyrexian spells (e.g. Dismember {1}{B/P}{B/P}), effective turn target reflects actual mana paid (T1, not T3)
+    const turnTarget = Math.max(1, requiredLandsCmcReduction > 0 && effectiveManaNeeded > 0 ? effectiveManaNeeded : cmc);
+    const cardsSeen = Math.min(N, baseHand + turnTarget);
     const imp = estimateCardImpact(c, isCmd);
 
     let combined = 100;
@@ -1173,12 +1197,13 @@ export function computeDeckPlayabilityReport(
       R: Math.round(landSources.R),
       G: Math.round(landSources.G),
     };
+    // Recommend colored sources using strict (non-Phyrexian) pips so Dismember doesn't demand 20 black sources
     const colorSourcesRec = {
-      W: recommendedSourcesForPips(Math.ceil(pips.W), turnTarget, N),
-      U: recommendedSourcesForPips(Math.ceil(pips.U), turnTarget, N),
-      B: recommendedSourcesForPips(Math.ceil(pips.B), turnTarget, N),
-      R: recommendedSourcesForPips(Math.ceil(pips.R), turnTarget, N),
-      G: recommendedSourcesForPips(Math.ceil(pips.G), turnTarget, N),
+      W: recommendedSourcesForPips(Math.ceil(strictPips.W), turnTarget, N),
+      U: recommendedSourcesForPips(Math.ceil(strictPips.U), turnTarget, N),
+      B: recommendedSourcesForPips(Math.ceil(strictPips.B), turnTarget, N),
+      R: recommendedSourcesForPips(Math.ceil(strictPips.R), turnTarget, N),
+      G: recommendedSourcesForPips(Math.ceil(strictPips.G), turnTarget, N),
     };
 
     if (!land) {
@@ -1190,14 +1215,23 @@ export function computeDeckPlayabilityReport(
         combined = 100;
       } else {
         // Exclude non-land producers that cost >= turnTarget AND exclude this card itself from helping cast itself!
-        let eligibleNonLandProducers = 0;
+        // Also track mana-producing lands + 0-CMC fast mana separately from CMC>=1 ramp (which requires >=1 land/0-CMC source to cast!)
+        let eligibleManaLands = 0;
+        let eligibleZeroCmcNonLand = 0;
+        let eligiblePaidNonLand = 0;
         const eligibleColorSources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
         const eligibleEntries: Array<{ qty: number; prodSet: Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'> }> = [];
         for (const pm of producerMeta) {
           if (!pm.isLand && pm.cmc >= turnTarget) continue;
           const availQty = !isCmd && pm.card === c ? Math.max(0, pm.qty - 1) : pm.qty;
           if (availQty <= 0) continue;
-          if (!pm.isLand) eligibleNonLandProducers += availQty;
+          if (pm.isLand) {
+            eligibleManaLands += availQty;
+          } else if (pm.cmc === 0) {
+            eligibleZeroCmcNonLand += availQty;
+          } else {
+            eligiblePaidNonLand += availQty;
+          }
           eligibleEntries.push({ qty: availQty, prodSet: pm.prodSet });
           for (const col of pm.prodSet) {
             eligibleColorSources[col] += availQty;
@@ -1208,10 +1242,25 @@ export function computeDeckPlayabilityReport(
         const drawPoolN = !isCmd && N > 1 ? N - 1 : N;
         const drawPoolSeen = !isCmd && cardsSeen > 1 ? cardsSeen - 1 : cardsSeen;
 
-        // Correlated castability: colored mana sources ARE mana sources (never square landProb * colorProb on mono-color pips!)
-        const totalManaK = Math.min(drawPoolN, Math.round(totalLandsInLibrary + (includeNonLandRamp ? eligibleNonLandProducers : 0)));
-        const landProb =
+        const zeroManaSources = eligibleManaLands + (includeNonLandRamp ? eligibleZeroCmcNonLand : 0);
+        // Paid ramp (Llanowar Elves, Arcane Signet) cannot cast anything in a 0-land deck — gate by probability of >=1 bootstrap mana source!
+        const usablePaidRamp =
+          includeNonLandRamp && zeroManaSources > 0 ? eligiblePaidNonLand : 0;
+        const totalManaK = Math.min(drawPoolN, Math.round(zeroManaSources + usablePaidRamp));
+        let landProb =
           effectiveManaNeeded > 0 ? hypergeomAtLeast(drawPoolN, totalManaK, drawPoolSeen, effectiveManaNeeded) : 1;
+        if (effectiveManaNeeded > 0 && usablePaidRamp > 0) {
+          const bootstrapSeen = Math.max(1, drawPoolSeen - 1);
+          const pBootstrap = hypergeomAtLeast(drawPoolN, Math.min(drawPoolN, zeroManaSources), bootstrapSeen, 1);
+          landProb *= pBootstrap;
+        }
+        // If zero bootstrap sources exist, no paid non-land producer can produce colored mana either!
+        if (zeroManaSources === 0) {
+          for (const col of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
+            eligibleColorSources[col] = 0;
+          }
+          eligibleEntries.length = 0;
+        }
 
         const colorProbs: number[] = [];
         const requiredColors = new Set<'W' | 'U' | 'B' | 'R' | 'G' | 'C'>();
@@ -1629,10 +1678,10 @@ export async function fetchOfficialGameChangers(forceRefresh = false): Promise<S
           return names;
         }
         if (gcFetchGen === myGen) gcFetchPromise = null;
-        return FALLBACK_GAME_CHANGERS;
+        return liveGameChangers || FALLBACK_GAME_CHANGERS;
       } catch {
         if (gcFetchGen === myGen) gcFetchPromise = null;
-        return FALLBACK_GAME_CHANGERS;
+        return liveGameChangers || FALLBACK_GAME_CHANGERS;
       }
     })();
   }
@@ -1774,15 +1823,27 @@ export function evaluateCommanderBracket(
   }
 
   let hasBracket2LiveCombo = false;
+  let hasBannedMultiCardCombo = false;
+  let hasRuthlessMultiCardCombo = false;
   if (Array.isArray(liveCombos)) {
     for (const lc of liveCombos) {
-      if (!Array.isArray(lc.cards) || lc.cards.length !== 2 || (lc.requiresCount ?? 0) > 0) continue;
+      if (!Array.isArray(lc.cards) || lc.cards.length < 2) continue;
+      const code = lc.bracketInfo?.code || String(lc.bracketTag || '').trim().toUpperCase();
+      const reqCount = lc.requiresCount ?? 0;
+
+      // Account for Spellbook bracket tags even on 3-card combos or 1-generic-requirement combos (e.g. Underworld Breach + LED + Brain Freeze)
+      if (lc.cards.length > 2 || reqCount > 0) {
+        if (code === 'B') hasBannedMultiCardCombo = true;
+        else if (code === 'R' && lc.cards.length <= 3 && reqCount <= 1) hasRuthlessMultiCardCombo = true;
+        else if (code === 'C' || code === 'O' || code === 'P' || code === 'S') hasBracket2LiveCombo = true;
+        continue;
+      }
+
       const nA = normalizeCardName(lc.cards[0].name);
       const nB = normalizeCardName(lc.cards[1].name);
       if (!nA || !nB) continue;
       const pairKey = [nA, nB].sort().join('|');
 
-      const code = lc.bracketInfo?.code || String(lc.bracketTag || '').trim().toUpperCase();
       let liveTier: CommanderBracketComboEntry['tier'] = 'late';
       if (code === 'B') liveTier = 'banned';
       else if (code === 'R') liveTier = 'early';
@@ -1830,10 +1891,11 @@ export function evaluateCommanderBracket(
     (a, b) => tierRank[b.tier] - tierRank[a.tier] || a.cards[0].localeCompare(b.cards[0])
   );
 
-  const hasBannedCombo = twoCardCombos.some((c) => c.tier === 'banned');
+  const hasBannedCombo = hasBannedMultiCardCombo || twoCardCombos.some((c) => c.tier === 'banned');
   const hasBannedCards = bannedCards.length > 0;
   const hasCedhCombo = twoCardCombos.some((c) => c.tier === 'cedh');
-  const hasEarlyCombo = twoCardCombos.some((c) => c.tier === 'early' || c.tier === 'cedh');
+  const hasEarlyCombo =
+    hasRuthlessMultiCardCombo || twoCardCombos.some((c) => c.tier === 'early' || c.tier === 'cedh');
   const lateTwoCardCombos = twoCardCombos.filter((c) => c.tier === 'late');
   const hasLateCombo = lateTwoCardCombos.length > 0;
   const nonLands = allCards.filter((c) => !isLandOrMdfcLand(c));

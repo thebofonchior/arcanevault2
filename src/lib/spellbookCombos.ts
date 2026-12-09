@@ -1,6 +1,7 @@
 import type { DeckRecord } from '../types/mtg';
 import { createTimeoutSignal, getCardImageUrl, normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
 import { getDeckColorIdentity, type LiveBracketComboInput } from './analytics';
+import { registerSessionCleanupHook } from './sessionCleanup';
 
 export interface SpellbookComboCard {
   name: string;
@@ -236,10 +237,19 @@ function persistBracketCombosForDeck(deckId: string, sig: string, included: Dete
     const now = Date.now();
     const map = readPersistedBracketCombos();
     const compact: LiveBracketComboInput[] = included
-      .filter((c) => c.cards.length === 2 && (c.requiresCount ?? 0) === 0)
+      .filter((c) => {
+        const req = c.requiresCount ?? 0;
+        const code = c.bracketInfo?.code || String(c.bracketTag || '').trim().toUpperCase();
+        if (c.cards.length === 2 && req === 0) return true;
+        if (code === 'B') return true;
+        if (code === 'R' && c.cards.length <= 3 && req <= 1) return true;
+        if (c.cards.length <= 3 && (code === 'C' || code === 'O' || code === 'P' || code === 'S')) return true;
+        return false;
+      })
+      .slice(0, 40)
       .map((c) => ({
         cards: c.cards.map((cc) => ({ name: cc.name })),
-        requiresCount: 0,
+        requiresCount: c.requiresCount ?? 0,
         results: c.results.slice(0, 3),
         bracketTag: c.bracketTag,
         bracketInfo: {
@@ -288,12 +298,17 @@ export function getDeckComboSignature(deck: DeckRecord): string {
 }
 
 export function clearPersistedBracketCombos(): void {
+  scanCache.clear();
+  inFlightScans.clear();
+  scanGeneration.clear();
   try {
     if (typeof localStorage !== 'undefined') localStorage.removeItem(BRACKET_COMBOS_STORAGE_KEY);
   } catch {
     // ignore
   }
 }
+
+registerSessionCleanupHook(clearPersistedBracketCombos);
 
 function normalizeProxyEndpoint(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -479,6 +494,19 @@ export async function findDeckCombosSpellbook(
   deck: DeckRecord,
   forceRefresh = false
 ): Promise<DeckComboScanResult> {
+  const commanders: Array<{ card: string; quantity: number }> = [];
+  if (deck.commander) commanders.push({ card: deck.commander.name, quantity: 1 });
+  if (deck.partnerCommander) commanders.push({ card: deck.partnerCommander.name, quantity: 1 });
+
+  const main = deck.mainboard.map((c) => ({
+    card: c.name,
+    quantity: c.qty || 1,
+  }));
+
+  if (commanders.length === 0 && main.length === 0) {
+    return { included: [], almostIncluded: [], scannedAt: Date.now(), source: 'spellbook-live' };
+  }
+
   const sig = getDeckComboSignature(deck);
   if (!forceRefresh && scanCache.has(sig)) {
     return scanCache.get(sig)!;
@@ -491,18 +519,6 @@ export async function findDeckCombosSpellbook(
   scanGeneration.set(sig, myGen);
 
   const run = (async (): Promise<DeckComboScanResult> => {
-    const commanders: Array<{ card: string; quantity: number }> = [];
-    if (deck.commander) commanders.push({ card: deck.commander.name, quantity: 1 });
-    if (deck.partnerCommander) commanders.push({ card: deck.partnerCommander.name, quantity: 1 });
-
-    const main = deck.mainboard.map((c) => ({
-      card: c.name,
-      quantity: c.qty || 1,
-    }));
-
-    if (commanders.length === 0 && main.length === 0) {
-      return { included: [], almostIncluded: [], scannedAt: Date.now(), source: 'spellbook-live' };
-    }
 
     const deckNames = new Set<string>();
     for (const c of [

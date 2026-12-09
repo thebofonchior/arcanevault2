@@ -298,7 +298,7 @@ export const EXTENDED_ROLE_LABELS: Record<
   recursion: { label: 'Ricorsione', icon: '♻️', color: '#2dd4bf' },
 };
 
-function isModalDfcLandHeuristic(card: {
+export function isModalDfcLandHeuristic(card: {
   typeLine?: string;
   oracleText?: string;
   layout?: string;
@@ -312,7 +312,8 @@ function isModalDfcLandHeuristic(card: {
   if (card.layout === 'modal_dfc') return true;
   const frontType = parts[0] || '';
   const text = (card.oracleText || '').toLowerCase();
-  if (/\bbattle\b/.test(frontType) || /\btransform\b|\bcraft with\b|\bconvert\b/.test(text)) {
+  // Match transform / transformed / transforms (e.g. LCI Gods "return it to the battlefield tapped and transformed")
+  if (/\bbattle\b/.test(frontType) || /\btransform(?:ed|s)?\b|\bcraft with\b|\bconvert\b/.test(text)) {
     return false;
   }
   return true;
@@ -590,13 +591,17 @@ export function inferCardStrategicRoles(card: {
     roles.add('protection');
   }
 
-  // 7. Non-land Tutors
-  if (
-    /search your library for (a|an|up to) /.test(text) &&
-    !/search your library for (?:a |an |up to [a-z0-9 ]+ )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)\b/.test(
-      text
-    )
-  ) {
+  // 7. Non-land Tutors (clause-level so cards with BOTH a basic-land search and a creature/nonland search like Traverse the Ulvenwald still qualify, while Tithe / Boreas Charger do not!)
+  const tutorClauses = text.split(/(?:\r?\n|\.(?:\s+|$))/);
+  const hasNonLandTutorClause = tutorClauses.some((clause) => {
+    if (!/search your library for (?:a|an|up to|any|three|two|\d+) /.test(clause)) return false;
+    const isLandOnlySearch =
+      /search your library for (?:a |an |up to [a-z0-9 ]+ )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)\b/.test(
+        clause
+      ) && !/\b(?:creature|artifact|enchantment|instant|sorcery|planeswalker|battle|card with)\b/.test(clause);
+    return !isLandOnlySearch;
+  });
+  if (hasNonLandTutorClause) {
     roles.add('tutor');
   }
 
@@ -649,7 +654,14 @@ export function getCardCustomGroups(card: Pick<DeckCard, 'customGroup' | 'custom
 }
 
 export function buildCardmarketSearchUrl(cardName: string, setName?: string): string {
-  const cleanName = cardName.split('//')[0].trim();
+  const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
+  const isShortSplit =
+    parts.length === 2 &&
+    parts[0].split(/\s+/).length === 1 &&
+    parts[1].split(/\s+/).length === 1 &&
+    parts[0].length <= 12 &&
+    parts[1].length <= 12;
+  const cleanName = isShortSplit ? `${parts[0]} // ${parts[1]}` : parts[0] || cardName.trim();
   const fullQuery = setName && setName.trim() ? `${cleanName} ${setName.trim()}` : cleanName;
   const query = encodeURIComponent(fullQuery);
   const base = `https://www.cardmarket.com/it/Magic/Products/Search?searchString=${query}`;
@@ -666,12 +678,16 @@ export function buildEdhrecUrl(cardName: string, layout?: string): string {
     parts[1].length <= 12 &&
     !parts[0].includes(',') &&
     !parts[1].includes(',') &&
-    parts[0].split(/\s+/).length <= 2 &&
-    parts[1].split(/\s+/).length <= 2 &&
+    parts[0].split(/\s+/).length === 1 &&
+    parts[1].split(/\s+/).length === 1 &&
     firstWord0 !== firstWord1;
   const useBothHalves =
     parts.length === 2 &&
-    (layout === 'split' || layout === 'aftermath' || (!layout && looksLikeClassicSplit));
+    (layout === 'split' ||
+      layout === 'aftermath' ||
+      layout === 'room' ||
+      /\broom\b/i.test(layout || '') ||
+      (!layout && looksLikeClassicSplit));
   const raw = useBothHalves ? `${parts[0]} ${parts[1]}` : parts[0] || '';
   const slug = raw
     .normalize('NFD')
@@ -741,7 +757,7 @@ export function getCardImageUrl(card: {
   setCode?: string;
   collectorNumber?: string;
 }): string {
-  const safeImg = sanitizeExternalUrl(card.image);
+  const safeImg = sanitizeScryfallImageUrl(card.image);
   if (safeImg) return safeImg;
   if (card.scryfallId && SCRYFALL_UUID_RE.test(card.scryfallId)) {
     return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=normal`;

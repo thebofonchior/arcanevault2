@@ -32,6 +32,7 @@ import { useDeviceMode } from '../lib/useDeviceMode';
 export const WishlistPage: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const addWishlistMeta = useVaultStore((s) => s.addWishlistMeta);
   const updateWishlistMeta = useVaultStore((s) => s.updateWishlistMeta);
   const deleteWishlistMeta = useVaultStore((s) => s.deleteWishlistMeta);
@@ -46,10 +47,10 @@ export const WishlistPage: React.FC = () => {
   const [addOpen, setAddOpen] = useState(false);
 
   useEffect(() => {
-    if (activeList !== 'ALL' && !wishlists.some((w) => w.id === activeList)) {
+    if (metaHydrated && activeList !== 'ALL' && !wishlists.some((w) => w.id === activeList)) {
       setActiveList('ALL');
     }
-  }, [activeList, wishlists]);
+  }, [metaHydrated, activeList, wishlists]);
   const [dealsOpen, setDealsOpen] = useState(false);
   const [inspectItemId, setInspectItemId] = useState<string | null>(null);
   const inspectItem = useMemo(

@@ -69,6 +69,7 @@ import {
 } from '../lib/scryfall';
 import { ColorIdentityPips, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 const FORMATS: DeckFormat[] = [
   'Commander',
@@ -108,6 +109,17 @@ export const AiDeckBuilderPage: React.FC = () => {
   const { isCompactViewport, isMobileOrTablet, isTouchDevice } = useDeviceMode();
   const [touchPreviewCard, setTouchPreviewCard] = useState<DeckCard | null>(null);
   const [touchPreviewFlipped, setTouchPreviewFlipped] = useState(false);
+  const touchPreviewRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(touchPreviewCard && isCompactViewport), touchPreviewRef);
+
+  useEffect(() => {
+    if (!touchPreviewCard || !isCompactViewport) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTouchPreviewCard(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [touchPreviewCard, isCompactViewport]);
   const collection = useVaultStore((s) => s.collection);
   const folders = useVaultStore((s) => s.meta.deckFolders);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
@@ -179,9 +191,13 @@ export const AiDeckBuilderPage: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    checkAiBackendStatus().then((st) => {
-      if (mountedRef.current) setAiStatus(st);
-    });
+    checkAiBackendStatus()
+      .then((st) => {
+        if (mountedRef.current) setAiStatus(st);
+      })
+      .catch(() => {
+        // non-fatal status check error
+      });
     return () => {
       mountedRef.current = false;
     };
@@ -2040,7 +2056,7 @@ export const AiDeckBuilderPage: React.FC = () => {
             }}
             className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
           >
-            <div className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
+            <div ref={touchPreviewRef} className="vault-panel max-w-sm w-full rounded-2xl p-5 space-y-3 text-xs av-modal-panel">
               <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
                 <h3 className="font-display text-base font-bold text-white truncate">
                   {touchPreviewCard.name}

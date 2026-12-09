@@ -28,17 +28,18 @@ import {
   getCardColorIdentityLoose,
 } from './deckSuggestions';
 import {
+  buildSynergyScryfallClauses,
   extractDeckSynergyProfile,
   extractWizardSynergyProfile,
   scoreCardSynergyWithProfile,
   type DeckSynergyProfile,
 } from './deckSynergy';
 import {
-  createTimeoutSignal,
   generateId,
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
+  isModalDfcLandHeuristic,
   normalizeCardName,
   parseColoredManaPips,
 } from './mtgUtils';
@@ -47,6 +48,7 @@ import {
   findResolvedCard,
   resolveScryfallEntriesBatch,
   scryfallToDeckCard,
+  searchScryfall,
 } from './scryfall';
 
 export type BudgetTier = 'ultra_budget' | 'budget' | 'mid' | 'unlimited';
@@ -521,6 +523,66 @@ function buildDirectClientPrompt(
   };
 }
 
+const HARD_SINGLE_CARD_BUDGET_EUR: Record<BudgetTier, number | null> = {
+  ultra_budget: 6,
+  budget: 15,
+  mid: 45,
+  unlimited: null,
+};
+
+function createWizardCombinedSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void; isTimedOut: () => boolean } {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (!ctrl.signal.aborted) {
+      try {
+        ctrl.abort(new DOMException('Tempo scaduto nella risposta AI.', 'TimeoutError'));
+      } catch {
+        ctrl.abort();
+      }
+    }
+  }, timeoutMs);
+  const onExternal = () => {
+    if (!ctrl.signal.aborted) {
+      try {
+        ctrl.abort(externalSignal?.reason);
+      } catch {
+        ctrl.abort();
+      }
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      onExternal();
+      return { signal: ctrl.signal, cleanup: () => {}, isTimedOut: () => false };
+    }
+    externalSignal.addEventListener('abort', onExternal, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternal);
+    },
+  };
+}
+
+function getCanonicalDeckCardKey(name: string): string {
+  const norm = normalizeCardName(name);
+  if (!norm) return '';
+  if (norm.includes('//')) {
+    const front = norm.split('//')[0].trim();
+    if (front) return front;
+  }
+  return norm;
+}
+
 class NonRetryableWizardError extends Error {
   constructor(message: string) {
     super(message);
@@ -530,8 +592,12 @@ class NonRetryableWizardError extends Error {
 
 async function callWizardAi<T>(
   mode: keyof typeof CLIENT_SCHEMAS,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  externalSignal?: AbortSignal
 ): Promise<{ data: T; modelUsed: string }> {
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const fullPayload = { mode, ...payload };
   const localKey = getLocalGeminiKey();
   const status = await checkAiBackendStatus();
@@ -549,7 +615,7 @@ async function callWizardAi<T>(
 
       let res: Response | null = null;
       const workerTimeoutMs = mode === 'generate' ? 115000 : 65000;
-      const { signal, cleanup } = createTimeoutSignal(workerTimeoutMs);
+      const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(workerTimeoutMs, externalSignal);
       try {
         res = await fetch(`${base}/deck-wizard`, {
           method: 'POST',
@@ -557,7 +623,14 @@ async function callWizardAi<T>(
           body: JSON.stringify(fullPayload),
           signal,
         });
-      } catch {
+      } catch (err) {
+        if (externalSignal?.aborted) throw err;
+        if (isTimedOut()) {
+          throw new DOMException(
+            'Tempo scaduto nella generazione AI. Riprova tra qualche secondo.',
+            'TimeoutError'
+          );
+        }
         if (!localKey) {
           throw new Error(
             'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
@@ -629,10 +702,14 @@ async function callWizardAi<T>(
   let sawRateLimit = false;
   let lastError = 'Errore durante la chiamata a Gemini API';
   for (const model of models) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs < 3500) break;
-    const { signal, cleanup } = createTimeoutSignal(
-      Math.min(mode === 'generate' ? 55000 : 38000, remainingMs)
+    const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(
+      Math.min(mode === 'generate' ? 55000 : 38000, remainingMs),
+      externalSignal
     );
     const maxOutputTokens = model.startsWith('gemini-4-') ? 32768 : 16384;
     try {
@@ -697,8 +774,11 @@ async function callWizardAi<T>(
       if (!parsed || typeof parsed !== 'object') continue;
       return { data: parsed, modelUsed: model };
     } catch (err) {
+      if (externalSignal?.aborted) throw err;
       if (err instanceof NonRetryableWizardError) throw err;
-      lastError = (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
+      lastError = isTimedOut()
+        ? 'Tempo scaduto nella risposta Gemini. Riprova tra qualche secondo.'
+        : (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
     } finally {
       cleanup();
     }
@@ -725,6 +805,7 @@ export async function requestWizardIdeas(params: {
   targetBracket?: 1 | 2 | 3 | 4 | 5;
   collection: CardRecord[];
   priceSettings?: PriceSettings;
+  signal?: AbortSignal;
 }): Promise<{ ideas: WizardIdea[]; modelUsed: string }> {
   const priceSettings = params.priceSettings || DEFAULT_PRICE_SETTINGS;
   const vaultLegendaries = buildVaultLegendariesList(params.collection, params.format);
@@ -746,13 +827,15 @@ export async function requestWizardIdeas(params: {
     budgetTier: params.budgetTier,
     targetBracket: params.format === 'Commander' ? params.targetBracket : undefined,
     vaultLegendaries,
-  });
+  }, params.signal);
 
   const rawIdeas = Array.isArray(data?.ideas) ? data.ideas.slice(0, 3) : [];
   const entries = rawIdeas
     .map((i) => ({ name: (i.commanderName || '').trim() }))
     .filter((e) => e.name.length > 0);
-  const lookup = entries.length ? await resolveScryfallEntriesBatch(entries).catch(() => null) : null;
+  const lookup = entries.length
+    ? await resolveScryfallEntriesBatch(entries, { strict: true }).catch(() => null)
+    : null;
 
   const ownedSet = new Set(params.collection.map((c) => normalizeCardName(c.name)));
   const validArchetypes: DeckArchetype[] = ['balanced', 'aggro', 'midrange', 'control', 'combo', 'ramp'];
@@ -799,6 +882,7 @@ export async function requestWizardBlueprint(params: {
   mustInclude: DeckCard[];
   notes: string;
   priceSettings?: PriceSettings;
+  signal?: AbortSignal;
 }): Promise<WizardBlueprint> {
   const priceSettings = params.priceSettings || DEFAULT_PRICE_SETTINGS;
   const hasPartner = Boolean(params.partnerCommander);
@@ -828,7 +912,7 @@ export async function requestWizardBlueprint(params: {
     targetBracket: params.format === 'Commander' ? params.targetBracket : undefined,
     mustInclude: params.mustInclude.map((c) => c.name),
     notes: params.notes,
-  });
+  }, params.signal);
 
   let commanderCard: Omit<DeckCard, 'id'> | undefined = params.commander
     ? { ...params.commander }
@@ -836,7 +920,7 @@ export async function requestWizardBlueprint(params: {
   let commanderName = params.commander?.name || data.commanderName || '';
 
   if (!commanderCard && commanderName) {
-    const lookup = await resolveScryfallEntriesBatch([{ name: commanderName }]).catch(() => null);
+    const lookup = await resolveScryfallEntriesBatch([{ name: commanderName }], { strict: true }).catch(() => null);
     const sc = lookup ? findResolvedCard({ name: commanderName }, lookup) : undefined;
     if (sc) {
       const candidate = scryfallToDeckCard(sc, 1, priceSettings);
@@ -961,6 +1045,7 @@ export async function generateVerifiedAiDeck(params: {
   collection: CardRecord[];
   priceSettings?: PriceSettings;
   onProgress?: (stageText: string) => void;
+  signal?: AbortSignal;
 }): Promise<WizardGeneratedDeckResult> {
   const priceSettings = params.priceSettings || DEFAULT_PRICE_SETTINGS;
   const rule = FORMAT_RULES[params.format] || FORMAT_RULES.Casual;
@@ -1013,12 +1098,12 @@ export async function generateVerifiedAiDeck(params: {
     mustInclude: params.mustInclude.map((c) => c.name),
     notes: params.notes,
     vaultPool,
-  });
+  }, params.signal);
 
   params.onProgress?.('Verifica di tutte le carte, legalità e prezzi su Scryfall...');
   const rawCards = Array.isArray(data?.cards) ? data.cards : [];
 
-  // Resolve commander (if missing) + all generated cards + all 6 basic lands in ONE Scryfall batch!
+  // Resolve commander (if missing) + all generated cards + all 6 basic lands in ONE strict Scryfall batch!
   const entriesToResolve: Array<{ name: string }> = [];
   if (!params.commander && data.commanderName) {
     entriesToResolve.push({ name: data.commanderName });
@@ -1030,7 +1115,7 @@ export async function generateVerifiedAiDeck(params: {
     entriesToResolve.push({ name: basicName });
   }
 
-  const lookup = await resolveScryfallEntriesBatch(entriesToResolve);
+  const lookup = await resolveScryfallEntriesBatch(entriesToResolve, { strict: true });
 
   // Only populate commander/partner slots on formats that actually have a Command Zone!
   // On 60/40-card formats, a selected "Carta Chiave / Build-Around" goes into mainboard instead.
@@ -1048,6 +1133,37 @@ export async function generateVerifiedAiDeck(params: {
       if (isEligibleCommanderForFormat(candidate, params.format)) {
         commander = { ...candidate, id: generateId('cmd'), isCommander: true };
       }
+    }
+  }
+
+  // Salvage an eligible commander from mustInclude or resolved cards if AI chose an invalid/nonexistent commander
+  if (!commander && rule.requiresCommander) {
+    const reqColors = new Set(params.colors);
+    const fitsReqColors = (card: Omit<DeckCard, 'id'>) => {
+      if (reqColors.size === 0) return true;
+      const ci = (card.colorIdentity || card.colors || []).filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c));
+      return ci.every((c) => reqColors.has(c as 'W' | 'U' | 'B' | 'R' | 'G'));
+    };
+    const fromMust = params.mustInclude.find(
+      (c) => isEligibleCommanderForFormat(c, params.format) && fitsReqColors(c)
+    );
+    if (fromMust) {
+      commander = { ...fromMust, id: generateId('cmd'), qty: 1, isCommander: true };
+    } else {
+      for (const rc of rawCards) {
+        const sc = rc?.name ? findResolvedCard({ name: rc.name.trim() }, lookup) : undefined;
+        if (!sc) continue;
+        const candidate = scryfallToDeckCard(sc, 1, priceSettings);
+        if (isEligibleCommanderForFormat(candidate, params.format) && fitsReqColors(candidate)) {
+          commander = { ...candidate, id: generateId('cmd'), isCommander: true };
+          break;
+        }
+      }
+    }
+    if (!commander) {
+      throw new Error(
+        `Nessun Comandante legale trovato per ${params.format}. Seleziona un Comandante esplicito o riprova la generazione.`
+      );
     }
   }
 
@@ -1090,16 +1206,58 @@ export async function generateVerifiedAiDeck(params: {
     if (!name) continue;
     const norm = normalizeCardName(name);
     commanderNorms.add(norm);
-    if (norm.includes('//')) commanderNorms.add(norm.split('//')[0].trim());
+    const canon = getCanonicalDeckCardKey(name);
+    if (canon) commanderNorms.add(canon);
   }
+
+  const ownedQtyMap = new Map<string, number>();
+  for (const c of params.collection) {
+    const k = normalizeCardName(c.name);
+    const canon = getCanonicalDeckCardKey(c.name);
+    const q = Math.max(1, c.qty || 1);
+    ownedQtyMap.set(k, (ownedQtyMap.get(k) || 0) + q);
+    if (canon && canon !== k) {
+      ownedQtyMap.set(canon, (ownedQtyMap.get(canon) || 0) + q);
+    }
+  }
+  const getOwnedQty = (name: string) => {
+    const k = normalizeCardName(name);
+    const canon = getCanonicalDeckCardKey(name);
+    return ownedQtyMap.get(k) || (canon ? ownedQtyMap.get(canon) || 0 : 0);
+  };
+
+  // Game Changers ceiling + single-card budget cap enforced on ALL AI & auto-fill insertions
+  const knownGcSet = getKnownGameChangersSet();
+  const gcCap =
+    params.format === 'Commander' && params.targetBracket
+      ? params.targetBracket <= 2
+        ? 0
+        : params.targetBracket === 3
+        ? 3
+        : Infinity
+      : Infinity;
+  let currentGcCount = 0;
+  if (Number.isFinite(gcCap)) {
+    for (const c of [...(commander ? [commander] : []), ...(partnerCommander ? [partnerCommander] : [])]) {
+      const n = normalizeCardName(c.name);
+      const f = getCanonicalDeckCardKey(c.name);
+      if (knownGcSet.has(n) || knownGcSet.has(f)) currentGcCount += 1;
+    }
+  }
+  const hardBudgetSingleCardEur = HARD_SINGLE_CARD_BUDGET_EUR[params.budgetTier];
 
   const mainByNorm = new Map<string, DeckCard>();
   const discardedNames: string[] = [];
 
-  const tryInsertCard = (card: DeckCard, qtyToAdd: number, roleLabel: string): boolean => {
+  const tryInsertCard = (
+    card: DeckCard,
+    qtyToAdd: number,
+    roleLabel: string,
+    opts?: { isMustInclude?: boolean }
+  ): boolean => {
     const norm = normalizeCardName(card.name);
-    const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-    if (commanderNorms.has(norm) || commanderNorms.has(frontNorm)) return false;
+    const frontNorm = getCanonicalDeckCardKey(card.name);
+    if (!frontNorm || commanderNorms.has(norm) || commanderNorms.has(frontNorm)) return false;
 
     const issue = getCardLegalityIssues({ ...card, qty: 1 }, tempDeckShell);
     // Also enforce chosen deck colors on 60/40-card formats when the user selected explicit colors
@@ -1113,9 +1271,26 @@ export async function generateVerifiedAiDeck(params: {
       return false;
     }
 
+    const existing = mainByNorm.get(frontNorm);
+    const isGc = knownGcSet.has(norm) || knownGcSet.has(frontNorm);
+    if (!opts?.isMustInclude && !existing && Number.isFinite(gcCap) && isGc && currentGcCount >= gcCap) {
+      discardedNames.push(card.name);
+      return false;
+    }
+    if (
+      !opts?.isMustInclude &&
+      !isBasicLandName(card.name) &&
+      hardBudgetSingleCardEur !== null &&
+      getOwnedQty(card.name) <= 0 &&
+      Number.isFinite(card.priceEur) &&
+      (card.priceEur || 0) > hardBudgetSingleCardEur
+    ) {
+      discardedNames.push(card.name);
+      return false;
+    }
+
     const rawMaxAllowed = getMaxAllowedCopiesForCard(card, params.format);
     const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
-    const existing = mainByNorm.get(norm);
     if (existing) {
       const nextQty = Math.min(maxAllowed, existing.qty + qtyToAdd);
       if (nextQty > existing.qty) {
@@ -1126,22 +1301,25 @@ export async function generateVerifiedAiDeck(params: {
     }
 
     const clampedQty = Math.max(1, Math.min(maxAllowed, qtyToAdd));
-    mainByNorm.set(norm, {
+    mainByNorm.set(frontNorm, {
       ...card,
       id: generateId('dc'),
       qty: clampedQty,
       customGroups: [roleLabel],
       customGroup: roleLabel,
     });
+    if (Number.isFinite(gcCap) && isGc) {
+      currentGcCount += 1;
+    }
     return true;
   };
 
   // 1. Always insert non-commander build-around card + mustInclude cards first
   if (!rule.requiresCommander && params.commander) {
-    tryInsertCard({ ...params.commander, isCommander: false }, 1, 'Sinergia');
+    tryInsertCard({ ...params.commander, isCommander: false }, 1, 'Sinergia', { isMustInclude: true });
   }
   for (const mc of params.mustInclude) {
-    tryInsertCard(mc, 1, 'Sinergia');
+    tryInsertCard(mc, 1, 'Sinergia', { isMustInclude: true });
   }
 
   // 2. Insert Scryfall-verified AI cards
@@ -1168,43 +1346,6 @@ export async function generateVerifiedAiDeck(params: {
         );
   tempDeckShell.colorIdentity = effectiveFinalColors;
 
-  // Game Changers ceiling for Commander Bracket auto-fill guardrails
-  const knownGcSet = getKnownGameChangersSet();
-  const autoFillGcCap =
-    params.format === 'Commander' && params.targetBracket
-      ? params.targetBracket <= 2
-        ? 0
-        : params.targetBracket === 3
-        ? 3
-        : Infinity
-      : Infinity;
-  let currentGcCount = 0;
-  if (Number.isFinite(autoFillGcCap)) {
-    for (const c of [
-      ...(commander ? [commander] : []),
-      ...(partnerCommander ? [partnerCommander] : []),
-      ...mainByNorm.values(),
-    ]) {
-      const n = normalizeCardName(c.name);
-      const f = n.includes('//') ? n.split('//')[0].trim() : n;
-      if (knownGcSet.has(n) || knownGcSet.has(f)) currentGcCount += 1;
-    }
-  }
-  const canAutoFillBracketSafe = (cardName: string): boolean => {
-    if (!Number.isFinite(autoFillGcCap)) return true;
-    const n = normalizeCardName(cardName);
-    const f = n.includes('//') ? n.split('//')[0].trim() : n;
-    const isGc = knownGcSet.has(n) || knownGcSet.has(f);
-    if (isGc && currentGcCount >= autoFillGcCap) return false;
-    return true;
-  };
-  const recordAutoFillCard = (cardName: string) => {
-    if (!Number.isFinite(autoFillGcCap)) return;
-    const n = normalizeCardName(cardName);
-    const f = n.includes('//') ? n.split('//')[0].trim() : n;
-    if (knownGcSet.has(n) || knownGcSet.has(f)) currentGcCount += 1;
-  };
-
   // 3. Enforce exact target mainboard count WITHOUT inflating basic lands when non-lands were discarded!
   const targetMain = getTargetMainboardSize(params.format, Boolean(partnerCommander));
   const currentTotal = () => Array.from(mainByNorm.values()).reduce((s, c) => s + c.qty, 0);
@@ -1214,7 +1355,7 @@ export async function generateVerifiedAiDeck(params: {
   let diff = targetMain - currentTotal();
 
   if (diff > 0) {
-    // Count current lands vs non-land role slots to avoid replacing missing spells with basic lands
+    // Count current lands (including MDFC spell/lands) vs non-land role slots
     let currentLandCount = 0;
     const roleCounts: Record<string, number> = {
       Ramp: 0,
@@ -1225,7 +1366,7 @@ export async function generateVerifiedAiDeck(params: {
       Sinergia: 0,
     };
     for (const c of mainByNorm.values()) {
-      if (isLandCard(c.typeLine) || c.customGroup === 'Terre') {
+      if (isLandCard(c.typeLine) || isModalDfcLandHeuristic(c) || c.customGroup === 'Terre') {
         currentLandCount += c.qty;
       } else {
         const g = c.customGroup || 'Sinergia';
@@ -1235,6 +1376,7 @@ export async function generateVerifiedAiDeck(params: {
 
     const neededLandSlots = Math.max(0, params.slots.lands - currentLandCount);
     let nonLandFillBudget = Math.max(0, diff - neededLandSlots);
+    let coreMissing = Math.max(0, (params.slots.core || 0) - (roleCounts.Sinergia || 0));
 
     if (nonLandFillBudget > 0) {
       params.onProgress?.(`Auto-completamento intelligente di ${nonLandFillBudget} slot non-terra mancanti...`);
@@ -1273,9 +1415,10 @@ export async function generateVerifiedAiDeck(params: {
 
       // Step 3a: Fill missing non-land slots from synergy-matched Vault cards first
       if (params.vaultMode !== 'ignore' && params.collection.length > 0) {
+        // Fill utility role deficits first
         for (const rd of roleDeficits) {
           if (nonLandFillBudget <= 0) break;
-          const want = Math.min(nonLandFillBudget, Math.max(rd.missing, 2));
+          const want = Math.min(nonLandFillBudget, rd.missing > 0 ? rd.missing : coreMissing > 0 ? 0 : 2);
           if (want <= 0) continue;
           const vaultSugg = findVaultSuggestionsForNeed(
             { ...tempDeckShell, mainboard: Array.from(mainByNorm.values()) },
@@ -1286,12 +1429,52 @@ export async function generateVerifiedAiDeck(params: {
           let addedForRole = 0;
           for (const s of vaultSugg) {
             if (nonLandFillBudget <= 0 || addedForRole >= want) break;
-            if (!canAutoFillBracketSafe(s.name)) continue;
             if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
-              recordAutoFillCard(s.name);
               nonLandFillBudget--;
               autoFilledNonLands++;
               addedForRole++;
+            }
+          }
+        }
+
+        // Fill missing Core / Sinergia slots from top synergy-scored Vault non-lands
+        if (nonLandFillBudget > 0 && coreMissing > 0) {
+          const wantCore = Math.min(nonLandFillBudget, coreMissing);
+          const coreCandidates = params.collection
+            .filter((c) => !isLandCard(c.typeLine) && !isBasicLandName(c.name))
+            .map((c) => ({ c, syn: scoreCardSynergyWithProfile(c, liveProfile).score }))
+            .filter((x) => x.syn >= 6)
+            .sort((a, b) => b.syn - a.syn || (a.c.cmc || 0) - (b.c.cmc || 0))
+            .slice(0, wantCore + 12);
+          let addedCore = 0;
+          for (const { c } of coreCandidates) {
+            if (nonLandFillBudget <= 0 || addedCore >= wantCore) break;
+            const deckCard: DeckCard = {
+              id: generateId('dc'),
+              scryfallId: c.scryfallId,
+              name: c.name,
+              printedName: c.printedName,
+              setCode: c.setCode,
+              setName: c.setName,
+              collectorNumber: c.collectorNumber,
+              rarity: c.rarity,
+              typeLine: c.typeLine,
+              manaCost: c.manaCost,
+              cmc: c.cmc || 0,
+              colors: c.colors,
+              colorIdentity: c.colorIdentity,
+              oracleText: c.oracleText,
+              legalities: c.legalities,
+              image: c.image,
+              imageBack: c.imageBack,
+              priceEur: c.priceEur,
+              qty: 1,
+            };
+            if (tryInsertCard(deckCard, 1, 'Sinergia')) {
+              nonLandFillBudget--;
+              coreMissing--;
+              autoFilledNonLands++;
+              addedCore++;
             }
           }
         }
@@ -1299,8 +1482,51 @@ export async function generateVerifiedAiDeck(params: {
 
       // Step 3b: Fill remaining non-land slots via live Scryfall synergy/EDHREC search (max 3 calls)
       if (nonLandFillBudget > 0) {
-        const scRolesToQuery = roleDeficits.filter((r) => r.missing > 0).slice(0, 3);
-        const queryRoles = scRolesToQuery.length > 0 ? scRolesToQuery : roleDeficits.slice(0, 2);
+        let scCallsUsed = 0;
+        if (coreMissing > 0) {
+          const synClauses = buildSynergyScryfallClauses(liveProfile);
+          if (synClauses.length > 0) {
+            scCallsUsed++;
+            const fmtClause = rule.scryfallKey ? `f:${rule.scryfallKey}` : '';
+            const idClause =
+              effectiveFinalColors.length > 0
+                ? `id<=${effectiveFinalColors.join('').toLowerCase()}`
+                : rule.requiresCommander
+                ? 'id:c'
+                : '';
+            const priceClause = maxCardEur ? `eur<=${maxCardEur}` : '';
+            const query = [
+              'game:paper',
+              '-t:land',
+              fmtClause,
+              idClause,
+              priceClause,
+              `(${synClauses.slice(0, 2).join(' OR ')})`,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            try {
+              const res = await searchScryfall(query, { order: 'edhrec', page: 1 });
+              let addedCore = 0;
+              const wantCore = Math.min(nonLandFillBudget, coreMissing);
+              for (const sc of res.data || []) {
+                if (nonLandFillBudget <= 0 || addedCore >= wantCore) break;
+                const payload = scryfallToDeckCard(sc, 1, priceSettings);
+                if (tryInsertCard({ ...payload, id: generateId('dc') }, 1, 'Sinergia')) {
+                  nonLandFillBudget--;
+                  coreMissing--;
+                  autoFilledNonLands++;
+                  addedCore++;
+                }
+              }
+            } catch {
+              // fallback cleanly to role queries / basics
+            }
+          }
+        }
+
+        const scRolesToQuery = roleDeficits.filter((r) => r.missing > 0).slice(0, Math.max(1, 3 - scCallsUsed));
+        const queryRoles = scRolesToQuery.length > 0 ? scRolesToQuery : roleDeficits.slice(0, Math.max(1, 2 - scCallsUsed));
         for (const rd of queryRoles) {
           if (nonLandFillBudget <= 0) break;
           const want = Math.min(nonLandFillBudget, Math.max(rd.missing, 3));
@@ -1321,9 +1547,7 @@ export async function generateVerifiedAiDeck(params: {
             let added = 0;
             for (const s of page.suggestions) {
               if (nonLandFillBudget <= 0 || added >= want) break;
-              if (!canAutoFillBracketSafe(s.name)) continue;
               if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
-                recordAutoFillCard(s.name);
                 nonLandFillBudget--;
                 autoFilledNonLands++;
                 added++;
@@ -1356,12 +1580,12 @@ export async function generateVerifiedAiDeck(params: {
             qty: b.qty,
             priceEur: 0.1,
           };
-      const norm = normalizeCardName(base.name);
-      const existing = mainByNorm.get(norm);
+      const canon = getCanonicalDeckCardKey(base.name);
+      const existing = mainByNorm.get(canon);
       if (existing) {
         existing.qty += b.qty;
       } else {
-        mainByNorm.set(norm, {
+        mainByNorm.set(canon, {
           ...base,
           qty: b.qty,
           customGroups: ['Terre'],
@@ -1373,7 +1597,7 @@ export async function generateVerifiedAiDeck(params: {
   } else if (diff < 0) {
     // Trim excess down to exact target (reduce basics first, then last added non-mustInclude cards)
     let toCut = -diff;
-    const mustSet = new Set(params.mustInclude.map((c) => normalizeCardName(c.name)));
+    const mustSet = new Set(params.mustInclude.map((c) => getCanonicalDeckCardKey(c.name)));
     const entries = Array.from(mainByNorm.entries());
 
     // Pass A: trim basics above 1
@@ -1408,20 +1632,6 @@ export async function generateVerifiedAiDeck(params: {
   }
 
   const finalMainboard = Array.from(mainByNorm.values());
-  const ownedQtyMap = new Map<string, number>();
-  for (const c of params.collection) {
-    const k = normalizeCardName(c.name);
-    const q = Math.max(1, c.qty || 1);
-    ownedQtyMap.set(k, (ownedQtyMap.get(k) || 0) + q);
-    if (k.includes('//')) {
-      const front = k.split('//')[0].trim();
-      if (front) ownedQtyMap.set(front, (ownedQtyMap.get(front) || 0) + q);
-    }
-  }
-  const getOwnedQty = (name: string) => {
-    const k = normalizeCardName(name);
-    return ownedQtyMap.get(k) || (k.includes('//') ? ownedQtyMap.get(k.split('//')[0].trim()) || 0 : 0);
-  };
   const vaultMatchedCount =
     (commander && getOwnedQty(commander.name) > 0 ? 1 : 0) +
     (partnerCommander && getOwnedQty(partnerCommander.name) > 0 ? 1 : 0) +
@@ -1461,7 +1671,10 @@ export async function refineDraftDeckWithAi(params: {
   collection: CardRecord[];
   vaultMode: VaultUsageMode;
   archetype?: DeckArchetype;
+  budgetTier?: BudgetTier;
+  targetBracket?: 1 | 2 | 3 | 4 | 5;
   priceSettings?: PriceSettings;
+  signal?: AbortSignal;
 }): Promise<WizardRefineResult> {
   const priceSettings = params.priceSettings || DEFAULT_PRICE_SETTINGS;
   const rule = FORMAT_RULES[params.deck.format] || FORMAT_RULES.Casual;
@@ -1497,6 +1710,8 @@ export async function refineDraftDeckWithAi(params: {
       ? `${params.deck.partnerCommander.manaCost || ''} [${params.deck.partnerCommander.typeLine || ''}] — ${(params.deck.partnerCommander.oracleText || '').replace(/\s+/g, ' ').slice(0, 420)}`
       : '',
     colors,
+    budgetTier: params.budgetTier,
+    targetBracket: params.deck.format === 'Commander' ? params.targetBracket : undefined,
     synergySummary: synergyProfile.summaryIt,
     balanceSummary: {
       score: balance.score,
@@ -1512,7 +1727,7 @@ export async function refineDraftDeckWithAi(params: {
       return `${c.qty}x ${c.name} (${c.manaCost || `CMC ${Math.round(c.cmc || 0)}`}, ${typeShort || 'Card'}, ${roles}, €${(c.priceEur || 0).toFixed(1)})`;
     }),
     vaultPool,
-  });
+  }, params.signal);
 
   const cleanAiCardName = (raw?: string) =>
     String(raw || '')
@@ -1525,7 +1740,38 @@ export async function refineDraftDeckWithAi(params: {
   const addEntries = replacements
     .map((r) => ({ name: cleanAiCardName(r.add) }))
     .filter((e) => e.name.length > 0);
-  const lookup = addEntries.length ? await resolveScryfallEntriesBatch(addEntries) : null;
+  const lookup = addEntries.length
+    ? await resolveScryfallEntriesBatch(addEntries, { strict: true })
+    : null;
+
+  const knownGcSet = getKnownGameChangersSet();
+  const refineGcCap =
+    params.deck.format === 'Commander' && params.targetBracket
+      ? params.targetBracket <= 2
+        ? 0
+        : params.targetBracket === 3
+        ? 3
+        : Infinity
+      : Infinity;
+  const hardBudgetSingleCardEur = params.budgetTier ? HARD_SINGLE_CARD_BUDGET_EUR[params.budgetTier] : null;
+  const ownedSet = new Set<string>();
+  for (const c of params.collection) {
+    if ((c.qty || 0) <= 0) continue;
+    ownedSet.add(normalizeCardName(c.name));
+    ownedSet.add(getCanonicalDeckCardKey(c.name));
+  }
+  const activeGcSet = new Set<string>();
+  if (Number.isFinite(refineGcCap)) {
+    for (const c of [
+      ...(params.deck.commander ? [params.deck.commander] : []),
+      ...(params.deck.partnerCommander ? [params.deck.partnerCommander] : []),
+      ...params.deck.mainboard,
+    ]) {
+      const n = normalizeCardName(c.name);
+      const f = getCanonicalDeckCardKey(c.name);
+      if (knownGcSet.has(n) || knownGcSet.has(f)) activeGcSet.add(f || n);
+    }
+  }
 
   const commanderNorms = new Set<string>();
   for (const name of [params.deck.commander?.name, params.deck.partnerCommander?.name]) {
@@ -1601,6 +1847,29 @@ export async function refineDraftDeckWithAi(params: {
       continue;
     }
 
+    // Enforce targetBracket Game Changer cap & budgetTier ceiling on draft refinements
+    const addIsGc = knownGcSet.has(addNorm) || knownGcSet.has(addFront);
+    const remKey = getCanonicalDeckCardKey(nextMain[remIdx].name);
+    const remIsGc = activeGcSet.has(remKey);
+    if (Number.isFinite(refineGcCap) && addIsGc && !activeGcSet.has(addFront)) {
+      const projectedGc = activeGcSet.size + 1 - (remIsGc ? 1 : 0);
+      if (projectedGc > refineGcCap) {
+        skippedCount++;
+        continue;
+      }
+    }
+    if (
+      hardBudgetSingleCardEur !== null &&
+      !isBasicLandName(addDeckCard.name) &&
+      !ownedSet.has(addNorm) &&
+      !ownedSet.has(addFront) &&
+      Number.isFinite(addDeckCard.priceEur) &&
+      (addDeckCard.priceEur || 0) > hardBudgetSingleCardEur
+    ) {
+      skippedCount++;
+      continue;
+    }
+
     const existingAddIdx = nextMain.findIndex((c) => matchesCardName(c.name, addNorm));
     const rawMaxAllowed = getMaxAllowedCopiesForCard(addDeckCard, params.deck.format);
     const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
@@ -1620,7 +1889,9 @@ export async function refineDraftDeckWithAi(params: {
       nextMain[remIdx] = { ...nextMain[remIdx], qty: nextMain[remIdx].qty - moveQty };
     } else {
       nextMain = nextMain.filter((_, i) => i !== remIdx);
+      if (remIsGc) activeGcSet.delete(remKey);
     }
+    if (addIsGc && Number.isFinite(refineGcCap)) activeGcSet.add(addFront);
 
     const roleLabel = normalizeRoleLabel(rep.role);
     const afterIdx = nextMain.findIndex((c) => matchesCardName(c.name, addNorm));

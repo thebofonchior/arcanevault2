@@ -313,13 +313,15 @@ function scryfallToDailyCard(c: ScryfallCard, priceSettings?: PriceSettings): Da
 }
 
 let memoryCardPoolKey = '';
+let inFlightCardPoolKey = '';
+let cardPoolRequestGen = 0;
 
 export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<DailyCardItem[]> {
   const effectivePs = priceSettings || DEFAULT_PRICE_SETTINGS;
   const cacheKey = `${DAILY_CARD_POOL_CACHE_KEY}_${effectivePs.priceSource}_${effectivePs.usdToEurRate}`;
   if (memoryCardPool.length >= 20 && memoryCardPoolKey === cacheKey) return memoryCardPool;
   if (Date.now() - lastCardPoolFailAt < FAIL_BACKOFF_MS && memoryCardPoolKey === cacheKey) return FALLBACK_CARDS;
-  if (inFlightCardPool && memoryCardPoolKey === cacheKey) return inFlightCardPool;
+  if (inFlightCardPool && inFlightCardPoolKey === cacheKey) return inFlightCardPool;
 
   try {
     const raw = sessionStorage.getItem(cacheKey);
@@ -335,8 +337,9 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
     // ignore
   }
 
-  memoryCardPoolKey = cacheKey;
-  inFlightCardPool = (async () => {
+  const myGen = ++cardPoolRequestGen;
+  inFlightCardPoolKey = cacheKey;
+  const req = (async () => {
     try {
       const collected: DailyCardItem[] = [];
       // 3 pages (~525 cards) with Scryfall-compliant 95ms spacing and 12s timeout
@@ -363,8 +366,10 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
         if (p < 3) await new Promise((r) => setTimeout(r, 95));
       }
       if (collected.length >= 20) {
-        memoryCardPool = collected;
-        memoryCardPoolKey = cacheKey;
+        if (myGen === cardPoolRequestGen) {
+          memoryCardPool = collected;
+          memoryCardPoolKey = cacheKey;
+        }
         try {
           sessionStorage.setItem(
             cacheKey,
@@ -373,19 +378,26 @@ export async function loadDailyCardPool(priceSettings?: PriceSettings): Promise<
         } catch {
           // ignore quota
         }
-        return memoryCardPool;
+        return collected;
       }
     } catch {
       // fallback
     }
-    lastCardPoolFailAt = Date.now();
+    if (myGen === cardPoolRequestGen) {
+      memoryCardPoolKey = cacheKey;
+      lastCardPoolFailAt = Date.now();
+    }
     return FALLBACK_CARDS;
   })();
 
+  inFlightCardPool = req;
   try {
-    return await inFlightCardPool;
+    return await req;
   } finally {
-    inFlightCardPool = null;
+    if (inFlightCardPool === req) {
+      inFlightCardPool = null;
+      inFlightCardPoolKey = '';
+    }
   }
 }
 

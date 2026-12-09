@@ -21,6 +21,7 @@ import {
   sendCurrentUserVerificationEmail,
   translateFirebaseAuthError,
 } from '../lib/firebase';
+import { translateFirestoreSyncError } from '../lib/firestoreVault';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { useVaultStore } from '../store/useVaultStore';
 
@@ -31,6 +32,7 @@ interface PrivacyAccountModalProps {
 
 export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, onClose }) => {
   const user = useVaultStore((s) => s.user);
+  useVaultStore((s) => s.authRefreshNonce);
   const isDemo = useVaultStore((s) => s.isDemo);
   const meta = useVaultStore((s) => s.meta);
   const collectionCount = useVaultStore((s) => s.collection.length);
@@ -58,7 +60,16 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
 
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   useModalFocusTrap(open, panelRef);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -91,7 +102,11 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
     try {
       await navigator.clipboard.writeText(user.uid);
       setCopiedUid(true);
-      setTimeout(() => setCopiedUid(false), 1800);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedUid(false);
+        copiedTimerRef.current = null;
+      }, 1800);
     } catch {
       addToast(`ID Account: ${user.uid}`, 'info');
     }
@@ -148,7 +163,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   const handleDeleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (deleting || deleteConfirmText.trim().toUpperCase() !== 'ELIMINA') return;
-    if (hasPasswordProvider && !deletePassword.trim()) {
+    if (hasPasswordProvider && deletePassword.length === 0) {
       setErrorMsg('Inserisci la tua password attuale per confermare l’eliminazione.');
       return;
     }
@@ -165,8 +180,10 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
         setErrorMsg(
           rawMsg || 'Per sicurezza, conferma le credenziali o accedi nuovamente prima di eliminare l’account.'
         );
-      } else {
+      } else if (code.startsWith('auth/')) {
         setErrorMsg(translateFirebaseAuthError(err));
+      } else {
+        setErrorMsg(translateFirestoreSyncError(err));
       }
     } finally {
       setDeleting(false);
@@ -449,7 +466,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   <Trash2 className="w-4 h-4 text-rose-400" /> Elimina Account e Tutti i Dati (Art. 17 GDPR)
                 </div>
                 <p className="text-[11px] text-rose-200/80 leading-relaxed">
-                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, lista amici, codice amico, snapshot condivisi, profilo, presenza e credenziali di accesso. Eventuali log diagnostici opzionali scadono automaticamente entro 14 giorni (TTL). Azione irreversibile.
+                  Rimuove definitivamente collezione, wishlist, mazzi, link pubblici condivisi, lista amici, codice amico, snapshot condivisi, profilo, presenza, log diagnostici associati al tuo account e credenziali di accesso. Azione irreversibile.
                 </p>
               </div>
               {!showDeleteZone && (
@@ -521,7 +538,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                     disabled={
                       deleting ||
                       deleteConfirmText.trim().toUpperCase() !== 'ELIMINA' ||
-                      (hasPasswordProvider && !deletePassword.trim())
+                      (hasPasswordProvider && deletePassword.length === 0)
                     }
                     className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-bold cursor-pointer"
                   >

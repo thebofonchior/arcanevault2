@@ -20,6 +20,7 @@ import {
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { CardCondition } from '../types/mtg';
 import { ManaCost } from './ManaSymbol';
 
@@ -60,6 +61,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [loadingPrints, setLoadingPrints] = useState(false);
   const [flipped, setFlipped] = useState(false);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   const [target, setTarget] = useState<'collection' | 'wishlist'>(defaultTarget);
   const [albumId, setAlbumId] = useState(defaultAlbumId || albums[0]?.id || 'album_main');
@@ -373,7 +376,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       }}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
     >
-      <div className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+      <div ref={panelRef} className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
         <div className="flex items-center justify-between px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-5 h-5 text-indigo-400 shrink-0" />
@@ -609,6 +612,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                   <div className="flex flex-col items-center gap-2">
                     <div className={`w-full max-w-[200px] phone:max-w-[145px] rounded-xl overflow-hidden ${foil ? 'foil-shimmer' : ''}`}>
                       <img
+                        key={shownImg}
                         src={shownImg}
                         alt={selected.name}
                         onError={(e) => handleCardImgError(e, selected.name, selected.id)}

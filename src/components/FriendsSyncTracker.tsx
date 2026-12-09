@@ -8,11 +8,29 @@ import {
 } from '../lib/tradeMatch';
 
 const SYNC_DEBOUNCE_MS = 1800;
-const FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v1_';
+const LEGACY_FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v1_';
+const FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v2_';
+
+/** Compact 64-bit dual FNV-1a hex digest so raw card inventories are never stored in plaintext in localStorage */
+function hashFingerprint(input: string): string {
+  if (!input) return '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 255);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
 
 function loadPersistedFingerprints(uid: string): { trade: string; wish: string; decks: string } | null {
   try {
     if (typeof localStorage === 'undefined') return null;
+    // Purge legacy v1 plaintext inventory fingerprints if present
+    localStorage.removeItem(`${LEGACY_FP_STORAGE_PREFIX}${uid}`);
     const raw = localStorage.getItem(`${FP_STORAGE_PREFIX}${uid}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<{ trade: string; wish: string; decks: string }>;
@@ -30,6 +48,7 @@ function loadPersistedFingerprints(uid: string): { trade: string; wish: string; 
 function savePersistedFingerprints(uid: string, fp: { trade: string; wish: string; decks: string }): void {
   try {
     if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`${LEGACY_FP_STORAGE_PREFIX}${uid}`);
       localStorage.setItem(`${FP_STORAGE_PREFIX}${uid}`, JSON.stringify(fp));
     }
   } catch {
@@ -69,39 +88,45 @@ export const FriendsSyncTracker: React.FC = () => {
   const timerRef = useRef<number | null>(null);
 
   const isEligible = !isDemo && Boolean(user) && Boolean(user?.emailVerified);
+  const userUid = user?.uid ?? null;
 
   useEffect(() => {
-    if (!isEligible || !user) {
+    if (!isEligible || !userUid) {
       stopListening();
       lastSyncedRef.current = { uid: null, trade: '', wish: '', decks: '' };
       return;
     }
-    startListening(user.uid);
+    startListening(userUid);
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      stopListening();
     };
-  }, [isEligible, user, startListening, stopListening]);
+  }, [isEligible, userUid, startListening, stopListening]);
 
   const tradeFp = useMemo(() => {
     if (!myProfile?.shareTradeBinder) return '';
-    return computeTradeBinderFingerprint(
-      collection,
-      meta.albums,
-      myProfile.tradeBinderAlbumId || 'album_trades'
+    return hashFingerprint(
+      computeTradeBinderFingerprint(
+        collection,
+        meta.albums,
+        myProfile.tradeBinderAlbumId || 'album_trades'
+      )
     );
   }, [myProfile?.shareTradeBinder, myProfile?.tradeBinderAlbumId, collection, meta.albums]);
 
   const wishFp = useMemo(() => {
     if (!myProfile?.shareWishlist) return '';
-    return computeWishlistFingerprint(wishlist);
+    return hashFingerprint(computeWishlistFingerprint(wishlist));
   }, [myProfile?.shareWishlist, wishlist]);
 
   const decksFp = useMemo(() => {
     if (!myProfile?.shareDecks) return '';
-    return computeSharedDecksFingerprint(decks, myProfile.displayName || meta.displayName);
+    return hashFingerprint(
+      computeSharedDecksFingerprint(decks, myProfile.displayName || meta.displayName)
+    );
   }, [myProfile?.shareDecks, myProfile?.displayName, decks, meta.displayName]);
 
   useEffect(() => {
@@ -143,15 +168,40 @@ export const FriendsSyncTracker: React.FC = () => {
     }
 
     const uid = user.uid;
-    const snapshotTrade = tradeFp;
-    const snapshotWish = wishFp;
-    const snapshotDecks = decksFp;
 
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       const latestVault = useVaultStore.getState();
       const latestFriends = useFriendsStore.getState();
-      if (!latestVault.user || latestVault.user.uid !== uid || !latestFriends.myProfile) return;
+      const prof = latestFriends.myProfile;
+      if (!latestVault.user || latestVault.user.uid !== uid || !prof) return;
+
+      // Recompute exact fingerprints from latest state right before uploading so we never persist stale hashes
+      const liveTradeFp = prof.shareTradeBinder
+        ? hashFingerprint(
+            computeTradeBinderFingerprint(
+              latestVault.collection,
+              latestVault.meta.albums,
+              prof.tradeBinderAlbumId || 'album_trades'
+            )
+          )
+        : '';
+      const liveWishFp = prof.shareWishlist
+        ? hashFingerprint(computeWishlistFingerprint(latestVault.wishlist))
+        : '';
+      const liveDecksFp = prof.shareDecks
+        ? hashFingerprint(
+            computeSharedDecksFingerprint(
+              latestVault.decks,
+              prof.displayName || latestVault.meta.displayName
+            )
+          )
+        : '';
+
+      const liveTradeChanged = Boolean(prof.shareTradeBinder) && liveTradeFp !== lastSyncedRef.current.trade;
+      const liveWishChanged = Boolean(prof.shareWishlist) && liveWishFp !== lastSyncedRef.current.wish;
+      const liveDecksChanged = Boolean(prof.shareDecks) && liveDecksFp !== lastSyncedRef.current.decks;
+      if (!liveTradeChanged && !liveWishChanged && !liveDecksChanged) return;
 
       void syncShares({
         uid,
@@ -160,16 +210,16 @@ export const FriendsSyncTracker: React.FC = () => {
         decks: latestVault.decks,
         albums: latestVault.meta.albums,
         targets: {
-          tradeBinder: tradeChanged,
-          wishlist: wishChanged,
-          decks: decksChanged,
+          tradeBinder: liveTradeChanged,
+          wishlist: liveWishChanged,
+          decks: liveDecksChanged,
         },
       })
         .then(() => {
           if (lastSyncedRef.current.uid !== uid) return;
-          if (tradeChanged) lastSyncedRef.current.trade = snapshotTrade;
-          if (wishChanged) lastSyncedRef.current.wish = snapshotWish;
-          if (decksChanged) lastSyncedRef.current.decks = snapshotDecks;
+          if (liveTradeChanged) lastSyncedRef.current.trade = liveTradeFp;
+          if (liveWishChanged) lastSyncedRef.current.wish = liveWishFp;
+          if (liveDecksChanged) lastSyncedRef.current.decks = liveDecksFp;
           savePersistedFingerprints(uid, {
             trade: lastSyncedRef.current.trade,
             wish: lastSyncedRef.current.wish,

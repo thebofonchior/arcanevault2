@@ -250,7 +250,7 @@ export function buildTradeBinderPayload(
     items.push(entry);
   }
 
-  const totalCopies = items.reduce((sum, item) => sum + item.qty, 0);
+  const totalCopies = Math.min(1_000_000, items.reduce((sum, item) => sum + item.qty, 0));
   return {
     ownerUid,
     albumName,
@@ -319,7 +319,7 @@ export function buildWishlistSharePayload(
     items.push(entry);
   }
 
-  const totalCopies = items.reduce((sum, item) => sum + item.qty, 0);
+  const totalCopies = Math.min(1_000_000, items.reduce((sum, item) => sum + item.qty, 0));
   return {
     ownerUid,
     items,
@@ -371,10 +371,15 @@ export function buildDecksIndexPayload(
       : undefined;
     const rawUpdated = Number(d.updatedAt);
     const safeUpdatedAt = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? rawUpdated : Date.now();
+    const safeFormat: DeckFormat = d.format
+      ? ALLOWED_FRIEND_FORMATS.includes(d.format)
+        ? d.format
+        : 'Casual'
+      : 'Commander';
     return {
       id: String(d.id).slice(0, 128),
       name: (d.name || 'Mazzo').trim().slice(0, 150) || 'Mazzo',
-      format: d.format || 'Commander',
+      format: safeFormat,
       ...(d.description ? { description: String(d.description).trim().slice(0, 400) } : {}),
       ...(safeCover ? { coverImage: safeCover.slice(0, 600) } : {}),
       ...(dedupColors ? { colorIdentity: dedupColors } : {}),
@@ -396,15 +401,29 @@ export function buildDecksIndexPayload(
   };
 }
 
-function getCardNameKeys(name: string): string[] {
+function getCanonicalCardKey(name: string): string {
   const full = normalizeCardName(name);
-  if (!full) return [];
-  const keys = [full];
-  if (name.includes('//')) {
-    const front = normalizeCardName(name.split('//')[0]);
-    if (front && front !== full) keys.push(front);
+  if (!full) return '';
+  if (full.includes('//')) {
+    const front = full.split('//')[0].trim();
+    if (front) return front;
   }
-  return keys;
+  return full;
+}
+
+function isExactPrintMatch(
+  wish: { setCode?: string; foil?: boolean; collectorNumber?: string },
+  card: { setCode?: string; foil?: boolean; collectorNumber?: string }
+): boolean {
+  const wishSet = (wish.setCode || '').trim().toUpperCase();
+  const cardSet = (card.setCode || '').trim().toUpperCase();
+  if (!wishSet || wishSet === '???' || !cardSet || cardSet === '???') return false;
+  if (wishSet !== cardSet) return false;
+  if (wish.foil !== undefined && Boolean(wish.foil) !== Boolean(card.foil)) return false;
+  const wishCn = (wish.collectorNumber || '').trim().toLowerCase();
+  const cardCn = (card.collectorNumber || '').trim().toLowerCase();
+  if (wishCn && cardCn && wishCn !== cardCn) return false;
+  return true;
 }
 
 function priorityRank(p?: string): number {
@@ -438,15 +457,15 @@ export function computeFriendTradeMatches(params: {
   const myWishByKey = new Map<string, { wish: WishlistRecord; totalWantedQty: number }>();
   for (const w of myWishlist) {
     const qty = Math.max(1, Math.round(Number(w.qty) || 1));
-    for (const k of getCardNameKeys(w.name)) {
-      const existing = myWishByKey.get(k);
-      if (!existing) {
-        myWishByKey.set(k, { wish: w, totalWantedQty: qty });
-      } else {
-        existing.totalWantedQty += qty;
-        if (priorityRank(w.priority) < priorityRank(existing.wish.priority)) {
-          existing.wish = w;
-        }
+    const k = getCanonicalCardKey(w.name);
+    if (!k) continue;
+    const existing = myWishByKey.get(k);
+    if (!existing) {
+      myWishByKey.set(k, { wish: w, totalWantedQty: qty });
+    } else {
+      existing.totalWantedQty += qty;
+      if (priorityRank(w.priority) < priorityRank(existing.wish.priority)) {
+        existing.wish = w;
       }
     }
   }
@@ -454,16 +473,8 @@ export function computeFriendTradeMatches(params: {
   const friendHasByDedup = new Map<string, TradeMatchItem>();
   for (const fc of friendTradeBinder || []) {
     if ((fc.qty || 0) <= 0) continue;
-    let matchedEntry: { wish: WishlistRecord; totalWantedQty: number } | undefined;
-    let matchedKey = '';
-    for (const k of getCardNameKeys(fc.name)) {
-      const candidate = myWishByKey.get(k);
-      if (candidate) {
-        matchedEntry = candidate;
-        matchedKey = k;
-        break;
-      }
-    }
+    const matchedKey = getCanonicalCardKey(fc.name);
+    const matchedEntry = matchedKey ? myWishByKey.get(matchedKey) : undefined;
     if (!matchedEntry) continue;
     const { wish: matchedWish, totalWantedQty } = matchedEntry;
     const dedupKey = `${matchedKey}|${(fc.setCode || '').toUpperCase()}|${fc.collectorNumber || ''}|${fc.foil ? '1' : '0'}|${fc.condition || ''}|${(fc.language || '').toUpperCase()}`;
@@ -473,8 +484,6 @@ export function computeFriendTradeMatches(params: {
       continue;
     }
 
-    const sameSet = !matchedWish.setCode || !fc.setCode || matchedWish.setCode.toUpperCase() === fc.setCode.toUpperCase();
-    const sameFoil = matchedWish.foil === undefined || Boolean(matchedWish.foil) === Boolean(fc.foil);
     friendHasByDedup.set(dedupKey, {
       normalizedName: matchedKey,
       cardName: fc.name,
@@ -491,7 +500,7 @@ export function computeFriendTradeMatches(params: {
       priceEur: fc.priceEur || matchedWish.priceEur || 0,
       priority: matchedWish.priority,
       targetPriceEur: matchedWish.targetPriceEur,
-      exactPrintMatch: Boolean(sameSet && sameFoil && matchedWish.setCode),
+      exactPrintMatch: isExactPrintMatch(matchedWish, fc),
     });
   }
   const friendHasForMe: TradeMatchItem[] = Array.from(friendHasByDedup.values());
@@ -500,15 +509,15 @@ export function computeFriendTradeMatches(params: {
   const friendWishByKey = new Map<string, { wish: FriendSharedWishlistItem; totalWantedQty: number }>();
   for (const fw of friendWishlist || []) {
     const qty = Math.max(1, Math.round(Number(fw.qty) || 1));
-    for (const k of getCardNameKeys(fw.name)) {
-      const existing = friendWishByKey.get(k);
-      if (!existing) {
-        friendWishByKey.set(k, { wish: fw, totalWantedQty: qty });
-      } else {
-        existing.totalWantedQty += qty;
-        if (priorityRank(fw.priority) < priorityRank(existing.wish.priority)) {
-          existing.wish = fw;
-        }
+    const k = getCanonicalCardKey(fw.name);
+    if (!k) continue;
+    const existing = friendWishByKey.get(k);
+    if (!existing) {
+      friendWishByKey.set(k, { wish: fw, totalWantedQty: qty });
+    } else {
+      existing.totalWantedQty += qty;
+      if (priorityRank(fw.priority) < priorityRank(existing.wish.priority)) {
+        existing.wish = fw;
       }
     }
   }
@@ -516,16 +525,8 @@ export function computeFriendTradeMatches(params: {
   const iHaveByDedup = new Map<string, TradeMatchItem>();
   for (const mc of myTradeBinder) {
     if ((mc.qty || 0) <= 0) continue;
-    let matchedEntry: { wish: FriendSharedWishlistItem; totalWantedQty: number } | undefined;
-    let matchedKey = '';
-    for (const k of getCardNameKeys(mc.name)) {
-      const candidate = friendWishByKey.get(k);
-      if (candidate) {
-        matchedEntry = candidate;
-        matchedKey = k;
-        break;
-      }
-    }
+    const matchedKey = getCanonicalCardKey(mc.name);
+    const matchedEntry = matchedKey ? friendWishByKey.get(matchedKey) : undefined;
     if (!matchedEntry) continue;
     const { wish: matchedWish, totalWantedQty } = matchedEntry;
     const dedupKey = `${matchedKey}|${(mc.setCode || '').toUpperCase()}|${mc.collectorNumber || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}|${(mc.language || '').toUpperCase()}`;
@@ -535,8 +536,6 @@ export function computeFriendTradeMatches(params: {
       continue;
     }
 
-    const sameSet = !matchedWish.setCode || !mc.setCode || matchedWish.setCode.toUpperCase() === mc.setCode.toUpperCase();
-    const sameFoil = matchedWish.foil === undefined || Boolean(matchedWish.foil) === Boolean(mc.foil);
     iHaveByDedup.set(dedupKey, {
       normalizedName: matchedKey,
       cardName: mc.name,
@@ -552,13 +551,14 @@ export function computeFriendTradeMatches(params: {
       wantedQty: totalWantedQty,
       priceEur: mc.priceEur || matchedWish.priceEur || 0,
       priority: matchedWish.priority,
-      exactPrintMatch: Boolean(sameSet && sameFoil && matchedWish.setCode),
+      exactPrintMatch: isExactPrintMatch(matchedWish, mc),
     });
   }
   const iHaveForFriend: TradeMatchItem[] = Array.from(iHaveByDedup.values());
 
   const sortMatches = (a: TradeMatchItem, b: TradeMatchItem) =>
     priorityRank(a.priority) - priorityRank(b.priority) ||
+    Number(Boolean(b.exactPrintMatch)) - Number(Boolean(a.exactPrintMatch)) ||
     b.priceEur - a.priceEur ||
     a.cardName.localeCompare(b.cardName);
 
@@ -613,18 +613,20 @@ export function computeAllTradeMatches(params: {
   return results;
 }
 
-/** Caps counted copies per normalized card name to `wantedQty` across multiple printings so EUR total never overcounts */
+/** Caps counted copies per canonical card name to `wantedQty` across multiple printings & DFC name variants so EUR total never overcounts */
 export function computeCappedTradeMatchesTotalEur(items: TradeMatchItem[]): number {
   const remainingNeed = new Map<string, number>();
   let total = 0;
   for (const m of items) {
-    const need = remainingNeed.has(m.normalizedName)
-      ? remainingNeed.get(m.normalizedName)!
+    const canonicalKey = getCanonicalCardKey(m.normalizedName || m.cardName);
+    if (!canonicalKey) continue;
+    const need = remainingNeed.has(canonicalKey)
+      ? remainingNeed.get(canonicalKey)!
       : Math.max(0, m.wantedQty);
     if (need <= 0) continue;
     const take = Math.min(Math.max(0, m.availableQty), need);
     total += (m.priceEur || 0) * take;
-    remainingNeed.set(m.normalizedName, need - take);
+    remainingNeed.set(canonicalKey, need - take);
   }
   return Math.round(total * 100) / 100;
 }
@@ -664,7 +666,7 @@ export function computeSharedDecksFingerprint(decks: DeckRecord[], ownerName: st
   const parts = selectEligibleFriendSharedDecks(decks)
     .map(
       (d) =>
-        `${d.id}:${d.name}:${d.format}:${d.updatedAt}:${d.isPublic ? 1 : 0}:${d.shareWithFriends ? 1 : 0}:${d.mainboard.length}:${d.sideboard.length}`
+        `${d.id}:${d.name}:${d.format}:${d.updatedAt}:${d.isPublic ? 1 : 0}:${d.shareWithFriends ? 1 : 0}:${(d.mainboard || []).length}:${(d.sideboard || []).length}`
     )
     .sort();
   return `${ownerName}|${parts.join('|')}`;

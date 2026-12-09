@@ -24,6 +24,8 @@ import {
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  sanitizeCardmarketUrl,
+  sanitizeEdhrecUrl,
   sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import { exportDeckToTxt } from '../lib/parsers';
@@ -58,6 +60,16 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
   const [copiedTxt, setCopiedTxt] = useState(false);
   const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
   const [previewFlipped, setPreviewFlipped] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -127,6 +139,10 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
           ...copy,
           id: generateId(isCmd ? 'cmd' : 'dc'),
           qty: isCmd ? 1 : Math.max(1, Math.min(999, Math.round(Number(copy.qty) || 1))),
+          image: sanitizeScryfallImageUrl(copy.image),
+          imageBack: sanitizeScryfallImageUrl(copy.imageBack),
+          cardmarketUrl: sanitizeCardmarketUrl(copy.cardmarketUrl),
+          edhrecUrl: sanitizeEdhrecUrl(copy.edhrecUrl),
           isCommander: isCmd || undefined,
         };
       };
@@ -135,7 +151,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
         name: baseName,
         format: deck.format,
         description: deck.description || '',
-        coverImage: deck.coverImage,
+        coverImage: sanitizeScryfallImageUrl(deck.coverImage),
         colorIdentity: deck.colorIdentity,
         commander: deck.commander ? sanitizeCloned(deck.commander, true) : null,
         partnerCommander: deck.partnerCommander ? sanitizeCloned(deck.partnerCommander, true) : null,
@@ -162,7 +178,11 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
       await navigator.clipboard.writeText(exportDeckToTxt(deck));
       setCopiedTxt(true);
       addToast('Lista carte copiata negli appunti!', 'success');
-      window.setTimeout(() => setCopiedTxt(false), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedTxt(false);
+      }, 2000);
     } catch {
       addToast('Impossibile copiare automaticamente.', 'warning');
     }
@@ -357,6 +377,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                         <img
                           src={getCardImageUrl(cmd)}
                           alt={cmd.name}
+                          referrerPolicy="no-referrer"
                           onError={(e) => handleCardImgError(e, cmd.name, cmd.scryfallId)}
                           className="w-11 h-15 rounded-lg object-cover shrink-0 bg-slate-900"
                         />
@@ -391,6 +412,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                                 : getCardImageUrl(previewCard) || getFallbackCardSvg(previewCard.name)
                             }
                             alt={previewCard.name}
+                            referrerPolicy="no-referrer"
                             onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
                             className="w-40 rounded-xl shadow-lg border border-slate-700"
                           />

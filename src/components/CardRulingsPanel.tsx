@@ -30,6 +30,7 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [loadedKey, setLoadedKey] = useState('');
   const loadedKeyRef = useRef('');
+  const lastRetryRef = useRef(0);
   const rulingsCountRef = useRef(0);
   const [retryToken, setRetryToken] = useState(0);
 
@@ -40,12 +41,13 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
       setLoading(false);
       return;
     }
-    if (loadedKeyRef.current === targetKey && retryToken === 0) {
+    if (loadedKeyRef.current === targetKey && lastRetryRef.current === retryToken) {
       setLoading(false);
       onCountLoaded?.(rulingsCountRef.current);
       return;
     }
     let alive = true;
+    lastRetryRef.current = retryToken;
     if (loadedKeyRef.current !== targetKey) {
       setRulings([]);
     }
@@ -59,7 +61,6 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
         rulingsCountRef.current = list.length;
         setRulings(list);
         setLoadedKey(targetKey);
-        setRetryToken(0);
         onCountLoaded?.(list.length);
       })
       .catch(() => {

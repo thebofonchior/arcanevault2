@@ -21,7 +21,7 @@ import {
   sanitizeEdhrecUrl,
   sanitizeScryfallImageUrl,
 } from './mtgUtils';
-import { DEFAULT_PRICE_SETTINGS, sanitizePricesSnapshot } from './scryfall';
+import { DEFAULT_PRICE_SETTINGS, sanitizePricesSnapshot } from './priceUtils';
 import type {
   Album,
   CardRecord,
@@ -192,8 +192,8 @@ function clampOptionalFiniteNonNeg(val: unknown, max: number): number | undefine
 }
 
 function clampOptionalString(val: unknown, maxLen: number): string | undefined {
-  if (typeof val !== 'string') return undefined;
-  const s = val.trim();
+  if (typeof val !== 'string' && typeof val !== 'number') return undefined;
+  const s = String(val).trim();
   return s ? s.slice(0, maxLen) : undefined;
 }
 
@@ -532,59 +532,142 @@ export function sanitizeFirestoreDocId(raw: unknown, prefix: string): string {
 }
 
 /** Slim down stored version snapshot cards while preserving essential analytics/legality fields */
-function compactDeckCardForVersion(c: DeckCard): DeckCard {
+function compactDeckCardForVersion(c: DeckCard, dropLegalities = false): DeckCard {
   return {
-    id: c.id,
-    scryfallId: c.scryfallId,
-    name: c.name,
-    printedName: c.printedName,
-    setCode: c.setCode,
-    collectorNumber: c.collectorNumber,
-    rarity: c.rarity,
-    typeLine: c.typeLine,
-    manaCost: c.manaCost,
-    cmc: c.cmc,
-    colors: c.colors,
-    colorIdentity: c.colorIdentity,
-    oracleText: c.oracleText,
+    id: sanitizeFirestoreDocId(c.id, 'dc'),
+    scryfallId: clampOptionalString(c.scryfallId, 64),
+    name: (typeof c.name === 'string' ? c.name.trim() : '').slice(0, 200) || 'Carta',
+    printedName: clampOptionalString(c.printedName, 200),
+    setCode: clampOptionalString(c.setCode, 20)?.toUpperCase(),
+    collectorNumber: clampOptionalString(c.collectorNumber, 30),
+    rarity: clampOptionalString(c.rarity, 30),
+    typeLine: clampOptionalString(c.typeLine, 200),
+    manaCost: clampOptionalString(c.manaCost, 80),
+    cmc: clampOptionalFiniteNonNeg(c.cmc, MAX_CMC),
+    colors: clampStringList(c.colors, 10, 10),
+    colorIdentity: clampStringList(c.colorIdentity, 10, 10),
+    oracleText: typeof c.oracleText === 'string' ? c.oracleText.slice(0, dropLegalities ? 240 : 4000) : undefined,
     image: clampScryfallUrl(c.image, 600),
     imageBack: clampScryfallUrl(c.imageBack, 600),
-    priceEur: c.priceEur,
-    priceUsd: c.priceUsd,
-    edhrecRank: c.edhrecRank,
-    reserved: c.reserved,
-    producedMana: c.producedMana,
-    layout: c.layout,
-    legalities: c.legalities,
+    priceEur: clampOptionalFiniteNonNeg(c.priceEur, MAX_PRICE_EUR),
+    priceUsd: clampOptionalFiniteNonNeg(c.priceUsd, MAX_PRICE_EUR),
+    edhrecRank: clampOptionalFiniteNonNeg(c.edhrecRank, 10_000_000),
+    reserved: typeof c.reserved === 'boolean' ? c.reserved : undefined,
+    producedMana: clampStringList(c.producedMana, 10, 10),
+    layout: clampOptionalString(c.layout, 40),
+    legalities: dropLegalities ? undefined : clampLegalitiesMap(c.legalities),
     qty: Math.max(1, Math.min(999, Math.round(Number(c.qty) || 1))),
-    foil: c.foil,
-    isCommander: c.isCommander,
-    customGroup: c.customGroup,
-    customGroups: c.customGroups,
+    foil: typeof c.foil === 'boolean' ? c.foil : undefined,
+    isCommander: typeof c.isCommander === 'boolean' ? c.isCommander : undefined,
+    customGroup: clampOptionalString(c.customGroup, 60),
+    customGroups: clampStringList(c.customGroups, 20, 60),
   };
+}
+
+function measureJsonBytes(obj: unknown): number {
+  try {
+    return utf8Encoder.encode(JSON.stringify(obj)).byteLength;
+  } catch {
+    return 0;
+  }
 }
 
 export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
   const MAX_DOC_BYTES = 850 * 1024; // Safe headroom under Firestore 1 MiB limit
   const rawVersions = Array.isArray(deck.versions) ? deck.versions : [];
-  const compactVersions = rawVersions.slice(0, 20).map((v) => ({
-    ...v,
-    commander: v.commander ? compactDeckCardForVersion(v.commander) : null,
-    partnerCommander: v.partnerCommander ? compactDeckCardForVersion(v.partnerCommander) : null,
-    mainboard: Array.isArray(v.mainboard) ? v.mainboard.map(compactDeckCardForVersion) : [],
-    sideboard: Array.isArray(v.sideboard) ? v.sideboard.map(compactDeckCardForVersion) : [],
-    maybeboard: Array.isArray(v.maybeboard) ? v.maybeboard.map(compactDeckCardForVersion) : [],
-  }));
+  const compactVersionsWith = (dropLegalities: boolean) =>
+    rawVersions.slice(0, 20).map((v) => ({
+      ...v,
+      commander: v.commander ? compactDeckCardForVersion(v.commander, dropLegalities) : null,
+      partnerCommander: v.partnerCommander ? compactDeckCardForVersion(v.partnerCommander, dropLegalities) : null,
+      mainboard: Array.isArray(v.mainboard) ? v.mainboard.map((c) => compactDeckCardForVersion(c, dropLegalities)) : [],
+      sideboard: Array.isArray(v.sideboard) ? v.sideboard.map((c) => compactDeckCardForVersion(c, dropLegalities)) : [],
+      maybeboard: Array.isArray(v.maybeboard) ? v.maybeboard.map((c) => compactDeckCardForVersion(c, dropLegalities)) : [],
+    }));
 
-  let candidate: DeckRecord = { ...deck, versions: compactVersions };
+  let candidate: DeckRecord = { ...deck, versions: compactVersionsWith(false) };
+  if (candidate.versions && candidate.versions.length > 0 && measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+    // First try stripping heavy legalities/long oracleText from historical snapshots before pruning versions
+    candidate = { ...deck, versions: compactVersionsWith(true) };
+  }
   while (candidate.versions && candidate.versions.length > 0) {
-    try {
-      const size = utf8Encoder.encode(JSON.stringify(candidate)).byteLength;
-      if (size <= MAX_DOC_BYTES) break;
-    } catch {
-      break;
-    }
+    if (measureJsonBytes(candidate) <= MAX_DOC_BYTES) break;
     candidate = { ...candidate, versions: candidate.versions.slice(0, -1) };
+  }
+
+  // If the base deck itself (even with 0 versions, e.g. 500 main + 300 maybeboard cards with full legalities/oracle)
+  // exceeds Firestore's 1 MiB ceiling, progressively strip reconstructible metadata so writes never fail.
+  if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+    const stripLegalities = (c: DeckCard): DeckCard => {
+      const { legalities: _leg, ...rest } = c;
+      return rest;
+    };
+    const slimCard = (c: DeckCard, maxOracle: number): DeckCard => {
+      const { legalities: _leg, cardmarketUrl: _cm, edhrecUrl: _edh, setName: _sn, ...rest } = c;
+      return {
+        ...rest,
+        oracleText: typeof rest.oracleText === 'string' ? rest.oracleText.slice(0, maxOracle) : undefined,
+      };
+    };
+
+    // Pass 1: drop legalities from maybeboard & sideboard
+    candidate = {
+      ...candidate,
+      maybeboard: candidate.maybeboard.map(stripLegalities),
+      sideboard: candidate.sideboard.map(stripLegalities),
+    };
+    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 2: slim maybeboard & sideboard cards (truncate oracleText)
+      candidate = {
+        ...candidate,
+        maybeboard: candidate.maybeboard.map((c) => slimCard(c, 160)),
+        sideboard: candidate.sideboard.map((c) => slimCard(c, 240)),
+      };
+    }
+    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 3: drop legalities from mainboard (still reconstructible via Scryfall price sync)
+      candidate = {
+        ...candidate,
+        mainboard: candidate.mainboard.map(stripLegalities),
+      };
+    }
+    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 4: truncate long oracleText across mainboard/maybeboard/sideboard
+      candidate = {
+        ...candidate,
+        mainboard: candidate.mainboard.map((c) => slimCard(c, 240)),
+        sideboard: candidate.sideboard.map((c) => slimCard(c, 120)),
+        maybeboard: candidate.maybeboard.map((c) => slimCard(c, 0)),
+      };
+    }
+    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 5: extreme fallback — drop oracleText on list entries to guarantee < 850 KB
+      const minimalCard = (c: DeckCard): DeckCard => ({
+        id: c.id,
+        scryfallId: c.scryfallId,
+        name: c.name,
+        setCode: c.setCode,
+        collectorNumber: c.collectorNumber,
+        typeLine: c.typeLine,
+        manaCost: c.manaCost,
+        cmc: c.cmc,
+        colors: c.colors,
+        colorIdentity: c.colorIdentity,
+        image: c.image,
+        priceEur: c.priceEur,
+        qty: c.qty,
+        foil: c.foil,
+        isCommander: c.isCommander,
+        customGroup: c.customGroup,
+        customGroups: c.customGroups,
+      });
+      candidate = {
+        ...candidate,
+        mainboard: candidate.mainboard.map(minimalCard),
+        sideboard: candidate.sideboard.map(minimalCard),
+        maybeboard: candidate.maybeboard.map(minimalCard),
+      };
+    }
   }
   return candidate;
 }
@@ -736,11 +819,11 @@ function parseDeckDoc(id: string, raw: DeckRecord, emptyMap: Map<string, string>
           .filter((v) => Boolean(v && typeof v === 'object'))
           .map((v) => ({
             ...v,
-            commander: v.commander ? compactDeckCardForVersion(v.commander) : null,
-            partnerCommander: v.partnerCommander ? compactDeckCardForVersion(v.partnerCommander) : null,
-            mainboard: Array.isArray(v.mainboard) ? v.mainboard.map(compactDeckCardForVersion) : [],
-            sideboard: Array.isArray(v.sideboard) ? v.sideboard.map(compactDeckCardForVersion) : [],
-            maybeboard: Array.isArray(v.maybeboard) ? v.maybeboard.map(compactDeckCardForVersion) : [],
+            commander: v.commander ? compactDeckCardForVersion(v.commander, false) : null,
+            partnerCommander: v.partnerCommander ? compactDeckCardForVersion(v.partnerCommander, false) : null,
+            mainboard: Array.isArray(v.mainboard) ? v.mainboard.map((c) => compactDeckCardForVersion(c, false)) : [],
+            sideboard: Array.isArray(v.sideboard) ? v.sideboard.map((c) => compactDeckCardForVersion(c, false)) : [],
+            maybeboard: Array.isArray(v.maybeboard) ? v.maybeboard.map((c) => compactDeckCardForVersion(c, false)) : [],
           }))
       : [],
   };
@@ -757,6 +840,8 @@ export function subscribeUserVault(
   const metaOptions = { includeMetadataChanges: true };
 
   const metaRef = doc(db, 'users', uid, 'meta', 'profile');
+  let metaHasExisted = false;
+  let initialProfileCreated = false;
   unsubs.push(
     onSnapshot(
       metaRef,
@@ -769,16 +854,20 @@ export function subscribeUserVault(
           exists: snap.exists(),
         };
         if (snap.exists()) {
+          metaHasExisted = true;
           const data = snap.data() as Partial<UserProfileMeta>;
           cb.onMeta(parseProfileMetaDoc(data, displayName, email), info);
         } else {
           const initial = DEFAULT_PROFILE_META(displayName, email);
           cb.onMeta(initial, info);
-          // Never overwrite remote profile from an empty offline cache before server confirms non-existence
-          if (!info.fromCache && !cancelled) {
+          // Never overwrite remote profile from an empty offline cache AND NEVER resurrect a profile
+          // that previously existed in this session (e.g. deleted from another tab during GDPR Art. 17 erasure)
+          if (!info.fromCache && !cancelled && !metaHasExisted && !initialProfileCreated) {
+            initialProfileCreated = true;
             try {
               await setDoc(metaRef, stripUndefined(initial), { merge: true });
             } catch (e) {
+              initialProfileCreated = false;
               if (!cancelled) cb.onError(e as Error, 'meta');
             }
           }
@@ -1029,31 +1118,117 @@ export async function deletePublicDeckShareDoc(shareId: string, ignoreMissing = 
     await deleteDoc(ref);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
-    if (ignoreMissing || code === 'not-found') {
+    if (code === 'not-found') {
       return;
     }
     if (code === 'permission-denied') {
       try {
-        const snap = await getDoc(ref);
+        const fetchDoc = typeof getDocFromServer === 'function' ? getDocFromServer : getDoc;
+        const snap = await fetchDoc(ref);
         if (!snap.exists()) return;
       } catch {
-        // Fall through and rethrow original delete error
+        // Fall through: if ignoreMissing was explicitly requested only for already-unowned/deleted shares,
+        // still never swallow transient unavailable/network errors.
+        if (ignoreMissing) return;
       }
     }
     throw err;
   }
 }
 
+export interface AtomicVaultOpUnit {
+  upsertCards?: CardRecord[];
+  deleteCardIds?: string[];
+  upsertWishlist?: WishlistRecord[];
+  deleteWishlistIds?: string[];
+}
+
 export async function commitAtomicVaultOps(
   uid: string,
-  ops: {
-    upsertCards?: CardRecord[];
-    deleteCardIds?: string[];
-    upsertWishlist?: WishlistRecord[];
-    deleteWishlistIds?: string[];
+  ops: AtomicVaultOpUnit & {
+    /** Optional atomic groups (e.g. each duplicate merge group kept together in the same Firestore batch) */
+    opGroups?: AtomicVaultOpUnit[];
   }
 ): Promise<void> {
   const now = Date.now();
+  const MAX_BATCH_OPS = 450;
+
+  if (Array.isArray(ops.opGroups) && ops.opGroups.length > 0) {
+    let batch = writeBatch(db);
+    let batchOps = 0;
+    let batchBytes = 0;
+
+    const flush = async () => {
+      if (batchOps === 0) return;
+      await batch.commit();
+      batch = writeBatch(db);
+      batchOps = 0;
+      batchBytes = 0;
+    };
+
+    for (const group of ops.opGroups) {
+      const upCards = (group.upsertCards || []).map((c) => {
+        const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+        return { id: safe.id, payload: stripUndefined(safe) };
+      });
+      const delCards = group.deleteCardIds || [];
+      const upWish = (group.upsertWishlist || []).map((w) => {
+        const safe = sanitizeWishlistForFirestore(w);
+        return { id: safe.id, payload: stripUndefined(safe) };
+      });
+      const delWish = group.deleteWishlistIds || [];
+      const groupOpCount = upCards.length + delCards.length + upWish.length + delWish.length;
+      if (groupOpCount === 0) continue;
+
+      const groupBytes =
+        upCards.reduce((sum, item) => sum + estimateFirestorePayloadBytes(item.payload), 0) +
+        upWish.reduce((sum, item) => sum + estimateFirestorePayloadBytes(item.payload), 0) +
+        (delCards.length + delWish.length) * 256;
+
+      if (groupOpCount > MAX_BATCH_OPS || groupBytes > FIRESTORE_MAX_BATCH_BYTES) {
+        // Extremely large single group (>450 ops): flush previous batch then write safely in chunks
+        await flush();
+        if (upCards.length) await upsertCardsBatch(uid, group.upsertCards || []);
+        if (upWish.length) await upsertWishlistBatch(uid, group.upsertWishlist || []);
+        if (delCards.length) await deleteCardsBatch(uid, delCards);
+        if (delWish.length) {
+          for (let i = 0; i < delWish.length; i += 400) {
+            const b = writeBatch(db);
+            for (const id of delWish.slice(i, i + 400)) {
+              b.delete(doc(db, 'users', uid, 'wishlist', id));
+            }
+            await b.commit();
+          }
+        }
+        continue;
+      }
+
+      if (
+        batchOps > 0 &&
+        (batchOps + groupOpCount > MAX_BATCH_OPS || batchBytes + groupBytes > FIRESTORE_MAX_BATCH_BYTES)
+      ) {
+        await flush();
+      }
+      for (const item of upCards) {
+        batch.set(doc(db, 'users', uid, 'cards', item.id), item.payload);
+      }
+      for (const id of delCards) {
+        batch.delete(doc(db, 'users', uid, 'cards', id));
+      }
+      for (const item of upWish) {
+        batch.set(doc(db, 'users', uid, 'wishlist', item.id), item.payload);
+      }
+      for (const id of delWish) {
+        batch.delete(doc(db, 'users', uid, 'wishlist', id));
+      }
+      batchOps += groupOpCount;
+      batchBytes += groupBytes;
+    }
+
+    await flush();
+    return;
+  }
+
   const upCards = ops.upsertCards || [];
   const delCards = ops.deleteCardIds || [];
   const upWish = ops.upsertWishlist || [];
@@ -1061,18 +1236,29 @@ export async function commitAtomicVaultOps(
   const totalOps = upCards.length + delCards.length + upWish.length + delWish.length;
   if (totalOps === 0) return;
 
-  if (totalOps <= 450) {
+  const preparedCards = upCards.map((c) => {
+    const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+    return { id: safe.id, payload: stripUndefined(safe) };
+  });
+  const preparedWish = upWish.map((w) => {
+    const safe = sanitizeWishlistForFirestore(w);
+    return { id: safe.id, payload: stripUndefined(safe) };
+  });
+  const estimatedBytes =
+    preparedCards.reduce((sum, x) => sum + estimateFirestorePayloadBytes(x.payload), 0) +
+    preparedWish.reduce((sum, x) => sum + estimateFirestorePayloadBytes(x.payload), 0) +
+    (delCards.length + delWish.length) * 256;
+
+  if (totalOps <= MAX_BATCH_OPS && estimatedBytes <= FIRESTORE_MAX_BATCH_BYTES) {
     const batch = writeBatch(db);
-    for (const c of upCards) {
-      const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
-      batch.set(doc(db, 'users', uid, 'cards', safe.id), stripUndefined(safe));
+    for (const item of preparedCards) {
+      batch.set(doc(db, 'users', uid, 'cards', item.id), item.payload);
     }
     for (const id of delCards) {
       batch.delete(doc(db, 'users', uid, 'cards', id));
     }
-    for (const w of upWish) {
-      const safe = sanitizeWishlistForFirestore(w);
-      batch.set(doc(db, 'users', uid, 'wishlist', safe.id), stripUndefined(safe));
+    for (const item of preparedWish) {
+      batch.set(doc(db, 'users', uid, 'wishlist', item.id), item.payload);
     }
     for (const id of delWish) {
       batch.delete(doc(db, 'users', uid, 'wishlist', id));
@@ -1189,11 +1375,53 @@ export async function syncPublicDeckShareOnly(
 }
 
 export async function unpublishDeckShare(uid: string, deck: DeckRecord): Promise<void> {
+  const safeDeck = sanitizeDeckForFirestore({
+    ...deck,
+    isPublic: false,
+    shareId: undefined,
+    updatedAt: Date.now(),
+  });
   if (deck.shareId) {
-    // Propagate errors so the UI never falsely shows "Private" while public_decks/{shareId} still exists
-    await deletePublicDeckShareDoc(deck.shareId, false);
+    // Atomic unpublish: delete public_decks/{shareId} + clear isPublic/shareId on private deck in one batch
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'public_decks', deck.shareId));
+    batch.set(doc(db, 'users', uid, 'decks', safeDeck.id), stripUndefined(safeDeck));
+    try {
+      await batch.commit();
+      return;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'not-found' || code === 'permission-denied') {
+        // Check if public_decks doc is already gone before falling back to private deck update
+        await deletePublicDeckShareDoc(deck.shareId, false);
+        await setDoc(doc(db, 'users', uid, 'decks', safeDeck.id), stripUndefined(safeDeck));
+        return;
+      }
+      throw err;
+    }
   }
-  await upsertDeck(uid, { ...deck, isPublic: false, shareId: undefined, updatedAt: Date.now() });
+  await setDoc(doc(db, 'users', uid, 'decks', safeDeck.id), stripUndefined(safeDeck));
+}
+
+export async function deleteDeckWithShare(uid: string, deckId: string, shareId?: string): Promise<void> {
+  if (shareId) {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'public_decks', shareId));
+    batch.delete(doc(db, 'users', uid, 'decks', deckId));
+    try {
+      await batch.commit();
+      return;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'not-found' || code === 'permission-denied') {
+        await deletePublicDeckShareDoc(shareId, false);
+        await deleteDoc(doc(db, 'users', uid, 'decks', deckId));
+        return;
+      }
+      throw err;
+    }
+  }
+  await deleteDoc(doc(db, 'users', uid, 'decks', deckId));
 }
 
 export async function fetchPublicDeck(shareId: string): Promise<PublicDeckShare | null> {
@@ -1373,6 +1601,25 @@ export function validateBackupPayload(rawJson: unknown): { valid: boolean; reaso
     return { valid: false, reason: 'Il file JSON non è un oggetto valido.' };
   }
   const obj = rawJson as Record<string, unknown>;
+  if (obj.meta !== undefined && (typeof obj.meta !== 'object' || obj.meta === null || Array.isArray(obj.meta))) {
+    return { valid: false, reason: 'La sezione "meta" del backup non è un oggetto valido.' };
+  }
+  const isPlainObj = (v: unknown) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const checkArraySection = (arr: unknown, label: string): string | null => {
+    if (arr === undefined) return null;
+    if (!Array.isArray(arr)) return `La sezione "${label}" del backup non è un array valido.`;
+    if (arr.length > 0 && !arr.some(isPlainObj)) {
+      return `La sezione "${label}" contiene solo elementi non validi: ripristino annullato per evitare la perdita dei dati esistenti.`;
+    }
+    return null;
+  };
+  const colErr = checkArraySection(obj.collection, 'collection');
+  if (colErr) return { valid: false, reason: colErr };
+  const wishErr = checkArraySection(obj.wishlist, 'wishlist');
+  if (wishErr) return { valid: false, reason: wishErr };
+  const decksErr = checkArraySection(obj.decks, 'decks');
+  if (decksErr) return { valid: false, reason: decksErr };
+
   const hasArraySection =
     Array.isArray(obj.collection) ||
     Array.isArray(obj.wishlist) ||
@@ -1390,7 +1637,8 @@ export function validateBackupPayload(rawJson: unknown): { valid: boolean; reaso
         Array.isArray(rawMeta.matchHistory) ||
         (rawMeta.priceSettings !== undefined &&
           typeof rawMeta.priceSettings === 'object' &&
-          rawMeta.priceSettings !== null))
+          rawMeta.priceSettings !== null &&
+          !Array.isArray(rawMeta.priceSettings)))
   );
   if (!hasArraySection && !hasKnownMetaSection) {
     return {
@@ -1414,8 +1662,11 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   wishlist: WishlistRecord[];
   decks: DeckRecord[];
 } {
-  const safeData = data && typeof data === 'object' ? data : {};
-  const rawMeta = safeData.meta && typeof safeData.meta === 'object' ? safeData.meta : safeData;
+  const safeData = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  const rawMeta =
+    safeData.meta && typeof safeData.meta === 'object' && !Array.isArray(safeData.meta)
+      ? safeData.meta
+      : safeData;
   const dedupId = (seen: Set<string>, rawId: unknown, prefix: string): string => {
     let id = sanitizeFirestoreDocId(rawId, prefix);
     while (seen.has(id)) {
@@ -1501,25 +1752,25 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   const seenCardIds = new Set<string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cards: CardRecord[] = rawCards.map((c: any) => {
-    const priceEur = Math.max(0, Number(c.priceEur ?? c.price ?? 0) || 0);
+    const priceEur = clampFiniteNonNeg(c.priceEur ?? c.price, MAX_PRICE_EUR, 0);
     const parsedInit = parseFiniteNonNeg(c.initialPrice);
     const parsedPrev = parseFiniteNonNeg(c.previousPriceEur);
     const initPrice = parsedInit !== undefined ? parsedInit : parsedPrev !== undefined ? parsedPrev : priceEur;
     const cmcParsed = parseFiniteNonNeg(c.cmc);
     const rawAlbumId = typeof c.albumId === 'string' ? c.albumId : '';
     const safeAlbumId = validAlbumIds.has(rawAlbumId) ? rawAlbumId : defaultAlbumId;
-    return {
+    return sanitizeCardForFirestore({
       id: dedupId(seenCardIds, c.id, 'card'),
-      scryfallId: c.scryfallId || c.scryfall_id || undefined,
-      oracleId: c.oracleId || c.oracle_id || undefined,
-      name: String(c.name || 'Carta Sconosciuta').slice(0, 200),
-      printedName: c.printedName || undefined,
+      scryfallId: clampOptionalString(c.scryfallId ?? c.scryfall_id, 64),
+      oracleId: clampOptionalString(c.oracleId ?? c.oracle_id, 64),
+      name: (typeof c.name === 'string' ? c.name.trim() : '') || 'Carta Sconosciuta',
+      printedName: clampOptionalString(c.printedName, 200),
       setCode: String(c.setCode || c.set || '???').toUpperCase(),
-      setName: c.setName || c.set_name || undefined,
-      collectorNumber: c.collectorNumber || c.collector_number || undefined,
-      rarity: c.rarity || 'common',
-      typeLine: c.typeLine || c.type_line || c.type || '',
-      manaCost: c.manaCost || c.mana_cost || '',
+      setName: clampOptionalString(c.setName ?? c.set_name, 120),
+      collectorNumber: clampOptionalString(c.collectorNumber ?? c.collector_number, 30),
+      rarity: clampOptionalString(c.rarity, 30) || 'common',
+      typeLine: clampOptionalString(c.typeLine ?? c.type_line ?? c.type, 200) || '',
+      manaCost: clampOptionalString(c.manaCost ?? c.mana_cost, 80) || '',
       cmc: cmcParsed !== undefined ? Math.min(100, cmcParsed) : 0,
       colors: Array.isArray(c.colors) ? c.colors.filter((x: unknown) => typeof x === 'string') : [],
       colorIdentity: Array.isArray(c.colorIdentity || c.color_identity)
@@ -1530,7 +1781,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       imageBack: clampScryfallUrl(c.imageBack || c.backImageUrl, 600),
       foil: Boolean(c.foil),
       condition: (c.condition as CardRecord['condition']) || 'NM',
-      language: c.language || 'IT',
+      language: clampOptionalString(c.language, 16) || 'IT',
       qty: Math.max(1, Math.min(9999, Math.round(Number(c.qty ?? c.quantity) || 1))),
       priceEur,
       initialPrice: initPrice,
@@ -1540,33 +1791,33 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       edhrecUrl: clampEdhrecUrl(c.edhrecUrl, 600),
       legalities: c.legalities && typeof c.legalities === 'object' && !Array.isArray(c.legalities) ? c.legalities : undefined,
       albumId: safeAlbumId,
-      tags: Array.isArray(c.tags) ? c.tags.filter((t: unknown) => typeof t === 'string').slice(0, 30) : [],
-      notes: typeof c.notes === 'string' ? c.notes.slice(0, 1000) : '',
-      addedAt: Number(c.addedAt) || Date.now(),
+      tags: Array.isArray(c.tags) ? c.tags.filter((t: unknown) => typeof t === 'string').slice(0, 50) : [],
+      notes: typeof c.notes === 'string' ? c.notes.slice(0, 2000) : '',
+      addedAt: clampFiniteNonNeg(c.addedAt, Number.MAX_SAFE_INTEGER, Date.now()),
       updatedAt: Date.now(),
-    };
+    });
   });
 
   const seenWishIds = new Set<string>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const wishlist: WishlistRecord[] = rawWish.map((w: any) => {
-    const priceEur = Math.max(0, Number(w.priceEur ?? w.price ?? 0) || 0);
+    const priceEur = clampFiniteNonNeg(w.priceEur ?? w.price, MAX_PRICE_EUR, 0);
     const parsedInit = parseFiniteNonNeg(w.initialPrice);
     const initPrice = parsedInit !== undefined ? parsedInit : priceEur;
     const targetParsed = parseFiniteNonNeg(w.targetPriceEur);
     const rawWishId = typeof w.wishlistId === 'string' ? w.wishlistId : '';
     const safeWishId = validWishIds.has(rawWishId) ? rawWishId : defaultWishId;
-    return {
+    return sanitizeWishlistForFirestore({
       id: dedupId(seenWishIds, w.id, 'wish'),
-      scryfallId: w.scryfallId || undefined,
-      name: String(w.name || 'Carta Wishlist').slice(0, 200),
-      printedName: w.printedName || undefined,
-      setCode: w.setCode ? String(w.setCode).toUpperCase() : undefined,
-      setName: w.setName || undefined,
-      collectorNumber: w.collectorNumber || undefined,
-      rarity: w.rarity || undefined,
-      typeLine: w.typeLine || w.type || undefined,
-      manaCost: w.manaCost || undefined,
+      scryfallId: clampOptionalString(w.scryfallId, 64),
+      name: (typeof w.name === 'string' ? w.name.trim() : '') || 'Carta Wishlist',
+      printedName: clampOptionalString(w.printedName, 200),
+      setCode: clampOptionalString(w.setCode, 20)?.toUpperCase(),
+      setName: clampOptionalString(w.setName, 120),
+      collectorNumber: clampOptionalString(w.collectorNumber ?? w.collector_number, 30),
+      rarity: clampOptionalString(w.rarity, 30),
+      typeLine: clampOptionalString(w.typeLine ?? w.type, 200),
+      manaCost: clampOptionalString(w.manaCost, 80),
       cmc: parseFiniteNonNeg(w.cmc),
       colors: Array.isArray(w.colors) ? w.colors.filter((x: unknown) => typeof x === 'string') : [],
       colorIdentity: Array.isArray(w.colorIdentity) ? w.colorIdentity.filter((x: unknown) => typeof x === 'string') : [],
@@ -1575,7 +1826,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       imageBack: clampScryfallUrl(w.imageBack || w.backImageUrl, 600),
       foil: Boolean(w.foil),
       condition: (w.condition as WishlistRecord['condition']) || 'NM',
-      language: w.language || 'IT',
+      language: clampOptionalString(w.language, 16) || 'IT',
       qty: Math.max(1, Math.min(9999, Math.round(Number(w.qty) || 1))),
       priceEur,
       initialPrice: initPrice,
@@ -1584,12 +1835,12 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       cardmarketUrl: clampCardmarketUrl(w.cardmarketUrl, 600),
       edhrecUrl: clampEdhrecUrl(w.edhrecUrl, 600),
       legalities: w.legalities && typeof w.legalities === 'object' && !Array.isArray(w.legalities) ? w.legalities : undefined,
-      tags: Array.isArray(w.tags) ? w.tags.filter((t: unknown) => typeof t === 'string').slice(0, 30) : [],
+      tags: Array.isArray(w.tags) ? w.tags.filter((t: unknown) => typeof t === 'string').slice(0, 50) : [],
       wishlistId: safeWishId,
       priority: (w.priority as WishlistRecord['priority']) || 'media',
-      notes: typeof w.notes === 'string' ? w.notes.slice(0, 1000) : '',
-      addedAt: Number(w.addedAt) || Date.now(),
-    };
+      notes: typeof w.notes === 'string' ? w.notes.slice(0, 2000) : '',
+      addedAt: clampFiniteNonNeg(w.addedAt, Number.MAX_SAFE_INTEGER, Date.now()),
+    });
   });
 
   const seenDeckIds = new Set<string>();
@@ -1663,9 +1914,9 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       : [];
 
     const rawFolderId = typeof d.folderId === 'string' ? d.folderId : '';
-    return {
+    const sanitizedDeck = sanitizeDeckForFirestore({
       id: dedupId(seenDeckIds, d.id, 'deck'),
-      name: String(d.name || 'Mazzo Importato').slice(0, 150),
+      name: (typeof d.name === 'string' ? d.name.trim() : '') || 'Mazzo Importato',
       format: normalizeV1Format(d.format),
       folderId: validFolderIds.has(rawFolderId) ? rawFolderId : undefined,
       description: typeof (d.description || d.notes) === 'string' ? String(d.description || d.notes).slice(0, 4000) : '',
@@ -1680,22 +1931,32 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       versions,
       isPublic: false,
       shareWithFriends: false,
-      createdAt: Number(d.createdAt) || Date.now(),
+      createdAt: clampFiniteNonNeg(d.createdAt, Number.MAX_SAFE_INTEGER, Date.now()),
       updatedAt: Date.now(),
+    });
+    return {
+      ...sanitizedDeck,
+      isPublic: false,
+      shareWithFriends: false,
     };
   });
 
-  const rawPs = rawMeta.priceSettings && typeof rawMeta.priceSettings === 'object' ? rawMeta.priceSettings : {};
+  const hasRawPs =
+    rawMeta.priceSettings &&
+    typeof rawMeta.priceSettings === 'object' &&
+    !Array.isArray(rawMeta.priceSettings);
+  const basePs = fallbackMeta.priceSettings || DEFAULT_PRICE_SETTINGS;
+  const rawPs = hasRawPs ? rawMeta.priceSettings : {};
   const validPriceSource = ['cardmarket_live', 'hybrid', 'tcgplayer'].includes(String(rawPs.priceSource))
     ? (rawPs.priceSource as UserProfileMeta['priceSettings']['priceSource'])
-    : DEFAULT_PRICE_SETTINGS.priceSource;
+    : basePs.priceSource;
   const rawRate = Number(rawPs.usdToEurRate);
   const safePriceSettings: UserProfileMeta['priceSettings'] = {
     priceSource: validPriceSource,
-    usdToEurRate: Number.isFinite(rawRate) && rawRate > 0.1 && rawRate < 10 ? rawRate : DEFAULT_PRICE_SETTINGS.usdToEurRate,
-    autoSyncEnabled: typeof rawPs.autoSyncEnabled === 'boolean' ? rawPs.autoSyncEnabled : DEFAULT_PRICE_SETTINGS.autoSyncEnabled,
-    autoSyncOnLoad: typeof rawPs.autoSyncOnLoad === 'boolean' ? rawPs.autoSyncOnLoad : undefined,
-    lastSyncedAt: Number.isFinite(Number(rawPs.lastSyncedAt)) ? Number(rawPs.lastSyncedAt) : undefined,
+    usdToEurRate: Number.isFinite(rawRate) && rawRate > 0.1 && rawRate < 10 ? rawRate : basePs.usdToEurRate,
+    autoSyncEnabled: typeof rawPs.autoSyncEnabled === 'boolean' ? rawPs.autoSyncEnabled : basePs.autoSyncEnabled,
+    autoSyncOnLoad: typeof rawPs.autoSyncOnLoad === 'boolean' ? rawPs.autoSyncOnLoad : basePs.autoSyncOnLoad,
+    lastSyncedAt: Number.isFinite(Number(rawPs.lastSyncedAt)) ? Number(rawPs.lastSyncedAt) : basePs.lastSyncedAt,
     currency: 'EUR',
   };
 
@@ -1756,8 +2017,8 @@ export async function deleteUserProfileAndAccountData(
 ): Promise<void> {
   if (!uid) return;
   const shareIds = new Set<string>(knownShareIds.filter(Boolean));
+  const fetchDocs = typeof getDocsFromServer === 'function' ? getDocsFromServer : getDocs;
   try {
-    const fetchDocs = typeof getDocsFromServer === 'function' ? getDocsFromServer : getDocs;
     const decksSnap = await fetchDocs(collection(db, 'users', uid, 'decks'));
     for (const d of decksSnap.docs) {
       const sid = d.data()?.shareId;
@@ -1765,8 +2026,9 @@ export async function deleteUserProfileAndAccountData(
         shareIds.add(sid.trim());
       }
     }
-  } catch {
-    // Continue with known share IDs
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code !== 'not-found') throw err;
   }
 
   for (const sid of shareIds) {
@@ -1777,24 +2039,19 @@ export async function deleteUserProfileAndAccountData(
   await clearUserSubcollection(uid, 'wishlist');
   await clearUserSubcollection(uid, 'decks');
 
-  try {
-    await deleteDoc(doc(db, 'user_presence', uid));
-  } catch {
-    // Presence doc may not exist if telemetry opt-in was never enabled
-  }
+  const deleteOptionalDoc = async (ref: ReturnType<typeof doc>) => {
+    try {
+      await deleteDoc(ref);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'not-found') return;
+      throw err;
+    }
+  };
 
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'meta', 'companion'));
-  } catch {
-    // Companion doc may not exist
-  }
-
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'meta', 'profile'));
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (code !== 'not-found') throw err;
-  }
+  await deleteOptionalDoc(doc(db, 'user_presence', uid));
+  await deleteOptionalDoc(doc(db, 'users', uid, 'meta', 'companion'));
+  await deleteOptionalDoc(doc(db, 'users', uid, 'meta', 'profile'));
 }
 
 export interface CompanionCloudPayload {
@@ -1911,7 +2168,7 @@ export async function saveCompanionStateCloud(
       friendUid: clampOptionalString(p.friendUid, 128),
     };
   });
-  const cleanPayload: CompanionCloudPayload = {
+  const cleanPayload = {
     presetKey: clampOptionalString(payload.presetKey, 40) || 'commander',
     startingLife: Math.max(1, Math.min(1000, Math.round(Number(payload.startingLife) || 40))),
     players: safePlayers,
@@ -1921,7 +2178,7 @@ export async function saveCompanionStateCloud(
     tabletopRotate: Boolean(payload.tabletopRotate),
     monarchId: typeof payload.monarchId === 'string' ? payload.monarchId.slice(0, 64) : null,
     initiativeId: typeof payload.initiativeId === 'string' ? payload.initiativeId.slice(0, 64) : null,
-    updatedAt: Math.max(1, Math.round(Number(payload.updatedAt) || Date.now())),
+    updatedAt: serverTimestamp(),
   };
   await setDoc(doc(db, 'users', uid, 'meta', 'companion'), stripUndefined(cleanPayload));
 }

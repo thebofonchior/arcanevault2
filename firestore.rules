@@ -141,15 +141,17 @@
 //   - uid: string (required, immutable, must equal userId)
 //   - email: string (required, <= 200 chars, matches auth token email or '' if absent)
 //   - displayName: string (required, <= 100 chars)
-//   - photoUrl: string (optional, <= 500 chars, must match ^https://.*)
+//   - photoUrl: string (optional, <= 500 chars, trusted Google avatar HTTPS host
+//     ^https://([a-z0-9-]+\\.)*googleusercontent\\.com/.*, no '@' userinfo)
 //   - status: string (required, enum: 'online' | 'idle' | 'offline')
 //   - currentPath: string (required, <= 200 chars)
 //   - currentSection: string (required, <= 150 chars)
 //   - currentDetail: string (optional, <= 250 chars)
 //   - lastAction: string (optional, <= 250 chars)
 //   - lastActionAt: number (optional, 0..request.time+5m)
-//   - lastSeenAt: number (required, within [-15m, +5m] of request.time)
-//   - sessionStartedAt: number (required, > 0, <= lastSeenAt + 5000, immutable within same sessionId)
+//   - lastSeenAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +5m]) (required)
+//   - sessionStartedAt: number (required, > 0, <= (lastSeenAt is timestamp ? request.time.toMillis() : lastSeenAt) + 5000,
+//     immutable within same sessionId)
 //   - cardsCount: int (required, 0..1000000)
 //   - decksCount: int (required, 0..10000)
 //   - wishlistCount: int (required, 0..100000)
@@ -159,7 +161,8 @@
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +5m])
 //
 // Collection: activity_logs
-// Document ID: {eventId} (matches ^[A-Za-z0-9_-]{6,80}$; read/delete: admin,
+// Document ID: {eventId} (matches ^[A-Za-z0-9_-]{6,80}$; read/delete: admin or signed-in owner
+//   where resource.data.uid == request.auth.uid for GDPR Art. 17 & Art. 7(3) self-erasure;
 //   create: verified user, update: denied)
 // Fields (append-only, strict allowlist):
 //   - id: string (required, must equal eventId)
@@ -189,12 +192,15 @@
 //
 // Collection: friendships/{pairId}
 // Document ID: {pairId} (deterministic sorted '<uidMin>_<uidMax>';
-//   get: participant or non-existent self-scoped pairId; list: participant via array-contains;
+//   get: participant or non-existent self-scoped pairId (safe prefix/suffix slice for UIDs containing '_');
+//   list: participant via array-contains;
 //   create: verified requester with status == 'pending', recipient friend_profiles existence,
 //     and valid inviteCode matching friend_codes/{inviteCode}.uid == recipientUid;
-//   update: verified participant with strict state machine: accept, block, or self-name sync
-//     (inviteCode immutable, optional on pre-existing legacy docs);
-//   delete: admin or signed-in participant, except blocked user cannot delete another user's block)
+//   update: verified participant with strict state machine: accept (recipient only), block
+//     (accepted friendship or recipient of pending request; requester cannot self-block own pending),
+//     or self-name sync (inviteCode immutable, optional on pre-existing legacy docs);
+//   delete: admin or signed-in participant (or non-existent self-scoped pairId), except blocked user
+//     cannot delete another user's block)
 // Fields (strict allowlist, no PII):
 //   - pairId: string (required, immutable, must equal {pairId} == users[0] + '_' + users[1])
 //   - users: list (required, immutable, 2 distinct non-empty UIDs sorted users[0] < users[1])
@@ -205,7 +211,7 @@
 //   - requesterName: string (required, 1..100 chars)
 //   - recipientName: string (required, 1..100 chars)
 //   - inviteCode: string (required on create, optional on legacy updates, immutable, matches friend code regex)
-//   - createdAt: number (required, immutable, recent ms on create)
+//   - createdAt: timestamp == request.time (serverTimestamp) OR recent numeric ms on create (required, immutable)
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +5m])
 //
 // Collection: friend_profiles/{userId}
@@ -304,10 +310,11 @@ service cloud.firestore {
       return (ts is timestamp && ts == request.time) || isRecentMillis(ts);
     }
 
-    function isValidHttpsUrl(url, maxLen) {
+    function isValidGoogleAvatarUrl(url, maxLen) {
       return url is string
         && url.size() <= maxLen
-        && url.matches('^https://.*');
+        && !url.matches('.*@.*')
+        && url.matches('^https://([a-z0-9-]+\\.)*googleusercontent\\.com/.*');
     }
 
     function isValidOptionalHttpsUrl(url, maxLen) {
@@ -373,6 +380,19 @@ service cloud.firestore {
 
     function isValidFriendCode(code) {
       return code is string && code.matches('^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$');
+    }
+
+    // Safe prefix/suffix check for non-existent friendship pairIds even when a UID contains '_'
+    function isSelfScopedPairId(pairId) {
+      let uid = request.auth.uid;
+      return pairId is string
+        && pairId.size() <= 260
+        && pairId.size() >= uid.size() + 2
+        && pairId != uid + '_' + uid
+        && (
+          pairId[0:uid.size() + 1] == uid + '_'
+          || pairId[pairId.size() - uid.size() - 1 : pairId.size()] == '_' + uid
+        );
     }
 
     function isAcceptedFriendPair(pairId) {
@@ -706,7 +726,7 @@ service cloud.firestore {
         && matchesAuthEmail(data.email)
         && data.displayName is string
         && data.displayName.size() <= 100
-        && (!('photoUrl' in data) || isValidHttpsUrl(data.photoUrl, 500))
+        && (!('photoUrl' in data) || isValidGoogleAvatarUrl(data.photoUrl, 500))
         && data.status is string
         && data.status in ['online', 'idle', 'offline']
         && data.currentPath is string
@@ -716,10 +736,14 @@ service cloud.firestore {
         && (!('currentDetail' in data) || (data.currentDetail is string && data.currentDetail.size() <= 250))
         && (!('lastAction' in data) || (data.lastAction is string && data.lastAction.size() <= 250))
         && (!('lastActionAt' in data) || (data.lastActionAt is number && data.lastActionAt >= 0 && data.lastActionAt <= request.time.toMillis() + 300000))
-        && isRecentMillis(data.lastSeenAt)
+        && isRecentMillisOrServerTimestamp(data.lastSeenAt)
         && data.sessionStartedAt is number
         && data.sessionStartedAt > 0
-        && data.sessionStartedAt <= data.lastSeenAt + 5000
+        && (
+          data.lastSeenAt is timestamp
+            ? data.sessionStartedAt <= request.time.toMillis() + 5000
+            : data.sessionStartedAt <= data.lastSeenAt + 5000
+        )
         && data.cardsCount is int
         && data.cardsCount >= 0
         && data.cardsCount <= 1000000
@@ -899,8 +923,7 @@ service cloud.firestore {
         && data.recipientName.size() >= 1
         && data.recipientName.size() <= 100
         && (!('inviteCode' in data) || isValidFriendCode(data.inviteCode))
-        && data.createdAt is number
-        && data.createdAt > 0
+        && (data.createdAt is timestamp || (data.createdAt is number && data.createdAt > 0))
         && isRecentMillisOrServerTimestamp(data.updatedAt);
     }
 
@@ -1260,9 +1283,9 @@ service cloud.firestore {
       allow delete: if isOwner(userId) || isAdmin();
     }
 
-    // Feed append-only delle attività utente per la dashboard admin live
+    // Feed append-only delle attività utente (dashboard admin live + self-erasure GDPR Art. 17 / Art. 7(3) su Spark Free Plan)
     match /activity_logs/{eventId} {
-      allow read, delete: if isAdmin();
+      allow read, delete: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidActivityLog(eventId);
       allow update: if false;
     }
@@ -1291,14 +1314,14 @@ service cloud.firestore {
       allow get: if isSignedIn()
         && (
           (resource != null && request.auth.uid in resource.data.users)
-          || (resource == null && pairId.split('_').size() == 2 && request.auth.uid in pairId.split('_'))
+          || (resource == null && isSelfScopedPairId(pairId))
         );
       allow list: if isSignedIn() && request.auth.uid in resource.data.users;
       allow create: if isVerifiedUser()
         && request.resource.data.requesterUid == request.auth.uid
         && request.resource.data.status == 'pending'
         && request.resource.data.blockedBy == ''
-        && isRecentMillis(request.resource.data.createdAt)
+        && isRecentMillisOrServerTimestamp(request.resource.data.createdAt)
         && isValidFriendship(pairId)
         && 'inviteCode' in request.resource.data
         && isValidFriendCode(request.resource.data.inviteCode)
@@ -1324,8 +1347,10 @@ service cloud.firestore {
             && resource.data.recipientUid == request.auth.uid
             && request.resource.data.blockedBy == ''
             && request.resource.data.requesterName == resource.data.requesterName)
-          // b) Block user (impossibile sovrascrivere un blocco già attivo; nomi immutabili)
+          // b) Block user (impossibile sovrascrivere un blocco già attivo; il richiedente non può
+          //    auto-bloccare una propria richiesta pending — deve eliminarla; nomi immutabili)
           || (resource.data.status != 'blocked'
+            && (resource.data.status == 'accepted' || resource.data.recipientUid == request.auth.uid)
             && request.resource.data.status == 'blocked'
             && request.resource.data.blockedBy == request.auth.uid
             && request.resource.data.requesterName == resource.data.requesterName
@@ -1347,9 +1372,7 @@ service cloud.firestore {
             (resource != null
               && request.auth.uid in resource.data.users
               && (resource.data.status != 'blocked' || resource.data.blockedBy == request.auth.uid))
-            || (resource == null
-              && pairId.split('_').size() == 2
-              && request.auth.uid in pairId.split('_'))
+            || (resource == null && isSelfScopedPairId(pairId))
           ));
     }
 

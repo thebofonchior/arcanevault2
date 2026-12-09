@@ -101,7 +101,12 @@ function normHeader(h: string): string {
 }
 
 function normalizeCondition(raw?: string): CardCondition {
-  const up = (raw || '').trim().toUpperCase().replace(/_/g, ' ');
+  const up = (raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/_/g, ' ')
+    .replace(/\s+(?:NON[-\s]?FOIL|FOIL|ETCHED)\b/g, '')
+    .trim();
   if (!up) return 'NM';
   if (up === 'NM' || up === 'M' || up === 'MT' || up.includes('NEAR MINT') || up === 'MINT') return 'NM';
   if (up === 'EX' || up.includes('EXCELLENT')) return 'EX';
@@ -110,7 +115,7 @@ function normalizeCondition(raw?: string): CardCondition {
   if (up === 'GD' || up.includes('GOOD')) return 'GD';
   if (up === 'HP' || up.includes('HEAV')) return 'HP';
   if (up === 'PL' || up.includes('PLAYED')) return 'PL';
-  if (up === 'DMG' || up.includes('DAMAG')) return 'DMG';
+  if (up === 'DMG' || up === 'D' || up.includes('DAMAG')) return 'DMG';
   if (up === 'PO' || up.includes('POOR')) return 'PO';
   return 'NM';
 }
@@ -125,16 +130,17 @@ function normalizeLanguage(raw?: string): string {
   if (up.startsWith('FR')) return 'FR';
   if (up.startsWith('ES') || up.startsWith('SP')) return 'ES';
   if (up.startsWith('PT') || up.startsWith('POR')) return 'PT';
-  if (up.startsWith('KO') || up.startsWith('COR')) return 'KO';
+  if (up === 'KR' || up.startsWith('KO') || up.startsWith('COR')) return 'KR';
   if (up.startsWith('RU')) return 'RU';
   if (
+    up === 'CN' ||
     up.startsWith('ZH') ||
     up.startsWith('CH') ||
     up.startsWith('CIN') ||
     up.includes('CHINESE') ||
     up.includes('CINESE')
   ) {
-    return 'ZH';
+    return 'CN';
   }
   return up.slice(0, 2);
 }
@@ -142,10 +148,15 @@ function normalizeLanguage(raw?: string): string {
 function parsePrice(raw?: string, currencyHint?: string): number | undefined {
   if (!raw) return undefined;
   const rawUpper = `${raw} ${currencyHint || ''}`.toUpperCase();
-  const isUsd = raw.includes('$') || /\bUSD\b/.test(rawUpper);
+  const isCad = /\bCAD\b|CA\$/.test(rawUpper);
+  const isAud = /\bAUD\b|AU\$/.test(rawUpper);
+  const isUsd = (!isCad && !isAud && raw.includes('$')) || /\bUSD\b|US\$/.test(rawUpper);
   const isGbp = raw.includes('£') || /\bGBP\b/.test(rawUpper);
   const isChf = /\bCHF\b/.test(rawUpper);
-  let cleaned = raw.replace(/\b(?:EUR|USD|GBP|CHF)\b/gi, '').replace(/[€$£\s]/g, '');
+  let cleaned = raw
+    .replace(/(?:US|CA|AU)\$/gi, '')
+    .replace(/\b(?:EUR|USD|CAD|AUD|GBP|CHF)\b/gi, '')
+    .replace(/[€$£\s]/g, '');
   if (!cleaned) return undefined;
   const lastComma = cleaned.lastIndexOf(',');
   const lastDot = cleaned.lastIndexOf('.');
@@ -167,7 +178,9 @@ function parsePrice(raw?: string, currencyHint?: string): number | undefined {
   }
   let num = parseFloat(cleaned);
   if (!Number.isFinite(num) || num < 0) return undefined;
-  if (isUsd) num = Math.round(num * 0.92 * 100) / 100;
+  if (isCad) num = Math.round(num * 0.68 * 100) / 100;
+  else if (isAud) num = Math.round(num * 0.61 * 100) / 100;
+  else if (isUsd) num = Math.round(num * 0.92 * 100) / 100;
   else if (isGbp) num = Math.round(num * 1.17 * 100) / 100;
   else if (isChf) num = Math.round(num * 1.04 * 100) / 100;
   return Math.min(10_000_000, num);
@@ -186,21 +199,24 @@ const HEADER_ALIASES = {
   scryfallId: ['scryfallid', 'scryfall', 'idscryfall'],
   zone: ['board', 'section', 'zone', 'zona', 'sideboarded'],
   categories: ['category', 'categories', 'tags', 'tag', 'group', 'groups'],
-  album: ['album', 'binder', 'folder'],
+  album: ['album', 'binder', 'folder', 'foldername'],
   notes: ['notes', 'note', 'comment', 'comments'],
 };
 
 const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function unescapeFormulaPrefix(val: string): string {
-  return val.replace(/^'(?=[\s\r\n]*[=+\-@|])/, '');
+  return val.replace(/^'(?=[\s\r\n\u0000-\u001F\u200B-\u200D\uFEFF]*[=+\-@|\t\r])/, '');
 }
 
 /**
  * Exact-alias CSV parser (prevents `Set Name` from ever matching `Name` or `Set Code`!).
  */
-export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; recognizedCols: string[] } {
-  const { rows } = parseCsvMatrix(text);
+export function parseCsvImport(
+  text: string,
+  preParsedRows?: string[][]
+): { entries: ParsedCardEntry[]; recognizedCols: string[] } {
+  const rows = preParsedRows || parseCsvMatrix(text).rows;
   if (rows.length < 2) return { entries: [], recognizedCols: [] };
 
   const headersNorm = rows[0].map(normHeader);
@@ -261,9 +277,9 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
       }
     }
     const setRaw = setIdx >= 0 ? (cols[setIdx] || '').trim() : '';
-    // Avoid treating full English expansion words in Deckbox `Edition` column (e.g. "Mirage", "Alpha") as set codes
+    // Avoid treating full English expansion words in Deckbox `Edition` column (e.g. "Beta", "Mirage", "Alpha") as set codes
     const looksLikeFullEditionWord =
-      setColHeader === 'edition' && setRaw.length >= 5 && /^[A-Z][a-z]+$/.test(setRaw);
+      setColHeader === 'edition' && /^[A-Z][a-z]{3,}$/.test(setRaw);
     const setCode =
       !looksLikeFullEditionWord && /^[A-Za-z0-9]{2,6}$/.test(setRaw) ? setRaw.toUpperCase() : undefined;
     const collectorNumber = numIdx >= 0 ? unescapeFormulaPrefix((cols[numIdx] || '').trim()) || undefined : undefined;
@@ -271,9 +287,13 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
     const scryfallId = sfRaw && SCRYFALL_UUID_RE.test(sfRaw) ? sfRaw : undefined;
 
     const foilRaw = foilIdx >= 0 ? (cols[foilIdx] || '').trim().toLowerCase() : '';
-    const foil =
+    const condRaw = condIdx >= 0 ? (cols[condIdx] || '').trim().toLowerCase() : '';
+    const foilFromCol =
       ['foil', 'true', 'yes', 'y', '1', 'etched', 'si', 'sì', 'f'].includes(foilRaw) ||
       (/(?:^|[^a-z])(?:[a-z]*)(?:foil|etched)\b/.test(foilRaw) && !/\bnon[-\s]?foil\b/.test(foilRaw));
+    const foilFromCondition =
+      Boolean(condRaw) && /\b(?:foil|etched)\b/.test(condRaw) && !/\bnon[-\s]?foil\b/.test(condRaw);
+    const foil = foilFromCol || foilFromCondition;
     const condition = condIdx >= 0 ? normalizeCondition(cols[condIdx]) : 'NM';
     const language = langIdx >= 0 ? normalizeLanguage(cols[langIdx]) : 'IT';
     const currencyRaw = currencyIdx >= 0 ? (cols[currencyIdx] || '').trim() : undefined;
@@ -289,9 +309,12 @@ export function parseCsvImport(text: string): { entries: ParsedCardEntry[]; reco
 
     let customGroups: string[] | undefined;
     if (catIdx >= 0 && cols[catIdx]) {
-      const cats = unescapeFormulaPrefix(cols[catIdx])
+      const cleanedCatsRaw = unescapeFormulaPrefix(cols[catIdx])
+        .trim()
+        .replace(/^\[(.*)\]$/, '$1');
+      const cats = cleanedCatsRaw
         .split(/[,|;]/)
-        .map((s) => unescapeFormulaPrefix(s.trim()).trim())
+        .map((s) => unescapeFormulaPrefix(s.trim()).replace(/\{[^}]*\}/g, '').trim())
         .filter(Boolean);
       const exactZoneCat = cats.find((c) => {
         const lc = c.toLowerCase();
@@ -428,6 +451,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
   const entries: ParsedCardEntry[] = [];
   let currentZone: ParsedCardEntry['zone'] = 'mainboard';
   let seenCommanderCards = false;
+  let seenCompanionCards = false;
   let inMetadataSection = false;
   let inCompanionSection = false;
   const companionNamesSeen = new Set<string>();
@@ -436,11 +460,13 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     const line = rawLine.trim();
     if (!line) {
       inMetadataSection = false;
-      inCompanionSection = false;
-      // Moxfield / MTGA plain exports put a blank line after `Commander\n1 Atraxa` before the 99 mainboard cards
+      // Moxfield / MTGA plain exports put a blank line after `Commander\n1 Atraxa` or `Companion\n1 Lurrus`
       if (currentZone === 'commander' && seenCommanderCards) {
         currentZone = 'mainboard';
+      } else if (inCompanionSection && seenCompanionCards) {
+        currentZone = 'mainboard';
       }
+      inCompanionSection = false;
       continue;
     }
 
@@ -467,6 +493,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     }
     if (headerCandidate === 'companion' || headerCandidate === 'compagno') {
       currentZone = 'sideboard';
+      seenCompanionCards = false;
       inMetadataSection = false;
       inCompanionSection = true;
       continue;
@@ -524,13 +551,16 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       lineZone = 'commander';
       body = body.replace(/\*CMDR\*/gi, '').trim();
     }
-    if (/\*[fFeE]\*|\(foil\)|\[foil\]|\(etched\)|\[etched\]/i.test(body)) {
+    if (/\*[fFeE]\*|\([fFeE]\)|\[[fFeE]\]|\(foil\)|\[foil\]|\(etched\)|\[etched\]/i.test(body)) {
       foil = true;
-      body = body.replace(/\*[fFeE]\*|\(foil\)|\[foil\]|\(etched\)|\[etched\]/gi, '').trim();
+      body = body.replace(/\*[fFeE]\*|\([fFeE]\)|\[[fFeE]\]|\(foil\)|\[foil\]|\(etched\)|\[etched\]/gi, '').trim();
     }
 
     const applyArchidektCategories = (rawCatsStr: string) => {
-      const rawCats = rawCatsStr.split(',').map((s) => s.trim()).filter(Boolean);
+      const rawCats = rawCatsStr
+        .split(',')
+        .map((s) => s.replace(/\{[^}]*\}/g, '').trim())
+        .filter(Boolean);
       for (const cat of rawCats) {
         const lc = cat.toLowerCase();
         if (lc === 'commander' || lc === 'comandante') lineZone = 'commander';
@@ -541,24 +571,28 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     };
 
     // Extract Archidekt trailing [Category,Tag] brackets:
-    // 1) When a (SET) code precedes them, e.g. "1x Sol Ring (cmm) 410 [Ramp,Artifact]"
-    const archBracketMatch = body.match(/^(.+?\([A-Za-z0-9]{2,6}\)(?:\s+[A-Za-z0-9★†‡\-]+)?)\s+\[([^\]]+)\]\s*$/);
+    // 1) When a (SET) code precedes them, e.g. "1x Sol Ring (cmm) 410 [Ramp,Artifact]" or "[Commander{top}]"
+    const archBracketMatch = body.match(/^(.+?\([A-Za-z0-9]{2,6}\)(?:\s+[A-Za-z0-9★†‡φ\-]+)?)\s+\[([^\]]+)\]\s*$/);
     if (archBracketMatch) {
       body = archBracketMatch[1].trim();
       applyArchidektCategories(archBracketMatch[2]);
     } else {
-      // 2) Without (SET), e.g. "1x Sol Ring [Ramp,Artifact]" or "1x Sol Ring [Ramp]" (preserving "[2XM]" set codes)
+      // 2) Without (SET), e.g. "1x Sol Ring [Ramp,Artifact]" or "1x Sol Ring [Commander{top}]" (preserving "[2XM]" set codes)
       const trailingBracket = body.match(/^(.+?)\s+\[([^\]]+)\]\s*$/);
       if (trailingBracket) {
         const content = trailingBracket[2].trim();
+        const cleanedContent = content.replace(/\{[^}]*\}/g, '').trim();
         const isLikelySetCode =
-          /^[A-Z0-9]{2,6}$/.test(content) && !ARCHIDEKT_CATEGORY_WORDS.has(content.toLowerCase());
+          !content.includes('{') &&
+          /^[A-Z0-9]{2,6}$/.test(content) &&
+          !ARCHIDEKT_CATEGORY_WORDS.has(content.toLowerCase());
         const isCategoryBracket =
           !isLikelySetCode &&
           (content.includes(',') ||
             content.includes(' ') ||
-            content.length > 6 ||
-            ARCHIDEKT_CATEGORY_WORDS.has(content.toLowerCase()));
+            content.includes('{') ||
+            cleanedContent.length > 6 ||
+            ARCHIDEKT_CATEGORY_WORDS.has(cleanedContent.toLowerCase()));
         if (isCategoryBracket) {
           body = trailingBracket[1].trim();
           applyArchidektCategories(content);
@@ -566,18 +600,18 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       }
     }
 
-    // Match: "2x Sol Ring (CMM) 410" or "1 Atraxa, Praetors' Voice [2XM] 190★"
+    // Match: "2x Sol Ring (CMM) 410" or "1 Atraxa, Praetors' Voice [2XM] 190★" or Phyrexian "415φ"
     // Require explicit `x` for 3+ digit quantities so card names like "1996 World Champion" keep their name intact.
     const match = body.match(
-      /^(?:(?:(\d+)\s*[xX×]|(\d{1,2}))\s+)?(.+?)(?:\s+[\(\[]([A-Za-z0-9]{2,6})[\)\]]\s*([A-Za-z0-9★†‡\-]+)?)?$/
+      /^(?:(?:(\d+)\s*[xX×]|(\d{1,2}))\s+)?(.+?)(?:\s+[\(\[]([A-Za-z0-9]{2,6})[\)\]]\s*([A-Za-z0-9★†‡φ\-]+)?)?$/
     );
     if (!match) continue;
 
     const rawQtyStr = match[1] ?? match[2];
     if (rawQtyStr !== undefined && parseInt(rawQtyStr, 10) <= 0) continue;
     let qty = rawQtyStr ? Math.max(1, Math.min(9999, parseInt(rawQtyStr, 10))) : 1;
-    // Normalize single-slash MTGA split/DFC cards (e.g. "Fire / Ice" -> "Fire // Ice")
-    const name = match[3].trim().replace(/\s+\/\s+/g, ' // ');
+    // Normalize single-slash or triple-slash split/DFC cards (e.g. "Fire / Ice" or "Fire /// Ice" -> "Fire // Ice")
+    const name = match[3].trim().replace(/\s+\/{1,3}\s+/g, ' // ');
     const setCode = match[4] ? match[4].toUpperCase() : undefined;
     const collectorNumber = match[5] ? match[5].trim() : undefined;
 
@@ -585,6 +619,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     if (lineZone === 'commander') seenCommanderCards = true;
     const normKey = name.toLowerCase();
     if (inCompanionSection) {
+      seenCompanionCards = true;
       companionNamesSeen.add(normKey);
     } else if (lineZone === 'sideboard' && companionNamesSeen.has(normKey)) {
       // MTG Arena exports list the Companion in BOTH `Companion` and `Sideboard` — deduplicate 1 copy
@@ -616,7 +651,7 @@ export function parseImportContentAuto(rawText: string, filename = ''): UnifiedI
   if (!isExplicitTxt) {
     const { rows } = parseCsvMatrix(rawText);
     if (rows.length >= 2 && rows[0].length >= 2) {
-      const csvRes = parseCsvImport(rawText);
+      const csvRes = parseCsvImport(rawText, rows);
       if (csvRes.entries.length > 0) {
         return { entries: csvRes.entries, isCsv: true, recognizedCols: csvRes.recognizedCols };
       }
@@ -685,14 +720,16 @@ export function exportDeckToChatSummary(
   deck: DeckRecord,
   stats: { avgCmc: number; totalLands: number; powerScore: number; bracket?: number }
 ): string {
+  const mainboard = Array.isArray(deck.mainboard) ? deck.mainboard : [];
+  const sideboard = Array.isArray(deck.sideboard) ? deck.sideboard : [];
   const totalMain =
     (deck.commander ? 1 : 0) +
     (deck.partnerCommander ? 1 : 0) +
-    deck.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
+    mainboard.reduce((s, c) => s + (c.qty || 1), 0);
   const totalValue =
     (deck.commander?.priceEur || 0) +
     (deck.partnerCommander?.priceEur || 0) +
-    [...deck.mainboard, ...deck.sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
+    [...mainboard, ...sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
 
   const lines: string[] = [
     `🃏 *${deck.name}* (${deck.format})`,
@@ -704,18 +741,18 @@ export function exportDeckToChatSummary(
     '',
   ].filter((x, idx) => idx === 4 || Boolean(x));
 
-  const byType = new Map<string, typeof deck.mainboard>();
-  for (const c of deck.mainboard) {
+  const byType = new Map<string, typeof mainboard>();
+  for (const c of mainboard) {
     const t = getPrimaryCardTypeLabel(c.typeLine);
     if (!byType.has(t)) byType.set(t, []);
     byType.get(t)!.push(c);
   }
 
   for (const [type, cards] of byType.entries()) {
-    const cnt = cards.reduce((s, c) => s + c.qty, 0);
+    const cnt = cards.reduce((s, c) => s + (c.qty || 1), 0);
     lines.push(`*${type} (${cnt})*`);
     for (const c of cards.sort((a, b) => a.name.localeCompare(b.name))) {
-      lines.push(`• ${c.qty}x ${c.name}`);
+      lines.push(`• ${c.qty || 1}x ${c.name}`);
     }
     lines.push('');
   }
@@ -727,8 +764,8 @@ export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = [])
   const albumById = new Map(albums.map((a) => [a.id, a.name]));
   const esc = (v: unknown) => {
     let s = String(v ?? '');
-    // Prevent CSV formula injection in Excel/LibreOffice (including leading whitespace/newline bypass)
-    if (/^[\s\r\n]*[=+\-@|]/.test(s)) {
+    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width/control char bypasses)
+    if (/^[\s\r\n\u0000-\u001F\u200B-\u200D\uFEFF]*[=+\-@|\t\r]/.test(s)) {
       s = `'${s}`;
     }
     return /[",\n\r;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;

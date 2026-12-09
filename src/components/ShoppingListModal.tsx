@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, ShoppingCart, Copy, Download } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { downloadTextFile, formatEur, isBasicLandName, normalizeCardName } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 interface ShoppingListModalProps {
   open: boolean;
@@ -23,6 +24,8 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
   const [formatMode, setFormatMode] = useState<'cardmarket' | 'detailed'>('cardmarket');
   const [excludeBasics, setExcludeBasics] = useState(true);
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) return;
@@ -124,7 +127,7 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 av-modal-panel">
+      <div ref={panelRef} className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <h3 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <ShoppingCart className="w-5 h-5 text-amber-400 shrink-0" /> Lista Cardmarket Wants ({missingItems.length})

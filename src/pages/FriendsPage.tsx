@@ -101,6 +101,7 @@ export const FriendsPage: React.FC = () => {
 
   const myProfile = useFriendsStore((s) => s.myProfile);
   const profileLoaded = useFriendsStore((s) => s.profileLoaded);
+  const profileError = useFriendsStore((s) => s.profileError);
   const friendships = useFriendsStore((s) => s.friendships);
   const friendshipsLoaded = useFriendsStore((s) => s.friendshipsLoaded);
   const friendBundles = useFriendsStore((s) => s.friendBundles);
@@ -166,7 +167,17 @@ export const FriendsPage: React.FC = () => {
   const tradeAlbumSelectId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const initAttemptedUidRef = useRef<string | null>(null);
+  const seenProfileUidRef = useRef<string | null>(null);
   const previewDeckReqRef = useRef(0);
+  const copyCodeTimerRef = useRef<number | null>(null);
+  const copyLinkTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyCodeTimerRef.current !== null) window.clearTimeout(copyCodeTimerRef.current);
+      if (copyLinkTimerRef.current !== null) window.clearTimeout(copyLinkTimerRef.current);
+    };
+  }, []);
 
   const isVerified = !isDemo && Boolean(user) && Boolean(user?.emailVerified);
   const myUid = user?.uid || '';
@@ -175,24 +186,34 @@ export const FriendsPage: React.FC = () => {
   // Sync bio & formats draft when profile loads
   useEffect(() => {
     if (myProfile) {
+      seenProfileUidRef.current = myProfile.uid;
       setBioDraft(myProfile.bio || '');
       setFormatsDraft(myProfile.favoriteFormats || []);
     }
   }, [myProfile]);
 
   // Lazy-initialize friend profile & code when a verified user visits /friends
+  // Guards against Firestore transient errors (profileError) and post-deletion auto-recreation (seenProfileUidRef)
   useEffect(() => {
-    if (!isVerified || !user || !profileLoaded || myProfile) return;
+    if (!isVerified || !user || !profileLoaded || profileError || myProfile) return;
+    if (seenProfileUidRef.current === user.uid) return;
     if (initAttemptedUidRef.current === user.uid) return;
+    let alive = true;
     initAttemptedUidRef.current = user.uid;
     setInitBusy(true);
     void ensureProfile(user.uid, myName)
       .catch(() => {
+        if (!alive) return;
         initAttemptedUidRef.current = null;
         addToast('Impossibile inizializzare il Codice Amico. Controlla la connessione.', 'error');
       })
-      .finally(() => setInitBusy(false));
-  }, [isVerified, user, profileLoaded, myProfile, ensureProfile, myName, addToast]);
+      .finally(() => {
+        if (alive) setInitBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isVerified, user, profileLoaded, profileError, myProfile, ensureProfile, myName, addToast]);
 
   // Resolve invite link (?invite=AV-XXXX-XXXX) or pending post-login invite (sessionStorage / localStorage)
   useEffect(() => {
@@ -211,11 +232,13 @@ export const FriendsPage: React.FC = () => {
       setSearchParams(next, { replace: true });
     }
 
+    let alive = true;
     setCodeInput(inviteCode);
     setLookupBusy(true);
     setLookupError(null);
     void lookupCode(inviteCode)
       .then((found) => {
+        if (!alive) return;
         if (!found) {
           setLookupError(`Codice invito "${inviteCode}" non trovato o scaduto.`);
         } else if (found.uid === user.uid) {
@@ -225,9 +248,14 @@ export const FriendsPage: React.FC = () => {
         }
       })
       .catch(() => {
-        setLookupError('Errore durante la verifica del link invito.');
+        if (alive) setLookupError('Errore durante la verifica del link invito.');
       })
-      .finally(() => setLookupBusy(false));
+      .finally(() => {
+        if (alive) setLookupBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [isVerified, user, searchParams, setSearchParams, lookupCode]);
 
   // Partition friendships
@@ -386,7 +414,11 @@ export const FriendsPage: React.FC = () => {
       await navigator.clipboard.writeText(myProfile.friendCode);
       setCopiedCode(true);
       addToast('Codice Amico copiato negli appunti!', 'success');
-      window.setTimeout(() => setCopiedCode(false), 2000);
+      if (copyCodeTimerRef.current !== null) window.clearTimeout(copyCodeTimerRef.current);
+      copyCodeTimerRef.current = window.setTimeout(() => {
+        copyCodeTimerRef.current = null;
+        setCopiedCode(false);
+      }, 2000);
     } catch {
       addToast('Impossibile copiare automaticamente.', 'warning');
     }
@@ -399,7 +431,11 @@ export const FriendsPage: React.FC = () => {
       await navigator.clipboard.writeText(url);
       setCopiedLink(true);
       addToast('Link invito copiato! Condividilo con il tuo playgroup.', 'success');
-      window.setTimeout(() => setCopiedLink(false), 2000);
+      if (copyLinkTimerRef.current !== null) window.clearTimeout(copyLinkTimerRef.current);
+      copyLinkTimerRef.current = window.setTimeout(() => {
+        copyLinkTimerRef.current = null;
+        setCopiedLink(false);
+      }, 2000);
     } catch {
       addToast('Impossibile copiare automaticamente.', 'warning');
     }

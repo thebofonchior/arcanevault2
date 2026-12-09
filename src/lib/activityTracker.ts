@@ -7,6 +7,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  serverTimestamp,
   setDoc,
   where,
   writeBatch,
@@ -14,7 +15,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { stripUndefined } from './firestoreVault';
-import { generateId, sanitizeHttpsUrl } from './mtgUtils';
+import { generateId } from './mtgUtils';
 import type {
   ActivityCategory,
   ActivityLogRecord,
@@ -25,8 +26,47 @@ import type {
 
 export const PRESENCE_HEARTBEAT_MS = 45_000;
 export const PRESENCE_IDLE_AFTER_MS = 180_000; // 3 minutes without interaction -> idle
-export const PRESENCE_OFFLINE_THRESHOLD_MS = 115_000; // > 2.5 heartbeats without update -> offline
+export const PRESENCE_OFFLINE_THRESHOLD_MS = 115_000; // > 2.5 heartbeats without update -> offline (active tab)
+export const PRESENCE_IDLE_OFFLINE_THRESHOLD_MS = 30 * 60_000; // 30 minutes idle without heartbeat -> offline
 export const ACTIVITY_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day retention TTL
+
+/** Restrict presence avatars strictly to trusted Google avatar HTTPS hosts (matches firestore.rules & CSP) */
+export function sanitizeGoogleAvatarUrl(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500 || trimmed.includes('@')) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'googleusercontent.com' && !host.endsWith('.googleusercontent.com')) {
+      return undefined;
+    }
+    return parsed.toString().slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeTelemetryPath(rawPath?: string | null): string {
+  const path = (rawPath || '/').trim() || '/';
+  if (path.startsWith('/decks/') && path !== '/decks/ai-builder') {
+    return '/decks/[redacted]';
+  }
+  if (path.startsWith('/share/')) {
+    return '/share/[redacted]';
+  }
+  return clampString(path, 200) || '/';
+}
+
+function parseFirestoreMillis(val: unknown): number {
+  if (val && typeof val === 'object' && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    const ms = (val as { toMillis: () => number }).toMillis();
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
 
 let tabSessionId = generateId('sess');
 let tabSessionStartedAt = Date.now();
@@ -63,13 +103,14 @@ export function resetTabSession(): void {
 
 export function setLiveContextDetail(path: string, detail?: string): void {
   if (!telemetryConsentEnabled) return;
+  const normPath = normalizeTelemetryPath(path);
   const clean = clampOptionalString(detail, 250);
   if (!clean) {
-    if (liveDetailOverride?.path === path) liveDetailOverride = null;
+    if (liveDetailOverride?.path === normPath) liveDetailOverride = null;
     return;
   }
-  liveDetailOverride = { path, detail: clean };
-  if (lastPresenceSnapshot && lastPresenceSnapshot.currentPath === path) {
+  liveDetailOverride = { path: normPath, detail: clean };
+  if (lastPresenceSnapshot && lastPresenceSnapshot.currentPath === normPath) {
     const now = Date.now();
     lastPresenceSnapshot = {
       ...lastPresenceSnapshot,
@@ -80,13 +121,14 @@ export function setLiveContextDetail(path: string, detail?: string): void {
     };
     void setDoc(
       doc(db, 'user_presence', lastPresenceSnapshot.uid),
-      stripUndefined(lastPresenceSnapshot)
+      stripUndefined({ ...lastPresenceSnapshot, updatedAt: serverTimestamp() })
     ).catch(() => {});
   }
 }
 
 export function getLiveContextDetailForPath(path: string): string | undefined {
-  if (liveDetailOverride && liveDetailOverride.path === path) {
+  const normPath = normalizeTelemetryPath(path);
+  if (liveDetailOverride && liveDetailOverride.path === normPath) {
     return liveDetailOverride.detail;
   }
   return undefined;
@@ -210,8 +252,10 @@ export function computeEffectivePresenceStatus(
 ): PresenceStatus {
   if (record.status === 'offline') return 'offline';
   const age = Math.max(0, nowMs - (record.lastSeenAt || 0));
+  if (record.status === 'idle') {
+    return age >= PRESENCE_IDLE_OFFLINE_THRESHOLD_MS ? 'offline' : 'idle';
+  }
   if (age >= PRESENCE_OFFLINE_THRESHOLD_MS) return 'offline';
-  if (record.status === 'idle') return 'idle';
   return 'online';
 }
 
@@ -276,21 +320,16 @@ export function buildSafePresencePayload(
   input: PresenceWriteInput,
   nowMs = Date.now()
 ): UserPresenceRecord {
-  const safePhoto = sanitizeHttpsUrl(input.photoUrl || undefined);
+  const safePhoto = sanitizeGoogleAvatarUrl(input.photoUrl);
   // Normalize private deck/share path segments so raw IDs are minimized in presence records
-  const normalizedPath =
-    input.currentPath.startsWith('/decks/') && input.currentPath !== '/decks/ai-builder'
-      ? '/decks/[redacted]'
-      : input.currentPath.startsWith('/share/')
-      ? '/share/[redacted]'
-      : input.currentPath || '/';
+  const normalizedPath = normalizeTelemetryPath(input.currentPath);
   return {
     uid: clampString(input.uid, 128),
     email: clampString(input.email, 200),
     displayName: clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100),
     photoUrl: safePhoto ? clampOptionalString(safePhoto, 500) : undefined,
     status: input.status,
-    currentPath: clampString(normalizedPath, 200) || '/',
+    currentPath: normalizedPath,
     currentSection: clampString(input.currentSection || 'Home', 150) || 'Home',
     currentDetail: clampOptionalString(input.currentDetail, 250),
     lastAction: clampOptionalString(
@@ -316,7 +355,10 @@ export async function writeUserPresence(input: PresenceWriteInput): Promise<void
   const payload = buildSafePresencePayload(input);
   lastPresenceSnapshot = payload;
   try {
-    await setDoc(doc(db, 'user_presence', payload.uid), stripUndefined(payload));
+    await setDoc(
+      doc(db, 'user_presence', payload.uid),
+      stripUndefined({ ...payload, updatedAt: serverTimestamp() })
+    );
   } catch {
     // Non-fatal: telemetry must never disrupt user workflows
   }
@@ -335,7 +377,10 @@ export async function markUserOffline(uid?: string): Promise<void> {
   };
   lastPresenceSnapshot = offlinePayload;
   try {
-    await setDoc(doc(db, 'user_presence', targetUid), stripUndefined(offlinePayload));
+    await setDoc(
+      doc(db, 'user_presence', targetUid),
+      stripUndefined({ ...offlinePayload, updatedAt: serverTimestamp() })
+    );
   } catch {
     // Non-fatal best-effort offline transition
   }
@@ -371,13 +416,7 @@ export function buildSafeActivityPayload(
   eventId = generateId('evt'),
   nowMs = Date.now()
 ): ActivityLogRecord {
-  const rawPath = input.path || getCurrentPathname();
-  const safePath =
-    rawPath.startsWith('/decks/') && rawPath !== '/decks/ai-builder'
-      ? '/decks/[redacted]'
-      : rawPath.startsWith('/share/')
-      ? '/share/[redacted]'
-      : rawPath;
+  const safePath = normalizeTelemetryPath(input.path || getCurrentPathname());
   return {
     id: clampString(eventId, 80),
     uid: clampString(input.uid, 128),
@@ -387,7 +426,7 @@ export function buildSafeActivityPayload(
     action: clampString(input.action, 60) || 'event',
     summary: clampString(input.summary, 250) || 'Attività utente',
     detail: clampOptionalString(input.detail, 300),
-    path: clampString(safePath, 200) || '/',
+    path: safePath,
     sessionId: clampString(tabSessionId, 80),
     timestamp: nowMs,
     expireAt: new Date(nowMs + ACTIVITY_LOG_TTL_MS),
@@ -421,18 +460,23 @@ export async function logUserActivity(input: LogActivityInput): Promise<void> {
 
   try {
     await setDoc(doc(db, 'activity_logs', payload.id), stripUndefined(payload));
-    if (
-      input.syncPresenceAction !== false &&
-      lastPresenceSnapshot &&
-      lastPresenceSnapshot.uid === input.uid
-    ) {
+  } catch {
+    // Non-fatal: e.g. unverified email or offline
+  }
+
+  if (
+    input.syncPresenceAction !== false &&
+    lastPresenceSnapshot &&
+    lastPresenceSnapshot.uid === input.uid
+  ) {
+    try {
       await setDoc(
         doc(db, 'user_presence', input.uid),
-        stripUndefined(lastPresenceSnapshot)
+        stripUndefined({ ...lastPresenceSnapshot, updatedAt: serverTimestamp() })
       );
+    } catch {
+      // Non-fatal: telemetry must never interrupt user actions
     }
-  } catch {
-    // Non-fatal: telemetry must never interrupt user actions
   }
 }
 
@@ -440,18 +484,23 @@ export function subscribeAllUserPresence(
   onData: (users: UserPresenceRecord[]) => void,
   onError: (err: Error) => void
 ): Unsubscribe {
-  const ref = collection(db, 'user_presence');
+  const q = query(
+    collection(db, 'user_presence'),
+    orderBy('lastSeenAt', 'desc'),
+    limit(250)
+  );
   return onSnapshot(
-    ref,
+    q,
     (snap) => {
       const list: UserPresenceRecord[] = [];
       snap.forEach((d) => {
         const raw = d.data() as Partial<UserPresenceRecord>;
+        const lastSeenAt = parseFirestoreMillis(raw.lastSeenAt);
         list.push({
           uid: raw.uid || d.id,
           email: String(raw.email || ''),
           displayName: String(raw.displayName || raw.email?.split('@')[0] || 'Utente'),
-          photoUrl: sanitizeHttpsUrl(raw.photoUrl),
+          photoUrl: sanitizeGoogleAvatarUrl(raw.photoUrl),
           status:
             raw.status === 'online' || raw.status === 'idle' || raw.status === 'offline'
               ? raw.status
@@ -463,8 +512,8 @@ export function subscribeAllUserPresence(
           lastActionAt: Number.isFinite(Number(raw.lastActionAt))
             ? Number(raw.lastActionAt)
             : undefined,
-          lastSeenAt: Number(raw.lastSeenAt) || 0,
-          sessionStartedAt: Number(raw.sessionStartedAt) || Number(raw.lastSeenAt) || 0,
+          lastSeenAt,
+          sessionStartedAt: parseFirestoreMillis(raw.sessionStartedAt) || lastSeenAt,
           cardsCount: Number(raw.cardsCount) || 0,
           decksCount: Number(raw.decksCount) || 0,
           wishlistCount: Number(raw.wishlistCount) || 0,
@@ -474,7 +523,7 @@ export function subscribeAllUserPresence(
               : 'desktop',
           viewport: String(raw.viewport || ''),
           sessionId: String(raw.sessionId || ''),
-          updatedAt: Number(raw.updatedAt) || Number(raw.lastSeenAt) || 0,
+          updatedAt: parseFirestoreMillis(raw.updatedAt) || lastSeenAt,
         });
       });
       onData(list);
@@ -519,9 +568,10 @@ export function subscribeActivityLogs(
   );
 }
 
-export async function deleteActivityLogsBatch(eventIds: string[]): Promise<void> {
-  if (!eventIds.length) return;
+export async function deleteActivityLogsBatch(eventIds: string[]): Promise<number> {
+  if (!eventIds.length) return 0;
   const CHUNK_SIZE = 400;
+  let totalDeleted = 0;
   for (let i = 0; i < eventIds.length; i += CHUNK_SIZE) {
     const slice = eventIds.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(db);
@@ -529,7 +579,35 @@ export async function deleteActivityLogsBatch(eventIds: string[]): Promise<void>
       batch.delete(doc(db, 'activity_logs', id));
     }
     await batch.commit();
+    totalDeleted += slice.length;
   }
+  return totalDeleted;
+}
+
+/**
+ * GDPR Art. 7(3) consent revocation & Art. 17 self-erasure on Firebase Spark Free Plan:
+ * deletes all `activity_logs` documents owned by `uid` (allowed by owner-scoped rule).
+ */
+export async function deleteOwnActivityLogs(uid: string, maxBatches = 25): Promise<number> {
+  if (!uid) return 0;
+  let totalDeleted = 0;
+  for (let pass = 0; pass < maxBatches; pass++) {
+    const q = query(
+      collection(db, 'activity_logs'),
+      where('uid', '==', uid),
+      limit(400)
+    );
+    const snap = await getDocs(q);
+    if (!snap.docs.length) break;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+    totalDeleted += snap.docs.length;
+    if (snap.docs.length < 400) break;
+  }
+  return totalDeleted;
 }
 
 export async function deleteActivityLogsOlderThan(cutoffMs: number, maxBatches = 15): Promise<number> {

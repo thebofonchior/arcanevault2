@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Dices,
@@ -23,6 +23,7 @@ import {
 } from '../lib/scryfall';
 import { getFallbackCardSvg, handleCardImgError } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ManaCost } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
@@ -52,6 +53,8 @@ export const TabletopToolsModal: React.FC<{
   const [coinResults, setCoinResults] = useState<Array<'Testa' | 'Croce'>>([]);
   const [chosenStarterIdx, setChosenStarterIdx] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) {
@@ -122,7 +125,7 @@ export const TabletopToolsModal: React.FC<{
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel w-full max-w-lg rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
+      <div ref={panelRef} className="vault-panel w-full max-w-lg rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <h2 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <Dices className="w-5 h-5 text-indigo-400 shrink-0" /> Strumenti da Tavolo
@@ -338,6 +341,8 @@ export const QuickCardLookupModal: React.FC<{
   const [selected, setSelected] = useState<ScryfallCard | null>(null);
   const [flipped, setFlipped] = useState(false);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) return;
@@ -419,7 +424,7 @@ export const QuickCardLookupModal: React.FC<{
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
     >
-      <div className="vault-panel w-full max-w-3xl max-h-[90vh] rounded-2xl overflow-hidden flex flex-col shadow-2xl av-modal-shell">
+      <div ref={panelRef} className="vault-panel w-full max-w-3xl max-h-[90vh] rounded-2xl overflow-hidden flex flex-col shadow-2xl av-modal-shell">
         <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2 className="font-display text-lg phone:text-base font-bold text-white">
@@ -563,6 +568,8 @@ export const SaveMatchModal: React.FC<{
 
   const [saveError, setSaveError] = useState<string | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open || !players.length) return;
@@ -634,7 +641,7 @@ export const SaveMatchModal: React.FC<{
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel w-full max-w-md rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
+      <div ref={panelRef} className="vault-panel w-full max-w-md rounded-2xl p-5 space-y-4 shadow-2xl av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <h2 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <Trophy className="w-5 h-5 text-amber-400 shrink-0" /> Registra Esito Partita

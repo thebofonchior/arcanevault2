@@ -13,6 +13,56 @@
  * - Gemini API Key passata via header `x-goog-api-key` (mai nella query string)
  */
 
+import { DurableObject } from 'cloudflare:workers';
+
+/**
+ * Free-tier SQLite-backed Durable Object providing strongly-consistent, atomic per-user
+ * daily AI quota enforcement without KV eventual-consistency races or 1-write/sec limits.
+ */
+export class AiQuotaLimiter extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS quota_slots (
+          slot INTEGER PRIMARY KEY,
+          count INTEGER NOT NULL
+        )
+      `);
+    });
+  }
+
+  consumeDailyQuota(slot, limit, slotResetMs, nowMs) {
+    const safeSlot = Math.floor(Number(slot) || 0);
+    const safeLimit = Math.max(1, Math.floor(Number(limit) || 1));
+    const now = Number(nowMs) || Date.now();
+    // Prune older day slots synchronously
+    this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', safeSlot - 1);
+    const rows = this.ctx.storage.sql
+      .exec('SELECT count FROM quota_slots WHERE slot = ?', safeSlot)
+      .toArray();
+    const current = rows.length > 0 ? Math.max(0, Number(rows[0].count) || 0) : 0;
+    if (current >= safeLimit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
+      };
+    }
+    const next = current + 1;
+    this.ctx.storage.sql.exec(
+      'INSERT INTO quota_slots (slot, count) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET count = excluded.count',
+      safeSlot,
+      next
+    );
+    return {
+      allowed: true,
+      remaining: Math.max(0, safeLimit - next),
+      retryAfterSec: 0,
+    };
+  }
+}
+
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const FIREBASE_APPCHECK_JWKS_URL = 'https://firebaseappcheck.googleapis.com/v1/jwks';
@@ -90,7 +140,46 @@ const BASIC_LAND_NAMES_WORKER = new Set([
   'plains', 'island', 'swamp', 'mountain', 'forest', 'wastes',
   'snow-covered plains', 'snow-covered island', 'snow-covered swamp',
   'snow-covered mountain', 'snow-covered forest', 'snow-covered wastes',
+  'pianura', 'isola', 'palude', 'montagna', 'foresta', 'distesa',
+  'pianura innevata', 'isola innevata', 'palude innevata',
+  'montagna innevata', 'foresta innevata', 'distesa innevata',
 ]);
+
+const UNLIMITED_COPIES_WORKER = new Set([
+  'relentless rats',
+  'shadowborn apostle',
+  'persistent petitioners',
+  "dragon's approach",
+  'rat colony',
+  'slime against humanity',
+  'hare apparent',
+  'tempest hawk',
+  'cid, timeless artificer',
+]);
+
+const CUSTOM_COPY_LIMITS_WORKER = {
+  'seven dwarves': 7,
+  nazgul: 9,
+  'nazgûl': 9,
+};
+
+function getWorkerMaxCopies(normName, frontName, formatDefault) {
+  if (
+    BASIC_LAND_NAMES_WORKER.has(normName) ||
+    BASIC_LAND_NAMES_WORKER.has(frontName) ||
+    UNLIMITED_COPIES_WORKER.has(normName) ||
+    UNLIMITED_COPIES_WORKER.has(frontName)
+  ) {
+    return Infinity;
+  }
+  if (Object.prototype.hasOwnProperty.call(CUSTOM_COPY_LIMITS_WORKER, normName)) {
+    return CUSTOM_COPY_LIMITS_WORKER[normName];
+  }
+  if (Object.prototype.hasOwnProperty.call(CUSTOM_COPY_LIMITS_WORKER, frontName)) {
+    return CUSTOM_COPY_LIMITS_WORKER[frontName];
+  }
+  return formatDefault;
+}
 
 const SERVER_FALLBACK_GAME_CHANGERS = new Set([
   'ancient tomb', 'ad nauseam', "bolas's citadel", 'chrome mox', 'cyclonic rift', 'demonic tutor',
@@ -201,17 +290,69 @@ function combineAbortSignals(timeoutMs, externalSignal) {
 }
 
 /**
- * Uses Cloudflare KV (`env.RATE_LIMIT_KV`) ONLY for persistent daily quotas (1 write/request),
- * reinforced with a synchronous per-isolate reservation floor so concurrent bursts cannot
- * slip past the quota during async KV read-modify-write windows.
+ * Native Cloudflare Rate Limiting binding check with in-memory sliding-window fallback.
+ * On Cloudflare Workers Free Plan, `env[bindingName].limit({ key })` enforces edge burst limits
+ * without consuming KV writes.
+ */
+async function checkEdgeBurstLimit(env, bindingName, key, fallbackLimit, fallbackWindowMs) {
+  const localRes = checkInMemoryRateLimit(`${bindingName}:${key}`, fallbackLimit, fallbackWindowMs);
+  if (!localRes.allowed) return localRes;
+  const binding = env?.[bindingName];
+  if (binding && typeof binding.limit === 'function') {
+    try {
+      const { success } = await binding.limit({ key });
+      if (!success) {
+        return {
+          allowed: false,
+          remaining: 0,
+          retryAfterSec: Math.max(1, Math.ceil(fallbackWindowMs / 1000)),
+        };
+      }
+    } catch (err) {
+      logWorkerEvent('warn', 'edge_ratelimit_fallback', {
+        binding: bindingName,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return localRes;
+}
+
+/**
+ * Strongly-consistent daily AI quota enforcement:
+ * 1) Preferred: Free-tier SQLite Durable Object (`env.AI_QUOTA_DO`) — atomic, zero race conditions.
+ * 2) Fallback: Cloudflare KV (`env.RATE_LIMIT_KV`) with synchronous per-isolate reservation floor
+ *    (fail-closed on storage error when local quota is exhausted or KV errors repeat).
+ * 3) Final fallback: in-memory sliding window.
  */
 async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
+  const now = Date.now();
+  const slot = Math.floor(now / windowMs);
+  const slotResetMs = (slot + 1) * windowMs;
+
+  // Path 1: SQLite Durable Object (atomic per-user counter)
+  const quotaDo = env?.AI_QUOTA_DO;
+  if (quotaDo && (typeof quotaDo.getByName === 'function' || typeof quotaDo.idFromName === 'function')) {
+    try {
+      const stub =
+        typeof quotaDo.getByName === 'function'
+          ? quotaDo.getByName(bucketKey)
+          : quotaDo.get(quotaDo.idFromName(bucketKey));
+      if (stub && typeof stub.consumeDailyQuota === 'function') {
+        return await stub.consumeDailyQuota(slot, limit, slotResetMs, now);
+      }
+    } catch (err) {
+      logWorkerEvent('warn', 'do_quota_fallback', {
+        bucket: bucketKey,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Path 2: Hardened KV fallback (monotonic reservation; never allows KV 429 burst to bypass local cap)
   const kv = env?.RATE_LIMIT_KV;
   if (kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
-    const now = Date.now();
-    const slot = Math.floor(now / windowMs);
     const kvKey = `rl:${bucketKey}:${slot}`;
-    const slotResetMs = (slot + 1) * windowMs;
 
     if (persistentKvInflightMap.size > 5000) {
       for (const [k, v] of persistentKvInflightMap.entries()) {
@@ -221,7 +362,7 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
 
     let localEntry = persistentKvInflightMap.get(kvKey);
     if (!localEntry || localEntry.slotResetMs <= now) {
-      localEntry = { count: 0, slotResetMs };
+      localEntry = { count: 0, slotResetMs, kvFailures: 0 };
       persistentKvInflightMap.set(kvKey, localEntry);
     }
 
@@ -251,13 +392,23 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
       localEntry.count = Math.max(localEntry.count, next);
       const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
       await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
+      localEntry.kvFailures = 0;
       return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0 };
     } catch (err) {
+      localEntry.kvFailures = (localEntry.kvFailures || 0) + 1;
       logWorkerEvent('warn', 'kv_rate_limit_fallback', {
         bucket: bucketKey,
+        failures: localEntry.kvFailures,
         reason: err instanceof Error ? err.message : String(err),
       });
-      // Local synchronous reservation already accounted for this request
+      // Fail closed on repeated KV write errors (e.g. deliberate 1-write/sec KV 429 abuse)
+      if (localEntry.kvFailures >= 2 || reservedCount > limit) {
+        return {
+          allowed: false,
+          remaining: 0,
+          retryAfterSec: 10,
+        };
+      }
       return {
         allowed: true,
         remaining: Math.max(0, limit - reservedCount),
@@ -341,10 +492,13 @@ async function getAppCheckJwks(forceRefresh = false) {
   if (!res.ok) {
     throw new Error(`AppCheck JWKS HTTP ${res.status}`);
   }
+  const cc = res.headers.get('Cache-Control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 21600;
   const json = await res.json();
   const keys = Array.isArray(json?.keys) ? json.keys : [];
   cachedAppCheckJwks = keys;
-  cachedAppCheckJwksExpiresAt = Date.now() + 6 * 3600 * 1000;
+  cachedAppCheckJwksExpiresAt = Date.now() + maxAgeSec * 1000;
   return keys;
 }
 
@@ -635,14 +789,41 @@ function normalizeCardNameWorker(name) {
     .replace(/\s+/g, ' ');
 }
 
+function stripTrailingMetadataParen(str) {
+  let out = str.trim();
+  while (out.endsWith(')')) {
+    let depth = 0;
+    let openIdx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const ch = out[i];
+      if (ch === ')') depth += 1;
+      else if (ch === '(') {
+        depth -= 1;
+        if (depth === 0) {
+          openIdx = i;
+          break;
+        }
+      }
+    }
+    if (openIdx <= 0) break;
+    const inner = out.slice(openIdx + 1, -1).trim();
+    if (/^(?:CMC|MV|\{|€)/i.test(inner)) {
+      out = out.slice(0, openIdx).trim();
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
 function stripCardLineFormatting(raw) {
-  return clampStr(raw, 260)
+  let out = clampStr(raw, 260)
     .replace(/^\d+\s*[xX×]?\s+/, '')
     .replace(/\s+—\s+[\s\S]*$/, '')
     .replace(/\s*\[[^\]]*\]\s*$/g, '')
-    .replace(/\s*\((?:CMC|MV|\{|€)[^)]*\)\s*$/i, '')
-    .replace(/\s*\[[^\]]*\]\s*$/g, '')
     .trim();
+  out = stripTrailingMetadataParen(out);
+  return out.replace(/\s*\[[^\]]*\]\s*$/g, '').trim();
 }
 
 function addNormWithFrontFace(set, rawName) {
@@ -734,15 +915,23 @@ function extractVaultNamesMap(vaultPool) {
 
 function extractScryfallCardCompact(sc) {
   if (!sc || typeof sc !== 'object' || !sc.name) return null;
-  const eurRaw = sc.prices?.eur ?? sc.prices?.eur_foil;
-  const usdRaw = sc.prices?.usd ?? sc.prices?.usd_foil;
-  const eurNum = eurRaw ? Number(eurRaw) : NaN;
-  const usdNum = usdRaw ? Number(usdRaw) : NaN;
-  const priceEur = Number.isFinite(eurNum)
-    ? Math.round(eurNum * 100) / 100
-    : Number.isFinite(usdNum)
-      ? Math.round(usdNum * 0.92 * 100) / 100
-      : null;
+  // Prioritize non-foil EUR -> non-foil USD before falling back to foil/etched finishes
+  const eurNormal = sc.prices?.eur ? Number(sc.prices.eur) : NaN;
+  const usdNormal = sc.prices?.usd ? Number(sc.prices.usd) : NaN;
+  const eurFoil = sc.prices?.eur_foil ? Number(sc.prices.eur_foil) : NaN;
+  const usdFoil = sc.prices?.usd_foil ? Number(sc.prices.usd_foil) : NaN;
+  const usdEtched = sc.prices?.usd_etched ? Number(sc.prices.usd_etched) : NaN;
+  const priceEur = Number.isFinite(eurNormal) && eurNormal > 0
+    ? Math.round(eurNormal * 100) / 100
+    : Number.isFinite(usdNormal) && usdNormal > 0
+      ? Math.round(usdNormal * 0.92 * 100) / 100
+      : Number.isFinite(eurFoil) && eurFoil > 0
+        ? Math.round(eurFoil * 100) / 100
+        : Number.isFinite(usdFoil) && usdFoil > 0
+          ? Math.round(usdFoil * 0.92 * 100) / 100
+          : Number.isFinite(usdEtched) && usdEtched > 0
+            ? Math.round(usdEtched * 0.92 * 100) / 100
+            : null;
 
   const oracleText =
     sc.oracle_text ||
@@ -753,9 +942,9 @@ function extractScryfallCardCompact(sc) {
   const norm = normalizeCardNameWorker(sc.name);
   const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
   const isGameChanger =
-    sc.game_changer === true ||
-    SERVER_FALLBACK_GAME_CHANGERS.has(norm) ||
-    SERVER_FALLBACK_GAME_CHANGERS.has(front);
+    typeof sc.game_changer === 'boolean'
+      ? sc.game_changer
+      : SERVER_FALLBACK_GAME_CHANGERS.has(norm) || SERVER_FALLBACK_GAME_CHANGERS.has(front);
 
   return {
     name: String(sc.name),
@@ -783,15 +972,73 @@ function hasBalancedParentheses(str) {
   return depth === 0;
 }
 
-function buildSafeScryfallQuery(rawQuery, format, colors, budgetMaxEur, isColorlessCommander) {
-  // Strip any model-supplied format/color/game/price overrides (including negated filters) so Worker guardrails always win
-  let cleaned = clampStr(rawQuery, 180)
-    .replace(/-?\b(?:game|f|format|legal|banned|restricted|id|identity|ci|color|c|usd|eur)[=:<>!]+[^\s)]+/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+const FORBIDDEN_SCRYFALL_FILTER_RE =
+  /^-?(?:game|f|format|legal|banned|restricted|id|identity|ci|color|c|commander|usd|eur|tix)[=:<>!]+/i;
+
+function sanitizeScryfallQueryClause(rawQuery) {
+  const input = clampStr(rawQuery, 180);
+  if (!input) return '';
+  // Tokenize preserving double-quoted strings and parentheses so we never corrupt o:"..." text
+  const tokens = [];
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push(ch);
+      i++;
+      continue;
+    }
+    let tok = '';
+    let inQuote = false;
+    while (i < input.length) {
+      const c = input[i];
+      if (c === '"' && input[i - 1] !== '\\') {
+        inQuote = !inQuote;
+        tok += c;
+        i++;
+        continue;
+      }
+      if (!inQuote && (/\s/.test(c) || c === '(' || c === ')')) {
+        break;
+      }
+      tok += c;
+      i++;
+    }
+    // Close unbalanced trailing quote safely
+    if (inQuote) tok += '"';
+    if (!FORBIDDEN_SCRYFALL_FILTER_RE.test(tok)) {
+      tokens.push(tok);
+    }
+  }
+
+  // Clean up dangling boolean operators (`or`) and empty parentheses left after stripping
+  let cleaned = tokens.join(' ');
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = cleaned;
+    cleaned = cleaned
+      .replace(/\(\s*\)/g, ' ')
+      .replace(/\(\s+or\b/gi, '(')
+      .replace(/\bor\s+\)/gi, ')')
+      .replace(/^\s*or\b/gi, '')
+      .replace(/\bor\s*$/gi, '')
+      .replace(/\bor(?:\s+or)+\b/gi, 'or')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned === prev) break;
+  }
   if (cleaned && !hasBalancedParentheses(cleaned)) {
     cleaned = cleaned.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
   }
+  return cleaned;
+}
+
+function buildSafeScryfallQuery(rawQuery, format, colors, budgetMaxEur, isColorlessCommander) {
+  // Strip any model-supplied format/color/commander/game/price overrides safely without breaking quotes or parens
+  const cleaned = sanitizeScryfallQueryClause(rawQuery);
 
   const parts = ['game:paper'];
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[format] || '';
@@ -896,11 +1143,12 @@ async function resolveScryfallBatchWorker(names, signal) {
 
 function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = []) {
   const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(ctx.format);
-  const maxCopies = isSingleton ? 1 : 4;
+  const defaultMaxCopies = isSingleton ? 1 : 4;
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
   const allowedColors = new Set(ctx.colorIdentity);
+  // Strict MTG color-identity enforcement applies ONLY to Commander / Brawl / Oathbreaker (CR 903.4)
   const enforceColorIdentity = Boolean(isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0));
-  const enforceDeckColors = enforceColorIdentity || ctx.colorIdentity.length > 0;
+  const enforceDeckColors = enforceColorIdentity;
   const lockedNorms = new Set();
   for (const n of ctx.lockedCards || []) addNormWithFrontFace(lockedNorms, n);
   const excludedAddNorms = new Set();
@@ -970,19 +1218,20 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
       }
     }
 
-    // 3. Duplicate add, excluded add, or already in deck
+    // 3. Duplicate add, excluded add, or already in deck (honoring basic lands, Relentless Rats, Seven Dwarves, Nazgûl, etc.)
     const isBasicAdd = BASIC_LAND_NAMES_WORKER.has(addNorm) || BASIC_LAND_NAMES_WORKER.has(addFront);
+    const maxCopies = getWorkerMaxCopies(addNorm, addFront, defaultMaxCopies);
     if (excludedAddNorms.has(addNorm) || excludedAddNorms.has(addFront)) {
       reasons.push(`"${rawAdd}" è tra le carte escluse/già scartate`);
     }
-    if (!isBasicAdd && (usedAddNorms.has(addNorm) || usedAddNorms.has(addFront))) {
+    if (Number.isFinite(maxCopies) && (usedAddNorms.has(addNorm) || usedAddNorms.has(addFront))) {
       reasons.push(`"${rawAdd}" è proposta più volte negli swap`);
     }
     const inDeckAddQty = Math.max(
       ctx.allDeckQtyByNorm.get(addNorm) || 0,
       ctx.allDeckQtyByNorm.get(addFront) || 0
     );
-    if (!isBasicAdd && inDeckAddQty >= maxCopies) {
+    if (Number.isFinite(maxCopies) && inDeckAddQty >= maxCopies) {
       reasons.push(`"${rawAdd}" è già presente nel mazzo al limite di copie (${inDeckAddQty}/${maxCopies})`);
     }
 
@@ -1012,7 +1261,8 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
           ctx.allDeckQtyByNorm.get(resNorm) || 0,
           ctx.allDeckQtyByNorm.get(resFront) || 0
         );
-        if (!BASIC_LAND_NAMES_WORKER.has(resNorm) && resInDeck >= maxCopies && inDeckAddQty < maxCopies) {
+        const resMaxCopies = getWorkerMaxCopies(resNorm, resFront, defaultMaxCopies);
+        if (Number.isFinite(resMaxCopies) && resInDeck >= resMaxCopies && inDeckAddQty < resMaxCopies) {
           reasons.push(`"${resolvedCard.name}" è già presente nel mazzo`);
         }
         if (sfFmt && resolvedCard.legalities) {
@@ -1234,8 +1484,12 @@ function sanitizeDeckReviewContext(payload) {
   const explicitCommanderName = deckInfo.commanderName ? clampStr(deckInfo.commanderName, 140) : '';
   const explicitPartnerName = deckInfo.partnerCommanderName ? clampStr(deckInfo.partnerCommanderName, 140) : '';
 
-  // Build full deck qty map (including commanders) so verifier never recommends adding an existing commander
+  // Build full deck qty map (including commanders & sideboard) so verifier respects format copy limits
   const allDeckQtyByNorm = new Map(parsedMain.qtyByNorm);
+  const parsedSideboard = parseDeckCardsMeta(deckInfo.sideboard);
+  for (const [k, q] of parsedSideboard.qtyByNorm.entries()) {
+    allDeckQtyByNorm.set(k, (allDeckQtyByNorm.get(k) || 0) + q);
+  }
   for (const rawCmd of [
     explicitCommanderName || (commanderStr ? stripCardLineFormatting(commanderStr) : ''),
     explicitPartnerName || (partnerStr ? stripCardLineFormatting(partnerStr) : ''),
@@ -1421,8 +1675,8 @@ function buildGoalDescription(ctx) {
   return goalLabels[ctx.goal] || goalLabels.balance;
 }
 
-function buildDeckReviewPrompt(payload, retrievedCandidates = []) {
-  const ctx = sanitizeDeckReviewContext(payload);
+function buildDeckReviewPrompt(payload, retrievedCandidates = [], precomputedCtx = null) {
+  const ctx = precomputedCtx || sanitizeDeckReviewContext(payload);
   const goalDesc = buildGoalDescription(ctx);
   const budgetNote = ctx.budgetMaxEur
     ? `VINCOLO BUDGET RIGIDO: ogni carta aggiunta (salvo quelle già presenti in vaultPool) DEVE costare al massimo circa €${ctx.budgetMaxEur}.`
@@ -1868,6 +2122,18 @@ async function runVerifyAndRepairReview(
 
   const repairedRaw = repairRes.data.replacements.slice(0, invalidEntries.length + 1);
   const repairLookup = await resolveScryfallBatchWorker(repairedRaw.map((s) => s?.add || ''), signal);
+  // Fail closed on repair verification: never admit unverified/potentially banned repaired cards on Scryfall outage
+  if (!repairLookup.ok) {
+    logWorkerEvent('warn', 'ai_swap_repair_scryfall_unavailable', {
+      initialInvalid: invalidEntries.length,
+      keptValid: validSwaps.length,
+    });
+    return {
+      review: { ...reviewData, swaps: validSwaps },
+      repairedCount: 0,
+      verifiedOnServer: scLookup.ok && validSwaps.length > 0,
+    };
+  }
   const mergedLookup = {
     ok: scLookup.ok && repairLookup.ok,
     byNorm: new Map([...scLookup.byNorm, ...repairLookup.byNorm]),
@@ -1930,8 +2196,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
       const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
       const allowedColors = new Set(ctx.colorIdentity);
       const enforceDeckColors = Boolean(
-        (ctx.isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0)) ||
-          ctx.colorIdentity.length > 0
+        ctx.isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0)
       );
 
       onStage?.(
@@ -2020,7 +2285,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
       : 'Ragionamento Gemini su sinergie, manabase e swap...'
   );
 
-  const reviewSpec = buildDeckReviewPrompt(payload, retrievedCandidates);
+  const reviewSpec = buildDeckReviewPrompt(payload, retrievedCandidates, ctx);
   const synthBudgetMs = Math.max(15000, deadlineMs - Date.now() - (isDeep ? 18000 : 12000));
   const synthRes = await callGeminiStructured(
     apiKey,
@@ -2538,31 +2803,71 @@ function getClientIp(request) {
   );
 }
 
+const AUTH_PROXY_ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST']);
+const AUTH_PROXY_ALLOWED_REQ_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'content-type',
+  'cookie',
+  'user-agent',
+  'referer',
+  'x-requested-with',
+  'if-none-match',
+  'if-modified-since',
+]);
+
+function rewriteAuthSetCookieHeader(cookieHeader, projectId) {
+  const domainRe = new RegExp(`;\\s*Domain=\\.?${projectId}\\.firebaseapp\\.com`, 'gi');
+  return cookieHeader.replace(domainRe, '');
+}
+
 /**
  * Reverse-proxies Firebase Auth helper routes (`/__/auth/*`, `/__/firebase/*`) to the
  * configured Firebase Hosting auth helper so same-origin `signInWithRedirect` works reliably
  * in standalone PWAs and browsers with third-party storage partitioning (ITP/ETP).
  */
 async function proxyFirebaseAuthHelper(request, url, env) {
+  if (!AUTH_PROXY_ALLOWED_METHODS.has(request.method)) {
+    return jsonResponse(
+      { error: 'Method not allowed' },
+      405,
+      { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, HEAD, POST' }
+    );
+  }
+  const authRl = await checkEdgeBurstLimit(env, 'AUTH_PROXY_LIMITER', getClientIp(request), 60, 60_000);
+  if (!authRl.allowed) {
+    return jsonResponse(
+      { error: 'Rate limit exceeded' },
+      429,
+      { 'Cache-Control': 'no-store', 'Retry-After': String(authRl.retryAfterSec) }
+    );
+  }
   const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
   if (!FIREBASE_PROJECT_ID_RE.test(projectId)) {
     return jsonResponse({ error: 'Auth proxy not configured' }, 503);
   }
-  const upstreamUrl = `https://${projectId}.firebaseapp.com${url.pathname}${url.search}`;
+  // Reject path traversal attempts before building upstream URL
+  let decodedPath = url.pathname;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    return jsonResponse({ error: 'Invalid auth path' }, 400);
+  }
+  if (
+    /(%2e|%2f|%5c|%25)/i.test(url.pathname) ||
+    decodedPath.includes('..') ||
+    decodedPath.includes('\\') ||
+    (!decodedPath.startsWith('/__/auth/') && !decodedPath.startsWith('/__/firebase/'))
+  ) {
+    return jsonResponse({ error: 'Invalid auth path' }, 400);
+  }
+
+  const upstreamHost = `${projectId}.firebaseapp.com`;
+  const upstreamUrl = `https://${upstreamHost}${url.pathname}${url.search}`;
   const fwdHeaders = new Headers();
   for (const [k, v] of request.headers.entries()) {
     const lk = k.toLowerCase();
-    if (
-      lk === 'host' ||
-      lk === 'cf-connecting-ip' ||
-      lk === 'cf-ray' ||
-      lk === 'cf-visitor' ||
-      lk === 'x-forwarded-for' ||
-      lk === 'x-forwarded-host' ||
-      lk === 'connection'
-    ) {
-      continue;
-    }
+    if (!AUTH_PROXY_ALLOWED_REQ_HEADERS.has(lk)) continue;
     fwdHeaders.set(k, v);
   }
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
@@ -2573,9 +2878,42 @@ async function proxyFirebaseAuthHelper(request, url, env) {
     redirect: 'manual',
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
-  const respHeaders = new Headers(upstream.headers);
+
+  const respHeaders = new Headers();
+  for (const [k, v] of upstream.headers.entries()) {
+    const lk = k.toLowerCase();
+    if (lk === 'set-cookie') continue;
+    if (lk === 'location') {
+      try {
+        const locUrl = new URL(v, `https://${upstreamHost}`);
+        if (locUrl.hostname.toLowerCase() === upstreamHost.toLowerCase()) {
+          locUrl.protocol = url.protocol;
+          locUrl.host = url.host;
+          respHeaders.set('Location', locUrl.toString());
+          continue;
+        }
+      } catch {
+        // leave non-URL relative Location untouched
+      }
+    }
+    respHeaders.set(k, v);
+  }
+
+  // Rewrite all Set-Cookie headers stripping upstream firebaseapp.com Domain attribute
+  const rawSetCookies =
+    typeof upstream.headers.getSetCookie === 'function'
+      ? upstream.headers.getSetCookie()
+      : upstream.headers.get('Set-Cookie')
+        ? [upstream.headers.get('Set-Cookie')]
+        : [];
+  for (const sc of rawSetCookies) {
+    if (sc) respHeaders.append('Set-Cookie', rewriteAuthSetCookieHeader(sc, projectId));
+  }
+
+  respHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
   respHeaders.set('X-Robots-Tag', NOINDEX_ROBOTS_HEADER);
   respHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  respHeaders.set('X-Content-Type-Options', 'nosniff');
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
@@ -2604,6 +2942,15 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal) {
           streamAbort.abort();
         }
       };
+      // Periodic SSE comment keepalive prevents idle mobile/proxy drops during long Deep reasoning stages
+      const keepaliveTimer = setInterval(() => {
+        if (streamAbort.signal.aborted) return;
+        try {
+          controller.enqueue(encoder.encode(': keepalive\n\n'));
+        } catch {
+          streamAbort.abort();
+        }
+      }, 20_000);
       try {
         await runPipeline(sendEvent, streamAbort.signal);
       } catch (err) {
@@ -2618,6 +2965,7 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal) {
           });
         }
       } finally {
+        clearInterval(keepaliveTimer);
         if (requestSignal) {
           requestSignal.removeEventListener('abort', onReqAbort);
         }
@@ -2701,7 +3049,7 @@ async function authenticateAiGate(request, env, corsHeaders) {
 }
 
 async function consumeAiQuotaGate(env, authRes, clientIp, corsHeaders) {
-  const rlUid = checkInMemoryRateLimit(`ai:uid:${authRes.uid}`, 12, 60_000);
+  const rlUid = await checkEdgeBurstLimit(env, 'AI_BURST_LIMITER', `uid:${authRes.uid}`, 12, 60_000);
   const rlIp = checkInMemoryRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
   if (!rlUid.allowed || !rlIp.allowed) {
     const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
@@ -2757,12 +3105,18 @@ export default {
       const origin = request.headers.get('Origin') || '';
 
       // Explicitly return 410 Gone for sitemap paths so SPA fallback never serves 200 HTML
-      if (url.pathname === '/sitemap.xml' || url.pathname === '/sitemap_index.xml') {
+      if (
+        url.pathname === '/sitemap.xml' ||
+        url.pathname === '/sitemap_index.xml' ||
+        /^\/sitemap-[a-z0-9_-]+\.xml$/i.test(url.pathname)
+      ) {
         return new Response('Gone', {
           status: 410,
           headers: {
             'Content-Type': 'text/plain; charset=utf-8',
             'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+            'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+            'X-Frame-Options': 'DENY',
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
           },
@@ -2932,6 +3286,7 @@ export default {
               thinkingLevel: spec.thinkingLevel || 'medium',
               overallBudgetMs: spec.overallBudgetMs || AI_OVERALL_BUDGET_MS,
               perAttemptTimeoutMs: spec.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
+              signal: request.signal,
             }
           );
 
@@ -3175,7 +3530,7 @@ export default {
               const repairRes = await callGeminiStructured(
                 gate.apiKey,
                 getGeminiModelChain(env, 'fast'),
-                `${spec.systemInstruction}\nATTENZIONE: il tentativo precedente è stato scartato (${failReasons.join('; ')}). Scegli una carta diversa e 100% legale.`,
+                `${spec.systemInstruction}\nATTENZIONE: il tentativo precedente è stato scartato (vedi campo JSON "previousInvalidAttempt.errors"). Scegli una carta diversa e 100% legale nel rispetto di tutti i vincoli.`,
                 repairUserPrompt,
                 spec.schema,
                 { thinkingLevel: 'medium', overallBudgetMs: 22000, perAttemptTimeoutMs: 20000, signal: request.signal }
@@ -3183,19 +3538,24 @@ export default {
               const repairedSwap = repairRes.ok ? repairRes.data?.swap : null;
               if (repairedSwap?.add) {
                 const repairLookup = await resolveScryfallBatchWorker([repairedSwap.add], request.signal);
-                const recheck = validateSwapsServerSide(
-                  [repairedSwap],
-                  spec.ctx,
-                  repairLookup,
-                  retryExclude
-                );
-                if (recheck.validSwaps.length > 0) {
-                  finalSwap = recheck.validSwaps[0];
-                  finalNote = repairRes.data?.note || finalNote;
+                if (repairLookup.ok) {
+                  const recheck = validateSwapsServerSide(
+                    [repairedSwap],
+                    spec.ctx,
+                    repairLookup,
+                    retryExclude
+                  );
+                  if (recheck.validSwaps.length > 0) {
+                    finalSwap = recheck.validSwaps[0];
+                    finalNote = repairRes.data?.note || finalNote;
+                  } else {
+                    finalNote =
+                      recheck.invalidEntries[0]?.reasons?.join(' · ') ||
+                      'Nessuna alternativa valida trovata nel rispetto di formato, colori e budget.';
+                  }
                 } else {
                   finalNote =
-                    recheck.invalidEntries[0]?.reasons?.join(' · ') ||
-                    'Nessuna alternativa valida trovata nel rispetto di formato, colori e budget.';
+                    'Impossibile verificare la carta sostitutiva su Scryfall in questo momento. Riprova tra qualche secondo.';
                 }
               } else {
                 finalNote = failReasons.join(' · ');
@@ -3252,7 +3612,7 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', overallBudgetMs: 42000, perAttemptTimeoutMs: 28000 }
+            { thinkingLevel: 'medium', overallBudgetMs: 42000, perAttemptTimeoutMs: 28000, signal: request.signal }
           );
           if (!result.ok) {
             return jsonResponse(
@@ -3295,7 +3655,7 @@ export default {
         if (request.method !== 'GET') {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
-        const rl = checkInMemoryRateLimit(`sb:${getClientIp(request)}`, 20, 60_000);
+        const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request)}`, 20, 60_000);
         if (!rl.allowed) {
           return jsonResponse(
             { error: 'Rate limit exceeded' },
@@ -3345,7 +3705,7 @@ export default {
         return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
       }
 
-      const rl = checkInMemoryRateLimit(`sb:${getClientIp(request)}`, 20, 60_000);
+      const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request)}`, 20, 60_000);
       if (!rl.allowed) {
         return jsonResponse(
           { error: 'Rate limit exceeded' },

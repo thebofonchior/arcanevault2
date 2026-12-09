@@ -309,6 +309,12 @@ dialog.av-native-modal::backdrop {
   display: none;
 }
 
+@supports not (animation-timeline: scroll()) {
+  dialog.av-drawer[open] {
+    --av-drawer-backdrop: 1;
+  }
+}
+
 @supports (animation-timeline: scroll()) {
   dialog.av-drawer {
     timeline-scope: --av-drawer-fade;

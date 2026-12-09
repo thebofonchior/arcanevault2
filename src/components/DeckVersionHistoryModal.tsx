@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, History, Copy, Trash2, RotateCcw } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckVersionSnapshot } from '../types/mtg';
 import { formatEur, formatShortDate, normalizeCardName } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ConfirmModal } from './ConfirmModal';
 
 interface DeckVersionHistoryModalProps {
@@ -78,6 +79,8 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
   const [confirmRestore, setConfirmRestore] = useState<DeckVersionSnapshot | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DeckVersionSnapshot | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) {
@@ -160,7 +163,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
         }}
         className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
       >
-        <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+        <div ref={panelRef} className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
           <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
             <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
               <History className="w-5 h-5 text-indigo-400 shrink-0" /> Cronologia Versioni & Diff Viewer ({versions.length})

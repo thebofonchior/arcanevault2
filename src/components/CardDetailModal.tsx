@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   RotateCw,
@@ -43,6 +43,7 @@ import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 import { ConfirmModal } from './ConfirmModal';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 interface CardDetailModalProps {
   card: CardRecord | null;
@@ -82,6 +83,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   const isWishlist = !card && Boolean(wishlistItem);
   const active = card || wishlistItem;
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(active), panelRef);
 
   const [flipped, setFlipped] = useState(false);
   const [qty, setQty] = useState(1);
@@ -460,6 +463,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         )}
 
         <div
+          ref={panelRef}
           {...swipeHandlers}
           className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
         >

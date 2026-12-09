@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, Settings2, RefreshCw } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { PriceSourceMode } from '../types/mtg';
 
 interface PriceSourceModalProps {
@@ -21,6 +22,8 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
   const [autoSync, setAutoSync] = useState(Boolean(settings.autoSyncEnabled));
   const [saving, setSaving] = useState(false);
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (!open) return;
@@ -76,7 +79,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
       }}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
     >
-      <div className="vault-panel max-w-lg w-full rounded-2xl p-5 space-y-4 av-modal-panel">
+      <div ref={panelRef} className="vault-panel max-w-lg w-full rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <h3 id="price-source-modal-title" className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <Settings2 className="w-5 h-5 text-emerald-400 shrink-0" /> Fonti Prezzi Cardmarket & Auto-Sync

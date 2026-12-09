@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Upload,
@@ -95,10 +95,11 @@ export const ImportExportPage: React.FC = () => {
     onConfirm: () => void;
   } | null>(null);
 
+  const deferredBulkText = useDeferredValue(bulkText);
   const parsedPreview = useMemo(() => {
-    if (!bulkText.trim()) return null;
-    return parseImportContentAuto(bulkText, fileName);
-  }, [bulkText, fileName]);
+    if (!deferredBulkText.trim()) return null;
+    return parseImportContentAuto(deferredBulkText, fileName);
+  }, [deferredBulkText, fileName]);
 
   const anyBusy = importing || readingJson || restoringJson || actionBusy;
 

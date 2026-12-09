@@ -3,10 +3,12 @@ import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-do
 import { onAuthStateChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { auth, reconnectFirestoreNetwork, resolveGoogleRedirectResult } from './lib/firebase';
+import { subscribeSessionEvents } from './lib/sessionCleanup';
 import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
 import { useVaultStore } from './store/useVaultStore';
-import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
+
+const AuthGate = lazy(() => import('./components/AuthGate').then((m) => ({ default: m.AuthGate })));
 
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
 const CollectionPage = lazy(() =>
@@ -91,7 +93,7 @@ class AppErrorBoundary extends Component<
     const msg = String(error?.message || '');
     const isChunkErr =
       error?.name === 'ChunkLoadError' ||
-      /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg);
+      /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk/i.test(msg);
     if (isChunkErr && typeof window !== 'undefined') {
       try {
         const guardKey = 'av2_chunk_reload_ts';
@@ -174,7 +176,11 @@ const ProtectedShell: React.FC = () => {
   }
 
   if (!user && !isDemo) {
-    return <AuthGate />;
+    return (
+      <Suspense fallback={<PageLoader />}>
+        <AuthGate />
+      </Suspense>
+    );
   }
 
   return <Layout />;
@@ -184,30 +190,36 @@ const GlobalToastStack: React.FC = () => {
   const toasts = useVaultStore((s) => s.toasts);
   const removeToast = useVaultStore((s) => s.removeToast);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const toastSignature = toasts.map((t) => t.id).join(',');
 
-  // Promote toasts into browser Top Layer via Popover API when available so they stay above native <dialog> modals
+  // Keep live region always mounted for screen readers and re-promote Popover to the top of Top Layer
+  // whenever a new toast arrives (so toasts stay above native <dialog> modals opened earlier).
   useEffect(() => {
     const el = popoverRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
     if (!el || typeof el.showPopover !== 'function') return;
     try {
       if (toasts.length > 0) {
-        if (!el.matches(':popover-open')) el.showPopover();
+        if (el.matches(':popover-open')) {
+          el.hidePopover();
+        }
+        el.showPopover();
       } else if (el.matches(':popover-open')) {
         el.hidePopover();
       }
     } catch {
       // Ignore environments without Popover API support
     }
-  }, [toasts.length]);
-
-  if (!toasts.length) return null;
+  }, [toasts.length, toastSignature]);
 
   return (
     <div
       ref={popoverRef}
       popover="manual"
-      className="fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible"
       aria-live="polite"
+      aria-atomic="false"
+      className={`fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible ${
+        toasts.length === 0 ? 'pointer-events-none hidden' : ''
+      }`}
     >
       {toasts.map((t) => (
         <div
@@ -247,37 +259,48 @@ export const App: React.FC = () => {
       if (u) setAuthRedirectError(null);
       setAuthUser(u);
     });
+    const unsubSessionEvents = subscribeSessionEvents((evt) => {
+      if (evt.type === 'account-deleting' || evt.type === 'account-deleted') {
+        useVaultStore.getState().detachForCrossTabAccountDeletion(evt.uid);
+      }
+    });
+    const onVitePreloadError = (event: Event) => {
+      event.preventDefault();
+      try {
+        const guardKey = 'av2_chunk_reload_ts';
+        const last = Number(sessionStorage.getItem(guardKey) || '0');
+        if (!Number.isFinite(last) || Date.now() - last > 30_000) {
+          sessionStorage.setItem(guardKey, String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        window.location.reload();
+      }
+    };
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
       console.error('[ArcaneVault UnhandledRejection]', event.reason);
     };
-    let hiddenAt = 0;
     const triggerBackgroundSyncRecovery = (resetConnection: boolean, forceServerRefresh = false) => {
       const st = useVaultStore.getState();
       if (!st.user || st.isDemo) return;
-      const shouldForce =
-        resetConnection ||
-        forceServerRefresh ||
+      const streamsDegraded =
         st.syncHasPendingWrites ||
         st.syncFromCache ||
         st.syncStatus === 'error' ||
         st.syncStatus === 'offline' ||
         st.syncStatus === 'pending';
-      if (shouldForce) {
-        // forceCloudSync handles reconnectFirestoreNetwork sequentially — never race a parallel reconnect
-        void st.forceCloudSync({ silent: true, resetConnection });
+      // Spark Free Plan quota protection: when live listeners are already healthy ('synced'),
+      // ONLY ensure the network channel is active (0 extra Firestore reads!) instead of re-fetching the entire vault.
+      if (streamsDegraded || forceServerRefresh) {
+        void st.forceCloudSync({ silent: true, resetConnection: resetConnection || st.syncStatus === 'error' });
       } else {
         void reconnectFirestoreNetwork(false);
       }
     };
-    const onOnline = () => triggerBackgroundSyncRecovery(false, true);
+    const onOnline = () => triggerBackgroundSyncRecovery(false, false);
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        hiddenAt = Date.now();
-      } else if (document.visibilityState === 'visible') {
-        const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
-        hiddenAt = 0;
-        // Mobile/tablet browsers often silently suspend WebChannel sockets in background while status still shows 'synced'
-        triggerBackgroundSyncRecovery(awayMs >= 60_000, awayMs >= 20_000);
+      if (document.visibilityState === 'visible') {
+        triggerBackgroundSyncRecovery(false, false);
       }
     };
     const onPageShow = (event: PageTransitionEvent) => {
@@ -292,6 +315,7 @@ export const App: React.FC = () => {
         event.returnValue = '';
       }
     };
+    window.addEventListener('vite:preloadError', onVitePreloadError);
     window.addEventListener('unhandledrejection', onUnhandledRejection);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -300,6 +324,8 @@ export const App: React.FC = () => {
     return () => {
       active = false;
       unsub();
+      unsubSessionEvents();
+      window.removeEventListener('vite:preloadError', onVitePreloadError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibilityChange);

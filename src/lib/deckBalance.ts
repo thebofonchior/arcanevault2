@@ -11,6 +11,7 @@ import {
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
+  isModalDfcLandHeuristic,
   normalizeCardName,
   type ExtendedStrategicRole,
   type StrategicRole,
@@ -130,20 +131,12 @@ function getFormatCategory(format: DeckFormat): DeckBalanceReport['formatCategor
   return 'constructed60';
 }
 
-export function isAlwaysTappedLand(card: DeckCard): boolean {
-  const tl = (card.typeLine || '').toLowerCase();
+export function isAlwaysTappedLand(card: Pick<DeckCard, 'name' | 'typeLine' | 'oracleText' | 'layout'>): boolean {
   const isFrontLand = isLandCard(card.typeLine);
-  const rawText = (card.oracleText || '').toLowerCase();
-  const frontType = tl.split('//')[0] || '';
-  const isMdfcBackLand =
-    !isFrontLand &&
-    (!card.layout || card.layout === 'modal_dfc') &&
-    tl.includes('//') &&
-    tl.split('//').slice(1).some((p) => /\bland\b/.test(p)) &&
-    (card.layout === 'modal_dfc' ||
-      (!/\bbattle\b/.test(frontType) && !/\btransform\b|\bcraft with\b|\bconvert\b/.test(rawText)));
+  const isMdfcBackLand = !isFrontLand && isModalDfcLandHeuristic(card);
   if (!isFrontLand && !isMdfcBackLand) return false;
   if (isBasicLandName(card.name)) return false;
+  const rawText = (card.oracleText || '').toLowerCase();
   const text = isMdfcBackLand && rawText.includes('//') ? rawText.split('//').slice(1).join(' ') : rawText;
   if (!text) return false;
 
@@ -154,11 +147,21 @@ export function isAlwaysTappedLand(card: DeckCard): boolean {
     .map((s) => s.trim())
     .filter(Boolean);
   const tappedSentences = sentences.filter((s) => /enters (?:the battlefield )?tapped/.test(s));
-  if (tappedSentences.length === 0) return false;
+
+  if (tappedSentences.length === 0) {
+    // Slow fetchlands (Evolving Wilds, Terramorphic Expanse, Capenna panorama fetches) cannot tap for mana themselves
+    // and only fetch a tapped basic land (exclude Fabled Passage which conditionally untaps it).
+    const tapsForMana = /\{t\}[^.\n]*add\b/.test(text);
+    const fetchesTappedOnly =
+      /search your library for (?:a|an) [^.\n]*land[^.\n]*put it onto the battlefield tapped/.test(text) &&
+      !/untap that land|untap it/.test(text);
+    return !tapsForMana && fetchesTappedOnly;
+  }
 
   // Also check explicit "as ~ enters, you may pay 2 life / reveal..." clauses (shock/reveal/bolt MDFC lands)
+  // or optional copy lands (Vesuva: "you may have ~ enter as a copy...")
   const hasAsEntersUntappedClause = sentences.some((s) =>
-    /you may pay [23] life|as .* enters.*reveal|you may have .* enter untapped/.test(s)
+    /you may pay [23] life|as .* enters.*reveal|you may have .* enter (?:untapped|as a copy)/.test(s)
   );
   if (hasAsEntersUntappedClause) return false;
 
@@ -360,10 +363,12 @@ export function computeDeckBalanceReport(
   let earlyPlaysCount = 0;
   let highCmcCount = 0;
   const actualLandCards: DeckCard[] = [];
+  const rolesByCard = new Map<DeckCard, ExtendedStrategicRole[]>();
 
   for (const c of allPlayed) {
-    const qty = c.qty || 1;
+    const qty = Math.max(1, c.qty || 1);
     const roles = inferCardStrategicRoles(c);
+    rolesByCard.set(c, roles);
     for (const r of roles) {
       roleBuckets[r].count += qty;
       roleBuckets[r].cards.push(c);
@@ -658,19 +663,20 @@ export function computeDeckBalanceReport(
   }
 
   const criticalCards = report.cardRows.filter((r) => !r.isLand && r.probOnCurve < 58);
-  if (criticalCards.length >= 4) {
+  const criticalCopies = criticalCards.reduce((sum, r) => sum + Math.max(1, r.qty || 1), 0);
+  if (criticalCopies >= 4) {
     issues.push({
       id: 'playability_critical',
-      severity: criticalCards.length >= 10 ? 'warn' : 'info',
+      severity: criticalCopies >= 10 ? 'warn' : 'info',
       domain: 'curve',
-      title: `${criticalCards.length} carte difficili da lanciare in curva (<58%)`,
+      title: `${criticalCopies} carte difficili da lanciare in curva (<58%)`,
       detail: `Carte più critiche: ${criticalCards
         .slice(0, 4)
         .map((c) => `${c.name} (${c.probOnCurve}%)`)
         .join(', ')}. Verifica simboli doppi/tripli o fonti colore.`,
       relatedCards: criticalCards.slice(0, 6).map((c) => c.name),
     });
-    penalty += criticalCards.length >= 10 ? 6 : 3;
+    penalty += criticalCopies >= 10 ? 6 : 3;
   }
 
   // 6. Bracket coherence (Commander only)
@@ -725,11 +731,12 @@ export function computeDeckBalanceReport(
   const sevRank: Record<BalanceIssueSeverity, number> = { error: 0, warn: 1, info: 2, ok: 3 };
   issues.sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
 
-  // Compute cut candidates from mainboard non-lands
+  // Compute cut candidates from mainboard non-lands (reuse cached roles from pass 1)
   const cutCandidates: CutCandidate[] = [];
+  const highCmcCutThreshold = archetype === 'ramp' ? 8 : 6;
 
   for (const c of main) {
-    const roles = inferCardStrategicRoles(c);
+    const roles = rolesByCard.get(c) || inferCardStrategicRoles(c);
     const row = rowByNorm.get(normalizeCardName(c.name));
     if (row ? row.isLand : isLandCard(c.typeLine) || roles.includes('land')) continue;
     const isUtility = roles.some((r) =>
@@ -745,9 +752,9 @@ export function computeDeckBalanceReport(
       reasons.push(`Giocabilità in curva molto bassa (${prob}%)`);
       cutScore += prob < 42 ? 42 : 28;
     }
-    if (cmc >= 6 && !isUtility) {
+    if (cmc >= highCmcCutThreshold && !isUtility) {
       reasons.push(`CMC elevato (${cmc}) senza ruolo di supporto/risposta`);
-      cutScore += cmc >= 7 ? 26 : 18;
+      cutScore += cmc >= highCmcCutThreshold + 1 ? 26 : 18;
     }
     if (report.hasFullScryfallMeta && imp !== undefined && imp < 3.6 && !isUtility) {
       reasons.push(`Impact basso (${imp.toFixed(1)}) rispetto al resto del mazzo`);

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Tag, ExternalLink, Search } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import {
@@ -9,6 +9,7 @@ import {
   sanitizeExternalUrl,
 } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
 interface CardmarketDealsModalProps {
   open: boolean;
@@ -23,6 +24,8 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<'pct' | 'eur' | 'price'>('pct');
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
     if (selectedWl !== 'ALL' && !wishlists.some((w) => w.id === selectedWl)) {
@@ -97,7 +100,7 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
     >
-      <div className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+      <div ref={panelRef} className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
         <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
             <Tag className="w-5 h-5 text-emerald-400 shrink-0" /> Migliori Offerte su Cardmarket (Wishlist)
@@ -172,6 +175,7 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                 <img
                   src={getCardImageUrl(r)}
                   alt={r.name}
+                  loading="lazy"
                   onError={(e) => handleCardImgError(e, r.name, r.scryfallId)}
                   className="w-10 h-14 rounded-lg object-cover shrink-0 shadow"
                 />

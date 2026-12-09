@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -86,13 +86,6 @@ import {
 import { ColorIdentityPips, MANA_COLOR_NAMES, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
 import { DonutChart, HorizontalBars, StackedBarChart } from '../components/SvgCharts';
 import { DeckCardActionModal } from '../components/DeckCardActionModal';
-import { DeckVersionHistoryModal } from '../components/DeckVersionHistoryModal';
-import { DeckPlayabilityTab } from '../components/DeckPlayabilityTab';
-import { DeckBracketTab } from '../components/DeckBracketTab';
-import { DeckCombosTab } from '../components/DeckCombosTab';
-import { DeckGoldfishTab } from '../components/DeckGoldfishTab';
-import { DeckBalanceTab } from '../components/DeckBalanceTab';
-import { ShoppingListModal } from '../components/ShoppingListModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
   computeDeckBalanceReport,
@@ -100,6 +93,164 @@ import {
 } from '../lib/deckBalance';
 import { setLiveContextDetail } from '../lib/activityTracker';
 import { useDeviceMode } from '../lib/useDeviceMode';
+
+const DeckPlayabilityTab = lazy(() =>
+  import('../components/DeckPlayabilityTab').then((m) => ({ default: m.DeckPlayabilityTab }))
+);
+const DeckBracketTab = lazy(() =>
+  import('../components/DeckBracketTab').then((m) => ({ default: m.DeckBracketTab }))
+);
+const DeckCombosTab = lazy(() =>
+  import('../components/DeckCombosTab').then((m) => ({ default: m.DeckCombosTab }))
+);
+const DeckGoldfishTab = lazy(() =>
+  import('../components/DeckGoldfishTab').then((m) => ({ default: m.DeckGoldfishTab }))
+);
+const DeckBalanceTab = lazy(() =>
+  import('../components/DeckBalanceTab').then((m) => ({ default: m.DeckBalanceTab }))
+);
+const DeckVersionHistoryModal = lazy(() =>
+  import('../components/DeckVersionHistoryModal').then((m) => ({ default: m.DeckVersionHistoryModal }))
+);
+const ShoppingListModal = lazy(() =>
+  import('../components/ShoppingListModal').then((m) => ({ default: m.ShoppingListModal }))
+);
+
+const TabChunkFallback: React.FC = () => (
+  <div className="vault-panel rounded-2xl p-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" aria-hidden="true" />
+    <span>Caricamento sezione...</span>
+  </div>
+);
+
+interface HoverPreviewBus {
+  currentId: string | null;
+  listeners: Set<(id: string | null) => void>;
+  set: (id: string | null) => void;
+  subscribe: (fn: (id: string | null) => void) => () => void;
+}
+
+function createHoverPreviewBus(): HoverPreviewBus {
+  const bus: HoverPreviewBus = {
+    currentId: null,
+    listeners: new Set(),
+    set(id) {
+      if (bus.currentId === id) return;
+      bus.currentId = id;
+      for (const fn of bus.listeners) fn(id);
+    },
+    subscribe(fn) {
+      bus.listeners.add(fn);
+      return () => {
+        bus.listeners.delete(fn);
+      };
+    },
+  };
+  return bus;
+}
+
+const DeckStickyCardPreview: React.FC<{
+  bus: HoverPreviewBus;
+  deck: import('../types/mtg').DeckRecord;
+  ownedByName: Map<string, number>;
+  zoneCards: DeckCard[];
+  isTouchDevice: boolean;
+  onOpenAction: (cardId: string) => void;
+}> = React.memo(({ bus, deck, ownedByName, zoneCards, isTouchDevice, onOpenAction }) => {
+  const [hoveredId, setHoveredId] = useState<string | null>(bus.currentId);
+  const [flipped, setFlipped] = useState(false);
+
+  useEffect(() => {
+    return bus.subscribe((id) => {
+      setHoveredId(id);
+      setFlipped(false);
+    });
+  }, [bus]);
+
+  useEffect(() => {
+    setHoveredId(null);
+    setFlipped(false);
+  }, [deck.id]);
+
+  const previewTarget = useMemo(() => {
+    if (hoveredId) {
+      if (deck.commander?.id === hoveredId) return deck.commander;
+      if (deck.partnerCommander?.id === hoveredId) return deck.partnerCommander;
+      const found =
+        deck.mainboard.find((c) => c.id === hoveredId) ||
+        deck.sideboard.find((c) => c.id === hoveredId) ||
+        deck.maybeboard.find((c) => c.id === hoveredId);
+      if (found) return found;
+    }
+    return deck.commander || deck.mainboard[0] || null;
+  }, [hoveredId, deck]);
+
+  const safePreviewBack = previewTarget ? sanitizeExternalUrl(previewTarget.imageBack) : undefined;
+
+  return (
+    <div className="vault-panel rounded-2xl p-4 space-y-3 max-lg:hidden">
+      <div className="text-xs font-bold uppercase text-indigo-300">Anteprima Carta</div>
+      {previewTarget ? (
+        <>
+          <img
+            key={`${previewTarget.id}-${flipped ? 'b' : 'f'}`}
+            src={flipped && safePreviewBack ? safePreviewBack : getCardImageUrl(previewTarget)}
+            alt={previewTarget.name}
+            onError={(e) => handleCardImgError(e, previewTarget.name, previewTarget.scryfallId)}
+            className="w-full max-w-[240px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
+          />
+          <div className="space-y-1 text-xs">
+            <div className="font-bold text-white flex items-center justify-between gap-2">
+              <span className="truncate">{previewTarget.name}</span>
+              <ManaCost cost={previewTarget.manaCost} size="xs" />
+            </div>
+            <div className="text-[11px] text-slate-400">{previewTarget.typeLine}</div>
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-slate-400">
+                In Vault:{' '}
+                <strong className="text-white">
+                  {ownedByName.get(normalizeCardName(previewTarget.name)) || 0}x
+                </strong>
+              </span>
+              <span className="text-emerald-300 font-bold">{formatEur(previewTarget.priceEur)}</span>
+            </div>
+            {previewTarget.oracleText && (
+              <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto av-untrap-scroll">
+                <OracleText text={previewTarget.oracleText} size="xs" />
+              </div>
+            )}
+          </div>
+          <div className="flex gap-1.5">
+            {safePreviewBack && (
+              <button
+                type="button"
+                onClick={() => setFlipped((f) => !f)}
+                className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <RotateCw className="w-3 h-3" /> Gira
+              </button>
+            )}
+            {zoneCards.some((z) => z.id === previewTarget.id) && (
+              <button
+                type="button"
+                onClick={() => onOpenAction(previewTarget.id)}
+                className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 text-xs font-semibold cursor-pointer"
+              >
+                ⚙ Zona / Gruppo / Set
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <p className="text-xs text-slate-500 py-8 text-center">
+          {isTouchDevice
+            ? 'Tocca una carta per gestirla o vederla in anteprima.'
+            : "Passa su una carta per l'anteprima."}
+        </p>
+      )}
+    </div>
+  );
+});
 
 type DeckTab = 'builder' | 'balance' | 'analytics' | 'playability' | 'bracket' | 'combos' | 'goldfish';
 
@@ -157,7 +308,9 @@ export const DeckDetailPage: React.FC = () => {
 
   const deck = decks.find((d) => d.id === deckId);
   const activeDeckIdRef = useRef<string | undefined>(deck?.id);
-  activeDeckIdRef.current = deck?.id;
+  useEffect(() => {
+    activeDeckIdRef.current = deck?.id;
+  }, [deck?.id]);
 
   const [tab, setTab] = useState<DeckTab>('builder');
 
@@ -191,9 +344,8 @@ export const DeckDetailPage: React.FC = () => {
   const [filterRole, setFilterRole] = useState('ALL');
   const [filterOwned, setFilterOwned] = useState<'all' | 'owned' | 'missing'>('all');
 
-  // Sticky Preview Sidebar (store IDs so live edits always show immediately)
-  const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
-  const [previewFlipped, setPreviewFlipped] = useState(false);
+  // Sticky Preview Sidebar bus (isolates hover updates so hovering rows never re-renders DeckDetailPage)
+  const [hoverBus] = useState<HoverPreviewBus>(() => createHoverPreviewBus());
   const [actionCardId, setActionCardId] = useState<string | null>(null);
 
   // Bulk Selection
@@ -241,8 +393,7 @@ export const DeckDetailPage: React.FC = () => {
     setTab('builder');
     setActiveZone('mainboard');
     setAddDestZone('mainboard');
-    setHoveredCardId(null);
-    setPreviewFlipped(false);
+    hoverBus.set(null);
     setActionCardId(null);
     setSelectedIds(new Set());
     setSelectMode(false);
@@ -744,18 +895,6 @@ export const DeckDetailPage: React.FC = () => {
           bracket: deck.format === 'Commander' ? bracketReport.bracket : undefined,
         });
   }, [exportOpen, exportMode, deck, report, bracketReport]);
-
-  const hoveredCard = useMemo(() => {
-    if (!deck || !hoveredCardId) return null;
-    if (deck.commander?.id === hoveredCardId) return deck.commander;
-    if (deck.partnerCommander?.id === hoveredCardId) return deck.partnerCommander;
-    return (
-      deck.mainboard.find((c) => c.id === hoveredCardId) ||
-      deck.sideboard.find((c) => c.id === hoveredCardId) ||
-      deck.maybeboard.find((c) => c.id === hoveredCardId) ||
-      null
-    );
-  }, [hoveredCardId, deck]);
 
   const actionCard = useMemo(
     () => (actionCardId ? zoneCards.find((c) => c.id === actionCardId) || null : null),
@@ -1281,8 +1420,6 @@ export const DeckDetailPage: React.FC = () => {
   };
 
   const shareUrl = deck.shareId ? `${window.location.origin}/share/${deck.shareId}` : '';
-  const previewTarget = hoveredCard || deck.commander || deck.mainboard[0] || null;
-  const safePreviewBack = previewTarget ? sanitizeExternalUrl(previewTarget.imageBack) : undefined;
 
   return (
     <div className="space-y-5">
@@ -2037,11 +2174,12 @@ export const DeckDetailPage: React.FC = () => {
                     }
                     setDeckBusy(true);
                     try {
+                      const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
                       const next = [
-                        ...(deck.customGroups || []),
+                        ...(latest.customGroups || []),
                         { id: generateId('cg'), name: trimmed, color: '#818cf8' },
                       ];
-                      await saveDeck({ ...deck, customGroups: next });
+                      await saveDeck({ ...latest, customGroups: next });
                       setNewGroupName('');
                     } catch (err) {
                       addToast((err as Error).message || 'Errore creazione gruppo custom.', 'error');
@@ -2329,18 +2467,15 @@ export const DeckDetailPage: React.FC = () => {
                     <div
                       key={key}
                       onMouseEnter={() => {
-                        setHoveredCardId(card!.id);
-                        setPreviewFlipped(false);
+                        hoverBus.set(card!.id);
                       }}
                       onClick={() => {
                         if (isCompactViewport) {
-                          setHoveredCardId(card!.id);
-                          setPreviewFlipped(false);
+                          hoverBus.set(card!.id);
                           setCommanderPreview(card!);
                           setCommanderPreviewFlipped(false);
                         } else if (isTouchDevice) {
-                          setHoveredCardId(card!.id);
-                          setPreviewFlipped(false);
+                          hoverBus.set(card!.id);
                         }
                       }}
                       className={`vault-panel rounded-2xl p-3.5 flex items-center justify-between gap-3 border-amber-500/30 ${
@@ -2368,7 +2503,8 @@ export const DeckDetailPage: React.FC = () => {
                           if (deckBusy) return;
                           setDeckBusy(true);
                           try {
-                            await saveDeck({ ...deck, [key]: null });
+                            const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+                            await saveDeck({ ...latest, [key]: null });
                           } catch (err) {
                             addToast((err as Error).message || 'Errore rimozione comandante.', 'error');
                           } finally {
@@ -2435,8 +2571,7 @@ export const DeckDetailPage: React.FC = () => {
                             <div
                               key={c.id}
                               onMouseEnter={() => {
-                                setHoveredCardId(c.id);
-                                setPreviewFlipped(false);
+                                hoverBus.set(c.id);
                               }}
                               onClick={(e) => {
                                 if (selectMode || e.ctrlKey || e.metaKey) {
@@ -2489,8 +2624,7 @@ export const DeckDetailPage: React.FC = () => {
                             <div
                               key={`${sec.title}-${c.id}`}
                               onMouseEnter={() => {
-                                setHoveredCardId(c.id);
-                                setPreviewFlipped(false);
+                                hoverBus.set(c.id);
                               }}
                               onClick={(e) => {
                                 if (selectMode || e.ctrlKey || e.metaKey) {
@@ -2667,66 +2801,14 @@ export const DeckDetailPage: React.FC = () => {
 
           {/* Right Sticky Sidebar: Card Preview + Consigli & Sostituzioni */}
           <aside className="space-y-4 lg:sticky lg:top-20">
-            <div className="vault-panel rounded-2xl p-4 space-y-3 max-lg:hidden">
-              <div className="text-xs font-bold uppercase text-indigo-300">Anteprima Carta</div>
-              {previewTarget ? (
-                <>
-                  <img
-                    key={`${previewTarget.id}-${previewFlipped ? 'b' : 'f'}`}
-                    src={
-                      previewFlipped && safePreviewBack
-                        ? safePreviewBack
-                        : getCardImageUrl(previewTarget)
-                    }
-                    alt={previewTarget.name}
-                    onError={(e) => handleCardImgError(e, previewTarget.name, previewTarget.scryfallId)}
-                    className="w-full max-w-[240px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
-                  />
-                  <div className="space-y-1 text-xs">
-                    <div className="font-bold text-white flex items-center justify-between gap-2">
-                      <span className="truncate">{previewTarget.name}</span>
-                      <ManaCost cost={previewTarget.manaCost} size="xs" />
-                    </div>
-                    <div className="text-[11px] text-slate-400">{previewTarget.typeLine}</div>
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-slate-400">
-                        In Vault: <strong className="text-white">{ownedByName.get(normalizeCardName(previewTarget.name)) || 0}x</strong>
-                      </span>
-                      <span className="text-emerald-300 font-bold">{formatEur(previewTarget.priceEur)}</span>
-                    </div>
-                    {previewTarget.oracleText && (
-                      <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto av-untrap-scroll">
-                        <OracleText text={previewTarget.oracleText} size="xs" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex gap-1.5">
-                    {safePreviewBack && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewFlipped((f) => !f)}
-                        className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <RotateCw className="w-3 h-3" /> Gira
-                      </button>
-                    )}
-                    {zoneCards.some((z) => z.id === previewTarget.id) && (
-                      <button
-                        type="button"
-                        onClick={() => setActionCardId(previewTarget.id)}
-                        className="flex-1 py-1.5 mobile-tablet:py-2 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 text-xs font-semibold cursor-pointer"
-                      >
-                        ⚙ Zona / Gruppo / Set
-                      </button>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <p className="text-xs text-slate-500 py-8 text-center">
-                  {isTouchDevice ? "Tocca una carta per gestirla o vederla in anteprima." : "Passa su una carta per l'anteprima."}
-                </p>
-              )}
-            </div>
+            <DeckStickyCardPreview
+              bus={hoverBus}
+              deck={deck}
+              ownedByName={ownedByName}
+              zoneCards={zoneCards}
+              isTouchDevice={isTouchDevice}
+              onOpenAction={setActionCardId}
+            />
 
             {/* Mini Salute & Bilanciamento (collega al tab completo!) */}
             <div className="vault-panel rounded-2xl p-4 space-y-3">
@@ -2819,33 +2901,35 @@ export const DeckDetailPage: React.FC = () => {
         </div>
       )}
 
-      {/* ================= TAB 2: BILANCIAMENTO & COACH AI (kept mounted after first visit per deck) ================= */}
+      {/* ================= TAB 2: BILANCIAMENTO & COACH AI (lazy-loaded & kept mounted after first visit per deck) ================= */}
       {(balanceTabMounted || tab === 'balance') && (
         <div className={tab === 'balance' ? '' : 'hidden'}>
-          <DeckBalanceTab
-            key={deck.id}
-            deck={deck}
-            collection={collection}
-            playabilityReport={report}
-            bracketReport={bracketReport}
-            balanceReport={balanceReport}
-            comboScan={comboScan}
-            gcSet={gcSet}
-            archetype={balanceArchetype}
-            onArchetypeChange={setBalanceArchetype}
-            priceSettings={priceSettings}
-            onAddCard={async (dc, zone) => {
-              await addCardToDeck(deck.id, dc, zone);
-              addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
-            }}
-            onSaveDeck={saveDeck}
-            onJumpToBuilderRole={(role) => {
-              setFilterRole(role);
-              setActiveZone('mainboard');
-              setTab('builder');
-            }}
-            onNotify={addToast}
-          />
+          <Suspense fallback={<TabChunkFallback />}>
+            <DeckBalanceTab
+              key={deck.id}
+              deck={deck}
+              collection={collection}
+              playabilityReport={report}
+              bracketReport={bracketReport}
+              balanceReport={balanceReport}
+              comboScan={comboScan}
+              gcSet={gcSet}
+              archetype={balanceArchetype}
+              onArchetypeChange={setBalanceArchetype}
+              priceSettings={priceSettings}
+              onAddCard={async (dc, zone) => {
+                await addCardToDeck(deck.id, dc, zone);
+                addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
+              }}
+              onSaveDeck={saveDeck}
+              onJumpToBuilderRole={(role) => {
+                setFilterRole(role);
+                setActiveZone('mainboard');
+                setTab('builder');
+              }}
+              onNotify={addToast}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -2983,26 +3067,40 @@ export const DeckDetailPage: React.FC = () => {
       )}
 
       {/* ================= TAB 3: GIOCABILITÀ & POWER (EDHPowerLevel) ================= */}
-      {tab === 'playability' && <DeckPlayabilityTab deck={deck} />}
+      {tab === 'playability' && (
+        <Suspense fallback={<TabChunkFallback />}>
+          <DeckPlayabilityTab deck={deck} />
+        </Suspense>
+      )}
 
       {/* ================= TAB 4: COMMANDER BRACKET 1–5 ================= */}
       {tab === 'bracket' && (
-        <DeckBracketTab
-          deck={deck}
-          gcSet={gcSet}
-          onRefreshGc={setGcSet}
-          comboScan={comboScan}
-          comboLoading={comboLoading}
-          onRefreshCombos={setComboScanForCurrentDeck}
-          onOpenCombos={() => setTab('combos')}
-        />
+        <Suspense fallback={<TabChunkFallback />}>
+          <DeckBracketTab
+            deck={deck}
+            gcSet={gcSet}
+            onRefreshGc={setGcSet}
+            comboScan={comboScan}
+            comboLoading={comboLoading}
+            onRefreshCombos={setComboScanForCurrentDeck}
+            onOpenCombos={() => setTab('combos')}
+          />
+        </Suspense>
       )}
 
       {/* ================= TAB 5: RILEVATORE COMBO LIVE ================= */}
-      {tab === 'combos' && <DeckCombosTab deck={deck} onScanUpdate={setComboScanForCurrentDeck} />}
+      {tab === 'combos' && (
+        <Suspense fallback={<TabChunkFallback />}>
+          <DeckCombosTab deck={deck} onScanUpdate={setComboScanForCurrentDeck} />
+        </Suspense>
+      )}
 
       {/* ================= TAB 6: SIMULATORE MANO (GOLDFISH) ================= */}
-      {tab === 'goldfish' && <DeckGoldfishTab deck={deck} />}
+      {tab === 'goldfish' && (
+        <Suspense fallback={<TabChunkFallback />}>
+          <DeckGoldfishTab deck={deck} />
+        </Suspense>
+      )}
       </div>
 
       {/* ================= MODALS ================= */}
@@ -3041,17 +3139,25 @@ export const DeckDetailPage: React.FC = () => {
         );
       })()}
 
-      <DeckVersionHistoryModal
-        open={historyOpen}
-        deck={deck}
-        onClose={() => setHistoryOpen(false)}
-      />
+      {historyOpen && (
+        <Suspense fallback={null}>
+          <DeckVersionHistoryModal
+            open={historyOpen}
+            deck={deck}
+            onClose={() => setHistoryOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <ShoppingListModal
-        open={wantsOpen}
-        initialDeckId={deck.id}
-        onClose={() => setWantsOpen(false)}
-      />
+      {wantsOpen && (
+        <Suspense fallback={null}>
+          <ShoppingListModal
+            open={wantsOpen}
+            initialDeckId={deck.id}
+            onClose={() => setWantsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Deck Settings Edit Modal */}
       {settingsOpen && (
@@ -3070,23 +3176,24 @@ export const DeckDetailPage: React.FC = () => {
               if (savingSettings) return;
               setSavingSettings(true);
               try {
+                const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
                 const nextSupportsCmd =
                   sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker';
                 const nextSupportsPartner = sFormat === 'Commander';
-                const nextCommander = nextSupportsCmd ? deck.commander : null;
-                const nextPartner = nextSupportsPartner ? deck.partnerCommander : null;
+                const nextCommander = nextSupportsCmd ? liveDeck.commander : null;
+                const nextPartner = nextSupportsPartner ? liveDeck.partnerCommander : null;
 
                 // Never silently delete Commander/Partner on format change — move them safely back into mainboard
                 const demoted: DeckCard[] = [];
-                if (!nextSupportsCmd && deck.commander) {
-                  demoted.push({ ...deck.commander, isCommander: false, qty: 1 });
+                if (!nextSupportsCmd && liveDeck.commander) {
+                  demoted.push({ ...liveDeck.commander, isCommander: false, qty: 1 });
                 }
-                if (!nextSupportsPartner && deck.partnerCommander) {
-                  demoted.push({ ...deck.partnerCommander, isCommander: false, qty: 1 });
+                if (!nextSupportsPartner && liveDeck.partnerCommander) {
+                  demoted.push({ ...liveDeck.partnerCommander, isCommander: false, qty: 1 });
                 }
-                let nextMainboard = deck.mainboard;
+                let nextMainboard = liveDeck.mainboard;
                 if (demoted.length > 0) {
-                  nextMainboard = [...deck.mainboard];
+                  nextMainboard = [...liveDeck.mainboard];
                   for (const dc of demoted) {
                     const norm = normalizeCardName(dc.name);
                     const idx = nextMainboard.findIndex((c) => normalizeCardName(c.name) === norm);
@@ -3104,15 +3211,15 @@ export const DeckDetailPage: React.FC = () => {
                 const sameAsDerived =
                   sCi.length === deckCi.length && sCi.every((c, i) => c === deckCi[i]);
                 await saveDeck({
-                  ...deck,
-                  name: (sName.trim() || deck.name).slice(0, 150),
+                  ...liveDeck,
+                  name: (sName.trim() || liveDeck.name).slice(0, 150),
                   format: sFormat,
                   folderId: sFolder || undefined,
                   description: sDesc.trim().slice(0, 4000),
                   commander: nextCommander,
                   partnerCommander: nextPartner,
                   mainboard: nextMainboard,
-                  colorIdentity: nextCommander && sameAsDerived ? deck.colorIdentity : (sCi.length ? sCi : undefined),
+                  colorIdentity: nextCommander && sameAsDerived ? liveDeck.colorIdentity : (sCi.length ? sCi : undefined),
                 });
                 setSettingsOpen(false);
                 addToast(
@@ -3504,7 +3611,8 @@ export const DeckDetailPage: React.FC = () => {
                   key={`${c.name}_${idx}`}
                   src={getCardImageUrl(c)}
                   alt={c.name}
-                  loading="lazy"
+                  loading="eager"
+                  decoding="sync"
                   referrerPolicy="no-referrer"
                   onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                   className="proxy-card-print w-full aspect-[63/88] object-cover rounded border border-dashed border-slate-400"

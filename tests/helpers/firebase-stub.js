@@ -19,6 +19,12 @@ const mockUser = () => ({
   displayName: 'Test User',
   providerData: [{ providerId: 'password' }],
   getIdToken: async () => 'test-token',
+  getIdTokenResult: async () => ({
+    claims: {
+      auth_time: Math.floor(Date.now() / 1000) - 30,
+      iat: Math.floor(Date.now() / 1000) - 30,
+    },
+  }),
   reload: async () => {},
 });
 export const signInWithEmailAndPassword = async () => ({ user: mockUser() });
@@ -53,9 +59,11 @@ export const getDocs = async () => ({ docs: [], size: 0, forEach: () => {} });
 export const getDocsFromServer = async () => ({ docs: [], size: 0, forEach: () => {} });
 export const onSnapshot = () => () => {};
 export const setDoc = async () => {};
+export const updateDoc = async () => {};
 export const deleteDoc = async () => {};
 export const writeBatch = () => ({
   set: () => {},
+  update: () => {},
   delete: () => {},
   commit: async () => {},
 });

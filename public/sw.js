@@ -54,12 +54,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Only handle same-origin HTTP(S) requests; bypass /api/*, /__/*, /sitemap.xml and SW script
+  // Only handle same-origin HTTP(S) requests; bypass /api/*, /__/*, sitemaps and SW script
   if (url.origin !== self.location.origin) return;
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/__/') ||
     url.pathname === '/sitemap.xml' ||
+    url.pathname === '/sitemap_index.xml' ||
+    /^\/sitemap-[a-z0-9_-]+\.xml$/i.test(url.pathname) ||
     url.pathname === '/sw.js'
   ) {
     return;
@@ -91,16 +93,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Content-hashed immutable Vite bundles: pure cache-first with safe offline error handling
+  // Content-hashed immutable Vite bundles: pure cache-first with MIME guard (never cache HTML SPA fallbacks!)
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request)
           .then((response) => {
-            if (response.ok) {
+            const ct = (response.headers.get('content-type') || '').toLowerCase();
+            if (response.ok && !ct.includes('text/html')) {
               const copy = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+              event.waitUntil(
+                caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
+              );
             }
             return response;
           })
@@ -110,7 +115,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Non-hashed static icons & manifest: stale-while-revalidate
+  // Non-hashed static icons & manifest: stale-while-revalidate (event.waitUntil keeps SW alive for background update)
   if (
     url.pathname.endsWith('.png') ||
     url.pathname.endsWith('.svg') ||
@@ -120,14 +125,19 @@ self.addEventListener('fetch', (event) => {
       caches.match(request).then((cached) => {
         const networkFetch = fetch(request)
           .then((response) => {
-            if (response.ok) {
+            const ct = (response.headers.get('content-type') || '').toLowerCase();
+            if (response.ok && !ct.includes('text/html')) {
               const copy = response.clone();
               caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
             }
             return response;
           })
           .catch(() => cached || new Response('', { status: 504 }));
-        return cached || networkFetch;
+        if (cached) {
+          event.waitUntil(networkFetch.catch(() => {}));
+          return cached;
+        }
+        return networkFetch;
       })
     );
   }

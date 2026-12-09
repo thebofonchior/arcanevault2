@@ -1,6 +1,6 @@
 import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/mtg';
 import { FORMAT_RULES, getDeckColorIdentity, getMaxAllowedCopiesForCard } from './analytics';
-import type { BalanceCategoryKey, DeckBalanceReport } from './deckBalance';
+import { isAlwaysTappedLand, type BalanceCategoryKey, type DeckBalanceReport } from './deckBalance';
 import {
   buildSynergyScryfallClauses,
   extractDeckSynergyProfile,
@@ -12,6 +12,7 @@ import {
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
+  isModalDfcLandHeuristic,
   matchesSearchQuery,
   normalizeCardName,
   parseColoredManaPips,
@@ -130,14 +131,17 @@ function cardProducesColorLoose(
   const sym = color.toLowerCase();
   if (new RegExp(`add[^.\\n]*\\{${sym}\\}`).test(text)) return true;
   if (basicByColor[color].test(type)) return true;
-  // Detect fetchlands searching for a basic land or matching basic land type (e.g. Polluted Delta, Brokers Hideout, Evolving Wilds)
+  // Detect fetchlands searching for a basic land or matching basic land type (exclude opponent land destruction like Demolition Field / Ghost Quarter)
+  const isOpponentLandRemoval =
+    /destroy target (?:nonbasic )?land an opponent controls|destroy target nonbasic land\b/.test(text);
   if (
+    !isOpponentLandRemoval &&
     /search your library for (?:a|an) /.test(text) &&
     (/\bbasic land\b/.test(text) || basicByColor[color].test(text))
   ) {
     return true;
   }
-  const hasLandRole = isLandCard(card.typeLine) || type.split('//').slice(1).some((p) => /\bland\b/.test(p));
+  const hasLandRole = isLandCard(card.typeLine) || isModalDfcLandHeuristic(card);
   if (hasLandRole && !text && (card.colorIdentity || []).includes(color)) return true;
   return false;
 }
@@ -325,8 +329,9 @@ export function findVaultSuggestionsForNeed(
     // Favor deck-synergistic cards, low-CMC, untapped lands, multi-role utility, and staples
     let rankScore = rarityBonus + Math.min(25, priceEur * 1.4) + roles.length * 4 + synMatch.score * 2.5;
     if (need.role === 'lands') {
-      const entersTapped = /enters (the battlefield )?tapped/.test((card.oracleText || '').toLowerCase());
-      rankScore += entersTapped ? -6 : 14;
+      // Use real always-tapped heuristic so Shocklands / Checklands / Bondlands aren't falsely penalized!
+      const alwaysTapped = isAlwaysTappedLand(card);
+      rankScore += alwaysTapped ? -6 : 14;
       if (basic) rankScore -= 12;
     } else {
       rankScore += Math.max(0, 18 - cmc * 3.5);
@@ -398,7 +403,8 @@ interface CachedScryfallSuggestionPage {
   ts: number;
   data: ScryfallCard[];
   hasMore: boolean;
-  usedFallback: boolean;
+  /** 0 = effectivePrimary, 1 = effectiveFallback, 2 = broadest fallback */
+  queryStage: 0 | 1 | 2;
 }
 
 const scryfallSuggestionCache = new Map<string, CachedScryfallSuggestionPage>();
@@ -528,19 +534,21 @@ export async function fetchScryfallSuggestionPageForNeed(
   const now = Date.now();
   const cacheKey = `${effectivePrimary}::p${page}`;
   const page1Cache = scryfallSuggestionCache.get(`${effectivePrimary}::p1`);
-  const preferFallback = Boolean(
-    page > 1 && page1Cache && now - page1Cache.ts < SUGGESTION_CACHE_TTL_MS && page1Cache.usedFallback
-  );
+  const preferredStage: 0 | 1 | 2 =
+    page > 1 && page1Cache && now - page1Cache.ts < SUGGESTION_CACHE_TTL_MS
+      ? page1Cache.queryStage
+      : 0;
 
   let rawCards: ScryfallCard[] = [];
   let hasMore = false;
+  let resolvedStage: 0 | 1 | 2 = preferredStage;
   const cached = scryfallSuggestionCache.get(cacheKey);
   if (cached && now - cached.ts < SUGGESTION_CACHE_TTL_MS) {
     rawCards = cached.data;
     hasMore = cached.hasMore;
+    resolvedStage = cached.queryStage;
   } else {
-    let usedFallback = preferFallback;
-    if (!preferFallback) {
+    if (resolvedStage === 0) {
       try {
         const res = await searchScryfall(effectivePrimary, {
           page,
@@ -556,8 +564,8 @@ export async function fetchScryfallSuggestionPageForNeed(
         hasMore = false;
       }
     }
-    if (rawCards.length === 0 && !options?.signal?.aborted) {
-      usedFallback = true;
+    if (rawCards.length === 0 && resolvedStage <= 1 && !options?.signal?.aborted && effectiveFallback !== effectivePrimary) {
+      resolvedStage = 1;
       try {
         const fbRes = await searchScryfall(effectiveFallback, {
           page,
@@ -573,8 +581,8 @@ export async function fetchScryfallSuggestionPageForNeed(
         hasMore = false;
       }
     }
-    if (rawCards.length === 0 && effectiveFallback !== fallback && !options?.signal?.aborted) {
-      usedFallback = true;
+    if (rawCards.length === 0 && resolvedStage < 2 && effectiveFallback !== fallback && !options?.signal?.aborted) {
+      resolvedStage = 2;
       try {
         const fbRes2 = await searchScryfall(fallback, {
           page,
@@ -595,7 +603,7 @@ export async function fetchScryfallSuggestionPageForNeed(
         const oldest = scryfallSuggestionCache.keys().next().value;
         if (oldest) scryfallSuggestionCache.delete(oldest);
       }
-      scryfallSuggestionCache.set(cacheKey, { ts: now, data: rawCards, hasMore, usedFallback });
+      scryfallSuggestionCache.set(cacheKey, { ts: now, data: rawCards, hasMore, queryStage: resolvedStage });
     }
   }
 
@@ -655,25 +663,23 @@ export async function fetchScryfallSuggestionPageForNeed(
 
   let out = filterRawCardsToSuggestions(rawCards);
 
-  // If primary/synergy query returned cards that were ALL already in deck or excluded, fall back to broader staples
-  if (
-    out.length === 0 &&
-    !preferFallback &&
-    !options?.signal?.aborted &&
-    effectiveFallback !== effectivePrimary
-  ) {
+  // If the resolved stage returned cards that were ALL already in deck or excluded, try ONLY broader stages not yet attempted
+  if (out.length === 0 && !options?.signal?.aborted) {
     try {
-      const fbRes = await searchScryfall(effectiveFallback, {
-        page,
-        order: 'edhrec',
-        unique: 'cards',
-        signal: options?.signal,
-      });
-      const fbOut = filterRawCardsToSuggestions(fbRes.data || []);
-      if (fbOut.length > 0) {
-        out = fbOut;
-        hasMore = Boolean(fbRes.has_more);
-      } else if (effectiveFallback !== fallback && !options?.signal?.aborted) {
+      if (resolvedStage < 1 && effectiveFallback !== effectivePrimary) {
+        const fbRes = await searchScryfall(effectiveFallback, {
+          page,
+          order: 'edhrec',
+          unique: 'cards',
+          signal: options?.signal,
+        });
+        const fbOut = filterRawCardsToSuggestions(fbRes.data || []);
+        if (fbOut.length > 0) {
+          out = fbOut;
+          hasMore = Boolean(fbRes.has_more);
+        }
+      }
+      if (out.length === 0 && resolvedStage < 2 && effectiveFallback !== fallback && !options?.signal?.aborted) {
         const fbRes2 = await searchScryfall(fallback, {
           page,
           order: 'edhrec',

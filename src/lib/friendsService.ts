@@ -8,13 +8,17 @@ import {
   getDocsFromServer,
   onSnapshot,
   query,
+  serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from './firebase';
 import {
+  FIRESTORE_MAX_BATCH_BYTES,
+  chunkItemsByBatchLimits,
   normalizeV1DeckCard,
   normalizeV1Format,
   sanitizeDeckForPublicShare,
@@ -237,7 +241,10 @@ export async function ensureUserFriendProfile(
             displayName: parsed.displayName,
             updatedAt: Date.now(),
           };
-          await setDoc(codeRef, stripUndefined(codeDoc));
+          await setDoc(
+            codeRef,
+            stripUndefined({ ...codeDoc, updatedAt: serverTimestamp() })
+          );
         }
       } catch {
         // Non-fatal if code doc check fails transiently
@@ -277,12 +284,30 @@ export async function ensureUserFriendProfile(
     };
     try {
       const batch = writeBatch(db);
-      batch.set(doc(db, 'friend_codes', code), stripUndefined(codeDoc));
-      batch.set(profileRef, stripUndefined(profile));
+      batch.set(
+        doc(db, 'friend_codes', code),
+        stripUndefined({ ...codeDoc, updatedAt: serverTimestamp() })
+      );
+      batch.set(
+        profileRef,
+        stripUndefined({ ...profile, updatedAt: serverTimestamp() })
+      );
       await batch.commit();
       return profile;
     } catch (err) {
       lastErr = err;
+      // Re-check server profile in case another device created it concurrently
+      try {
+        const recheck = await getDocPreferServer(profileRef);
+        if (recheck.exists()) {
+          const parsed = parseFriendProfileDoc(uid, recheck.data() as Record<string, unknown>);
+          if (parsed.friendCode && isValidFriendCode(parsed.friendCode)) {
+            return parsed;
+          }
+        }
+      } catch {
+        // Continue retry loop
+      }
     }
   }
   throw lastErr || new Error('Impossibile generare il Codice Amico. Riprova.');
@@ -292,19 +317,26 @@ export async function regenerateUserFriendCode(
   uid: string,
   currentProfile: FriendProfileRecord
 ): Promise<FriendProfileRecord> {
-  const oldCode = currentProfile.friendCode;
-  const safeName = clampDisplayName(currentProfile.displayName);
+  // Read authoritative server profile first so stale local friendCode cannot fail atomic rotation
+  let baseProfile = currentProfile;
+  try {
+    const freshSnap = await getDocPreferServer(doc(db, 'friend_profiles', uid));
+    if (freshSnap.exists()) {
+      baseProfile = parseFriendProfileDoc(uid, freshSnap.data() as Record<string, unknown>);
+    }
+  } catch {
+    // Proceed with currentProfile if transient read fails
+  }
+
+  const oldCode = baseProfile.friendCode;
+  const safeName = clampDisplayName(baseProfile.displayName);
 
   // Verify whether old code doc exists before deleting (matches hardened `resource != null` rule)
   let oldCodeExists = false;
   const normalizedOldCode = oldCode && isValidFriendCode(oldCode) ? normalizeFriendCode(oldCode) : '';
   if (normalizedOldCode) {
-    try {
-      const oldSnap = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
-      oldCodeExists = oldSnap.exists();
-    } catch {
-      oldCodeExists = true;
-    }
+    const oldSnap = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
+    oldCodeExists = oldSnap.exists();
   }
 
   let lastErr: unknown = null;
@@ -314,7 +346,7 @@ export async function regenerateUserFriendCode(
     const now = Date.now();
     const updatedProfile = sanitizeFriendProfileRecord(
       uid,
-      { ...currentProfile, friendCode: newCode, updatedAt: now },
+      { ...baseProfile, friendCode: newCode, updatedAt: now },
       safeName
     );
     const newCodeDoc: FriendCodeRecord = {
@@ -325,8 +357,14 @@ export async function regenerateUserFriendCode(
     };
     try {
       const batch = writeBatch(db);
-      batch.set(doc(db, 'friend_codes', newCode), stripUndefined(newCodeDoc));
-      batch.set(doc(db, 'friend_profiles', uid), stripUndefined(updatedProfile));
+      batch.set(
+        doc(db, 'friend_codes', newCode),
+        stripUndefined({ ...newCodeDoc, updatedAt: serverTimestamp() })
+      );
+      batch.set(
+        doc(db, 'friend_profiles', uid),
+        stripUndefined({ ...updatedProfile, updatedAt: serverTimestamp() })
+      );
       if (normalizedOldCode && oldCodeExists) {
         batch.delete(doc(db, 'friend_codes', normalizedOldCode));
       }
@@ -342,7 +380,7 @@ export async function regenerateUserFriendCode(
 export async function lookupFriendCode(rawCode: string): Promise<FriendCodeRecord | null> {
   const code = normalizeFriendCode(rawCode);
   if (!isValidFriendCode(code)) return null;
-  const snap = await getDoc(doc(db, 'friend_codes', code));
+  const snap = await getDocPreferServer(doc(db, 'friend_codes', code));
   if (!snap.exists()) return null;
   const raw = snap.data() as Record<string, unknown>;
   if (typeof raw.uid !== 'string' || !raw.uid) return null;
@@ -350,7 +388,7 @@ export async function lookupFriendCode(rawCode: string): Promise<FriendCodeRecor
     code: typeof raw.code === 'string' ? raw.code : code,
     uid: raw.uid,
     displayName: clampDisplayName(typeof raw.displayName === 'string' ? raw.displayName : undefined),
-    updatedAt: Number(raw.updatedAt) || Date.now(),
+    updatedAt: parseTimestampMs(raw.updatedAt),
   };
 }
 
@@ -421,7 +459,14 @@ export async function sendFriendRequestToTarget(params: {
     updatedAt: now,
   };
 
-  await setDoc(ref, stripUndefined(record));
+  await setDoc(
+    ref,
+    stripUndefined({
+      ...record,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
   return record;
 }
 
@@ -433,14 +478,12 @@ export async function acceptFriendRequest(
   if (friendship.status !== 'pending' || friendship.recipientUid !== myUid) {
     throw new Error('Solo il destinatario può accettare questa richiesta.');
   }
-  const updated: FriendshipRecord = {
-    ...friendship,
+  await updateDoc(doc(db, 'friendships', friendship.pairId), {
     status: 'accepted',
     blockedBy: '',
     recipientName: clampDisplayName(myDisplayName),
-    updatedAt: Date.now(),
-  };
-  await setDoc(doc(db, 'friendships', friendship.pairId), stripUndefined(updated));
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export async function deleteFriendshipDoc(pairId: string): Promise<void> {
@@ -452,27 +495,45 @@ export async function blockFriendshipUser(
   friendship: FriendshipRecord,
   myUid: string
 ): Promise<void> {
-  const updated: FriendshipRecord = {
-    ...friendship,
+  if (friendship.status === 'pending' && friendship.requesterUid === myUid) {
+    throw new Error('Per annullare una richiesta inviata, usa "Annulla richiesta" invece di bloccare.');
+  }
+  await updateDoc(doc(db, 'friendships', friendship.pairId), {
     status: 'blocked',
     blockedBy: myUid,
-    updatedAt: Date.now(),
-  };
-  await setDoc(doc(db, 'friendships', friendship.pairId), stripUndefined(updated));
+    updatedAt: serverTimestamp(),
+  });
 }
 
-async function safeDeleteDoc(pathSegments: [string, ...string[]]): Promise<void> {
+async function safeDeleteDoc(
+  pathSegments: [string, ...string[]],
+  strictForErasure = false
+): Promise<void> {
+  const ref = doc(db, ...pathSegments);
   try {
-    await deleteDoc(doc(db, ...pathSegments));
+    await deleteDoc(ref);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
-    if (code !== 'not-found' && code !== 'permission-denied') {
-      throw err;
+    if (code === 'not-found') return;
+    if (code === 'permission-denied') {
+      if (!strictForErasure) return;
+      try {
+        const snap = await getDocPreferServer(ref);
+        if (!snap.exists()) return;
+      } catch {
+        // Non-readable (already deleted or unowned); treat as absent
+        return;
+      }
     }
+    throw err;
   }
 }
 
-async function clearUserFriendSharedDecks(uid: string, keepIds?: Set<string>): Promise<void> {
+async function clearUserFriendSharedDecks(
+  uid: string,
+  keepIds?: Set<string>,
+  strictForErasure = false
+): Promise<void> {
   try {
     const snap = await getDocsPreferServer(collection(db, 'friend_shares', uid, 'decks'));
     const toDelete = snap.docs
@@ -488,7 +549,9 @@ async function clearUserFriendSharedDecks(uid: string, keepIds?: Set<string>): P
     }
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
-    if (code !== 'not-found' && code !== 'permission-denied') throw err;
+    if (code === 'not-found') return;
+    if (!strictForErasure && code === 'permission-denied') return;
+    throw err;
   }
 }
 
@@ -521,7 +584,10 @@ export async function syncFriendShareSnapshots(params: {
   if (syncTrade) {
     if (profile.shareTradeBinder) {
       const payload = buildTradeBinderPayload(uid, cards, albums, profile.tradeBinderAlbumId);
-      await setDoc(doc(db, 'friend_shares', uid, 'payloads', 'trade_binder'), stripUndefined(payload));
+      await setDoc(
+        doc(db, 'friend_shares', uid, 'payloads', 'trade_binder'),
+        stripUndefined({ ...payload, updatedAt: serverTimestamp() })
+      );
       sharedTradeCount = payload.items.length;
     } else {
       await safeDeleteDoc(['friend_shares', uid, 'payloads', 'trade_binder']);
@@ -532,7 +598,10 @@ export async function syncFriendShareSnapshots(params: {
   if (syncWish) {
     if (profile.shareWishlist) {
       const payload = buildWishlistSharePayload(uid, wishlist);
-      await setDoc(doc(db, 'friend_shares', uid, 'payloads', 'wishlist'), stripUndefined(payload));
+      await setDoc(
+        doc(db, 'friend_shares', uid, 'payloads', 'wishlist'),
+        stripUndefined({ ...payload, updatedAt: serverTimestamp() })
+      );
       sharedWishlistCount = payload.items.length;
     } else {
       await safeDeleteDoc(['friend_shares', uid, 'payloads', 'wishlist']);
@@ -548,28 +617,76 @@ export async function syncFriendShareSnapshots(params: {
         id: sanitizeFirestoreDocId(d.id, 'deck'),
       }));
       const indexPayload = buildDecksIndexPayload(uid, eligible);
-      await setDoc(doc(db, 'friend_shares', uid, 'payloads', 'decks_index'), stripUndefined(indexPayload));
+      const ownerName = clampDisplayName(profile.displayName);
 
-      const keepIds = new Set<string>();
-      const now = Date.now();
-      const DECK_BATCH_SIZE = 20;
-      for (let i = 0; i < eligible.length; i += DECK_BATCH_SIZE) {
-        const chunk = eligible.slice(i, i + DECK_BATCH_SIZE);
+      // Diff against existing shared deck docs to avoid rewriting all up to 100 decks on every 1-card edit!
+      const existingDeckMeta = new Map<string, { deckUpdatedAt: number; ownerName: string }>();
+      try {
+        const existingSnap = await getDocsPreferServer(collection(db, 'friend_shares', uid, 'decks'));
+        for (const docSnap of existingSnap.docs) {
+          const data = docSnap.data() as Record<string, unknown>;
+          const dObj = data.deck && typeof data.deck === 'object' ? (data.deck as Record<string, unknown>) : null;
+          existingDeckMeta.set(docSnap.id, {
+            deckUpdatedAt: Number(dObj?.updatedAt) || 0,
+            ownerName: typeof data.ownerName === 'string' ? data.ownerName : '',
+          });
+        }
+      } catch {
+        // Fallback: write all eligible decks if pre-read fails
+      }
+
+      const keepIds = new Set<string>(eligible.map((d) => d.id));
+      const utf8 = new TextEncoder();
+      const decksToWrite: Array<{ deckId: string; payload: Record<string, unknown>; bytes: number }> = [];
+
+      for (const d of eligible) {
+        const deckId = d.id;
+        const prevMeta = existingDeckMeta.get(deckId);
+        const sanitizedDeck = sanitizeDeckForPublicShare(d);
+        if (
+          prevMeta &&
+          prevMeta.deckUpdatedAt > 0 &&
+          prevMeta.deckUpdatedAt === sanitizedDeck.updatedAt &&
+          prevMeta.ownerName === ownerName
+        ) {
+          continue;
+        }
+        const rawPayload = stripUndefined({
+          deckId,
+          ownerUid: uid,
+          ownerName,
+          deck: sanitizedDeck,
+          updatedAt: serverTimestamp(),
+        });
+        let bytes = 8192;
+        try {
+          bytes = utf8.encode(JSON.stringify(sanitizedDeck)).byteLength + 1024;
+        } catch {
+          bytes = 32768;
+        }
+        decksToWrite.push({ deckId, payload: rawPayload, bytes });
+      }
+
+      // Write deck docs FIRST using byte-bounded batches (<= 20 docs AND <= 3.5 MiB), THEN publish decks_index
+      // so friends never see a dangling deckId in decks_index before its document exists!
+      const batches = chunkItemsByBatchLimits(
+        decksToWrite,
+        (item) => item.bytes,
+        20,
+        FIRESTORE_MAX_BATCH_BYTES
+      );
+      for (const chunk of batches) {
         const batch = writeBatch(db);
-        for (const d of chunk) {
-          const deckId = d.id;
-          keepIds.add(deckId);
-          const fullShare: FriendFullDeckShare = {
-            deckId,
-            ownerUid: uid,
-            ownerName: clampDisplayName(profile.displayName),
-            deck: sanitizeDeckForPublicShare(d),
-            updatedAt: now,
-          };
-          batch.set(doc(db, 'friend_shares', uid, 'decks', deckId), stripUndefined(fullShare));
+        for (const item of chunk) {
+          batch.set(doc(db, 'friend_shares', uid, 'decks', item.deckId), item.payload);
         }
         await batch.commit();
       }
+
+      await setDoc(
+        doc(db, 'friend_shares', uid, 'payloads', 'decks_index'),
+        stripUndefined({ ...indexPayload, updatedAt: serverTimestamp() })
+      );
       await clearUserFriendSharedDecks(uid, keepIds);
       sharedDecksCount = indexPayload.decks.length;
     } else {
@@ -586,7 +703,10 @@ export async function syncFriendShareSnapshots(params: {
     sharedDecksCount,
     updatedAt: Date.now(),
   });
-  await setDoc(doc(db, 'friend_profiles', uid), stripUndefined(nextProfile));
+  await setDoc(
+    doc(db, 'friend_profiles', uid),
+    stripUndefined({ ...nextProfile, updatedAt: serverTimestamp() })
+  );
   return nextProfile;
 }
 
@@ -612,7 +732,10 @@ export async function updateFriendPrivacySettings(params: {
   });
 
   // Persist profile toggles FIRST so Firestore rules allow/deny reads immediately
-  await setDoc(doc(db, 'friend_profiles', uid), stripUndefined(merged));
+  await setDoc(
+    doc(db, 'friend_profiles', uid),
+    stripUndefined({ ...merged, updatedAt: serverTimestamp() })
+  );
 
   const tradeChanged =
     patch.shareTradeBinder !== undefined ||
@@ -647,49 +770,55 @@ export async function syncFriendDisplayName(
   const safeName = clampDisplayName(newDisplayName);
   const profileRef = doc(db, 'friend_profiles', uid);
   try {
-    const snap = await getDoc(profileRef);
+    const snap = await getDocPreferServer(profileRef);
     if (!snap.exists()) return;
     const current = parseFriendProfileDoc(uid, snap.data() as Record<string, unknown>);
-    const now = Date.now();
-    const updatedProfile = sanitizeFriendProfileRecord(uid, {
-      ...current,
-      displayName: safeName,
-      updatedAt: now,
-    });
     const batch = writeBatch(db);
-    batch.set(profileRef, stripUndefined(updatedProfile));
+    batch.update(profileRef, {
+      displayName: safeName,
+      updatedAt: serverTimestamp(),
+    });
     if (current.friendCode && isValidFriendCode(current.friendCode)) {
-      const codeDoc: FriendCodeRecord = {
-        code: current.friendCode,
-        uid,
-        displayName: safeName,
-        updatedAt: now,
-      };
-      batch.set(doc(db, 'friend_codes', current.friendCode), stripUndefined(codeDoc));
+      batch.set(
+        doc(db, 'friend_codes', current.friendCode),
+        stripUndefined({
+          code: current.friendCode,
+          uid,
+          displayName: safeName,
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
     await batch.commit();
 
-    // Best-effort update own cached name inside non-blocked friendships
+    // Best-effort per-doc partial update of own cached name inside non-blocked friendships
+    // (Promise.allSettled prevents one concurrently-blocked friendship from aborting the rest)
     try {
-      const fsSnap = await getDocs(
+      const fsSnap = await getDocsPreferServer(
         query(collection(db, 'friendships'), where('users', 'array-contains', uid))
       );
-      const fsBatch = writeBatch(db);
-      let ops = 0;
+      const targets: Array<{ id: string; field: 'requesterName' | 'recipientName' }> = [];
       for (const d of fsSnap.docs) {
         const parsed = parseFriendshipDoc(d.id, d.data() as Record<string, unknown>);
         if (!parsed || parsed.status === 'blocked') continue;
-        const patched: FriendshipRecord = {
-          ...parsed,
-          requesterName: parsed.requesterUid === uid ? safeName : parsed.requesterName,
-          recipientName: parsed.recipientUid === uid ? safeName : parsed.recipientName,
-          updatedAt: now,
-        };
-        fsBatch.set(doc(db, 'friendships', d.id), stripUndefined(patched));
-        ops++;
-        if (ops >= 400) break;
+        targets.push({
+          id: d.id,
+          field: parsed.requesterUid === uid ? 'requesterName' : 'recipientName',
+        });
+        if (targets.length >= 200) break;
       }
-      if (ops > 0) await fsBatch.commit();
+      const CONCURRENCY = 10;
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        const slice = targets.slice(i, i + CONCURRENCY);
+        await Promise.allSettled(
+          slice.map((t) =>
+            updateDoc(doc(db, 'friendships', t.id), {
+              [t.field]: safeName,
+              updatedAt: serverTimestamp(),
+            })
+          )
+        );
+      }
     } catch {
       // Non-fatal
     }
@@ -949,7 +1078,7 @@ export async function fetchFriendFullDeck(
 export async function deleteUserSocialData(uid: string): Promise<void> {
   if (!uid) return;
 
-  // 1. Read friendCode from authoritative server before removing profile
+  // 1. Read friendCode from authoritative server before removing profile (propagate real network errors)
   let friendCode = '';
   try {
     const profSnap = await getDocPreferServer(doc(db, 'friend_profiles', uid));
@@ -959,44 +1088,41 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
         friendCode = normalizeFriendCode(code);
       }
     }
-  } catch {
-    // Continue cleanup
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code !== 'not-found' && code !== 'permission-denied') throw err;
   }
 
   // 2. Delete friend_codes/{code}
   if (friendCode) {
-    await safeDeleteDoc(['friend_codes', friendCode]);
+    await safeDeleteDoc(['friend_codes', friendCode], true);
   }
 
   // 3. Delete all friend_shares/{uid}/decks/* and payloads/*
-  await clearUserFriendSharedDecks(uid);
-  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'trade_binder']);
-  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'wishlist']);
-  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'decks_index']);
+  await clearUserFriendSharedDecks(uid, undefined, true);
+  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'trade_binder'], true);
+  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'wishlist'], true);
+  await safeDeleteDoc(['friend_shares', uid, 'payloads', 'decks_index'], true);
 
   // 4. Delete friend_profiles/{uid}
-  await safeDeleteDoc(['friend_profiles', uid]);
+  await safeDeleteDoc(['friend_profiles', uid], true);
 
   // 5. Delete friendships where user is allowed (never attempts to unblock a block set by another user)
-  try {
-    const fsSnap = await getDocsPreferServer(
-      query(collection(db, 'friendships'), where('users', 'array-contains', uid))
-    );
-    const deletableIds: string[] = [];
-    for (const d of fsSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      if (data.status === 'blocked' && data.blockedBy !== uid) continue;
-      deletableIds.push(d.id);
+  const fsSnap = await getDocsPreferServer(
+    query(collection(db, 'friendships'), where('users', 'array-contains', uid))
+  );
+  const deletableIds: string[] = [];
+  for (const d of fsSnap.docs) {
+    const data = d.data() as Record<string, unknown>;
+    if (data.status === 'blocked' && data.blockedBy !== uid) continue;
+    deletableIds.push(d.id);
+  }
+  const CHUNK = 400;
+  for (let i = 0; i < deletableIds.length; i += CHUNK) {
+    const batch = writeBatch(db);
+    for (const id of deletableIds.slice(i, i + CHUNK)) {
+      batch.delete(doc(db, 'friendships', id));
     }
-    const CHUNK = 400;
-    for (let i = 0; i < deletableIds.length; i += CHUNK) {
-      const batch = writeBatch(db);
-      for (const id of deletableIds.slice(i, i + CHUNK)) {
-        batch.delete(doc(db, 'friendships', id));
-      }
-      await batch.commit();
-    }
-  } catch {
-    // Best-effort cleanup
+    await batch.commit();
   }
 }

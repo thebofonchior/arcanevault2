@@ -132,7 +132,9 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
   const defaultPayloadRef = useRef<Omit<DeckCard, 'id'> | null>(suggestion?.deckCardPayload ?? null);
   const busy = mutatingDeck || rollingProposal;
   const busyRef = useRef(busy);
-  busyRef.current = busy;
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
 
   const slotStatus = useMemo(() => getDeckSlotStatus(deck), [deck]);
   const [modalTab, setModalTab] = useState<SuggestionModalTab>(

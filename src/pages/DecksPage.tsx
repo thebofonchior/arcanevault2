@@ -76,6 +76,7 @@ export const DecksPage: React.FC = () => {
   const decks = useVaultStore((s) => s.decks);
   const collection = useVaultStore((s) => s.collection);
   const folders = useVaultStore((s) => s.meta.deckFolders);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const createDeck = useVaultStore((s) => s.createDeck);
   const saveDeck = useVaultStore((s) => s.saveDeck);
@@ -94,9 +95,13 @@ export const DecksPage: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
-    fetchOfficialGameChangers().then((s) => {
-      if (alive) setGcSet(s);
-    });
+    fetchOfficialGameChangers()
+      .then((s) => {
+        if (alive) setGcSet(s);
+      })
+      .catch(() => {
+        // non-fatal: local curated fallback applies automatically
+      });
     return () => {
       alive = false;
     };
@@ -197,10 +202,15 @@ export const DecksPage: React.FC = () => {
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
-    if (activeFolder !== 'ALL' && activeFolder !== 'UNFILED' && !folders.some((f) => f.id === activeFolder)) {
+    if (
+      metaHydrated &&
+      activeFolder !== 'ALL' &&
+      activeFolder !== 'UNFILED' &&
+      !folders.some((f) => f.id === activeFolder)
+    ) {
       setActiveFolder('ALL');
     }
-  }, [activeFolder, folders]);
+  }, [metaHydrated, activeFolder, folders]);
 
   useEffect(() => {
     if (!newModal) return;

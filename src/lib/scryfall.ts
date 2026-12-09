@@ -38,8 +38,10 @@ export interface ScryfallCard {
   prices?: {
     eur?: string | null;
     eur_foil?: string | null;
+    eur_etched?: string | null;
     usd?: string | null;
     usd_foil?: string | null;
+    usd_etched?: string | null;
   };
   purchase_uris?: {
     cardmarket?: string;
@@ -90,12 +92,12 @@ export interface ScryfallSearchResponse {
   next_page?: string;
 }
 
-export const DEFAULT_PRICE_SETTINGS: PriceSettings = {
-  priceSource: 'hybrid',
-  usdToEurRate: 0.92,
-  autoSyncEnabled: true,
-  currency: 'EUR',
-};
+import {
+  DEFAULT_PRICE_SETTINGS,
+  computePriceFromSnapshot,
+  sanitizePricesSnapshot,
+} from './priceUtils';
+export { DEFAULT_PRICE_SETTINGS, computePriceFromSnapshot, sanitizePricesSnapshot };
 
 export function extractScryfallImage(
   card: ScryfallCard,
@@ -118,66 +120,8 @@ export function extractScryfallBackImage(card: ScryfallCard): string | undefined
   );
 }
 
-export function sanitizePricesSnapshot(raw: unknown): PricesSnapshot | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as Record<string, unknown>;
-  const toNum = (v: unknown): number | undefined => {
-    if (v === null || v === undefined || v === '') return undefined;
-    const n = typeof v === 'number' ? v : parseFloat(String(v).replace(',', '.'));
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-  };
-  const snap: PricesSnapshot = {
-    eur: toNum(obj.eur),
-    eurFoil: toNum(obj.eurFoil ?? obj.eur_foil),
-    usd: toNum(obj.usd),
-    usdFoil: toNum(obj.usdFoil ?? obj.usd_foil),
-  };
-  if (!snap.eur && !snap.eurFoil && !snap.usd && !snap.usdFoil) return undefined;
-  return snap;
-}
-
 export function extractPricesSnapshot(card: ScryfallCard): PricesSnapshot {
   return sanitizePricesSnapshot(card.prices) || {};
-}
-
-export function computePriceFromSnapshot(
-  snap: PricesSnapshot | undefined,
-  foil = false,
-  settings: PriceSettings = DEFAULT_PRICE_SETTINGS
-): number {
-  const clean = sanitizePricesSnapshot(snap);
-  if (!clean) return 0;
-  const rateRaw = Number(settings.usdToEurRate);
-  const rate = Number.isFinite(rateRaw) && rateRaw > 0 && rateRaw < 100 ? rateRaw : 0.92;
-  const mode = settings.priceSource || 'hybrid';
-
-  if (mode === 'cardmarket_live') {
-    const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
-    return cmVal ? Number(cmVal.toFixed(2)) : 0;
-  }
-  if (mode === 'tcgplayer') {
-    const tcgExact = foil ? clean.usdFoil : clean.usd;
-    if (tcgExact) return Number((tcgExact * rate).toFixed(2));
-    const cmExact = foil ? clean.eurFoil : clean.eur;
-    if (cmExact) return Number(cmExact.toFixed(2));
-    const tcgCross = foil ? clean.usd : clean.usdFoil;
-    if (tcgCross) return Number((tcgCross * rate).toFixed(2));
-    const cmCross = foil ? clean.eur : clean.eurFoil;
-    return cmCross ? Number(cmCross.toFixed(2)) : 0;
-  }
-  // hybrid: prioritize matching finish (Cardmarket EUR -> TCGplayer USD * rate) before cross-finish fallback
-  if (foil) {
-    if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
-    if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
-    if (clean.eur) return Number(clean.eur.toFixed(2));
-    if (clean.usd) return Number((clean.usd * rate).toFixed(2));
-    return 0;
-  }
-  if (clean.eur) return Number(clean.eur.toFixed(2));
-  if (clean.usd) return Number((clean.usd * rate).toFixed(2));
-  if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
-  if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
-  return 0;
 }
 
 export function extractScryfallPriceEur(
@@ -226,9 +170,9 @@ export function scryfallToCardBase(
     setName: card.set_name,
     collectorNumber: card.collector_number,
     rarity: card.rarity,
-    typeLine: card.type_line,
+    typeLine: card.type_line || card.card_faces?.[0]?.type_line || '',
     manaCost: extractScryfallManaCost(card),
-    cmc: card.cmc || 0,
+    cmc: Number.isFinite(Number(card.cmc)) ? Number(card.cmc) : 0,
     colors: card.colors || card.card_faces?.[0]?.colors || [],
     colorIdentity: card.color_identity || [],
     oracleText: extractScryfallOracleText(card),
@@ -266,9 +210,9 @@ export function scryfallToDeckCard(
     setName: card.set_name,
     collectorNumber: card.collector_number,
     rarity: card.rarity,
-    typeLine: card.type_line,
+    typeLine: card.type_line || card.card_faces?.[0]?.type_line || '',
     manaCost: extractScryfallManaCost(card),
-    cmc: card.cmc || 0,
+    cmc: Number.isFinite(Number(card.cmc)) ? Number(card.cmc) : 0,
     colors: card.colors || card.card_faces?.[0]?.colors || [],
     colorIdentity: card.color_identity || [],
     oracleText: extractScryfallOracleText(card),
@@ -304,9 +248,9 @@ export function scryfallToWishlistBase(
     setName: card.set_name,
     collectorNumber: card.collector_number,
     rarity: card.rarity,
-    typeLine: card.type_line,
+    typeLine: card.type_line || card.card_faces?.[0]?.type_line || '',
     manaCost: extractScryfallManaCost(card),
-    cmc: card.cmc || 0,
+    cmc: Number.isFinite(Number(card.cmc)) ? Number(card.cmc) : 0,
     colors: card.colors || card.card_faces?.[0]?.colors || [],
     colorIdentity: card.color_identity || [],
     oracleText: extractScryfallOracleText(card),
@@ -362,6 +306,14 @@ function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 
 const SCRYFALL_MIN_INTERVAL_MS = 65;
 let nextScryfallSlotMs = 0;
+
+/** Propagate 429 Retry-After backoff globally so parallel callers respect Scryfall's cooldown */
+function applyScryfallBackoff(waitMs: number): void {
+  const target = Date.now() + Math.max(SCRYFALL_MIN_INTERVAL_MS, Math.min(10000, waitMs));
+  if (target > nextScryfallSlotMs) {
+    nextScryfallSlotMs = target;
+  }
+}
 
 /**
  * Lightweight client-side pacer honoring Scryfall's 50-100ms API etiquette
@@ -549,10 +501,10 @@ export async function searchScryfall(
     if (options?.signal?.aborted) {
       throw makeAbortError();
     }
+    await waitScryfallSlot(options?.signal);
     const { signal, cleanup } = createRequestSignal(options?.signal, 12000);
     lastCleanup = cleanup;
     try {
-      await waitScryfallSlot(options?.signal);
       res = await fetch(url, {
         headers: { Accept: 'application/json' },
         signal,
@@ -572,9 +524,10 @@ export async function searchScryfall(
     if (res.status === 429 || res.status >= 500) {
       cleanup();
       lastCleanup = null;
+      const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+      const waitMs = Math.min(5000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * attempt);
+      if (res.status === 429) applyScryfallBackoff(waitMs);
       if (attempt < 3) {
-        const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
-        const waitMs = Math.min(5000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * attempt);
         await delayWithAbort(waitMs, options?.signal);
         continue;
       }
@@ -611,22 +564,32 @@ export async function fetchCardNamedFuzzy(
   const clean = sanitizeCardSearchInput(name);
   if (clean.length < 2) return null;
   if (signal?.aborted) throw makeAbortError();
-  const { signal: reqSignal, cleanup } = createRequestSignal(signal, 8000);
-  try {
+  for (let attempt = 1; attempt <= 2; attempt++) {
     await waitScryfallSlot(signal);
-    const res = await fetch(
-      `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}`,
-      { headers: { Accept: 'application/json' }, signal: reqSignal }
-    );
-    if (!res.ok) return null;
-    const json = (await res.json().catch(() => null)) as ScryfallCard | null;
-    return json && typeof json.id === 'string' && typeof json.name === 'string' ? json : null;
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) throw makeAbortError();
-    return null;
-  } finally {
-    cleanup();
+    const { signal: reqSignal, cleanup } = createRequestSignal(signal, 8000);
+    try {
+      const res = await fetch(
+        `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}`,
+        { headers: { Accept: 'application/json' }, signal: reqSignal }
+      );
+      if (res.status === 429 && attempt < 2) {
+        const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+        const waitMs = Math.min(3000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 600);
+        applyScryfallBackoff(waitMs);
+        await delayWithAbort(waitMs, signal);
+        continue;
+      }
+      if (!res.ok) return null;
+      const json = (await res.json().catch(() => null)) as ScryfallCard | null;
+      return json && typeof json.id === 'string' && typeof json.name === 'string' ? json : null;
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) throw makeAbortError();
+      return null;
+    } finally {
+      cleanup();
+    }
   }
+  return null;
 }
 
 const cardNameSearchCache = new Map<string, { ts: number; data: ScryfallCard[] }>();
@@ -882,28 +845,42 @@ export async function fetchCardRulings(
   let lastNetworkError: Error | null = null;
 
   if (rulingsUrl) {
-    const { signal, cleanup } = createTimeoutSignal(10000);
-    try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
       await waitScryfallSlot();
-      const res = await fetch(rulingsUrl, {
-        headers: { Accept: 'application/json' },
-        signal,
-      });
-      if (res.ok) {
-        const json = await res.json().catch(() => null);
-        const list = (Array.isArray(json?.data) ? (json.data as ScryfallRuling[]) : []).sort((a, b) =>
-          (b.published_at || '').localeCompare(a.published_at || '')
-        );
-        setRulingsCache(cacheKey, list);
-        return list;
+      const { signal, cleanup } = createTimeoutSignal(10000);
+      try {
+        const res = await fetch(rulingsUrl, {
+          headers: { Accept: 'application/json' },
+          signal,
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          const list = (Array.isArray(json?.data) ? (json.data as ScryfallRuling[]) : []).sort((a, b) =>
+            (b.published_at || '').localeCompare(a.published_at || '')
+          );
+          setRulingsCache(cacheKey, list);
+          return list;
+        }
+        if (res.status === 429 || res.status >= 500) {
+          const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+          const waitMs = Math.min(4000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 600);
+          if (res.status === 429) applyScryfallBackoff(waitMs);
+          lastNetworkError = new Error(`Errore Scryfall (${res.status})`);
+          if (attempt < 2) {
+            await delay(waitMs);
+            continue;
+          }
+          // Do NOT hammer /cards/named after a 429/5xx on a valid UUID!
+          throw lastNetworkError;
+        }
+        break;
+      } catch (err) {
+        if (err === lastNetworkError) throw err;
+        lastNetworkError = err instanceof Error ? err : new Error('Errore di rete verso Scryfall');
+        break;
+      } finally {
+        cleanup();
       }
-      if (res.status === 429 || res.status >= 500) {
-        lastNetworkError = new Error(`Errore Scryfall (${res.status})`);
-      }
-    } catch (err) {
-      lastNetworkError = err instanceof Error ? err : new Error('Errore di rete verso Scryfall');
-    } finally {
-      cleanup();
     }
   }
 
@@ -1015,7 +992,10 @@ function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup):
     const normFull = normalizeCardName(sc.name);
     const normFront = sc.name.includes('//') ? normalizeCardName(sc.name.split('//')[0]) : normFull;
     if (sc.set) {
-      lookup.byNameSet.set(`${normFull}|${sc.set.toLowerCase()}`, sc);
+      const fullSetKey = `${normFull}|${sc.set.toLowerCase()}`;
+      if (!lookup.byNameSet.has(fullSetKey)) {
+        lookup.byNameSet.set(fullSetKey, sc);
+      }
       if (normFront !== normFull && !lookup.byNameSet.has(`${normFront}|${sc.set.toLowerCase()}`)) {
         lookup.byNameSet.set(`${normFront}|${sc.set.toLowerCase()}`, sc);
       }
@@ -1060,8 +1040,70 @@ export function findResolvedCard(entry: ResolvableEntry, lookup: ResolvedCardLoo
   );
 }
 
+const VALID_SCRYFALL_SET_RE = /^[a-z0-9]{2,6}$/;
+
+async function fetchCollectionChunkWithBisect(
+  chunk: BatchIdentifier[],
+  depth = 0
+): Promise<{ cards: ScryfallCard[]; ok: boolean }> {
+  let attempts = 0;
+  while (attempts < 4) {
+    attempts++;
+    await waitScryfallSlot();
+    const { signal, cleanup } = createTimeoutSignal(15000);
+    try {
+      const res = await fetch('https://api.scryfall.com/cards/collection', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ identifiers: chunk }),
+        signal,
+      });
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+        const waitMs = Math.min(
+          10000,
+          Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * attempts
+        );
+        if (res.status === 429) applyScryfallBackoff(waitMs);
+        if (attempts < 4) {
+          await delay(waitMs);
+          continue;
+        }
+        return { cards: [], ok: false };
+      }
+      if (res.ok) {
+        const json = await res.json();
+        return { cards: Array.isArray(json.data) ? json.data : [], ok: true };
+      }
+      if (res.status === 400 && chunk.length > 1 && depth < 6) {
+        // Isolate a single malformed identifier instead of discarding up to 75 valid cards in the batch!
+        const mid = Math.floor(chunk.length / 2);
+        const left = await fetchCollectionChunkWithBisect(chunk.slice(0, mid), depth + 1);
+        const right = await fetchCollectionChunkWithBisect(chunk.slice(mid), depth + 1);
+        return {
+          cards: [...left.cards, ...right.cards],
+          ok: left.ok || right.ok,
+        };
+      }
+      if (res.status === 404 || res.status === 400) {
+        return { cards: [], ok: true };
+      }
+      return { cards: [], ok: false };
+    } catch {
+      if (attempts < 4) await delay(800 * attempts);
+    } finally {
+      cleanup();
+    }
+  }
+  return { cards: [], ok: false };
+}
+
 /**
- * Low-level resilient POST /cards/collection chunked by 75 with 4x retry on 429, 5xx & network errors.
+ * Low-level resilient POST /cards/collection chunked by 75 with 4x retry on 429, 5xx & network errors,
+ * plus automatic binary bisection on HTTP 400 so one bad identifier never poisons the other 74 cards.
  */
 export async function resolveScryfallBatch(
   identifiers: BatchIdentifier[],
@@ -1073,51 +1115,9 @@ export async function resolveScryfallBatch(
   let failedChunks = 0;
   for (let i = 0; i < identifiers.length; i += CHUNK) {
     const chunk = identifiers.slice(i, i + CHUNK);
-    let attempts = 0;
-    let chunkOk = false;
-    while (attempts < 4) {
-      attempts++;
-      const { signal, cleanup } = createTimeoutSignal(15000);
-      try {
-        await waitScryfallSlot();
-        const res = await fetch('https://api.scryfall.com/cards/collection', {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ identifiers: chunk }),
-          signal,
-        });
-        if (res.status === 429 || res.status >= 500) {
-          if (attempts < 4) {
-            const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
-            const waitMs = Math.min(
-              10000,
-              Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * attempts
-            );
-            await delay(waitMs);
-          }
-          continue;
-        }
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json.data)) {
-            results.push(...json.data);
-          }
-          chunkOk = true;
-        } else if (res.status === 404 || res.status === 400) {
-          // Valid response indicating unknown identifier(s) rather than service outage
-          chunkOk = true;
-        }
-        break;
-      } catch {
-        if (attempts < 4) await delay(800 * attempts);
-      } finally {
-        cleanup();
-      }
-    }
-    if (chunkOk) succeededChunks++;
+    const { cards, ok } = await fetchCollectionChunkWithBisect(chunk);
+    if (cards.length) results.push(...cards);
+    if (ok) succeededChunks++;
     else failedChunks++;
     onProgress?.(Math.min(i + CHUNK, identifiers.length), identifiers.length);
     if (i + CHUNK < identifiers.length) await delay(110);
@@ -1128,23 +1128,52 @@ export async function resolveScryfallBatch(
   return results;
 }
 
+function cardMatchesRequestedNameStrict(card: ScryfallCard, requestedName: string): boolean {
+  const reqNorm = normalizeSearchText(requestedName);
+  const reqFront = requestedName.includes('//')
+    ? normalizeSearchText(requestedName.split('//')[0])
+    : reqNorm;
+  if (!reqNorm) return false;
+  const candidates: string[] = [card.name];
+  if (card.printed_name) candidates.push(card.printed_name);
+  if (card.name.includes('//')) candidates.push(...card.name.split('//'));
+  if (Array.isArray(card.card_faces)) {
+    for (const f of card.card_faces) {
+      if (f.name) candidates.push(f.name);
+      if (f.printed_name) candidates.push(f.printed_name);
+    }
+  }
+  return candidates.some((c) => {
+    const cn = normalizeSearchText(c);
+    return cn === reqNorm || cn === reqFront;
+  });
+}
+
 /**
  * Full 3-pass v1-grade batch resolver:
- * Pass 1: exact printing (id -> set+cn -> name+set -> name)
+ * Pass 1: exact printing (id -> set+cn -> name+set -> name) with strict setCode validation
  * Pass 2: name-only retry for missed promos/variants
- * Pass 3: multilingual fallback (Italian/localized names) for up to 15 remaining misses
+ * Pass 3: multilingual fallback (skipped when `options.strict === true`, e.g. AI Coach/Wizard verification)
  */
 export async function resolveScryfallEntriesBatch(
   entries: ResolvableEntry[],
-  onProgress?: (done: number, total: number) => void
+  onProgressOrOptions?: ((done: number, total: number) => void) | { strict?: boolean },
+  options?: { strict?: boolean }
 ): Promise<ResolvedCardLookup> {
+  const onProgress = typeof onProgressOrOptions === 'function' ? onProgressOrOptions : undefined;
+  const effectiveOptions =
+    typeof onProgressOrOptions === 'object' && onProgressOrOptions !== null
+      ? onProgressOrOptions
+      : options;
   const identifiers: BatchIdentifier[] = [];
   const seen = new Set<string>();
 
   for (const e of entries) {
     // Keep full card name (including "Wear // Tear", "Fire // Ice") so Scryfall resolves Split cards accurately!
     const fullName = e.name.trim();
-    const setLow = e.setCode && e.setCode !== '???' ? e.setCode.toLowerCase() : '';
+    const rawSetLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
+    const setLow = VALID_SCRYFALL_SET_RE.test(rawSetLow) ? rawSetLow : '';
+    const cleanCn = typeof e.collectorNumber === 'string' ? e.collectorNumber.trim() : '';
     const validUuid = e.scryfallId && UUID_REGEX.test(e.scryfallId) ? e.scryfallId : undefined;
     if (validUuid) {
       const k = `id:${validUuid}`;
@@ -1152,11 +1181,11 @@ export async function resolveScryfallEntriesBatch(
         seen.add(k);
         identifiers.push({ id: validUuid });
       }
-    } else if (setLow && e.collectorNumber) {
-      const k = `sc:${setLow}|${e.collectorNumber.toLowerCase()}`;
+    } else if (setLow && cleanCn) {
+      const k = `sc:${setLow}|${cleanCn.toLowerCase()}`;
       if (!seen.has(k)) {
         seen.add(k);
-        identifiers.push({ set: setLow, collector_number: e.collectorNumber });
+        identifiers.push({ set: setLow, collector_number: cleanCn });
       }
     } else if (setLow && fullName) {
       const k = `ns:${normalizeCardName(fullName)}|${setLow}`;
@@ -1193,34 +1222,39 @@ export async function resolveScryfallEntriesBatch(
     indexResolvedCards(pass2Cards, lookup);
   }
 
-  // Pass 3: multilingual fallback for localized (e.g. Italian) card names
-  const stillMissed: string[] = [];
+  // Pass 3: multilingual fallback for localized (e.g. Italian) card names.
+  // Disabled when `strict: true` (AI verification) to prevent hallucinated names from matching unrelated cards!
+  if (effectiveOptions?.strict) {
+    return lookup;
+  }
+  const stillMissedSet = new Set<string>();
   for (const e of entries) {
     if (!findResolvedCard(e, lookup) && e.name.trim()) {
-      const n = e.name.trim();
-      if (!stillMissed.includes(n)) stillMissed.push(n);
+      stillMissedSet.add(e.name.trim());
     }
   }
-  if (stillMissed.length > 0 && stillMissed.length <= 15) {
+  const stillMissed = Array.from(stillMissedSet).slice(0, 25);
+  if (stillMissed.length > 0) {
     for (const localName of stillMissed) {
       try {
         const res = await searchScryfall(`!"${escapeScryfallQuoted(localName)}"`, {
           unique: 'cards',
           includeMultilingual: true,
         });
-        const best = res.data[0];
-        if (best) {
+        const best = res.data.find((c) => cardMatchesRequestedNameStrict(c, localName)) || res.data[0];
+        if (best && cardMatchesRequestedNameStrict(best, localName)) {
           indexResolvedCards([best], lookup);
           lookup.byName.set(normalizeCardName(localName), best);
         } else {
-          // Looser localized fallback only when exact printed/english match fails
+          // Looser localized fallback ONLY if returned card actually matches the requested printed/English name
           const loose = await searchScryfall(`"${escapeScryfallQuoted(localName.split('//')[0].trim())}"`, {
             unique: 'cards',
             includeMultilingual: true,
           });
-          if (loose.data[0]) {
-            indexResolvedCards([loose.data[0]], lookup);
-            lookup.byName.set(normalizeCardName(localName), loose.data[0]);
+          const verifiedLoose = loose.data.find((c) => cardMatchesRequestedNameStrict(c, localName));
+          if (verifiedLoose) {
+            indexResolvedCards([verifiedLoose], lookup);
+            lookup.byName.set(normalizeCardName(localName), verifiedLoose);
           }
         }
         await delay(100);

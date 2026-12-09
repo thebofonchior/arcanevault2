@@ -72,9 +72,58 @@ try {
     experimentalAutoDetectLongPolling: true,
   });
 } catch {
-  dbInstance = getFirestore(app);
+  try {
+    // Fallback to memory cache while still preserving auto-detected long polling (safari/corporate proxies)
+    dbInstance = initializeFirestore(app, {
+      experimentalAutoDetectLongPolling: true,
+    });
+  } catch {
+    dbInstance = getFirestore(app);
+  }
 }
 export const db = dbInstance;
+
+/**
+ * Best-effort scrub of local Firestore IndexedDB caches after GDPR Art. 17 account deletion
+ * so deleted vault data does not linger on shared devices.
+ */
+export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
+  try {
+    if (typeof indexedDB === 'undefined') return;
+    const idb = indexedDB as IDBFactory & {
+      databases?: () => Promise<Array<{ name?: string }>>;
+    };
+    const names = new Set<string>();
+    if (ENV_FIREBASE_PROJECT_ID) {
+      names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
+    }
+    if (typeof idb.databases === 'function') {
+      const list = await idb.databases().catch(() => []);
+      for (const entry of list) {
+        if (entry?.name && entry.name.startsWith('firestore/')) {
+          names.add(entry.name);
+        }
+      }
+    }
+    await Promise.all(
+      Array.from(names).map(
+        (name) =>
+          new Promise<void>((resolve) => {
+            try {
+              const req = indexedDB.deleteDatabase(name);
+              req.onsuccess = () => resolve();
+              req.onerror = () => resolve();
+              req.onblocked = () => resolve();
+            } catch {
+              resolve();
+            }
+          })
+      )
+    );
+  } catch {
+    // Non-fatal
+  }
+}
 
 /**
  * Ensures Firestore's network transport is active (essential after mobile Safari/PWA
@@ -187,11 +236,19 @@ export async function loginWithGoogle(): Promise<User | null> {
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     if (
-      code === 'auth/popup-blocked' ||
-      code === 'auth/operation-not-supported-in-this-environment'
+      (code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment') &&
+      isSameOriginAuthDomain()
     ) {
       await signInWithRedirect(auth, googleProvider);
       return null;
+    }
+    if (code === 'auth/popup-blocked') {
+      const popupErr = new Error(
+        'Popup Google bloccato dal browser. Consenti i popup per questo sito e riprova.'
+      ) as Error & { code?: string };
+      popupErr.code = 'auth/popup-blocked';
+      throw popupErr;
     }
     throw err;
   }
@@ -221,6 +278,26 @@ export function getCurrentUserAuthProviders(): string[] {
     .filter((id): id is string => typeof id === 'string' && id.length > 0);
 }
 
+async function isServerAuthRecent(user: User, maxAgeSeconds: number): Promise<boolean> {
+  // Prefer server-issued JWT claims (`iat` vs `auth_time`) to avoid client clock skew
+  if (typeof user.getIdTokenResult === 'function') {
+    try {
+      const tokenResult = await user.getIdTokenResult(true);
+      const claims = (tokenResult?.claims || {}) as Record<string, unknown>;
+      const authTime = Number(claims.auth_time);
+      const issuedAt = Number(claims.iat);
+      if (Number.isFinite(authTime) && authTime > 0 && Number.isFinite(issuedAt) && issuedAt >= authTime) {
+        return issuedAt - authTime <= maxAgeSeconds;
+      }
+    } catch {
+      // Fall back to metadata check below
+    }
+  }
+  const lastSignInRaw = user.metadata?.lastSignInTime;
+  const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
+  return Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs <= maxAgeSeconds * 1000;
+}
+
 /**
  * Forces a fresh credential verification right before sensitive operations (e.g. Art. 17 account deletion)
  * so Firestore data is NEVER wiped if Firebase Auth would reject `deleteUser` with `auth/requires-recent-login`.
@@ -232,20 +309,24 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
     throw new Error('Devi essere autenticato per completare questa operazione.');
   }
   const providers = getCurrentUserAuthProviders();
-  if (providers.includes('password') && user.email) {
-    const cleanPass = (password || '').trim();
-    if (!cleanPass) {
-      const err = new Error(
-        'Inserisci la tua password attuale per confermare l’identità prima dell’eliminazione.'
-      ) as Error & { code?: string };
-      err.code = 'auth/requires-recent-login';
-      throw err;
-    }
-    const cred = EmailAuthProvider.credential(user.email, cleanPass);
+  const hasPassword = providers.includes('password') && Boolean(user.email);
+  const hasGoogle = providers.includes('google.com');
+  const rawPassword = typeof password === 'string' ? password : '';
+
+  // Never .trim() passwords — leading/trailing spaces are valid password characters!
+  if (hasPassword && rawPassword.length > 0 && user.email) {
+    const cred = EmailAuthProvider.credential(user.email, rawPassword);
     await reauthenticateWithCredential(user, cred);
     return;
   }
-  if (providers.includes('google.com')) {
+  if (hasPassword && !hasGoogle) {
+    const err = new Error(
+      'Inserisci la tua password attuale per confermare l’identità prima dell’eliminazione.'
+    ) as Error & { code?: string };
+    err.code = 'auth/requires-recent-login';
+    throw err;
+  }
+  if (hasGoogle) {
     try {
       await reauthenticateWithPopup(user, googleProvider);
       return;
@@ -258,10 +339,8 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
       if (!popupBlocked) {
         throw popupErr;
       }
-      // Mobile PWA fallback: if Google sign-in happened within the last 4 minutes, Firebase Auth accepts deleteUser directly
-      const lastSignInRaw = user.metadata?.lastSignInTime;
-      const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
-      if (Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs <= 4 * 60 * 1000) {
+      // Mobile PWA fallback: verify server-issued auth_time within 4 minutes (immune to client clock skew)
+      if (await isServerAuthRecent(user, 4 * 60)) {
         return;
       }
       const err = new Error(
@@ -271,10 +350,8 @@ export async function reauthenticateCurrentUser(password?: string): Promise<void
       throw err;
     }
   }
-  // Fallback for unknown providers: enforce a strict 2-minute recent login check
-  const lastSignInRaw = user.metadata?.lastSignInTime;
-  const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
-  if (!Number.isFinite(lastSignInMs) || Date.now() - lastSignInMs > 2 * 60 * 1000) {
+  // Fallback for unknown providers: enforce a strict 2-minute server recent login check
+  if (!(await isServerAuthRecent(user, 2 * 60))) {
     const err = new Error(
       'Per sicurezza, esci e accedi nuovamente prima di eliminare definitivamente l’account.'
     ) as Error & { code?: string };

@@ -27,10 +27,7 @@ export const ActivityPresenceTracker: React.FC = () => {
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const telemetryConsent = useVaultStore((s) => Boolean(s.meta.telemetryConsent));
   const metaDisplayName = useVaultStore((s) => s.meta.displayName);
-  const decks = useVaultStore((s) => s.decks);
-  const cardsCount = useVaultStore((s) =>
-    s.collection.reduce((sum, c) => sum + (c.qty || 1), 0)
-  );
+  const collectionRowCount = useVaultStore((s) => s.collection.length);
   const decksCount = useVaultStore((s) => s.decks.length);
   const wishlistCount = useVaultStore((s) => s.wishlist.length);
 
@@ -45,10 +42,6 @@ export const ActivityPresenceTracker: React.FC = () => {
     isDemo,
     trackingActive,
     metaDisplayName,
-    decks,
-    cardsCount,
-    decksCount,
-    wishlistCount,
     pathname: location.pathname,
   });
 
@@ -59,13 +52,9 @@ export const ActivityPresenceTracker: React.FC = () => {
       isDemo,
       trackingActive,
       metaDisplayName,
-      decks,
-      cardsCount,
-      decksCount,
-      wishlistCount,
       pathname: location.pathname,
     };
-  }, [user, isDemo, trackingActive, metaDisplayName, decks, cardsCount, decksCount, wishlistCount, location.pathname]);
+  }, [user, isDemo, trackingActive, metaDisplayName, location.pathname]);
 
   // Synchronize runtime opt-in gate with store consent
   useEffect(() => {
@@ -89,7 +78,9 @@ export const ActivityPresenceTracker: React.FC = () => {
     }
     lastSentStatusRef.current = status;
 
-    const routeInfo = describeRoute(st.pathname, st.decks);
+    const vault = useVaultStore.getState();
+    const totalCardsCount = vault.collection.reduce((sum, c) => sum + (c.qty || 1), 0);
+    const routeInfo = describeRoute(st.pathname, vault.decks);
     const liveDetail = getLiveContextDetailForPath(st.pathname) || routeInfo.detail;
     const displayName =
       st.metaDisplayName ||
@@ -106,9 +97,9 @@ export const ActivityPresenceTracker: React.FC = () => {
       currentPath: st.pathname,
       currentSection: routeInfo.section,
       currentDetail: liveDetail,
-      cardsCount: st.cardsCount,
-      decksCount: st.decksCount,
-      wishlistCount: st.wishlistCount,
+      cardsCount: totalCardsCount,
+      decksCount: vault.decks.length,
+      wishlistCount: vault.wishlist.length,
     });
   };
 
@@ -138,17 +129,20 @@ export const ActivityPresenceTracker: React.FC = () => {
         'Collezionista';
 
       pushPresence('online');
-      void logUserActivity({
-        uid,
-        email: st.user?.email || '',
-        displayName,
-        category: 'auth',
-        action: 'session_start',
-        summary: 'Accesso ad Arcane Vault',
-        detail: describeRoute(st.pathname, st.decks).section,
-        path: st.pathname,
-        syncPresenceAction: true,
-      });
+      if (st.user?.emailVerified) {
+        const vaultDecks = useVaultStore.getState().decks;
+        void logUserActivity({
+          uid,
+          email: st.user.email || '',
+          displayName,
+          category: 'auth',
+          action: 'session_start',
+          summary: 'Accesso ad Arcane Vault',
+          detail: describeRoute(st.pathname, vaultDecks).section,
+          path: st.pathname,
+          syncPresenceAction: true,
+        });
+      }
     }
 
     const onInteract = () => {
@@ -209,24 +203,26 @@ export const ActivityPresenceTracker: React.FC = () => {
       lastLoggedPathRef.current = st.pathname;
       pushPresence('online');
 
-      const routeInfo = describeRoute(st.pathname, st.decks);
+      const routeInfo = describeRoute(st.pathname, useVaultStore.getState().decks);
       const displayName =
         st.metaDisplayName ||
         st.user.displayName ||
         st.user.email?.split('@')[0] ||
         'Collezionista';
 
-      void logUserActivity({
-        uid: st.user.uid,
-        email: st.user.email || '',
-        displayName,
-        category: 'navigation',
-        action: 'page_view',
-        summary: `Aperto: ${routeInfo.section}`,
-        detail: routeInfo.detail,
-        path: st.pathname,
-        syncPresenceAction: false,
-      });
+      if (st.user.emailVerified) {
+        void logUserActivity({
+          uid: st.user.uid,
+          email: st.user.email || '',
+          displayName,
+          category: 'navigation',
+          action: 'page_view',
+          summary: `Aperto: ${routeInfo.section}`,
+          detail: routeInfo.detail,
+          path: st.pathname,
+          syncPresenceAction: false,
+        });
+      }
     }, 350);
 
     return () => window.clearTimeout(timer);
@@ -240,7 +236,7 @@ export const ActivityPresenceTracker: React.FC = () => {
       pushPresence();
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [metaDisplayName, cardsCount, decksCount, wishlistCount, trackingActive, userUid]);
+  }, [metaDisplayName, collectionRowCount, decksCount, wishlistCount, trackingActive, userUid]);
 
   return null;
 };

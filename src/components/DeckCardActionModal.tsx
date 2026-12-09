@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, RotateCw, Trash2, Save, Crown, Tag, ChevronLeft, ChevronRight, Scale, SlidersHorizontal } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckZone } from '../types/mtg';
 import {
@@ -21,6 +21,7 @@ import {
 } from '../lib/scryfall';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
@@ -67,6 +68,8 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
   const [activeCard, setActiveCard] = useState<DeckCard | null>(card);
   const [modalTab, setModalTab] = useState<'manage' | 'rulings'>('manage');
   const [rulingsCount, setRulingsCount] = useState<number | null>(null);
+  const modalPanelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(Boolean(card), modalPanelRef);
   const { isMobileOrTablet } = useDeviceMode();
   const swipeHandlers = useHorizontalTouchSwipe({
     enabled: isMobileOrTablet && !saving && Boolean(onPrev || onNext),
@@ -153,9 +156,10 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (saving) return;
     setSaving(true);
     try {
-      // Canonicalize chosen custom group names against existing deck.customGroups (case-insensitive)
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      // Canonicalize chosen custom group names against existing liveDeck.customGroups (case-insensitive)
       const canonicalByLower = new Map<string, string>();
-      const nextCustomGroups = [...(deck.customGroups || [])];
+      const nextCustomGroups = [...(liveDeck.customGroups || [])];
       for (const g of nextCustomGroups) {
         const lower = g.name.trim().toLowerCase();
         if (lower && !canonicalByLower.has(lower)) canonicalByLower.set(lower, g.name);
@@ -185,7 +189,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
         customGroup: canonicalSelectedGroups[0],
       };
 
-      let nextDeck: DeckRecord = { ...deck, customGroups: nextCustomGroups };
+      let nextDeck: DeckRecord = { ...liveDeck, customGroups: nextCustomGroups };
 
       const mergeIntoZone = (zoneList: DeckCard[], entry: DeckCard): DeckCard[] => {
         const targetNorm = normalizeCardName(entry.name);
@@ -276,9 +280,10 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (saving) return;
     setSaving(true);
     try {
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
       await onSaveDeck({
-        ...deck,
-        [sourceZone]: deck[sourceZone].filter((c) => c.id !== card.id),
+        ...liveDeck,
+        [sourceZone]: liveDeck[sourceZone].filter((c) => c.id !== card.id),
       });
       addToast(`"${card.name}" rimossa dal mazzo`, 'info');
       onClose();
@@ -319,6 +324,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       )}
 
       <div
+        ref={modalPanelRef}
         {...swipeHandlers}
         className="vault-panel max-w-2xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
       >

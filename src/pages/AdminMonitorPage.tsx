@@ -170,6 +170,7 @@ function formatDateTimeShort(ts: number): string {
 
 export const AdminMonitorPage: React.FC = () => {
   const user = useVaultStore((s) => s.user);
+  const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
   const isDemo = useVaultStore((s) => s.isDemo);
   const addToast = useVaultStore((s) => s.addToast);
 
@@ -200,7 +201,7 @@ export const AdminMonitorPage: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, [isDemo, user]);
+  }, [isDemo, user, authRefreshNonce]);
 
   const [tab, setTab] = useState<AdminTab>('live');
   const [presenceList, setPresenceList] = useState<UserPresenceRecord[]>([]);
@@ -222,12 +223,23 @@ export const AdminMonitorPage: React.FC = () => {
   const [clearing, setClearing] = useState(false);
   const [brokenAvatarUids, setBrokenAvatarUids] = useState<Set<string>>(() => new Set());
 
-  // Tick every 5s only while authorized so relative times and online/offline thresholds stay fresh
+  // Tick every 5s only while authorized and tab is visible so relative times stay fresh without waking background tabs
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!authorized) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [authorized]);
 
   // Firestore real-time listeners (strictly only when authorized; wipe state if revoked)
@@ -451,7 +463,7 @@ export const AdminMonitorPage: React.FC = () => {
   }, [selectedUid, enrichedUsers, liveLogs]);
 
   const handleClearLogs = async () => {
-    if (!clearModalMode) return;
+    if (clearing || !clearModalMode) return;
     setClearing(true);
     try {
       if (clearModalMode === 'old') {

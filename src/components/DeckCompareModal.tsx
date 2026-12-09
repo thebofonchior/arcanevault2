@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Scale } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { formatEur, inferCardStrategicRoles, isLandCard, normalizeCardName } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
+import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { DeckRecord } from '../types/mtg';
 
 interface DeckCompareModalProps {
@@ -67,6 +68,8 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
   const [deckAId, setDeckAId] = useState(decks[0]?.id || '');
   const [deckBId, setDeckBId] = useState(decks[1]?.id || decks[0]?.id || '');
   const { isMobileOrTablet } = useDeviceMode();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, panelRef);
 
   const externalDeckKey = externalDeck ? `${externalDeck.ownerLabel}:${externalDeck.deck.id}` : '';
 
@@ -161,7 +164,7 @@ export const DeckCompareModal: React.FC<DeckCompareModalProps> = ({ open, onClos
       }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 av-modal-backdrop"
     >
-      <div className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
+      <div ref={panelRef} className="vault-panel max-w-5xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell">
         <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <h3 className="font-display text-lg phone:text-base font-bold text-white flex items-center gap-2 min-w-0">
             <Scale className="w-5 h-5 text-indigo-400 shrink-0" /> Confronta Mazzi (Diff)

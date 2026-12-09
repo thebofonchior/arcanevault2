@@ -89,6 +89,7 @@ import {
   type StrategicRole,
 } from '../lib/mtgUtils';
 import { isAbortError } from '../lib/scryfall';
+import { useVaultStore } from '../store/useVaultStore';
 import { MANA_COLOR_NAMES, ManaCost, ManaPip } from './ManaSymbol';
 import { SmartSuggestionModal, type SuggestionModalTab } from './SmartSuggestionModal';
 
@@ -121,7 +122,7 @@ const NEED_PILLS: Array<{ role: BalanceCategoryKey; label: string; icon: string 
   { role: 'protection', label: 'Protezione', icon: '✨' },
 ];
 
-export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
+const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   deck,
   collection,
   playabilityReport,
@@ -178,6 +179,11 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   } | null>(null);
   const scryfallReqIdRef = useRef(0);
   const scryfallMoreAbortRef = useRef<AbortController | null>(null);
+  const scryfallPoolRef = useRef<SmartCardSuggestion[]>([]);
+
+  useEffect(() => {
+    scryfallPoolRef.current = scryfallPool;
+  }, [scryfallPool]);
 
   useEffect(() => {
     scryfallMoreAbortRef.current?.abort();
@@ -370,14 +376,12 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         synergyProfile: deckSynergyProfile,
       });
       if (!mountedRef.current || reqId !== scryfallReqIdRef.current) return null;
-      let mergedRaw: SmartCardSuggestion[] = [];
-      setScryfallPool((prev) => {
-        mergedRaw = [...prev, ...res.suggestions];
-        return mergedRaw;
-      });
+      const mergedRaw = [...scryfallPoolRef.current, ...res.suggestions];
+      scryfallPoolRef.current = mergedRaw;
+      setScryfallPool(mergedRaw);
       setScryfallPage(res.page);
       setScryfallHasMore(res.hasMore);
-      return filterScryfallLive(mergedRaw.length > 0 ? mergedRaw : [...scryfallPool, ...res.suggestions]);
+      return filterScryfallLive(mergedRaw);
     } catch (err) {
       if (!isAbortError(err) && mountedRef.current && reqId === scryfallReqIdRef.current) {
         onNotify((err as Error).message || 'Errore caricamento altre proposte Scryfall.', 'error');
@@ -550,7 +554,8 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     if (mutatingDeck) return;
     setMutatingDeck(true);
     try {
-      const result = applyDeckCardReplacement(deck, cardPayload, targetMainboardCardId, {
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      const result = applyDeckCardReplacement(liveDeck, cardPayload, targetMainboardCardId, {
         cutDestination,
       });
       await onSaveDeck(result.nextDeck);
@@ -573,12 +578,13 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     if (mutatingDeck) return;
     setMutatingDeck(true);
     try {
-      const nextMain = deck.mainboard
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      const nextMain = liveDeck.mainboard
         .map((c) => (c.id === card.id ? { ...c, qty: c.qty - 1 } : c))
         .filter((c) => c.qty > 0);
       const norm = normalizeCardName(card.name);
-      const existingMaybeIdx = deck.maybeboard.findIndex((c) => normalizeCardName(c.name) === norm);
-      const nextMaybe = [...deck.maybeboard];
+      const existingMaybeIdx = liveDeck.maybeboard.findIndex((c) => normalizeCardName(c.name) === norm);
+      const nextMaybe = [...liveDeck.maybeboard];
       if (existingMaybeIdx >= 0) {
         nextMaybe[existingMaybeIdx] = {
           ...nextMaybe[existingMaybeIdx],
@@ -587,7 +593,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       } else {
         nextMaybe.push({ ...card, id: generateId('dc'), qty: 1 });
       }
-      await onSaveDeck({ ...deck, mainboard: nextMain, maybeboard: nextMaybe });
+      await onSaveDeck({ ...liveDeck, mainboard: nextMain, maybeboard: nextMaybe });
       onNotify(`"${card.name}" spostata in Maybeboard.`, 'info');
     } catch (err) {
       onNotify((err as Error).message || 'Errore durante lo spostamento in Maybeboard.', 'error');
@@ -624,8 +630,11 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
   const aiReqIdRef = useRef(0);
   const aiAbortRef = useRef<AbortController | null>(null);
   const deckIdRef = useRef(deck.id);
-  deckIdRef.current = deck.id;
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    deckIdRef.current = deck.id;
+  }, [deck.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -757,8 +766,12 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         onNotify(`Revisione AI completata con ${res.modelUsed}${repairNote}!`, 'success');
       }
     } catch (err) {
-      if (!mountedRef.current || reqId !== aiReqIdRef.current || isAbortError(err)) return;
-      const msg = (err as Error).message || 'Errore durante la revisione AI.';
+      if (!mountedRef.current || reqId !== aiReqIdRef.current) return;
+      const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+      if (!isTimeout && isAbortError(err)) return;
+      const msg = isTimeout
+        ? 'Richiesta AI scaduta (timeout). Il server sta impiegando troppo tempo: riprova tra qualche secondo.'
+        : (err as Error).message || 'Errore durante la revisione AI.';
       setAiError(msg);
     } finally {
       if (mountedRef.current && reqId === aiReqIdRef.current) {
@@ -834,8 +847,14 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       });
       onNotify(`Nuova alternativa proposta: "${newSwap.addName}"!`, 'success');
     } catch (err) {
-      if (mountedRef.current && reqDeckId === deckIdRef.current && !isAbortError(err)) {
-        onNotify((err as Error).message || 'Errore durante la rigenerazione dello swap.', 'error');
+      const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+      if (mountedRef.current && reqDeckId === deckIdRef.current && (isTimeout || !isAbortError(err))) {
+        onNotify(
+          isTimeout
+            ? 'Tempo scaduto durante la rigenerazione dello swap. Riprova tra poco.'
+            : (err as Error).message || 'Errore durante la rigenerazione dello swap.',
+          'error'
+        );
       }
     } finally {
       if (mountedRef.current && reqDeckId === deckIdRef.current) setRerollingSwapId(null);
@@ -875,12 +894,18 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         },
       ]);
     } catch (err) {
-      if (!mountedRef.current || reqDeckId !== deckIdRef.current || isAbortError(err)) return;
+      if (!mountedRef.current || reqDeckId !== deckIdRef.current) return;
+      const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+      if (!isTimeout && isAbortError(err)) return;
       setFollowupHistory([
         ...nextHist,
         {
           role: 'assistant',
-          text: `⚠ ${(err as Error).message || 'Impossibile rispondere al momento.'}`,
+          text: `⚠ ${
+            isTimeout
+              ? 'Tempo scaduto nella risposta del Coach AI. Riprova tra poco.'
+              : (err as Error).message || 'Impossibile rispondere al momento.'
+          }`,
         },
       ]);
     } finally {
@@ -957,15 +982,16 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     if (mutatingDeck || selectedPendingSwaps.length === 0) return;
     setMutatingDeck(true);
     try {
-      let nextMain = deck.mainboard.map((c) => ({ ...c }));
-      const nextMaybe = deck.maybeboard.map((c) => ({ ...c }));
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      let nextMain = liveDeck.mainboard.map((c) => ({ ...c }));
+      const nextMaybe = liveDeck.maybeboard.map((c) => ({ ...c }));
       const newlyApplied: string[] = [];
 
       const fixedZoneCounts = new Map<string, number>();
       for (const c of [
-        ...(deck.commander ? [deck.commander] : []),
-        ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-        ...(deck.sideboard || []),
+        ...(liveDeck.commander ? [liveDeck.commander] : []),
+        ...(liveDeck.partnerCommander ? [liveDeck.partnerCommander] : []),
+        ...(liveDeck.sideboard || []),
       ]) {
         const q = c.qty || 1;
         for (const k of getCardNameKeys(c.name)) {
@@ -980,7 +1006,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
         // Check live limit across commander + partner + sideboard + working nextMain
         if (!isBasicLandName(sw.addCard.name)) {
-          const maxAllowed = getMaxAllowedCopiesForCard(sw.addCard, deck.format);
+          const maxAllowed = getMaxAllowedCopiesForCard(sw.addCard, liveDeck.format);
           const curMainQty = nextMain
             .filter((c) => {
               const cn = normalizeCardName(c.name);
@@ -1033,7 +1059,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
       }
 
       if (newlyApplied.length > 0) {
-        await onSaveDeck({ ...deck, mainboard: nextMain, maybeboard: nextMaybe });
+        await onSaveDeck({ ...liveDeck, mainboard: nextMain, maybeboard: nextMaybe });
         setAppliedSwapIds((prev) => new Set([...prev, ...newlyApplied]));
         onNotify(`${newlyApplied.length} swap applicati atomicamente al mazzo!`, 'success');
       }
@@ -1064,8 +1090,9 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
 
     setMutatingDeck(true);
     try {
-      let nextMain = [...deck.mainboard];
-      const nextMaybe = [...deck.maybeboard];
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      let nextMain = [...liveDeck.mainboard];
+      const nextMaybe = [...liveDeck.maybeboard];
       let actualCutName: string | null = null;
 
       // 1. Move cut card to Maybeboard if actually present in live mainboard (supporting DFC front-face match)
@@ -1112,7 +1139,7 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
         nextMain.push({ ...swap.addCard, id: generateId('dc'), qty: 1 });
       }
 
-      await onSaveDeck({ ...deck, mainboard: nextMain, maybeboard: nextMaybe });
+      await onSaveDeck({ ...liveDeck, mainboard: nextMain, maybeboard: nextMaybe });
       setAppliedSwapIds((prev) => new Set(prev).add(swap.id));
       onNotify(
         actualCutName
@@ -3011,3 +3038,5 @@ export const DeckBalanceTab: React.FC<DeckBalanceTabProps> = ({
     </div>
   );
 };
+
+export const DeckBalanceTab = React.memo(DeckBalanceTabInner);

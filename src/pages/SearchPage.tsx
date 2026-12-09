@@ -105,8 +105,8 @@ const SCRYFALL_LANG_MAP: Record<string, string> = {
   ja: 'JP',
   ko: 'KR',
   ru: 'RU',
-  zhs: 'ZH',
-  zht: 'ZH',
+  zhs: 'CN',
+  zht: 'CN',
 };
 
 function mapScryfallLang(lang?: string, fallback = 'EN'): string {
@@ -189,6 +189,8 @@ export const SearchPage: React.FC = () => {
   const searchAbortRef = useRef<AbortController | null>(null);
   const lastQueryRef = useRef('');
   const lastItalianOnlyRef = useRef(false);
+  const lastNameRef = useRef('');
+  const lastHasExtraFiltersRef = useRef(false);
   const resultsAnchorRef = useRef<HTMLDivElement | null>(null);
   const scrollTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -221,6 +223,9 @@ export const SearchPage: React.FC = () => {
     fetchScryfallSets()
       .then((list) => {
         if (mountedRef.current) setSets(list);
+      })
+      .catch(() => {
+        // non-fatal: manual set code input remains available
       })
       .finally(() => {
         if (mountedRef.current) setLoadingSets(false);
@@ -353,11 +358,10 @@ export const SearchPage: React.FC = () => {
     const activeSortKey = overrideSort || sortKey;
     const sDef = SORT_MAP[activeSortKey] || SORT_MAP.edhrec;
     // When paginating or re-sorting results, reuse the exact query that produced page 1
-    const queryToRun =
-      (append || reuseLastQuery) && lastQueryRef.current ? lastQueryRef.current : liveQuery;
-    const italianOnlyToRun =
-      (append || reuseLastQuery) && lastQueryRef.current ? lastItalianOnlyRef.current : flagItalianOnly;
-    const hasExtraFilters = Boolean(
+    const hasSavedQuery = Boolean((append || reuseLastQuery) && lastQueryRef.current);
+    const queryToRun = hasSavedQuery ? lastQueryRef.current : liveQuery;
+    const italianOnlyToRun = hasSavedQuery ? lastItalianOnlyRef.current : flagItalianOnly;
+    const liveHasExtraFilters = Boolean(
       oracle.trim() ||
       selectedTypes.length ||
       subtypes.trim() ||
@@ -381,9 +385,13 @@ export const SearchPage: React.FC = () => {
       flagFullArt ||
       flagDfc
     );
+    const nameToRun = hasSavedQuery ? lastNameRef.current : name;
+    const hasExtraFilters = hasSavedQuery ? lastHasExtraFiltersRef.current : liveHasExtraFilters;
     if (!append) {
       lastQueryRef.current = queryToRun;
       lastItalianOnlyRef.current = italianOnlyToRun;
+      lastNameRef.current = nameToRun;
+      lastHasExtraFiltersRef.current = hasExtraFilters;
       setFlippedIds(new Set());
     }
     setLoading(true);
@@ -405,9 +413,9 @@ export const SearchPage: React.FC = () => {
       let more = res.has_more;
 
       // Smart fallback & exact-match ranking when searching by card name on page 1
-      if (!append && name.trim().length >= 2) {
+      if (!append && nameToRun.trim().length >= 2) {
         if (pageData.length === 0 && !hasExtraFilters) {
-          const fallbackCards = await searchCardsByName(name, {
+          const fallbackCards = await searchCardsByName(nameToRun, {
             extraFilter: italianOnlyToRun ? 'game:paper lang:it' : 'game:paper',
             includeMultilingual: !italianOnlyToRun,
             signal: controller.signal,
@@ -417,7 +425,7 @@ export const SearchPage: React.FC = () => {
           total = fallbackCards.length;
           more = false;
         } else if (pageData.length > 0 && activeSortKey === 'edhrec') {
-          pageData = rankCardSearchResults(pageData, name);
+          pageData = rankCardSearchResults(pageData, nameToRun);
         }
       }
 
