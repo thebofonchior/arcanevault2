@@ -55,21 +55,21 @@ const THEME_SPECS: ThemeSpec[] = [
   {
     key: 'tokens',
     labelIt: 'Pedine / Go-Wide',
-    commanderPattern: /\b(create|creates|populate|tokens? you control|for each creature you control|convoke|mobilize|offspring)\b/i,
-    cardPattern: /\b(create (?:a|an|two|three|x|\d+) .* token|tokens? you control|populate|for each creature you control|creatures you control get \+\d+\/\+\d+|convoke)\b/i,
+    commanderPattern: /\b(create (?:a|an|two|three|four|x|\d+) [^.\n]{0,50}creature token|creates [^.\n]{0,50}creature token|populate|tokens? you control|for each creature you control|convoke|mobilize|offspring)\b/i,
+    cardPattern: /\b(create (?:a|an|two|three|four|x|\d+) [^.\n]{0,50}creature token|tokens? you control|populate|for each creature you control|creatures you control get \+\d+\/\+\d+|convoke)\b/i,
     scryfallClause: '(o:"create" o:"token" or o:"tokens you control")',
   },
   {
     key: 'aristocrats',
     labelIt: 'Sacrificio / Aristocrats',
-    commanderPattern: /\b(sacrifice|whenever (?:a|another) creature.* dies|dies,|when .* dies|exploit|casualty|bargain)\b/i,
-    cardPattern: /\b(sacrifice a creature|sacrifice another|whenever (?:a|another) creature.* dies|each opponent loses \d+ life|blood artist|exploit)\b/i,
+    commanderPattern: /\b(sacrifice|whenever (?:a|another) creature[^.\n]{0,50} dies|dies,|when [^.\n]{0,50} dies|exploit|casualty|bargain)\b/i,
+    cardPattern: /\b(sacrifice a creature|sacrifice another|whenever (?:a|another) creature[^.\n]{0,50} dies|each opponent loses \d+ life|blood artist|exploit)\b/i,
     scryfallClause: '(o:"sacrifice" or o:"dies")',
   },
   {
     key: 'graveyard',
     labelIt: 'Cimitero / Reanimator',
-    commanderPattern: /\b(graveyard|mill|reanimate|return .* from your graveyard|cast .* from your graveyard|flashback|escape|delve|dredge|unearth|descend|threshold|delirium|encore|embalm|eternalize|disturb)\b/i,
+    commanderPattern: /\b(graveyard|mill|reanimate|return [^.\n]{0,60} from your graveyard|cast [^.\n]{0,60} from your graveyard|flashback|escape|delve|dredge|unearth|descend|threshold|delirium|encore|embalm|eternalize|disturb)\b/i,
     cardPattern: /\b(from your graveyard|from a graveyard|into your graveyard|mill|flashback|escape|delve|unearth|delirium|threshold|descend)\b/i,
     scryfallClause: '(o:"graveyard" or o:"mill" or kw:flashback or kw:escape)',
   },
@@ -84,7 +84,7 @@ const THEME_SPECS: ThemeSpec[] = [
     key: 'lifegain',
     labelIt: 'Lifegain / Drain',
     commanderPattern: /\b(whenever you gain life|if you gained life|lifelink|gain life|loses life and you gain)\b/i,
-    cardPattern: /\b(whenever you gain life|if you gained life|you gain \d+ life|lifelink|each opponent loses .* life and you gain)\b/i,
+    cardPattern: /\b(whenever you gain life|if you gained life|you gain \d+ life|lifelink|each opponent loses [^.\n]{0,30} life and you gain)\b/i,
     scryfallClause: '(o:"gain life" or kw:lifelink)',
   },
   {
@@ -114,37 +114,37 @@ const THEME_SPECS: ThemeSpec[] = [
   {
     key: 'landfall',
     labelIt: 'Landfall / Terre',
-    commanderPattern: /\b(landfall|whenever a land .* enters|play an additional land|lands you control|land card from your graveyard|search your library for .* land)\b/i,
-    cardPattern: /\b(landfall|whenever a land .* enters|play an additional land|land cards? from your graveyard)\b/i,
+    commanderPattern: /\b(landfall|whenever a land [^.\n]{0,40} enters|play an additional land|lands you control|land card from your graveyard|search your library for [^.\n]{0,50} land)\b/i,
+    cardPattern: /\b(landfall|whenever a land [^.\n]{0,40} enters|play an additional land|land cards? from your graveyard)\b/i,
     scryfallClause: '(o:"landfall" or o:"whenever a land" or o:"additional land")',
   },
   {
     key: 'blink',
     labelIt: 'Blink / ETB',
-    commanderPattern: /\b(exile .* return .* to the battlefield|enters the battlefield.*trigger|enters.*additional time|flicker|blink|phase out|warp|plot)\b/i,
-    cardPattern: /\b(exile .* then return (?:it|them|that card) to the battlefield|triggers an additional time|enters (?:the battlefield )?under your control, (?:draw|create|put|deal|destroy|exile|gain)|whenever another creature you control enters)\b/i,
+    commanderPattern: /\b(exile [^.\n]{0,60} return [^.\n]{0,40} to the battlefield|enters the battlefield[^.\n]{0,40}trigger|enters[^.\n]{0,40}additional time|flicker|blink|phase out|warp|plot)\b/i,
+    cardPattern: /\b(exile [^.\n]{0,60} then return (?:it|them|that card) to the battlefield|triggers an additional time|enters (?:the battlefield )?under your control, (?:draw|create|put|deal|destroy|exile|gain)|whenever another creature you control enters)\b/i,
     scryfallClause: '(o:"exile" o:"return it to the battlefield" or o:"triggers an additional time")',
   },
   {
     key: 'voltron',
     labelIt: 'Voltron / Equipaggiamenti & Aure',
     commanderPattern: /\b(equipment|equip|aura|equipped creature|enchanted creature|attached to|commander damage|double strike|exalted|living weapon|for mirrodin)\b/i,
-    cardPattern: /\b(equipment|equipped creature|enchanted creature|attach .* to target creature|aura)\b/i,
+    cardPattern: /\b(equipment|equipped creature|enchanted creature|attach [^.\n]{0,40} to target creature|aura)\b/i,
     typePattern: /\b(equipment|aura)\b/i,
     scryfallClause: '(t:equipment or t:aura or o:"equipped creature")',
   },
   {
     key: 'combat',
     labelIt: 'Combattimento / Aggro',
-    commanderPattern: /\b(additional combat phase|whenever .* attacks|goad|attacking creatures|battle cry|melee|myriad|exert|enlist|first strike|trample)\b/i,
-    cardPattern: /\b(additional combat phase|whenever .* attacks|attacking creatures|goad|myriad|double strike)\b/i,
+    commanderPattern: /\b(additional combat phase|whenever [^.\n]{0,50} attacks|goad|attacking creatures|battle cry|melee|myriad|exert|enlist|first strike|trample)\b/i,
+    cardPattern: /\b(additional combat phase|whenever [^.\n]{0,50} attacks|attacking creatures|goad|myriad|double strike)\b/i,
     scryfallClause: '(o:"whenever" o:"attacks" or o:"additional combat")',
   },
   {
     key: 'discard_wheels',
     labelIt: 'Scarto / Wheel & Cycling',
-    commanderPattern: /\b(whenever .* discards?|discard a card|each player discards|madness|cycling|connive|draw your second card|whenever you draw)\b/i,
-    cardPattern: /\b(whenever .* discards?|each player discards|madness|cycling|connive|draw your second card)\b/i,
+    commanderPattern: /\b(whenever [^.\n]{0,40} discards?|discard a card|each player discards|madness|cycling|connive|draw your second card|whenever you draw)\b/i,
+    cardPattern: /\b(whenever [^.\n]{0,40} discards?|each player discards|madness|cycling|connive|draw your second card)\b/i,
     scryfallClause: '(o:"discard" or kw:cycling or kw:madness)',
   },
   {
@@ -157,7 +157,7 @@ const THEME_SPECS: ThemeSpec[] = [
   {
     key: 'stax_tax',
     labelIt: 'Controllo / Tasse & Hatebears',
-    commanderPattern: /\b(opponents can't|spells your opponents cast cost|unless that player pays|enter tapped|skip their|can't cast more than)\b/i,
+    commanderPattern: /\b(opponents can't|spells your opponents cast cost|unless that player pays|(?:opponents'|permanents your opponents control|creatures your opponents control|lands your opponents control|nonbasic lands) enter(?: the battlefield)? tapped|skip their|can't cast more than)\b/i,
     cardPattern: /\b(opponents can't|spells your opponents cast cost|unless (?:that player|its controller) pays|can't cast more than)\b/i,
     scryfallClause: '(o:"opponents can\'t" or o:"cost {1} more" or o:"cost {2} more")',
   },
@@ -180,14 +180,14 @@ const THEME_SPECS: ThemeSpec[] = [
     key: 'theft_clone',
     labelIt: 'Furto / Cloni & Esilio',
     commanderPattern: /\b(cast spells? from exile|you don't own|opponent's library|copy of target creature|becomes a copy|heist|steal)\b/i,
-    cardPattern: /\b(cast .* from exile|spells? you don't own|opponent's library|copy of (?:target|any) creature)\b/i,
+    cardPattern: /\b(cast [^.\n]{0,50} from exile|spells? you don't own|opponent's library|copy of (?:target|any) creature)\b/i,
     scryfallClause: '(o:"from exile" or o:"opponent\'s library" or o:"copy of target")',
   },
   {
     key: 'mill',
     labelIt: 'Mill / Macina',
-    commanderPattern: /\b(mill|mills|milled|cards from the top of .* library into .* graveyard)\b/i,
-    cardPattern: /\b(each opponent mills|target player mills|mill \d+|whenever .* milled)\b/i,
+    commanderPattern: /\b(mill|mills|milled|cards from the top of [^.\n]{0,40} library into [^.\n]{0,30} graveyard)\b/i,
+    cardPattern: /\b(each opponent mills|target player mills|mill \d+|whenever [^.\n]{0,40} milled)\b/i,
     scryfallClause: 'o:"mill"',
   },
 ];
@@ -208,7 +208,7 @@ const KNOWN_TRIBES = [
   'Artificer', 'Scout', 'Ranger', 'Warlock', 'Bard', 'Noble', 'Citizen', 'Rebel',
   'Mercenary', 'Dwarf', 'Halfling', 'Wraith', 'Mount', 'Mouse', 'Rabbit', 'Frog', 'Otter', 'Lizard',
   'Bat', 'Raccoon', 'Fox', 'Dog', 'Horse', 'Snake', 'Turtle', 'Kraken', 'Leviathan',
-  'Octopus', 'Serpent', 'Shark', 'Sphinx', 'Phoenix', 'Giant', 'Troll', 'Ogre',
+  'Octopus', 'Serpent', 'Shark', 'Sphinx', 'Phoenix', 'Giant', 'Troll', 'Ogre', 'Orc',
   'Minotaur', 'Centaur', 'Satyr', 'Nymph', 'Dryad', 'Gorgon', 'Ooze', 'Myr',
   'Servo', 'Scarecrow', 'Wall', 'God', 'Demigod', 'Avatar', 'Praetor',
   'Tyranid', 'Necron', 'Astartes', 'Doctor', 'Time Lord', 'Dalek', 'Mutant', 'Hero',
@@ -239,7 +239,13 @@ const IT_TRIBE_ALIASES: Record<string, string> = {
   spiriti: 'Spirit',
   elementali: 'Elemental',
   ladri: 'Rogue',
-  fate: 'Faerie',
+  fata: 'Faerie',
+  fatine: 'Faerie',
+  'tribale fate': 'Faerie',
+  'mazzo fate': 'Faerie',
+  'fate tribal': 'Faerie',
+  orchi: 'Orc',
+  orco: 'Orc',
   demoni: 'Demon',
   ratti: 'Rat',
   scoiattoli: 'Squirrel',
@@ -338,25 +344,33 @@ const IRREGULAR_TRIBE_PLURALS: Record<string, string> = {
   mouse: 'mice',
   fox: 'foxes',
   sphinx: 'sphinxes',
+  phoenix: 'phoenixes',
+  octopus: 'octopuses',
   hero: 'heroes',
   fungus: 'fungi',
   'time lord': 'time lords',
 };
 
-// Precompile all tribe regexes ONCE at module load (100x faster on 5k+ Vault scoring!)
+// Precompile tribe matchers ONCE at module load: single combined RegExp scan + per-tribe map (100x faster on 5k+ Vault scoring!)
 // Negative lookbehind `(?<!non-)` ensures "non-Human creatures" (e.g. Mikaeus) NEVER matches tribe "Human".
-const COMPILED_EN_TRIBE_REGEXES: Array<{ canonical: string; regex: RegExp }> = [];
 const EN_TRIBE_REGEX_BY_CANONICAL = new Map<string, RegExp>();
+const EN_TERM_TO_CANONICAL = new Map<string, string>();
+const enAlternations: string[] = [];
 
 for (const [lowTribe, canonical] of TRIBE_MAP_LOWER.entries()) {
   if (lowTribe.length < 3) continue;
   const plural =
     IRREGULAR_TRIBE_PLURALS[lowTribe] ||
     (lowTribe.endsWith('y') ? `${lowTribe.slice(0, -1)}ies` : `${lowTribe}s`);
+  EN_TERM_TO_CANONICAL.set(lowTribe, canonical);
+  EN_TERM_TO_CANONICAL.set(plural, canonical);
+  enAlternations.push(escapeRegExp(lowTribe), escapeRegExp(plural));
   const regex = new RegExp(`(?<!non-)\\b(?:${escapeRegExp(lowTribe)}|${escapeRegExp(plural)})\\b`, 'i');
-  COMPILED_EN_TRIBE_REGEXES.push({ canonical, regex });
   EN_TRIBE_REGEX_BY_CANONICAL.set(canonical, regex);
 }
+// Sort longest terms first so "time lords" / "werewolves" match before shorter substrings
+enAlternations.sort((a, b) => b.length - a.length);
+const COMBINED_EN_TRIBE_REGEX = new RegExp(`(?<!non-)\\b(?:${enAlternations.join('|')})\\b`, 'gi');
 
 const COMPILED_IT_TRIBE_REGEXES: Array<{ canonical: string; regex: RegExp }> = Object.entries(
   IT_TRIBE_ALIASES
@@ -366,12 +380,12 @@ const COMPILED_IT_TRIBE_REGEXES: Array<{ canonical: string; regex: RegExp }> = O
 }));
 
 // Unambiguous anti-tribal hate clauses in English oracle text (e.g. Mikaeus "Whenever a Human deals damage to you, destroy it.",
-// Elite Inquisitor "Protection from Vampires", Slayer of the Wicked "Destroy target Vampire") are NOT positive tribal payoffs.
+// Elite Inquisitor "Protection from Vampires", Slayer of the Wicked "Destroy target Vampire, Werewolf, or Zombie") are NOT positive tribal payoffs.
 const ANTI_TRIBE_HATE_PATTERNS: RegExp[] = [
   /\bprotection from [^.;]+/gi,
   /\bwhenever (?:a|an) [^.;,]+ deals (?:combat )?damage to you[^.;]*/gi,
   /\bcan't be blocked by [^.;]+/gi,
-  /\bdestroy (?:all|each|target) (?!non-)[a-z]+(?:s|es|ves)?(?:\s+creatures?)?(?=[.,;\s]|$)/gi,
+  /\b(?:destroy|exile) (?:all|each|target) (?!non-)[^.;]{1,80}/gi,
 ];
 
 function stripAntiTribeHateClauses(text: string): string {
@@ -386,16 +400,21 @@ function detectTribeMentionsInText(text: string, includeItalianAliases = false):
   if (!text) return [];
   const scanText = includeItalianAliases ? text : stripAntiTribeHateClauses(text);
   const found: string[] = [];
-  for (let i = 0; i < COMPILED_EN_TRIBE_REGEXES.length; i++) {
-    const entry = COMPILED_EN_TRIBE_REGEXES[i];
-    if (entry.regex.test(scanText)) {
-      found.push(entry.canonical);
+  const foundSet = new Set<string>();
+  COMBINED_EN_TRIBE_REGEX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = COMBINED_EN_TRIBE_REGEX.exec(scanText)) !== null) {
+    const canonical = EN_TERM_TO_CANONICAL.get(m[0].toLowerCase());
+    if (canonical && !foundSet.has(canonical)) {
+      foundSet.add(canonical);
+      found.push(canonical);
     }
   }
   if (includeItalianAliases) {
     for (let i = 0; i < COMPILED_IT_TRIBE_REGEXES.length; i++) {
       const entry = COMPILED_IT_TRIBE_REGEXES[i];
-      if (entry.regex.test(scanText) && !found.includes(entry.canonical)) {
+      if (entry.regex.test(scanText) && !foundSet.has(entry.canonical)) {
+        foundSet.add(entry.canonical);
         found.push(entry.canonical);
       }
     }
@@ -574,17 +593,18 @@ export function scoreCardSynergyWithProfile(
   const oracle = card.oracleText || '';
   const combined = `${tl} ${oracle}`;
 
-  // Tribe synergy (O(primaryTribes) using precompiled regexes instead of O(all 158 tribes)!)
+  // Tribe synergy (O(primaryTribes) using precompiled regexes + anti-tribe hate stripping!)
   if (profile.primaryTribes.length > 0) {
     const isChangeling = Boolean(oracle && /\bchangeling\b/i.test(oracle));
     const subtypes = extractCreatureSubtypes(tl);
+    const cleanedOracleForTribes = oracle ? stripAntiTribeHateClauses(oracle) : '';
     for (let i = 0; i < profile.primaryTribes.length; i++) {
       const tribe = profile.primaryTribes[i];
       const weight = i === 0 ? 1 : 0.7;
       if (subtypes.includes(tribe) || isChangeling) {
         score += Math.round(14 * weight);
         matchedLabels.push(`Tribale ${tribe}`);
-      } else if (oracle && EN_TRIBE_REGEX_BY_CANONICAL.get(tribe)?.test(oracle)) {
+      } else if (cleanedOracleForTribes && EN_TRIBE_REGEX_BY_CANONICAL.get(tribe)?.test(cleanedOracleForTribes)) {
         score += Math.round(16 * weight);
         matchedLabels.push(`Supporto ${tribe}`);
       }

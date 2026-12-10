@@ -120,6 +120,11 @@ class AppErrorBoundary extends Component<
             <p className="text-xs text-slate-400 leading-relaxed">
               Si è verificato un errore di caricamento o rendering. Ricarica la pagina per ripristinare Arcane Vault.
             </p>
+            {import.meta.env.DEV && this.state.message && (
+              <pre className="text-[10px] text-rose-300/90 bg-slate-950/70 border border-rose-500/20 rounded-xl p-2.5 text-left overflow-x-auto max-h-32">
+                {this.state.message}
+              </pre>
+            )}
             <button
               type="button"
               onClick={() => window.location.reload()}
@@ -218,15 +223,14 @@ const GlobalToastStack: React.FC = () => {
       aria-live="polite"
       aria-atomic="false"
       className={`fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible ${
-        toasts.length === 0 ? 'pointer-events-none hidden' : ''
+        toasts.length === 0 ? 'pointer-events-none opacity-0' : ''
       }`}
     >
       {toasts.map((t) => (
         <div
           key={t.id}
           role="status"
-          onClick={() => removeToast(t.id)}
-          className={`px-4 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md cursor-pointer transition ${
+          className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md flex items-center justify-between gap-2 transition ${
             t.type === 'success'
               ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
               : t.type === 'error'
@@ -236,7 +240,15 @@ const GlobalToastStack: React.FC = () => {
               : 'bg-slate-900/95 border-indigo-500/40 text-slate-100'
           }`}
         >
-          {t.message}
+          <span className="flex-1">{t.message}</span>
+          <button
+            type="button"
+            onClick={() => removeToast(t.id)}
+            aria-label="Chiudi notifica"
+            className="text-current/70 hover:text-current text-xs font-bold px-1.5 py-0.5 rounded-md hover:bg-white/10 cursor-pointer shrink-0"
+          >
+            ✕
+          </button>
         </div>
       ))}
     </div>
@@ -260,21 +272,24 @@ export const App: React.FC = () => {
       setAuthUser(u);
     });
     const unsubSessionEvents = subscribeSessionEvents((evt) => {
-      if (evt.type === 'account-deleting' || evt.type === 'account-deleted') {
+      if (evt.type === 'account-deleting' || evt.type === 'account-deleted' || evt.type === 'signed-out') {
         useVaultStore.getState().detachForCrossTabAccountDeletion(evt.uid);
       }
     });
+    let preloadReloadAttempted = false;
     const onVitePreloadError = (event: Event) => {
       event.preventDefault();
+      if (preloadReloadAttempted) return;
       try {
         const guardKey = 'av2_chunk_reload_ts';
         const last = Number(sessionStorage.getItem(guardKey) || '0');
         if (!Number.isFinite(last) || Date.now() - last > 30_000) {
+          preloadReloadAttempted = true;
           sessionStorage.setItem(guardKey, String(Date.now()));
           window.location.reload();
         }
       } catch {
-        window.location.reload();
+        // Avoid infinite reload loops when sessionStorage is unavailable (Safari Private / restricted webviews)
       }
     };
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {

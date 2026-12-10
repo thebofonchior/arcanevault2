@@ -12,6 +12,7 @@ import {
 } from '../src/lib/deckSuggestions';
 import {
   buildCompactAiDeckPayload,
+  extractInteractionsJsonText,
   runAiDeckReview,
   simulateSwapsImpact,
   verifySwapsWithScryfall,
@@ -1009,6 +1010,383 @@ describe('21. AI Assistant Enhancements (A + B + C, Free-Tier Safe)', () => {
       assert.equal(res.meta?.retrievedCount, 12);
       assert.ok(seenStages.includes('planning'));
       assert.ok(seenStages.includes('retrieving'));
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as Record<string, unknown>).window = origWindow;
+      resetAiBaseUrlCache();
+    }
+  });
+
+  it('streams /api/ai/deck-wizard via SSE safely on Free Tier (single JSON upstream + keepalive SSE downstream) and supports opt-in upstream SSE', async () => {
+    const origFetch = globalThis.fetch;
+    const capturedCalls: Array<Record<string, unknown>> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        capturedCalls.push(body);
+        const deckJson = JSON.stringify({
+          deckName: 'Vampires Mardu',
+          commanderName: 'Edgar Markov',
+          strategyNotes: 'Piano aggro tribale Vampiri.',
+          cards: [
+            { name: 'Swamp', qty: 36, role: 'Terre' },
+            { name: 'Sol Ring', qty: 1, role: 'Ramp' },
+          ],
+        });
+        if (body.stream === true) {
+          const half = Math.floor(deckJson.length / 2);
+          const upstreamSse = [
+            'event: interaction.created\r\ndata: {"interaction":{"id":"int_1","status":"in_progress"},"event_type":"interaction.created"}\r\n\r\n',
+            'event: step.start\r\ndata: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}\r\n\r\n',
+            'event: step.delta\r\ndata: {"index":0,"delta":{"type":"thought_signature","signature":"sig"},"event_type":"step.delta"}\r\n\r\n',
+            'event: step.stop\r\ndata: {"index":0,"event_type":"step.stop"}\r\n\r\n',
+            'event: step.start\r\ndata: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}\r\n\r\n',
+            `event: step.delta\r\ndata: ${JSON.stringify({ index: 1, delta: { type: 'text', text: deckJson.slice(0, half) }, event_type: 'step.delta' })}\r\n\r\n`,
+            `event: step.delta\r\ndata: ${JSON.stringify({ index: 1, delta: { type: 'text', text: deckJson.slice(half) }, event_type: 'step.delta' })}\r\n\r\n`,
+            'event: step.stop\r\ndata: {"index":1,"event_type":"step.stop"}\r\n\r\n',
+            'event: interaction.completed\r\ndata: {"interaction":{"id":"int_1","status":"completed"},"event_type":"interaction.completed"}\r\n\r\n',
+            'event: done\r\ndata: [DONE]\r\n\r\n',
+          ].join('');
+          return new Response(upstreamSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: deckJson }] }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const env = {
+        ALLOW_UNAUTHENTICATED_AI: 'true',
+        GEMINI_API_KEY: 'test-key',
+      };
+      // 1) Default Free-Tier safe path: SSE downstream + single JSON upstream (zero per-token CPU storm)
+      const res = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-wizard', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+          },
+          body: JSON.stringify({
+            mode: 'generate',
+            stream: true,
+            format: 'Commander',
+            theme: 'Vampiri & Lifedrain',
+            colors: [],
+            enforceColorless: false,
+            archetype: 'aggro',
+            budgetTier: 'budget',
+            targetBracket: 3,
+            slots: getDefaultSlotsForFormat('Commander', 'aggro'),
+          }),
+        }),
+        env
+      );
+
+      assert.equal(res.status, 200);
+      assert.ok(res.headers.get('Content-Type')?.includes('text/event-stream'));
+      assert.equal(res.headers.get('X-Accel-Buffering'), 'no');
+      const sseText = await res.text();
+      assert.ok(sseText.includes('"stage":"reasoning"'), 'Expected initial reasoning stage event');
+      assert.ok(sseText.includes('event: done'), 'Expected done SSE event');
+
+      const doneMatch = sseText.match(/event: done\ndata: (.+)\n/);
+      assert.ok(doneMatch);
+      const doneData = JSON.parse(doneMatch[1]) as { model: string; result: { deckName: string; cards: unknown[] } };
+      assert.equal(doneData.model, 'gemini-4-hydrogen');
+      assert.equal(doneData.result.deckName, 'Vampires Mardu');
+      assert.equal(doneData.result.cards.length, 2);
+
+      const req0 = capturedCalls[0];
+      assert.equal(req0.stream, undefined, 'Free-tier default must use non-streaming JSON upstream to avoid 10ms CPU exhaustion');
+      assert.equal(req0.store, false);
+      const genCfg = req0.generation_config as Record<string, unknown>;
+      assert.equal(genCfg.thinking_level, 'medium');
+      assert.equal(genCfg.max_output_tokens, 65536);
+      const sys = String(req0.system_instruction || '');
+      assert.ok(sys.includes('Colori liberi'), 'Empty colors without commander must NOT force Incolore');
+      assert.equal(sys.includes('Identità colore rigorosa: Incolore'), false);
+      assert.ok(sys.includes('al massimo €15'), 'Expected concrete budget cap in generate prompt');
+      const roleEnum = (
+        req0.response_format as {
+          schema?: { properties?: { cards?: { items?: { properties?: { role?: { enum?: string[] } } } } } };
+        }
+      )?.schema?.properties?.cards?.items?.properties?.role?.enum;
+      assert.ok(Array.isArray(roleEnum) && roleEnum.includes('Terre') && roleEnum.includes('Sinergia'));
+
+      // 2) Opt-in upstream SSE mode (Workers Paid) still streams thinking + writing stage events cleanly
+      const optInRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-wizard', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+          },
+          body: JSON.stringify({
+            mode: 'generate',
+            stream: true,
+            format: 'Commander',
+            theme: 'Vampiri & Lifedrain',
+            colors: [],
+            archetype: 'aggro',
+            budgetTier: 'budget',
+            targetBracket: 3,
+            slots: getDefaultSlotsForFormat('Commander', 'aggro'),
+          }),
+        }),
+        { ...env, ENABLE_UPSTREAM_GEMINI_SSE: 'true' }
+      );
+      const optInText = await optInRes.text();
+      assert.ok(optInText.includes('"stage":"thinking"'), 'Expected thinking stage event in opt-in upstream SSE');
+      assert.ok(optInText.includes('"stage":"writing"'), 'Expected writing stage event in opt-in upstream SSE');
+      assert.equal(capturedCalls[1].stream, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('scales fallback thinking to medium with 65536 tokens on incomplete primary output and honors colorless + refine constraints', async () => {
+    const origFetch = globalThis.fetch;
+    const capturedCalls: Array<Record<string, unknown>> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('generativelanguage.googleapis.com/v1/interactions')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        capturedCalls.push(body);
+        if (capturedCalls.length === 1) {
+          // Primary returns truncated incomplete output
+          return new Response(
+            JSON.stringify({
+              status: 'incomplete',
+              steps: [{ type: 'model_output', content: [{ type: 'text', text: '{"deckName":"Truncated' }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (capturedCalls.length === 2) {
+          // Fallback succeeds cleanly
+          return new Response(
+            JSON.stringify({
+              status: 'completed',
+              steps: [
+                {
+                  type: 'model_output',
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        deckName: 'Kozilek Colorless',
+                        commanderName: 'Kozilek, the Great Distortion',
+                        strategyNotes: 'Ramp artefatti incolore.',
+                        cards: [{ name: 'Wastes', qty: 36, role: 'Terre' }],
+                      }),
+                    },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        // Call 3: refine check
+        return new Response(
+          JSON.stringify({
+            status: 'completed',
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({ summary: 'Rifinito', replacements: [] }),
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const env = {
+        ALLOW_UNAUTHENTICATED_AI: 'true',
+        GEMINI_API_KEY: 'test-key',
+      };
+      const genRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-wizard', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            mode: 'generate',
+            format: 'Commander',
+            commanderName: 'Kozilek, the Great Distortion',
+            colors: [],
+            enforceColorless: true,
+            archetype: 'ramp',
+            budgetTier: 'ultra_budget',
+            targetBracket: 2,
+            slots: getDefaultSlotsForFormat('Commander', 'ramp'),
+          }),
+        }),
+        env
+      );
+      assert.equal(genRes.status, 200);
+      const genJson = (await genRes.json()) as { model: string; result: { deckName: string } };
+      assert.equal(genJson.model, 'gemini-3.5-flash-lite');
+      assert.equal(genJson.result.deckName, 'Kozilek Colorless');
+
+      assert.equal(capturedCalls.length, 2);
+      assert.equal((capturedCalls[0].generation_config as Record<string, unknown>).thinking_level, 'medium');
+      assert.equal((capturedCalls[1].generation_config as Record<string, unknown>).thinking_level, 'medium');
+      assert.equal((capturedCalls[1].generation_config as Record<string, unknown>).max_output_tokens, 65536);
+      assert.ok(String(capturedCalls[0].system_instruction || '').includes('Identità colore rigorosa: Incolore'));
+
+      // Verify refine honors budgetTier and targetBracket in Worker prompt
+      const refRes = await worker.fetch(
+        new Request('https://arcanevault.example/api/ai/deck-wizard', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://arcanevault.example',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            mode: 'refine',
+            format: 'Commander',
+            commanderName: 'Edgar Markov',
+            colors: ['W', 'B', 'R'],
+            budgetTier: 'ultra_budget',
+            targetBracket: 2,
+            instruction: 'Rendi il mazzo più economico',
+            currentCards: ['1x Sol Ring'],
+          }),
+        }),
+        env
+      );
+      assert.equal(refRes.status, 200);
+      const refCall = capturedCalls[2];
+      const refSys = String(refCall.system_instruction || '');
+      const refInput = String(refCall.input || '');
+      assert.ok(refSys.includes('Ultra-Budget'), 'Expected budget tier rule in refine system instruction');
+      assert.ok(refSys.includes('COMMANDER BRACKETS'), 'Expected WotC Bracket rules in refine system instruction');
+      assert.ok(refInput.includes('"budgetTier":"ultra_budget"'));
+      assert.ok(refInput.includes('"targetBracket":2'));
+
+      // Verify extractInteractionsJsonText extracts only trailing consecutive model_output run
+      const multiStep = extractInteractionsJsonText({
+        steps: [
+          { type: 'model_output', content: [{ type: 'text', text: '{"stale":true}' }] },
+          { type: 'thought', content: [{ type: 'text', text: 'rethinking' }] },
+          { type: 'model_output', content: [{ type: 'text', text: '{"final":' }] },
+          { type: 'model_output', content: [{ type: 'text', text: 'true}' }] },
+        ],
+      });
+      assert.equal(multiStep, '{"final":true}');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('consumes SSE stages and done payload cleanly in generateVerifiedAiDeck client transport', async () => {
+    resetAiBaseUrlCache();
+    const origFetch = globalThis.fetch;
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = { location: { origin: 'https://arcanevault.example' } };
+    const progressMsgs: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/ai/status')) {
+        return new Response(
+          JSON.stringify({ ok: true, configured: true, requiresAuth: false, capabilities: { stream: true } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/ai/deck-wizard')) {
+        const sse = [
+          ': keepalive\r\n\r\n',
+          'event: stage\r\ndata: {"stage":"thinking","message":"Ragionamento profondo..."}\r\n\r\n',
+          'event: stage\r\ndata: {"stage":"writing","message":"Scrittura lista..."}\r\n\r\n',
+          'event: done\r\ndata: {"ok":true,"model":"gemini-4-hydrogen","result":{"deckName":"Mono Red","commanderName":"Krenko, Mob Boss","strategyNotes":"Goblin aggro.","cards":[{"name":"Mountain","qty":34,"role":"Terre"}]}}\r\n\r\n',
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        });
+      }
+      if (url.includes('/cards/collection')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'mtn-id',
+                name: 'Mountain',
+                set: 'fdn',
+                set_name: 'FDN',
+                collector_number: '279',
+                rarity: 'common',
+                type_line: 'Basic Land — Mountain',
+                cmc: 0,
+                colors: [],
+                color_identity: ['R'],
+                legalities: { commander: 'legal' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const krenko = makeCard({
+        name: 'Krenko, Mob Boss',
+        typeLine: 'Legendary Creature — Goblin Warrior',
+        manaCost: '{2}{R}{R}',
+        cmc: 4,
+        colorIdentity: ['R'],
+        isCommander: true,
+      });
+      const res = await generateVerifiedAiDeck({
+        deckName: 'Mono Red',
+        format: 'Commander',
+        commander: krenko,
+        colors: ['R'],
+        archetype: 'aggro',
+        budgetTier: 'budget',
+        winCondition: 'Goblin tokens',
+        theme: 'Goblin',
+        slots: getDefaultSlotsForFormat('Commander', 'aggro'),
+        mustInclude: [],
+        notes: '',
+        vaultMode: 'ignore',
+        collection: [],
+        onProgress: (msg) => progressMsgs.push(msg),
+      });
+      assert.equal(res.modelUsed, 'gemini-4-hydrogen');
+      assert.equal(res.deck.name, 'Mono Red');
+      assert.ok(progressMsgs.includes('Ragionamento profondo...'));
+      assert.ok(progressMsgs.includes('Scrittura lista...'));
     } finally {
       globalThis.fetch = origFetch;
       (globalThis as Record<string, unknown>).window = origWindow;

@@ -22,7 +22,8 @@ import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { CardCondition } from '../types/mtg';
-import { ManaCost } from './ManaSymbol';
+import { ManaCost, OracleText } from './ManaSymbol';
+import { CardRulingsPanel } from './CardRulingsPanel';
 
 interface CardAddModalProps {
   open: boolean;
@@ -60,6 +61,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [printings, setPrintings] = useState<ScryfallCard[]>([]);
   const [loadingPrints, setLoadingPrints] = useState(false);
   const [flipped, setFlipped] = useState(false);
+  const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, panelRef);
@@ -105,6 +107,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     if (defaultWishlistId) setWishlistId(defaultWishlistId);
     else if (!wishlists.some((w) => w.id === wishlistId) && wishlists[0]) setWishlistId(wishlists[0].id);
     setFlipped(false);
+    setShowDetailsPanel(Boolean(prefillCard));
     resetCardOptions();
     setMName('');
     setMType('Creature');
@@ -700,7 +703,77 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                           className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
                         />
                       </div>
+                      <div className="flex items-end">
+                        <button
+                          type="button"
+                          aria-expanded={showDetailsPanel}
+                          onClick={() => setShowDetailsPanel((v) => !v)}
+                          className={`w-full px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                            showDetailsPanel
+                              ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-100'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {showDetailsPanel ? 'Nascondi Testo & Rulings ▲' : 'Testo Oracle, Legalità & Rulings ▼'}
+                        </button>
+                      </div>
                     </div>
+
+                    {showDetailsPanel && (() => {
+                      const oracleCombined =
+                        selected.oracle_text ||
+                        selected.card_faces
+                          ?.map((f) => `${f.name}: ${f.oracle_text || ''}`)
+                          .filter(Boolean)
+                          .join('\n//\n') ||
+                        '';
+                      const keyFormats: Array<[string, string]> = [
+                        ['commander', 'Commander'],
+                        ['standard', 'Standard'],
+                        ['modern', 'Modern'],
+                        ['pioneer', 'Pioneer'],
+                        ['pauper', 'Pauper'],
+                        ['legacy', 'Legacy'],
+                      ];
+                      return (
+                        <div className="space-y-2.5 p-3 rounded-xl bg-slate-950/80 border border-slate-800">
+                          {oracleCombined && (
+                            <div className="text-xs text-slate-200 leading-relaxed max-h-36 overflow-y-auto av-untrap-scroll">
+                              <OracleText text={oracleCombined} size="xs" />
+                            </div>
+                          )}
+                          {selected.legalities && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {keyFormats.map(([fk, label]) => {
+                                const st = selected.legalities?.[fk];
+                                const badgeClass =
+                                  st === 'legal'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                    : st === 'banned'
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                                    : st === 'restricted'
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                    : 'bg-slate-800/80 text-slate-500 border-slate-700';
+                                return (
+                                  <span
+                                    key={fk}
+                                    className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badgeClass}`}
+                                  >
+                                    {label}: {st === 'legal' ? 'Legale' : st === 'banned' ? 'Bandita' : st === 'restricted' ? 'Limitata' : 'N/A'}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <CardRulingsPanel
+                            scryfallId={selected.id}
+                            cardName={selected.name}
+                            oracleText={oracleCombined}
+                            active={showDetailsPanel}
+                          />
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}

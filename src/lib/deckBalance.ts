@@ -149,11 +149,11 @@ export function isAlwaysTappedLand(card: Pick<DeckCard, 'name' | 'typeLine' | 'o
   const tappedSentences = sentences.filter((s) => /enters (?:the battlefield )?tapped/.test(s));
 
   if (tappedSentences.length === 0) {
-    // Slow fetchlands (Evolving Wilds, Terramorphic Expanse, Capenna panorama fetches) cannot tap for mana themselves
-    // and only fetch a tapped basic land (exclude Fabled Passage which conditionally untaps it).
+    // Slow fetchlands (Evolving Wilds, Terramorphic Expanse, Streets of New Capenna fetches like Brokers Hideout)
+    // cannot tap for mana themselves and only fetch a tapped basic land (exclude Fabled Passage which conditionally untaps it).
     const tapsForMana = /\{t\}[^.\n]*add\b/.test(text);
     const fetchesTappedOnly =
-      /search your library for (?:a|an) [^.\n]*land[^.\n]*put it onto the battlefield tapped/.test(text) &&
+      /search your library for (?:a|an) [^.\n]*(?:land|plains|island|swamp|mountain|forest)[^.\n]*put it onto the battlefield tapped/.test(text) &&
       !/untap that land|untap it/.test(text);
     return !tapsForMana && fetchesTappedOnly;
   }
@@ -161,7 +161,7 @@ export function isAlwaysTappedLand(card: Pick<DeckCard, 'name' | 'typeLine' | 'o
   // Also check explicit "as ~ enters, you may pay 2 life / reveal..." clauses (shock/reveal/bolt MDFC lands)
   // or optional copy lands (Vesuva: "you may have ~ enter as a copy...")
   const hasAsEntersUntappedClause = sentences.some((s) =>
-    /you may pay [23] life|as .* enters.*reveal|you may have .* enter (?:untapped|as a copy)/.test(s)
+    /you may pay [23] life|as .{0,60} enters.{0,60}reveal|you may have .{0,60} enter (?:untapped|as a copy)/.test(s)
   );
   if (hasAsEntersUntappedClause) return false;
 
@@ -637,13 +637,17 @@ export function computeDeckBalanceReport(
       ? 2.2
       : 3.1;
 
+  const archetypeLabel = Object.hasOwn(ARCHETYPE_LABELS, archetype)
+    ? ARCHETYPE_LABELS[archetype].label
+    : ARCHETYPE_LABELS.midrange.label;
+
   if (report.totalNonLands >= 15 && report.avgCmc > maxRecommendedCmc) {
     issues.push({
       id: 'curve_heavy',
       severity: report.avgCmc > maxRecommendedCmc + 0.5 ? 'warn' : 'info',
       domain: 'curve',
       title: `Curva di mana pesante (CMC medio ${report.avgCmc.toFixed(2)})`,
-      detail: `Per un mazzo ${ARCHETYPE_LABELS[archetype].label} in ${deck.format}, conviene restare sotto ${maxRecommendedCmc.toFixed(1)} di CMC medio. Ci sono ${highCmcCount} magie a costo 5+.`,
+      detail: `Per un mazzo ${archetypeLabel} in ${deck.format}, conviene restare sotto ${maxRecommendedCmc.toFixed(1)} di CMC medio. Ci sono ${highCmcCount} magie a costo 5+.`,
     });
     penalty += 5;
   }
@@ -655,8 +659,8 @@ export function computeDeckBalanceReport(
       id: 'early_plays_low',
       severity: 'warn',
       domain: 'curve',
-      title: `Poche giocate nei primi turni (${earlyPlaysCount} magie a CMC 1–2)`,
-      detail: `Con poche carte a basso costo rischi di restare fermo ai turni 1–2. Punta ad almeno ${minEarly} magie a CMC 1–2 (ramp, cantrip, rimozioni leggere).`,
+      title: `Poche giocate nei primi turni (${earlyPlaysCount} magie a CMC 0–2)`,
+      detail: `Con poche carte a basso costo rischi di restare fermo ai turni 1–2. Punta ad almeno ${minEarly} magie a CMC 0–2 (ramp, cantrip, rimozioni leggere).`,
       actionableRole: 'ramp',
     });
     penalty += 5;
@@ -712,7 +716,7 @@ export function computeDeckBalanceReport(
       severity: 'ok',
       domain: 'mana',
       title: `Base terre equilibrata (${landCount} terre • ${report.probKeepableOpening}% mani tenibili)`,
-      detail: `Ottima distribuzione rispetto al CMC medio (${report.avgCmc.toFixed(2)}) e al profilo ${ARCHETYPE_LABELS[archetype].label}.`,
+      detail: `Ottima distribuzione rispetto al CMC medio (${report.avgCmc.toFixed(2)}) e al profilo ${archetypeLabel}.`,
     });
   }
   const interactionTotal =

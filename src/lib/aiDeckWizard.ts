@@ -381,6 +381,10 @@ function buildVaultPoolForWizard(
 // Unified Worker / Local-Key Transport for /api/ai/deck-wizard
 // ============================================================
 
+const WIZARD_ROLE_ENUM = ['Terre', 'Ramp', 'Pescata', 'Rimozioni', 'Board Wipe', 'Protezione', 'Sinergia'] as const;
+const WIZARD_COLOR_ENUM = ['W', 'U', 'B', 'R', 'G'] as const;
+const WIZARD_ARCHETYPE_ENUM = ['balanced', 'aggro', 'midrange', 'control', 'combo', 'ramp'] as const;
+
 const CLIENT_SCHEMAS = {
   ideas: {
     type: 'object',
@@ -392,8 +396,8 @@ const CLIENT_SCHEMAS = {
           properties: {
             title: { type: 'string' },
             commanderName: { type: 'string' },
-            colors: { type: 'array', items: { type: 'string' } },
-            archetype: { type: 'string' },
+            colors: { type: 'array', items: { type: 'string', enum: [...WIZARD_COLOR_ENUM] } },
+            archetype: { type: 'string', enum: [...WIZARD_ARCHETYPE_ENUM] },
             pitch: { type: 'string' },
             keySynergies: { type: 'array', items: { type: 'string' } },
           },
@@ -408,7 +412,7 @@ const CLIENT_SCHEMAS = {
     properties: {
       deckName: { type: 'string' },
       commanderName: { type: 'string' },
-      colors: { type: 'array', items: { type: 'string' } },
+      colors: { type: 'array', items: { type: 'string', enum: [...WIZARD_COLOR_ENUM] } },
       winCondition: { type: 'string' },
       playPattern: { type: 'string' },
       keySynergies: { type: 'array', items: { type: 'string' } },
@@ -441,7 +445,7 @@ const CLIENT_SCHEMAS = {
           properties: {
             name: { type: 'string' },
             qty: { type: 'integer' },
-            role: { type: 'string' },
+            role: { type: 'string', enum: [...WIZARD_ROLE_ENUM] },
           },
           required: ['name', 'qty', 'role'],
         },
@@ -461,7 +465,7 @@ const CLIENT_SCHEMAS = {
             remove: { type: 'string' },
             add: { type: 'string' },
             qty: { type: 'integer' },
-            role: { type: 'string' },
+            role: { type: 'string', enum: [...WIZARD_ROLE_ENUM] },
             reason: { type: 'string' },
           },
           required: ['remove', 'add', 'qty', 'role', 'reason'],
@@ -590,10 +594,163 @@ class NonRetryableWizardError extends Error {
   }
 }
 
+class WizardStreamDropError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WizardStreamDropError';
+  }
+}
+
+function resolveClientThinkingLevel(model: string, requestedLevel: string, isFallback: boolean): string {
+  let lvl = String(requestedLevel || 'medium').toLowerCase();
+  if (isFallback && (lvl === 'high' || lvl === 'xhigh')) lvl = 'medium';
+  if (model.startsWith('gemini-4-')) {
+    if (lvl === 'minimal') return 'low';
+    return lvl;
+  }
+  if (lvl === 'xhigh') return 'high';
+  return lvl;
+}
+
+function waitAbortableMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function readSseWizardStream<T>(
+  res: Response,
+  onProgress?: (stageText: string) => void,
+  signal?: AbortSignal,
+  isTimedOut?: () => boolean
+): Promise<{ data: T; modelUsed: string }> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error('Stream AI non disponibile.');
+  }
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalPayload: { model?: string; result?: T } | null = null;
+  let streamError: { error?: string; message?: string; status?: number } | null = null;
+
+  const processBlock = (block: string) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === 'stage') {
+      const msg = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+      if (msg) onProgress?.(msg);
+    } else if (eventName === 'done') {
+      finalPayload = parsed as { model?: string; result?: T };
+    } else if (eventName === 'error') {
+      streamError = parsed as { error?: string; message?: string; status?: number };
+    }
+  };
+
+  const makeAbortException = () =>
+    isTimedOut?.()
+      ? new DOMException('Tempo scaduto nella generazione AI. Riprova tra qualche secondo.', 'TimeoutError')
+      : new DOMException('Aborted', 'AbortError');
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      void reader.cancel().catch(() => {});
+      throw makeAbortException();
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx >= 0) {
+        const block = buffer.slice(0, sepIdx).trim();
+        buffer = buffer.slice(sepIdx + 2);
+        if (block) processBlock(block);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    }
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    for (const trailingBlock of buffer.split('\n\n')) {
+      const trimmed = trailingBlock.trim();
+      if (trimmed) processBlock(trimmed);
+    }
+  } catch (err) {
+    if (signal?.aborted) {
+      throw makeAbortException();
+    }
+    throw err;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  if (signal?.aborted) {
+    throw makeAbortException();
+  }
+
+  if (streamError) {
+    const errObj = streamError as { error?: string; message?: string; status?: number };
+    if (errObj.status === 429 || errObj.error === 'RATE_LIMITED') {
+      throw new Error(
+        `RATE_LIMITED: ${errObj.message || 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.'}`
+      );
+    }
+    throw new Error(errObj.message || 'Errore durante la generazione AI in streaming.');
+  }
+
+  const resolved = finalPayload as { model?: string; result?: T } | null;
+  if (!resolved?.result || typeof resolved.result !== 'object') {
+    throw new WizardStreamDropError('Risposta AI incompleta dallo stream. Riprova tra qualche secondo.');
+  }
+  return {
+    data: resolved.result,
+    modelUsed: resolved.model || 'gemini-4-hydrogen',
+  };
+}
+
 async function callWizardAi<T>(
   mode: keyof typeof CLIENT_SCHEMAS,
   payload: Record<string, unknown>,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  onProgress?: (stageText: string) => void
 ): Promise<{ data: T; modelUsed: string }> {
   if (externalSignal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
@@ -604,82 +761,190 @@ async function callWizardAi<T>(
 
   if (status.workerConfigured) {
     const needsAuth = Boolean(status.workerRequiresAuth);
-    const idToken = needsAuth ? await getCurrentAuthToken() : null;
-    if (!needsAuth || idToken || !localKey) {
+    let idToken = needsAuth ? await getCurrentAuthToken(false) : null;
+    if (needsAuth && !idToken && !localKey) {
+      throw new Error('Accedi con un account registrato e verificato per utilizzare l’AI Deck Builder.');
+    }
+    if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      };
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      // Only enable SSE streaming when the UI actually consumes progress events on full generation;
+      // ideas / blueprint / refine use lightweight direct JSON to avoid unnecessary SSE proxy/CPU overhead.
+      const wantSse = Boolean(onProgress && mode === 'generate' && status.capabilities?.stream !== false);
+      const workerTimeoutMs = mode === 'generate' ? 160000 : 80000;
+      const attemptStartedAt = Date.now();
+      let refreshedAuthOnce = false;
 
-      let res: Response | null = null;
-      const workerTimeoutMs = mode === 'generate' ? 115000 : 65000;
-      const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(workerTimeoutMs, externalSignal);
+      const executeWorkerAttempt = async (
+        useStream: boolean,
+        token: string | null,
+        remainingBudgetMs: number
+      ): Promise<{ data: T; modelUsed: string } | null> => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(
+          Math.max(15000, remainingBudgetMs),
+          externalSignal
+        );
+        try {
+          let res: Response | null = null;
+          try {
+            res = await fetch(`${base}/deck-wizard`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(useStream ? { ...fullPayload, stream: true } : fullPayload),
+              signal,
+            });
+          } catch (err) {
+            if (externalSignal?.aborted) throw err;
+            if (isTimedOut()) {
+              throw new DOMException(
+                'Tempo scaduto nella generazione AI. Riprova tra qualche secondo.',
+                'TimeoutError'
+              );
+            }
+            if (!localKey) {
+              throw new WizardStreamDropError(
+                'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
+              );
+            }
+            return null;
+          }
+
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && contentType.includes('text/event-stream')) {
+            try {
+              return await readSseWizardStream<T>(res, onProgress, signal, isTimedOut);
+            } catch (err) {
+              if (externalSignal?.aborted) throw err;
+              if (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+                throw err;
+              }
+              if (err instanceof WizardStreamDropError) throw err;
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/^RATE_LIMITED:|^EMAIL_NOT_VERIFIED:/.test(msg)) throw err;
+              // Mid-stream network drops (TypeError: network error / Load failed / ERR_HTTP2_PROTOCOL_ERROR)
+              if (
+                err instanceof TypeError ||
+                /network|load failed|failed to fetch|incomplete|chunked|stream|http2|connection/i.test(msg)
+              ) {
+                throw new WizardStreamDropError(
+                  'Connessione allo stream AI interrotta durante la generazione.'
+                );
+              }
+              throw err;
+            }
+          } else if (res.ok && contentType.includes('application/json')) {
+            const json = (await res.json().catch(() => null)) as { model?: string; result?: T } | null;
+            if (json?.result && typeof json.result === 'object') {
+              return { data: json.result, modelUsed: json.model || 'gemini-4-hydrogen' };
+            }
+            if (!localKey) {
+              throw new WizardStreamDropError('Risposta AI incompleta dal server. Riprova tra poco.');
+            }
+            return null;
+          } else if (res.status === 429) {
+            const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+            throw new Error(
+              `RATE_LIMITED: ${errJson?.message || 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.'}`
+            );
+          } else if (res.status === 403) {
+            const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+            if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
+              if (needsAuth && !refreshedAuthOnce) {
+                refreshedAuthOnce = true;
+                const fresh = await getCurrentAuthToken(true);
+                if (fresh && fresh !== token) {
+                  idToken = fresh;
+                  return await executeWorkerAttempt(useStream, fresh, workerTimeoutMs - (Date.now() - attemptStartedAt));
+                }
+              }
+              throw new Error(
+                'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per utilizzare l’AI Deck Builder.'
+              );
+            }
+            throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
+          } else if (res.status === 401) {
+            const errJson = contentType.includes('application/json')
+              ? await res.json().catch(() => ({}))
+              : {};
+            if (needsAuth && !refreshedAuthOnce && (!errJson?.error || errJson.error === 'UNAUTHORIZED')) {
+              refreshedAuthOnce = true;
+              const fresh = await getCurrentAuthToken(true);
+              if (fresh) {
+                idToken = fresh;
+                return await executeWorkerAttempt(useStream, fresh, workerTimeoutMs - (Date.now() - attemptStartedAt));
+              }
+            }
+            if (localKey) return null;
+            if (!errJson?.error || errJson.error === 'UNAUTHORIZED') {
+              throw new Error(
+                'Accedi con un account registrato e verificato per utilizzare l’AI Deck Builder.'
+              );
+            }
+            throw new Error(errJson?.message || 'Servizio AI non disponibile sul server.');
+          } else if (res.status === 503 && localKey) {
+            return null;
+          } else if (!localKey) {
+            const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+            if (res.status >= 500 && res.status <= 504) {
+              throw new WizardStreamDropError(
+                errJson?.message || `Servizio AI temporaneamente non disponibile (${res.status}).`
+              );
+            }
+            throw new Error(errJson?.message || `Servizio AI non disponibile (${res.status}).`);
+          }
+          return null;
+        } finally {
+          cleanup();
+        }
+      };
+
       try {
-        res = await fetch(`${base}/deck-wizard`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(fullPayload),
-          signal,
-        });
+        const first = await executeWorkerAttempt(wantSse, idToken, workerTimeoutMs);
+        if (first) return first;
       } catch (err) {
         if (externalSignal?.aborted) throw err;
-        if (isTimedOut()) {
-          throw new DOMException(
-            'Tempo scaduto nella generazione AI. Riprova tra qualche secondo.',
-            'TimeoutError'
-          );
-        }
-        if (!localKey) {
-          throw new Error(
-            'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
-          );
-        }
-      } finally {
-        cleanup();
-      }
-
-      if (res) {
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && contentType.includes('application/json')) {
-          const json = (await res.json().catch(() => null)) as { model?: string; result?: T } | null;
-          if (json?.result && typeof json.result === 'object') {
-            return { data: json.result, modelUsed: json.model || 'gemini-4-hydrogen' };
+        const remainingMs = workerTimeoutMs - (Date.now() - attemptStartedAt);
+        const canRetryTransport = err instanceof WizardStreamDropError && remainingMs > 20000;
+        if (canRetryTransport && wantSse) {
+          // Automatic resilient fallback from SSE to standard JSON on stream drop / proxy reset
+          onProgress?.('Riconnessione in modalità standard (JSON) in corso...');
+          await waitAbortableMs(500, externalSignal);
+          try {
+            const fallbackRes = await executeWorkerAttempt(false, idToken, workerTimeoutMs - (Date.now() - attemptStartedAt));
+            if (fallbackRes) return fallbackRes;
+          } catch (fallbackErr) {
+            if (externalSignal?.aborted) throw fallbackErr;
+            if (!localKey) {
+              throw new Error(
+                fallbackErr instanceof Error && fallbackErr.message
+                  ? fallbackErr.message
+                  : 'Impossibile completare la connessione al servizio AI. Riprova tra qualche secondo.'
+              );
+            }
           }
-          if (!localKey) {
-            throw new Error('Risposta AI incompleta dal server. Riprova tra poco.');
+        } else if (canRetryTransport && !wantSse) {
+          // Single retry with short backoff for transient network/502 drops on fast JSON modes
+          await waitAbortableMs(800, externalSignal);
+          try {
+            const retryRes = await executeWorkerAttempt(false, idToken, workerTimeoutMs - (Date.now() - attemptStartedAt));
+            if (retryRes) return retryRes;
+          } catch (retryErr) {
+            if (externalSignal?.aborted) throw retryErr;
+            if (!localKey) {
+              throw new Error(
+                retryErr instanceof Error && retryErr.message
+                  ? retryErr.message
+                  : 'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
+              );
+            }
           }
-        } else if (res.status === 429) {
-          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
-          throw new Error(
-            `RATE_LIMITED: ${errJson?.message || 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.'}`
-          );
-        } else if (res.status === 403) {
-          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
-          if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
-            throw new Error(
-              'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per utilizzare l’AI Deck Builder.'
-            );
-          }
-          throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
-        } else if ((res.status === 401 || res.status === 503) && localKey) {
-          // Fall through to in-memory test key below
-        } else if (res.status === 401) {
-          const errJson = contentType.includes('application/json')
-            ? await res.json().catch(() => ({}))
-            : {};
-          if (errJson?.error === 'UNAUTHORIZED') {
-            throw new Error(
-              'Accedi con un account registrato e verificato per utilizzare l’AI Deck Builder.'
-            );
-          }
-          throw new Error(
-            errJson?.message || 'Servizio AI non disponibile sul server.'
-          );
         } else if (!localKey) {
-          const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
-          throw new Error(errJson?.message || `Servizio AI non disponibile (${res.status}).`);
+          throw err;
         }
       }
     }
@@ -696,22 +961,26 @@ async function callWizardAi<T>(
     new Set([...(customModel ? [customModel] : []), ...DEFAULT_CLIENT_MODELS])
   );
   const { systemInstruction, userPrompt } = buildDirectClientPrompt(mode, payload);
-  const thinkingLevel = mode === 'generate' ? 'high' : mode === 'ideas' ? 'low' : 'medium';
-  const deadlineMs = Date.now() + (mode === 'generate' ? 105000 : 65000);
+  const requestedThinking = mode === 'generate' ? 'medium' : mode === 'ideas' ? 'low' : 'medium';
+  const deadlineMs = Date.now() + (mode === 'generate' ? 145000 : 75000);
 
   let sawRateLimit = false;
   let lastError = 'Errore durante la chiamata a Gemini API';
-  for (const model of models) {
+  for (let attemptIdx = 0; attemptIdx < models.length; attemptIdx++) {
+    const model = models[attemptIdx];
+    const isFallback = attemptIdx > 0;
     if (externalSignal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs < 3500) break;
+    const perAttemptCap = isFallback ? 45000 : mode === 'generate' ? 90000 : 45000;
     const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(
-      Math.min(mode === 'generate' ? 55000 : 38000, remainingMs),
+      Math.min(perAttemptCap, remainingMs),
       externalSignal
     );
-    const maxOutputTokens = model.startsWith('gemini-4-') ? 32768 : 16384;
+    const maxOutputTokens = 65536;
+    const thinkingLevel = resolveClientThinkingLevel(model, requestedThinking, isFallback);
     try {
       const res = await fetch(GEMINI_INTERACTIONS_URL, {
         method: 'POST',
@@ -763,14 +1032,28 @@ async function callWizardAi<T>(
         }
         throw new NonRetryableWizardError(apiMsg);
       }
-      const json = await res.json();
+      const json = (await res.json()) as { status?: string };
+      if (json?.status === 'incomplete') {
+        lastError = 'Risposta Gemini troncata per lunghezza eccessiva. Riprova tra qualche secondo.';
+        continue;
+      }
+      if (json?.status === 'failed') {
+        lastError = 'Generazione Gemini interrotta. Riprova tra qualche secondo.';
+        continue;
+      }
       const rawText = extractInteractionsJsonText(json);
       if (!rawText) continue;
       const cleaned = rawText
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```$/i, '')
         .trim();
-      const parsed = JSON.parse(cleaned) as T;
+      let parsed: T;
+      try {
+        parsed = JSON.parse(cleaned) as T;
+      } catch {
+        lastError = 'Risposta JSON non valida o incompleta da Gemini. Riprova tra qualche secondo.';
+        continue;
+      }
       if (!parsed || typeof parsed !== 'object') continue;
       return { data: parsed, modelUsed: model };
     } catch (err) {
@@ -778,7 +1061,7 @@ async function callWizardAi<T>(
       if (err instanceof NonRetryableWizardError) throw err;
       lastError = isTimedOut()
         ? 'Tempo scaduto nella risposta Gemini. Riprova tra qualche secondo.'
-        : (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
+        : (err as Error)?.message || 'Errore di comunicazione con Gemini API.';
     } finally {
       cleanup();
     }
@@ -834,7 +1117,7 @@ export async function requestWizardIdeas(params: {
     .map((i) => ({ name: (i.commanderName || '').trim() }))
     .filter((e) => e.name.length > 0);
   const lookup = entries.length
-    ? await resolveScryfallEntriesBatch(entries, { strict: true }).catch(() => null)
+    ? await resolveScryfallEntriesBatch(entries, { strict: true, signal: params.signal }).catch(() => null)
     : null;
 
   const ownedSet = new Set(params.collection.map((c) => normalizeCardName(c.name)));
@@ -920,7 +1203,10 @@ export async function requestWizardBlueprint(params: {
   let commanderName = params.commander?.name || data.commanderName || '';
 
   if (!commanderCard && commanderName) {
-    const lookup = await resolveScryfallEntriesBatch([{ name: commanderName }], { strict: true }).catch(() => null);
+    const lookup = await resolveScryfallEntriesBatch([{ name: commanderName }], {
+      strict: true,
+      signal: params.signal,
+    }).catch(() => null);
     const sc = lookup ? findResolvedCard({ name: commanderName }, lookup) : undefined;
     if (sc) {
       const candidate = scryfallToDeckCard(sc, 1, priceSettings);
@@ -1088,6 +1374,7 @@ export async function generateVerifiedAiDeck(params: {
         ? `${params.partnerCommander.manaCost || ''} [${params.partnerCommander.typeLine || ''}] — ${(params.partnerCommander.oracleText || '').replace(/\s+/g, ' ').slice(0, 440)}`
         : '',
     colors: params.colors,
+    enforceColorless,
     archetype: params.archetype,
     budgetTier: params.budgetTier,
     targetBracket: params.format === 'Commander' ? params.targetBracket : undefined,
@@ -1098,7 +1385,7 @@ export async function generateVerifiedAiDeck(params: {
     mustInclude: params.mustInclude.map((c) => c.name),
     notes: params.notes,
     vaultPool,
-  }, params.signal);
+  }, params.signal, params.onProgress);
 
   params.onProgress?.('Verifica di tutte le carte, legalità e prezzi su Scryfall...');
   const rawCards = Array.isArray(data?.cards) ? data.cards : [];
@@ -1115,7 +1402,21 @@ export async function generateVerifiedAiDeck(params: {
     entriesToResolve.push({ name: basicName });
   }
 
-  const lookup = await resolveScryfallEntriesBatch(entriesToResolve, { strict: true });
+  let lookup;
+  try {
+    lookup = await resolveScryfallEntriesBatch(entriesToResolve, { strict: true, signal: params.signal });
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    await waitAbortableMs(700, params.signal);
+    try {
+      lookup = await resolveScryfallEntriesBatch(entriesToResolve, { strict: true, signal: params.signal });
+    } catch (retryErr) {
+      if (params.signal?.aborted) throw retryErr;
+      throw new Error(
+        'Mazzo generato dall’AI, ma Scryfall è temporaneamente irraggiungibile per verificare le carte. Riprova tra qualche secondo.'
+      );
+    }
+  }
 
   // Only populate commander/partner slots on formats that actually have a Command Zone!
   // On 60/40-card formats, a selected "Carta Chiave / Build-Around" goes into mainboard instead.
@@ -1506,7 +1807,7 @@ export async function generateVerifiedAiDeck(params: {
               .filter(Boolean)
               .join(' ');
             try {
-              const res = await searchScryfall(query, { order: 'edhrec', page: 1 });
+              const res = await searchScryfall(query, { order: 'edhrec', page: 1, signal: params.signal });
               let addedCore = 0;
               const wantCore = Math.min(nonLandFillBudget, coreMissing);
               for (const sc of res.data || []) {
@@ -1540,6 +1841,7 @@ export async function generateVerifiedAiDeck(params: {
                 priceSettings,
                 page: 1,
                 limit: want + 6,
+                signal: params.signal,
                 synergyMode: true,
                 synergyProfile: liveProfile,
               }
@@ -1710,6 +2012,7 @@ export async function refineDraftDeckWithAi(params: {
       ? `${params.deck.partnerCommander.manaCost || ''} [${params.deck.partnerCommander.typeLine || ''}] — ${(params.deck.partnerCommander.oracleText || '').replace(/\s+/g, ' ').slice(0, 420)}`
       : '',
     colors,
+    enforceColorless,
     budgetTier: params.budgetTier,
     targetBracket: params.deck.format === 'Commander' ? params.targetBracket : undefined,
     synergySummary: synergyProfile.summaryIt,
@@ -1741,7 +2044,7 @@ export async function refineDraftDeckWithAi(params: {
     .map((r) => ({ name: cleanAiCardName(r.add) }))
     .filter((e) => e.name.length > 0);
   const lookup = addEntries.length
-    ? await resolveScryfallEntriesBatch(addEntries, { strict: true })
+    ? await resolveScryfallEntriesBatch(addEntries, { strict: true, signal: params.signal })
     : null;
 
   const knownGcSet = getKnownGameChangersSet();

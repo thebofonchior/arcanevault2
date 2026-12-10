@@ -9,7 +9,7 @@ import {
   isModalDfcLandHeuristic,
   normalizeCardName,
   parseColoredManaPips,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
 } from './mtgUtils';
 
 // ============================================================
@@ -38,10 +38,11 @@ function logChoose(n: number, k: number): number {
 
 export function hypergeomExact(N: number, K: number, n: number, k: number): number {
   if (!Number.isFinite(N) || !Number.isFinite(K) || !Number.isFinite(n) || !Number.isFinite(k)) return 0;
+  if (!Number.isInteger(k)) return 0;
   const sN = Math.min(MAX_FACTORIAL_N, Math.floor(N));
   const sK = Math.min(sN, Math.floor(K));
   const sn = Math.min(sN, Math.floor(n));
-  const sk = Math.floor(k);
+  const sk = k;
   if (sN <= 0 || sn < 0 || sK < 0 || sk < 0 || sk > sn || sk > sK || sn - sk > sN - sK) return 0;
   const logP = logChoose(sK, sk) + logChoose(sN - sK, sn - sk) - logChoose(sN, sn);
   return Math.max(0, Math.min(1, Math.exp(logP)));
@@ -135,13 +136,24 @@ function extractSingleCardColorIdentity(card: DeckCard): string[] {
   return ['W', 'U', 'B', 'R', 'G'].filter((x) => s.has(x));
 }
 
+function getFormatRule(format: DeckFormat | string): FormatRuleSpec {
+  return Object.hasOwn(FORMAT_RULES, format)
+    ? FORMAT_RULES[format as DeckFormat]
+    : FORMAT_RULES.Casual;
+}
+
 export function getDeckColorIdentity(deck: DeckRecord): string[] {
   if (deck.commander || deck.partnerCommander) {
     const s = new Set<string>();
-    const cmds = [
-      ...(deck.commander ? [deck.commander] : []),
-      ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-    ];
+    // In Oathbreaker, `partnerCommander` holds the Signature Spell which must conform to the Planeswalker's identity
+    // and never expands the deck's color identity.
+    const cmds =
+      deck.format === 'Oathbreaker'
+        ? [...(deck.commander ? [deck.commander] : [])]
+        : [
+            ...(deck.commander ? [deck.commander] : []),
+            ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+          ];
     for (const cmd of cmds) {
       for (const c of extractSingleCardColorIdentity(cmd)) {
         s.add(c);
@@ -174,8 +186,12 @@ const UNLIMITED_COPIES_NAMES = new Set([
   'cid, timeless artificer',
 ]);
 
-export function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleText'>, formatDefault: number): number {
+export function getCardMaxCopiesOverride(
+  card: Pick<DeckCard, 'name' | 'oracleText' | 'typeLine'>,
+  formatDefault: number
+): number {
   if (isBasicLandName(card.name)) return Infinity;
+  if (card.typeLine && /\bbasic\b[^—-]*\bland\b/i.test(card.typeLine.split('//')[0])) return Infinity;
   const norm = normalizeCardName(card.name);
   if (UNLIMITED_COPIES_NAMES.has(norm)) return Infinity;
   if (norm === 'seven dwarves') return 7;
@@ -194,10 +210,10 @@ export function getCardMaxCopiesOverride(card: Pick<DeckCard, 'name' | 'oracleTe
 }
 
 export function getMaxAllowedCopiesForCard(
-  card: Pick<DeckCard, 'name' | 'oracleText' | 'legalities'>,
+  card: Pick<DeckCard, 'name' | 'oracleText' | 'legalities' | 'typeLine'>,
   format: DeckFormat
 ): number {
-  const rule = FORMAT_RULES[format] || FORMAT_RULES.Casual;
+  const rule = getFormatRule(format);
   if (rule.scryfallKey && card.legalities?.[rule.scryfallKey] === 'restricted') {
     return 1;
   }
@@ -213,7 +229,7 @@ export interface CardLegalityIssue {
 }
 
 export function getCardLegalityIssues(card: DeckCard, deck: DeckRecord): CardLegalityIssue {
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const rule = getFormatRule(deck.format);
   let colorViolation = false;
 
   if (rule.requiresCommander && (deck.commander || deck.partnerCommander || deck.colorIdentity?.length)) {
@@ -249,8 +265,61 @@ export interface DeckValidationResult {
   warnings: string[];
 }
 
+function validatePartnerPairing(primary: DeckCard, partner: DeckCard, format: DeckFormat): string | null {
+  if (format === 'Oathbreaker') return null; // Signature Spell checked separately
+  const ot1 = (primary.oracleText || '').toLowerCase();
+  const ot2 = (partner.oracleText || '').toLowerCase();
+  const tl1 = (primary.typeLine || '').split('//')[0].toLowerCase();
+  const tl2 = (partner.typeLine || '').split('//')[0].toLowerCase();
+  // Unhydrated oracle text: avoid false positives when card text hasn't been synced yet
+  if (!ot1 || !ot2) return null;
+
+  // 1. Choose a Background + Legendary Enchantment — Background
+  const isBg1 = tl1.includes('background');
+  const isBg2 = tl2.includes('background');
+  if (isBg1 || isBg2) {
+    const creatureText = isBg2 ? ot1 : ot2;
+    if (creatureText.includes('choose a background')) return null;
+    return `"${primary.name}" non ha "Choose a Background" per essere abbinato a "${partner.name}".`;
+  }
+
+  // 2. Partner with <Name>
+  const norm1 = normalizeCardName(primary.name.split('//')[0]);
+  const norm2 = normalizeCardName(partner.name.split('//')[0]);
+  const pw1 = ot1.match(/\bpartner with ([^\n(]+)/);
+  const pw2 = ot2.match(/\bpartner with ([^\n(]+)/);
+  if (pw1 || pw2) {
+    const target1 = pw1 ? normalizeCardName(pw1[1].trim()) : '';
+    const target2 = pw2 ? normalizeCardName(pw2[1].trim()) : '';
+    if (target1 === norm2 && target2 === norm1) return null;
+    return `"${primary.name}" e "${partner.name}" non corrispondono come coppia "Partner with".`;
+  }
+
+  // 3. Generic Partner (Rule 702.124a: bare "Partner" keyword, not "Partner with" or "Partner—<tag>")
+  const hasGenericPartner = (t: string) =>
+    /(?:^|\n|, )partner(?:\s*\(|$|\r|\n)/m.test(t) && !/\bpartner with\b/.test(t) && !/\bpartner[—-]/.test(t);
+  if (hasGenericPartner(ot1) && hasGenericPartner(ot2)) return null;
+
+  // 4. Friends forever
+  if (/\bfriends forever\b/.test(ot1) && /\bfriends forever\b/.test(ot2)) return null;
+
+  // 5. Doctor's companion + Time Lord Doctor
+  const hasDocComp1 = /doctor['’]s companion/.test(ot1);
+  const hasDocComp2 = /doctor['’]s companion/.test(ot2);
+  const isDoctor1 = /\btime lord\b/.test(tl1) && /\bdoctor\b/.test(tl1);
+  const isDoctor2 = /\btime lord\b/.test(tl2) && /\bdoctor\b/.test(tl2);
+  if ((hasDocComp1 && isDoctor2) || (hasDocComp2 && isDoctor1)) return null;
+
+  // 6. Variant Partner—<Tag> (e.g., Partner—Character select, Partner—Survivors)
+  const var1 = ot1.match(/\bpartner[—-]([a-z0-9 ]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim();
+  const var2 = ot2.match(/\bpartner[—-]([a-z0-9 ]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim();
+  if (var1 && var2 && var1 === var2) return null;
+
+  return `La coppia "${primary.name}" + "${partner.name}" non possiede un'abilità Partner/Background compatibile in ${format}.`;
+}
+
 export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const rule = getFormatRule(deck.format);
   const errors: string[] = [];
   const warnings: string[] = [];
 
@@ -261,6 +330,9 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
 
   if (rule.requiresCommander && cmdCount === 0) {
     errors.push(`Manca il Comandante (richiesto in formato ${deck.format}).`);
+  }
+  if (deck.format === 'Oathbreaker' && deck.commander && !deck.partnerCommander) {
+    errors.push('Manca la Signature Spell (Istantaneo o Stregoneria richiesto in formato Oathbreaker).');
   }
   if (rule.requiresCommander) {
     const checkCommanderEligibility = (
@@ -300,6 +372,12 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     };
     checkCommanderEligibility(deck.commander, 'Comandante', false);
     checkCommanderEligibility(deck.partnerCommander, 'Partner', true);
+    if (deck.commander && deck.partnerCommander) {
+      const pairingError = validatePartnerPairing(deck.commander, deck.partnerCommander, deck.format);
+      if (pairingError) {
+        errors.push(pairingError);
+      }
+    }
   }
   if (rule.exactMain && mainCount !== rule.exactMain) {
     errors.push(`Mainboard ha ${mainCount} carte (richieste esattamente ${rule.exactMain} in ${deck.format}).`);
@@ -307,7 +385,18 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     errors.push(`Mainboard ha ${mainCount} carte (minimo ${rule.minMain} in ${deck.format}).`);
   }
   if (sideCount > rule.maxSideboard) {
-    warnings.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
+    const isSingleCommanderCompanion =
+      rule.requiresCommander &&
+      sideCount === 1 &&
+      (deck.sideboard || []).length === 1 &&
+      /\bcompanion\s*[—-]/i.test(deck.sideboard[0]?.oracleText || '');
+    if (!isSingleCommanderCompanion) {
+      if (!rule.requiresCommander && deck.format !== 'Casual') {
+        errors.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
+      } else {
+        warnings.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
+      }
+    }
   }
 
   const copyCounts = new Map<string, { name: string; qty: number; maxAllowed: number; restricted: boolean }>();
@@ -413,7 +502,7 @@ const EDHPL_CARD_OVERRIDES: Record<string, EdhplCardOverride> = {
   'prismatic vista': { producer: ['W', 'R', 'G', 'U', 'B'] },
   'fabled passage': { producer: ['W', 'R', 'G', 'U', 'B'] },
   'ash barrens': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
-  'krosan verge': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
+  'krosan verge': { producer: ['W', 'G', 'C'] },
   'myriad landscape': { producer: ['W', 'R', 'G', 'U', 'B', 'C'] },
   // Commander impact multipliers
   'vivi ornitier': { commanderImpact: 3 },
@@ -694,8 +783,16 @@ function getCardProducedColors(
     if (isLand) return true;
     if (/\b(instant|sorcery)\b/.test(rawType)) return false;
     if (!rawText) return true;
-    const hasDirectManaAdd = /\badd\s+(?:\{|one|two|three|x|\d+|an additional)/.test(rawText);
-    if (hasDirectManaAdd) return true;
+    // Exclude one-shot self-sac mana rocks (Lotus Petal) and creature-sac altars (Ashnod's/Phyrexian Altar)
+    // unless the permanent also has a repeatable tap/triggered mana ability.
+    const lines = rawText.split('\n').map((l) => l.trim()).filter(Boolean);
+    const hasRepeatableManaAdd = lines.some(
+      (line) =>
+        /\badd\s+(?:\{|one|two|three|x|\d+|an additional)/.test(line) &&
+        !/\bsacrifice\b[^:]*:\s*add\b/.test(line)
+    );
+    if (hasRepeatableManaAdd) return true;
+    if (lines.some((line) => /\bsacrifice\b[^:]*:\s*add\b/.test(line))) return false;
     // Treasure-only triggers without direct mana-add (e.g. Ragavan, Smothering Tithe) are NOT reliable fixing sources
     if (/treasure token/.test(rawText)) return false;
     return true;
@@ -705,9 +802,11 @@ function getCardProducedColors(
     return [];
   }
 
-  // Prefer official Scryfall produced_mana when present, filtered by deck identity so rainbow sources
-  // (Command Tower, Arcane Signet, Birds of Paradise) never inflate off-color percentages!
-  if (Array.isArray(c.producedMana)) {
+  // Prefer official Scryfall produced_mana when NON-EMPTY (filtered by deck identity so rainbow sources
+  // never inflate off-color percentages). When Scryfall omits produced_mana (mapped to `[]` for conditional
+  // producers like Exotic Orchard, Reflecting Pool, Nykthos, Cabal Coffers, or Capenna fetches), fall through
+  // to oracle-text analysis (which still returns `[]` for non-mana lands like Maze of Ith / Dark Depths).
+  if (Array.isArray(c.producedMana) && c.producedMana.length > 0) {
     const valid = c.producedMana.filter((x): x is 'W' | 'U' | 'B' | 'R' | 'G' | 'C' =>
       ['W', 'U', 'B', 'R', 'G', 'C'].includes(x)
     );
@@ -716,7 +815,7 @@ function getCardProducedColors(
         ? valid.filter((col) => col === 'C' || deckColors.has(col))
         : valid;
     const landText = rawText;
-    // Augment fetchlands (Capenna fetches with [], MH3 Landscapes / Panoramas with ['C']) with their fetched basic colors!
+    // Augment fetchlands (MH3 Landscapes / Panoramas with ['C']) with their fetched basic colors!
     const fetchedColors = isLand ? extractFetchedLandColors(landText) : [];
     if (fetchedColors.length > 0) {
       return Array.from(new Set([...filteredValid, ...fetchedColors]));
@@ -732,7 +831,10 @@ function getCardProducedColors(
 
   const isManaProducer =
     land ||
-    (/add \{/.test(text) || /add one mana of any/.test(text) || /add two mana of any/.test(text));
+    /add \{/.test(text) ||
+    /add one mana of any/.test(text) ||
+    /add two mana of any/.test(text) ||
+    /add [a-z0-9]+ mana of (?:any|the chosen|that) color/.test(text);
 
   if (!isManaProducer) return [];
 
@@ -741,8 +843,13 @@ function getCardProducedColors(
     text.includes('add two mana of any') ||
     text.includes('any color in your commander') ||
     text.includes('any color among') ||
+    text.includes('any type that a land') ||
+    (text.includes('add') && (text.includes('of the chosen color') || text.includes('mana of that color'))) ||
     norm === 'command tower' ||
     norm === 'exotic orchard' ||
+    norm === 'reflecting pool' ||
+    norm === 'nykthos, shrine to nyx' ||
+    norm === 'three tree city' ||
     norm === 'city of brass' ||
     norm === 'mana confluence' ||
     norm === 'path of ancestry' ||
@@ -913,11 +1020,14 @@ function getEffectiveCmc(c: DeckCard): number {
   const ov = getEdhplOverride(c.name);
   if (ov?.cmc !== undefined) return ov.cmc;
   // For Split cards (e.g. Wear // Tear), Scryfall's `cmc` is the sum of both halves,
-  // while players cast the cheaper half on curve.
+  // while players cast the cheaper half on curve — EXCEPT Aftermath splits (only front half is castable from hand).
   if (c.layout === 'split' && c.manaCost && c.manaCost.includes('//')) {
     const halves = c.manaCost.split('//').map((h) => h.trim()).filter(Boolean);
     if (halves.length === 2) {
-      return Math.min(computeManaCostMv(halves[0]), computeManaCostMv(halves[1]));
+      const isAftermath = /\baftermath\b/i.test(c.oracleText || '');
+      return isAftermath
+        ? computeManaCostMv(halves[0])
+        : Math.min(computeManaCostMv(halves[0]), computeManaCostMv(halves[1]));
     }
   }
   const n = Number(c.cmc ?? 0);
@@ -925,11 +1035,11 @@ function getEffectiveCmc(c: DeckCard): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function getPrimarySpellManaCost(c: Pick<DeckCard, 'manaCost' | 'layout'>): string {
+function getPrimarySpellManaCost(c: Pick<DeckCard, 'manaCost' | 'layout' | 'oracleText'>): string {
   const manaCost = c.manaCost || '';
   if (!manaCost.includes('//')) return manaCost;
   const halves = manaCost.split('//').map((h) => h.trim()).filter(Boolean);
-  if (halves.length === 2 && c.layout === 'split') {
+  if (halves.length === 2 && c.layout === 'split' && !/\baftermath\b/i.test(c.oracleText || '')) {
     return computeManaCostMv(halves[0]) <= computeManaCostMv(halves[1]) ? halves[0] : halves[1];
   }
   return halves[0] || manaCost;
@@ -937,10 +1047,11 @@ function getPrimarySpellManaCost(c: Pick<DeckCard, 'manaCost' | 'layout'>): stri
 
 function parseFrontFaceManaPips(
   manaCost?: string,
-  layout?: string
+  layout?: string,
+  oracleText?: string
 ): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
   if (!manaCost) return { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
-  const primary = getPrimarySpellManaCost({ manaCost, layout });
+  const primary = getPrimarySpellManaCost({ manaCost, layout, oracleText });
   return parseColoredManaPips(primary);
 }
 
@@ -1092,7 +1203,7 @@ export function computeDeckPlayabilityReport(
       impactByExactCmc.set(cmc, (impactByExactCmc.get(cmc) || 0) + imp * qty);
       impactCmcBucketMap.set(bucket, (impactCmcBucketMap.get(bucket) || 0) + imp * qty);
 
-      const pips = parseFrontFaceManaPips(c.manaCost, c.layout);
+      const pips = parseFrontFaceManaPips(c.manaCost, c.layout, c.oracleText);
       const hasPips = Object.values(pips).some((v) => v > 0);
       if (hasPips) {
         for (const k of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
@@ -1101,7 +1212,9 @@ export function computeDeckPlayabilityReport(
       } else if (!c.manaCost && c.colors?.length) {
         // Only fall back to c.colors when manaCost is absent (so {0} spells like Rograkh don't add phantom pips!)
         for (const col of c.colors) {
-          if (col in pipCounts) pipCounts[col as keyof typeof pipCounts] += qty;
+          if (col === 'W' || col === 'U' || col === 'B' || col === 'R' || col === 'G' || col === 'C') {
+            pipCounts[col] += qty;
+          }
         }
       }
 
@@ -1132,18 +1245,22 @@ export function computeDeckPlayabilityReport(
 
   const baseHand = onTheDraw ? 7 : 6;
   const Klands = Math.min(N, totalLandsInLibrary);
-  const prob3LandsByT3 = hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 3), 3) * 100;
-  const prob4LandsByT4 = hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 4), 4) * 100;
-  const probFloodOpening = hypergeomAtLeast(N, Klands, Math.min(N, 7), 5) * 100;
+  const prob3LandsByT3 = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 3), 3) * 100 : 0;
+  const prob4LandsByT4 = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 4), 4) * 100 : 0;
+  const probFloodOpening = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, 7), 5) * 100 : 0;
   const probScrewOpening =
-    (hypergeomExact(N, Klands, Math.min(N, 7), 0) +
-      hypergeomExact(N, Klands, Math.min(N, 7), 1)) *
-    100;
+    totalDeckCards > 0
+      ? (hypergeomExact(N, Klands, Math.min(N, 7), 0) +
+          hypergeomExact(N, Klands, Math.min(N, 7), 1)) *
+        100
+      : 0;
   const probKeepableOpening =
-    (hypergeomExact(N, Klands, Math.min(N, 7), 2) +
-      hypergeomExact(N, Klands, Math.min(N, 7), 3) +
-      hypergeomExact(N, Klands, Math.min(N, 7), 4)) *
-    100;
+    totalDeckCards > 0
+      ? (hypergeomExact(N, Klands, Math.min(N, 7), 2) +
+          hypergeomExact(N, Klands, Math.min(N, 7), 3) +
+          hypergeomExact(N, Klands, Math.min(N, 7), 4)) *
+        100
+      : 0;
 
   // Tipping Point (exact edhpowerlevel.com: first CMC where cumulative non-land impact > 65%)
   let cumImp = 0;
@@ -1181,7 +1298,7 @@ export function computeDeckPlayabilityReport(
     const land = isLandOrMdfcLand(c);
     const cmc = getEffectiveCmc(c);
     const primaryCost = getPrimarySpellManaCost(c);
-    const pips = parseFrontFaceManaPips(c.manaCost, c.layout);
+    const pips = parseFrontFaceManaPips(c.manaCost, c.layout, c.oracleText);
     const { strictPips, hybridGroups, requiredLandsCmcReduction } = parseCastabilityRequirements(primaryCost);
     const effectiveManaNeeded = Math.max(0, cmc - requiredLandsCmcReduction);
     // For Phyrexian spells (e.g. Dismember {1}{B/P}{B/P}), effective turn target reflects actual mana paid (T1, not T3)
@@ -1242,17 +1359,37 @@ export function computeDeckPlayabilityReport(
         const drawPoolN = !isCmd && N > 1 ? N - 1 : N;
         const drawPoolSeen = !isCmd && cardsSeen > 1 ? cardsSeen - 1 : cardsSeen;
 
-        const zeroManaSources = eligibleManaLands + (includeNonLandRamp ? eligibleZeroCmcNonLand : 0);
-        // Paid ramp (Llanowar Elves, Arcane Signet) cannot cast anything in a 0-land deck — gate by probability of >=1 bootstrap mana source!
+        const zeroManaSources = Math.min(
+          drawPoolN,
+          Math.max(0, Math.round(eligibleManaLands + (includeNonLandRamp ? eligibleZeroCmcNonLand : 0)))
+        );
+        // Paid ramp (Llanowar Elves, Arcane Signet) cannot cast anything without >=1 bootstrap mana source.
+        // Exact joint probability: P(L + R >= m ∧ L >= 1) = P(L + R >= m) - P(L = 0 ∧ R >= m),
+        // which is guaranteed strictly monotonic (>= P(L >= m)) and exact for multivariate hypergeometric draws.
         const usablePaidRamp =
-          includeNonLandRamp && zeroManaSources > 0 ? eligiblePaidNonLand : 0;
-        const totalManaK = Math.min(drawPoolN, Math.round(zeroManaSources + usablePaidRamp));
+          includeNonLandRamp && zeroManaSources > 0
+            ? Math.min(Math.max(0, drawPoolN - zeroManaSources), Math.max(0, Math.round(eligiblePaidNonLand)))
+            : 0;
+        const totalManaK = Math.min(drawPoolN, zeroManaSources + usablePaidRamp);
         let landProb =
           effectiveManaNeeded > 0 ? hypergeomAtLeast(drawPoolN, totalManaK, drawPoolSeen, effectiveManaNeeded) : 1;
         if (effectiveManaNeeded > 0 && usablePaidRamp > 0) {
-          const bootstrapSeen = Math.max(1, drawPoolSeen - 1);
-          const pBootstrap = hypergeomAtLeast(drawPoolN, Math.min(drawPoolN, zeroManaSources), bootstrapSeen, 1);
-          landProb *= pBootstrap;
+          const nonManaPool = Math.max(0, drawPoolN - zeroManaSources - usablePaidRamp);
+          const maxR = Math.min(usablePaidRamp, drawPoolSeen);
+          let pZeroBootstrapAndEnoughRamp = 0;
+          if (effectiveManaNeeded <= maxR) {
+            const denom = logChoose(drawPoolN, drawPoolSeen);
+            for (let r = effectiveManaNeeded; r <= maxR; r++) {
+              const rem = drawPoolSeen - r;
+              if (rem >= 0 && rem <= nonManaPool) {
+                const lp = logChoose(usablePaidRamp, r) + logChoose(nonManaPool, rem) - denom;
+                if (Number.isFinite(lp)) {
+                  pZeroBootstrapAndEnoughRamp += Math.exp(lp);
+                }
+              }
+            }
+          }
+          landProb = Math.max(0, Math.min(1, landProb - pZeroBootstrapAndEnoughRamp));
         }
         // If zero bootstrap sources exist, no paid non-land producer can produce colored mana either!
         if (zeroManaSources === 0) {
@@ -1553,6 +1690,7 @@ const MASS_LAND_DENIAL = new Set(
     'tectonic break', 'thoughts of ruin', 'worldfire', 'cataclysm',
     'contamination', 'hall of gemstone', 'harbinger of the seas', 'price of glory',
     'vorinclex, voice of hunger', 'boom // bust', 'desolation angel', 'death cloud', 'pox',
+    'winter moon', 'hokori, dust drinker', 'rising waters', 'mana breach', 'overburden', 'ward of bones',
   ].map(normalizeCardName)
 );
 
@@ -1633,7 +1771,10 @@ export function getKnownGameChangersSet(): Set<string> {
 let gcFetchPromise: Promise<Set<string>> | null = null;
 let gcFetchGen = 0;
 
-export async function fetchOfficialGameChangers(forceRefresh = false): Promise<Set<string>> {
+export async function fetchOfficialGameChangers(
+  forceRefresh = false,
+  signal?: AbortSignal
+): Promise<Set<string>> {
   if (liveGameChangers && !forceRefresh) return liveGameChangers;
   if (!gcFetchPromise || forceRefresh) {
     const myGen = ++gcFetchGen;
@@ -1644,9 +1785,10 @@ export async function fetchOfficialGameChangers(forceRefresh = false): Promise<S
         let fetchedAtLeastOnePage = false;
         let pages = 0;
         while (url && pages < 10) {
+          if (signal?.aborted) break;
           pages++;
           if (!url.startsWith('https://api.scryfall.com/')) break;
-          const timeout = createTimeoutSignal(12000);
+          const timeout = createTimeoutSignal(12000, signal);
           let res: Response;
           try {
             res = await fetch(url, { signal: timeout.signal });
@@ -1766,7 +1908,7 @@ export function evaluateCommanderBracket(
     if (
       MASS_LAND_DENIAL.has(norm) ||
       MASS_LAND_DENIAL.has(frontNorm) ||
-      /destroy all lands|each player sacrifices .* lands|lands don't untap during/.test(text)
+      /destroy all lands|each player sacrifices .{0,40} lands|lands don't untap during|can't untap more than one (?:nonbasic )?land/.test(text)
     ) {
       mldCards.push(card.name);
     }
@@ -1824,7 +1966,8 @@ export function evaluateCommanderBracket(
 
   let hasBracket2LiveCombo = false;
   let hasBannedMultiCardCombo = false;
-  let hasRuthlessMultiCardCombo = false;
+  let ruthlessMultiCardCount = 0;
+  let spicyMultiCardCount = 0;
   if (Array.isArray(liveCombos)) {
     for (const lc of liveCombos) {
       if (!Array.isArray(lc.cards) || lc.cards.length < 2) continue;
@@ -1834,7 +1977,8 @@ export function evaluateCommanderBracket(
       // Account for Spellbook bracket tags even on 3-card combos or 1-generic-requirement combos (e.g. Underworld Breach + LED + Brain Freeze)
       if (lc.cards.length > 2 || reqCount > 0) {
         if (code === 'B') hasBannedMultiCardCombo = true;
-        else if (code === 'R' && lc.cards.length <= 3 && reqCount <= 1) hasRuthlessMultiCardCombo = true;
+        else if (code === 'R' && lc.cards.length <= 3 && reqCount <= 1) ruthlessMultiCardCount++;
+        else if ((code === 'P' || code === 'S') && lc.cards.length <= 3 && reqCount <= 1) spicyMultiCardCount++;
         else if (code === 'C' || code === 'O' || code === 'P' || code === 'S') hasBracket2LiveCombo = true;
         continue;
       }
@@ -1881,7 +2025,9 @@ export function evaluateCommanderBracket(
         tier: finalTier,
         bracketLabel: finalBracketLabel,
         bracketTagName: finalBracketTagName,
-        url: sanitizeExternalUrl(lc.url) || sanitizeExternalUrl(existing?.url),
+        url:
+          sanitizeDomainHttpsUrl(lc.url, ['commanderspellbook.com']) ||
+          sanitizeDomainHttpsUrl(existing?.url, ['commanderspellbook.com']),
         source: 'spellbook',
       });
     }
@@ -1894,10 +2040,11 @@ export function evaluateCommanderBracket(
   const hasBannedCombo = hasBannedMultiCardCombo || twoCardCombos.some((c) => c.tier === 'banned');
   const hasBannedCards = bannedCards.length > 0;
   const hasCedhCombo = twoCardCombos.some((c) => c.tier === 'cedh');
+  const hasRuthlessMultiCardCombo = ruthlessMultiCardCount > 0;
   const hasEarlyCombo =
     hasRuthlessMultiCardCombo || twoCardCombos.some((c) => c.tier === 'early' || c.tier === 'cedh');
   const lateTwoCardCombos = twoCardCombos.filter((c) => c.tier === 'late');
-  const hasLateCombo = lateTwoCardCombos.length > 0;
+  const hasLateCombo = lateTwoCardCombos.length > 0 || spicyMultiCardCount > 0;
   const nonLands = allCards.filter((c) => !isLandOrMdfcLand(c));
   const nonLandTotalQty = nonLands.reduce((s, c) => s + Math.max(1, c.qty || 1), 0);
   const avgCmc =
@@ -1963,9 +2110,14 @@ export function evaluateCommanderBracket(
       downgradeTips.push('Mantieni al massimo 1 carta di turno extra per scendere a Bracket 3.');
     }
     if (hasEarlyCombo) {
-      const earlyCount = twoCardCombos.filter((c) => c.tier === 'early' || c.tier === 'cedh').length;
-      reasons.push(`Contiene ${earlyCount} combo a 2 carte veloci (early-game / Ruthless).`);
-      downgradeTips.push('Separa almeno un pezzo delle combo a 2 carte veloci per scendere a Bracket 3.');
+      const earlyTwoCardCount = twoCardCombos.filter((c) => c.tier === 'early' || c.tier === 'cedh').length;
+      if (earlyTwoCardCount > 0) {
+        reasons.push(`Contiene ${earlyTwoCardCount} combo a 2 carte veloci (early-game / Ruthless).`);
+      }
+      if (ruthlessMultiCardCount > 0) {
+        reasons.push(`Contiene ${ruthlessMultiCardCount} combo multi-carta veloci (Ruthless, Commander Spellbook).`);
+      }
+      downgradeTips.push('Separa almeno un pezzo delle combo veloci (Ruthless) per scendere a Bracket 3.');
     }
     if (tutors.length >= 5) {
       reasons.push(`Alta densità di tutori non-terra (${tutors.length}).`);
@@ -1984,8 +2136,13 @@ export function evaluateCommanderBracket(
       downgradeTips.push(`Togli ${gameChangers.join(', ')} per scendere a Bracket 2 (Core/Precon).`);
     }
     if (hasLateCombo) {
-      reasons.push(`${lateTwoCardCombos.length} combo a 2 carte da late-game (Powerful / Spicy).`);
-      downgradeTips.push('Rimuovi le combo a 2 carte per giocare comodamente a tavoli Bracket 2.');
+      if (lateTwoCardCombos.length > 0) {
+        reasons.push(`${lateTwoCardCombos.length} combo a 2 carte da late-game (Powerful / Spicy).`);
+      }
+      if (spicyMultiCardCount > 0) {
+        reasons.push(`${spicyMultiCardCount} combo multi-carta da late-game (Powerful / Spicy).`);
+      }
+      downgradeTips.push('Rimuovi le combo da chiusura rapida/late-game per giocare comodamente a tavoli Bracket 2.');
     }
     if (tutors.length >= 2) reasons.push(`${tutors.length} tutori non-terra presenti.`);
     if (extraTurnCards.length >= 1) reasons.push(`${extraTurnCards.length} carta turno extra senza catene.`);

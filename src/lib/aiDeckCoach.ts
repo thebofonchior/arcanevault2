@@ -207,6 +207,7 @@ export const GEMINI_API_REVISION = '2026-05-20';
 export const DEFAULT_CLIENT_GEMINI_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
 ] as const;
 
 function buildClientDeckReviewSchema(cutEnum: string[]) {
@@ -461,18 +462,29 @@ export function extractInteractionsJsonText(apiJson: unknown): string {
     outputs?: Array<{ type?: string; text?: string }>;
   };
   if (Array.isArray(obj.steps)) {
-    const texts: string[] = [];
-    for (const step of obj.steps) {
-      if (step?.type === 'model_output' && Array.isArray(step.content)) {
-        for (const item of step.content) {
-          if (item?.type === 'text' && typeof item.text === 'string') {
-            texts.push(item.text);
+    let endIdx = obj.steps.length - 1;
+    while (endIdx >= 0 && obj.steps[endIdx]?.type !== 'model_output') {
+      endIdx -= 1;
+    }
+    if (endIdx >= 0) {
+      let startIdx = endIdx;
+      while (startIdx > 0 && obj.steps[startIdx - 1]?.type === 'model_output') {
+        startIdx -= 1;
+      }
+      const texts: string[] = [];
+      for (let i = startIdx; i <= endIdx; i++) {
+        const step = obj.steps[i];
+        if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          for (const item of step.content) {
+            if (item?.type === 'text' && typeof item.text === 'string') {
+              texts.push(item.text);
+            }
           }
         }
       }
+      const joined = texts.join('').trim();
+      if (joined) return joined;
     }
-    const joined = texts.join('').trim();
-    if (joined) return joined;
   }
   if (Array.isArray(obj.outputs)) {
     const texts = obj.outputs
@@ -877,22 +889,26 @@ async function callGeminiDirectJson<T>(
   const models = Array.from(
     new Set([...(customModel ? [customModel] : []), ...DEFAULT_CLIENT_GEMINI_MODELS])
   );
-  const deadlineMs = Date.now() + 65000;
+  const deadlineMs = Date.now() + (thinkingLevel === 'high' ? 145000 : 75000);
 
   let sawRateLimit = false;
   let lastMessage = 'Impossibile contattare Gemini API';
 
-  for (const model of models) {
+  for (let attemptIdx = 0; attemptIdx < models.length; attemptIdx++) {
+    const model = models[attemptIdx];
+    const isFallback = attemptIdx > 0;
     if (externalSignal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs < 3500) break;
+    const perAttemptCap = isFallback ? 45000 : thinkingLevel === 'high' ? 90000 : 45000;
     const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(
-      Math.min(40000, remainingMs),
+      Math.min(perAttemptCap, remainingMs),
       externalSignal
     );
-    const maxOutputTokens = model.startsWith('gemini-4-') ? 32768 : 16384;
+    const maxOutputTokens = 65536;
+    const safeThinking = isFallback && thinkingLevel === 'high' ? 'medium' : thinkingLevel;
 
     try {
       const res = await fetch(GEMINI_INTERACTIONS_URL, {
@@ -914,7 +930,7 @@ async function callGeminiDirectJson<T>(
             schema: responseSchema,
           },
           generation_config: {
-            thinking_level: thinkingLevel,
+            thinking_level: safeThinking,
             max_output_tokens: maxOutputTokens,
           },
         }),
@@ -942,7 +958,15 @@ async function callGeminiDirectJson<T>(
         throw new NonRetryableGeminiError(lastMessage || 'Errore durante la comunicazione con Gemini API.');
       }
 
-      const data = await res.json();
+      const data = (await res.json()) as { status?: string };
+      if (data?.status === 'incomplete') {
+        lastMessage = 'Risposta Gemini troncata per lunghezza eccessiva. Riprova tra qualche secondo.';
+        continue;
+      }
+      if (data?.status === 'failed') {
+        lastMessage = 'Generazione Gemini interrotta. Riprova tra qualche secondo.';
+        continue;
+      }
       const rawText = extractInteractionsJsonText(data);
       if (!rawText) continue;
 
@@ -950,7 +974,13 @@ async function callGeminiDirectJson<T>(
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```$/i, '')
         .trim();
-      const parsed = JSON.parse(cleaned) as T;
+      let parsed: T;
+      try {
+        parsed = JSON.parse(cleaned) as T;
+      } catch {
+        lastMessage = 'Risposta JSON non valida o incompleta da Gemini. Riprova tra qualche secondo.';
+        continue;
+      }
       if (!parsed || typeof parsed !== 'object') continue;
       return { model, data: parsed };
     } catch (err) {
@@ -958,7 +988,7 @@ async function callGeminiDirectJson<T>(
       if (err instanceof NonRetryableGeminiError) throw err;
       lastMessage = isTimedOut()
         ? 'Tempo scaduto nella risposta Gemini. Riprova tra qualche secondo.'
-        : (err as Error)?.message || 'Timeout o risposta JSON non valida da Gemini';
+        : (err as Error)?.message || 'Errore di comunicazione con Gemini API.';
     } finally {
       cleanup();
     }
@@ -1814,53 +1844,87 @@ export async function runAiDeckReview(
   // Prefer protected backend proxy if configured; in-memory key is only for dev/tests
   if (status.workerConfigured) {
     const needsAuth = Boolean(status.workerRequiresAuth);
-    const idToken = needsAuth ? await getCurrentAuthToken() : null;
+    let idToken = needsAuth ? await getCurrentAuthToken(false) : null;
     if (needsAuth && !idToken && !localKey) {
       throw new Error('Accedi con un account registrato e verificato per utilizzare il Deck Coach AI.');
     }
     if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
-      const useStream = Boolean(options.onProgress && status.capabilities?.stream !== false);
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
-      };
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      const wantStream = Boolean(options.onProgress && status.capabilities?.stream !== false);
+      const timeoutMs = (options.analysisMode || 'fast') === 'deep' ? 160000 : 80000;
+      const startedAt = Date.now();
+      let refreshedAuthOnce = false;
 
-      const timeoutMs = (options.analysisMode || 'fast') === 'deep' ? 120000 : 75000;
-      const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(timeoutMs, options.signal);
-      try {
-        let res: Response | null = null;
+      const executeReviewAttempt = async (
+        useStream: boolean,
+        token: string | null,
+        remainingMs: number
+      ): Promise<{ ok: true; review: RawAiReview; model: string; meta?: AiReviewMeta } | { ok: false; retryableStreamDrop: boolean; error?: Error }> => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(
+          Math.max(15000, remainingMs),
+          options.signal
+        );
         try {
-          res = await fetch(`${base}/deck-review`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(useStream ? { ...payload, stream: true } : payload),
-            signal,
-          });
-        } catch (err) {
-          if (options.signal?.aborted) throw err;
-          if (isTimedOut()) {
-            throw new DOMException(
-              'Tempo scaduto nella risposta AI. Riprova tra qualche secondo.',
-              'TimeoutError'
-            );
+          let res: Response | null = null;
+          try {
+            res = await fetch(`${base}/deck-review`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(useStream ? { ...payload, stream: true } : payload),
+              signal,
+            });
+          } catch (err) {
+            if (options.signal?.aborted) throw err;
+            if (isTimedOut()) {
+              throw new DOMException(
+                'Tempo scaduto nella risposta AI. Riprova tra qualche secondo.',
+                'TimeoutError'
+              );
+            }
+            return {
+              ok: false,
+              retryableStreamDrop: true,
+              error: new Error(
+                'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
+              ),
+            };
           }
-          if (!localKey) {
-            throw new Error(
-              'Impossibile raggiungere il servizio AI. Controlla la connessione internet e riprova tra poco.'
-            );
-          }
-        }
 
-        if (res) {
           const contentType = (res.headers.get('content-type') || '').toLowerCase();
           if (res.ok && contentType.includes('text/event-stream')) {
-            const streamed = await readSseReviewStream(res, options.onProgress, signal, isTimedOut);
-            rawReview = streamed.review;
-            modelUsed = streamed.model || modelUsed;
-            reviewMeta = streamed.meta;
-            source = 'worker';
+            try {
+              const streamed = await readSseReviewStream(res, options.onProgress, signal, isTimedOut);
+              return {
+                ok: true,
+                review: streamed.review,
+                model: streamed.model || modelUsed,
+                meta: streamed.meta,
+              };
+            } catch (err) {
+              if (options.signal?.aborted) throw err;
+              if (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+                throw err;
+              }
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/^RATE_LIMITED:|^EMAIL_NOT_VERIFIED:/.test(msg)) throw err;
+              if (
+                err instanceof TypeError ||
+                /network|load failed|failed to fetch|incomplete|incompleta|chunked|stream|http2|connection/i.test(msg)
+              ) {
+                return {
+                  ok: false,
+                  retryableStreamDrop: true,
+                  error: new Error('Connessione allo stream AI interrotta. Riprova tra qualche secondo.'),
+                };
+              }
+              throw err;
+            }
           } else if (res.ok && contentType.includes('application/json')) {
             const json = (await res.json().catch(() => null)) as {
               model?: string;
@@ -1868,13 +1932,18 @@ export async function runAiDeckReview(
               meta?: AiReviewMeta;
             } | null;
             if (json?.review && typeof json.review === 'object') {
-              rawReview = json.review;
-              modelUsed = json.model || modelUsed;
-              reviewMeta = json.meta;
-              source = 'worker';
-            } else if (!localKey) {
-              throw new Error('Risposta non valida dal servizio AI. Riprova tra qualche secondo.');
+              return {
+                ok: true,
+                review: json.review,
+                model: json.model || modelUsed,
+                meta: json.meta,
+              };
             }
+            return {
+              ok: false,
+              retryableStreamDrop: true,
+              error: new Error('Risposta non valida dal servizio AI. Riprova tra qualche secondo.'),
+            };
           } else if (res.status === 429) {
             const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
             throw new Error(
@@ -1883,24 +1952,73 @@ export async function runAiDeckReview(
           } else {
             const errJson = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
             if (res.status === 403 && errJson?.error === 'EMAIL_NOT_VERIFIED') {
+              if (needsAuth && !refreshedAuthOnce) {
+                refreshedAuthOnce = true;
+                const fresh = await getCurrentAuthToken(true);
+                if (fresh && fresh !== token) {
+                  idToken = fresh;
+                  return await executeReviewAttempt(useStream, fresh, timeoutMs - (Date.now() - startedAt));
+                }
+              }
               throw new Error(
                 'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
               );
             }
             const isFirebaseAuthError = res.status === 401 && (!errJson?.error || errJson.error === 'UNAUTHORIZED');
+            if (isFirebaseAuthError && needsAuth && !refreshedAuthOnce) {
+              refreshedAuthOnce = true;
+              const fresh = await getCurrentAuthToken(true);
+              if (fresh) {
+                idToken = fresh;
+                return await executeReviewAttempt(useStream, fresh, timeoutMs - (Date.now() - startedAt));
+              }
+            }
             if ((isFirebaseAuthError || res.status === 503) && localKey) {
-              // Fall through to in-memory test key below
+              return { ok: false, retryableStreamDrop: false };
             } else if (isFirebaseAuthError) {
               throw new Error(
                 'Accedi con un account registrato e verificato per utilizzare il Deck Coach AI.'
               );
+            } else if (res.status >= 500 && res.status <= 504) {
+              return {
+                ok: false,
+                retryableStreamDrop: true,
+                error: new Error(errJson?.message || `Servizio AI temporaneamente non disponibile (${res.status}).`),
+              };
             } else if (!localKey) {
               throw new Error(errJson?.message || `Servizio AI non disponibile (${res.status}).`);
             }
+            return { ok: false, retryableStreamDrop: false };
           }
+        } finally {
+          cleanup();
         }
-      } finally {
-        cleanup();
+      };
+
+      const first = await executeReviewAttempt(wantStream, idToken, timeoutMs);
+      if (first.ok) {
+        rawReview = first.review;
+        modelUsed = first.model;
+        reviewMeta = first.meta;
+        source = 'worker';
+      } else if (first.retryableStreamDrop && timeoutMs - (Date.now() - startedAt) > 20000) {
+        if (wantStream) {
+          options.onProgress?.({
+            stage: 'reasoning',
+            message: 'Riconnessione in modalità standard (JSON)...',
+          });
+        }
+        const retry = await executeReviewAttempt(false, idToken, timeoutMs - (Date.now() - startedAt));
+        if (retry.ok) {
+          rawReview = retry.review;
+          modelUsed = retry.model;
+          reviewMeta = retry.meta;
+          source = 'worker';
+        } else if (!localKey && retry.error) {
+          throw retry.error;
+        }
+      } else if (!localKey && first.error) {
+        throw first.error;
       }
     }
   }
@@ -2024,76 +2142,98 @@ export async function rerollSingleAiSwap(params: {
 
   if (status.workerConfigured) {
     const needsAuth = Boolean(status.workerRequiresAuth);
-    const idToken = needsAuth ? await getCurrentAuthToken() : null;
+    let idToken = needsAuth ? await getCurrentAuthToken(false) : null;
     if (needsAuth && !idToken && !localKey) {
       throw new Error('Accedi con un account registrato e verificato per rigenerare uno swap AI.');
     }
     if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      };
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
-      const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(80000, params.options.signal);
-      try {
-        let res: Response | null = null;
+      let refreshedOnce = false;
+      const runRerollFetch = async (token: string | null): Promise<void> => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(80000, params.options.signal);
         try {
-          res = await fetch(`${base}/swap-reroll`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(fullPayload),
-            signal,
-          });
-        } catch (err) {
-          if (params.options.signal?.aborted) throw err;
-          if (isTimedOut()) {
-            throw new DOMException(
-              'Tempo scaduto durante la rigenerazione dello swap AI. Riprova tra poco.',
-              'TimeoutError'
-            );
-          }
-          if (!localKey) {
-            throw new Error('Impossibile raggiungere il servizio AI. Controlla la connessione e riprova.');
-          }
-        }
-        if (res) {
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (res.ok && ct.includes('application/json')) {
-            const json = (await res.json().catch(() => null)) as {
-              model?: string;
-              swap?: RawAiSwap | null;
-              note?: string;
-            } | null;
-            if (json && 'swap' in json) {
-              workerHandledReroll = true;
-              rawSwap = json.swap || null;
-              note = json.note || '';
-              modelUsed = json.model || modelUsed;
-            }
-          } else if (res.status === 429) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            throw new Error(`RATE_LIMITED: ${errJson?.message || 'Quota AI raggiunta.'}`);
-          } else if (res.status === 403) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
-              throw new Error(
-                'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
+          let res: Response | null = null;
+          try {
+            res = await fetch(`${base}/swap-reroll`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(fullPayload),
+              signal,
+            });
+          } catch (err) {
+            if (params.options.signal?.aborted) throw err;
+            if (isTimedOut()) {
+              throw new DOMException(
+                'Tempo scaduto durante la rigenerazione dello swap AI. Riprova tra poco.',
+                'TimeoutError'
               );
             }
             if (!localKey) {
-              throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
+              throw new Error('Impossibile raggiungere il servizio AI. Controlla la connessione e riprova.');
             }
-          } else if (res.status === 401 && !localKey) {
-            throw new Error('Accedi con un account registrato e verificato per rigenerare uno swap AI.');
-          } else if (!localKey) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            throw new Error(errJson?.message || `Errore rigenerazione swap (${res.status}).`);
           }
+          if (res) {
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (res.ok && ct.includes('application/json')) {
+              const json = (await res.json().catch(() => null)) as {
+                model?: string;
+                swap?: RawAiSwap | null;
+                note?: string;
+              } | null;
+              if (json && 'swap' in json) {
+                workerHandledReroll = true;
+                rawSwap = json.swap || null;
+                note = json.note || '';
+                modelUsed = json.model || modelUsed;
+              }
+            } else if (res.status === 429) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              throw new Error(`RATE_LIMITED: ${errJson?.message || 'Quota AI raggiunta.'}`);
+            } else if (res.status === 403) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
+                if (needsAuth && !refreshedOnce) {
+                  refreshedOnce = true;
+                  const fresh = await getCurrentAuthToken(true);
+                  if (fresh && fresh !== token) {
+                    idToken = fresh;
+                    return await runRerollFetch(fresh);
+                  }
+                }
+                throw new Error(
+                  'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
+                );
+              }
+              if (!localKey) {
+                throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
+              }
+            } else if (res.status === 401) {
+              if (needsAuth && !refreshedOnce) {
+                refreshedOnce = true;
+                const fresh = await getCurrentAuthToken(true);
+                if (fresh) {
+                  idToken = fresh;
+                  return await runRerollFetch(fresh);
+                }
+              }
+              if (!localKey) {
+                throw new Error('Accedi con un account registrato e verificato per rigenerare uno swap AI.');
+              }
+            } else if (!localKey) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              throw new Error(errJson?.message || `Errore rigenerazione swap (${res.status}).`);
+            }
+          }
+        } finally {
+          cleanup();
         }
-      } finally {
-        cleanup();
-      }
+      };
+      await runRerollFetch(idToken);
     }
   }
 
@@ -2227,80 +2367,107 @@ export async function askAiDeckFollowup(params: {
 
   if (status.workerConfigured) {
     const needsAuth = Boolean(status.workerRequiresAuth);
-    const idToken = needsAuth ? await getCurrentAuthToken() : null;
+    let idToken = needsAuth ? await getCurrentAuthToken(false) : null;
     if (needsAuth && !idToken && !localKey) {
       throw new Error('Accedi con un account registrato e verificato per chiedere al Deck Coach AI.');
     }
     if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      };
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
-      const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(55000, params.options.signal);
-      try {
-        let res: Response | null = null;
+      let refreshedOnce = false;
+      const runFollowupFetch = async (
+        token: string | null
+      ): Promise<{ answer: string; suggestedCards: Array<{ name: string; note: string }>; modelUsed: string } | null> => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(55000, params.options.signal);
         try {
-          res = await fetch(`${base}/deck-followup`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(fullPayload),
-            signal,
-          });
-        } catch (err) {
-          if (params.options.signal?.aborted) throw err;
-          if (isTimedOut()) {
-            throw new DOMException(
-              'Tempo scaduto nella risposta del Coach AI. Riprova tra poco.',
-              'TimeoutError'
-            );
-          }
-          if (!localKey) {
-            throw new Error('Impossibile raggiungere il servizio AI. Controlla la connessione e riprova.');
-          }
-        }
-        if (res) {
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (res.ok && ct.includes('application/json')) {
-            const json = (await res.json().catch(() => null)) as {
-              model?: string;
-              answer?: string;
-              suggestedCards?: Array<{ name: string; note: string }>;
-            } | null;
-            if (json && typeof json.answer === 'string') {
-              const verifiedSuggested = await verifySuggestedCards(
-                Array.isArray(json.suggestedCards) ? json.suggestedCards : []
-              );
-              return {
-                answer: json.answer,
-                suggestedCards: verifiedSuggested,
-                modelUsed: json.model || 'gemini-4-hydrogen',
-              };
-            }
-          } else if (res.status === 429) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            throw new Error(`RATE_LIMITED: ${errJson?.message || 'Quota AI raggiunta.'}`);
-          } else if (res.status === 403) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
-              throw new Error(
-                'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
+          let res: Response | null = null;
+          try {
+            res = await fetch(`${base}/deck-followup`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(fullPayload),
+              signal,
+            });
+          } catch (err) {
+            if (params.options.signal?.aborted) throw err;
+            if (isTimedOut()) {
+              throw new DOMException(
+                'Tempo scaduto nella risposta del Coach AI. Riprova tra poco.',
+                'TimeoutError'
               );
             }
             if (!localKey) {
-              throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
+              throw new Error('Impossibile raggiungere il servizio AI. Controlla la connessione e riprova.');
             }
-          } else if (res.status === 401 && !localKey) {
-            throw new Error('Accedi con un account registrato e verificato per chiedere al Deck Coach AI.');
-          } else if (!localKey) {
-            const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-            throw new Error(errJson?.message || `Errore risposta Coach AI (${res.status}).`);
+            return null;
           }
+          if (res) {
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (res.ok && ct.includes('application/json')) {
+              const json = (await res.json().catch(() => null)) as {
+                model?: string;
+                answer?: string;
+                suggestedCards?: Array<{ name: string; note: string }>;
+              } | null;
+              if (json && typeof json.answer === 'string') {
+                const verifiedSuggested = await verifySuggestedCards(
+                  Array.isArray(json.suggestedCards) ? json.suggestedCards : []
+                );
+                return {
+                  answer: json.answer,
+                  suggestedCards: verifiedSuggested,
+                  modelUsed: json.model || 'gemini-4-hydrogen',
+                };
+              }
+            } else if (res.status === 429) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              throw new Error(`RATE_LIMITED: ${errJson?.message || 'Quota AI raggiunta.'}`);
+            } else if (res.status === 403) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              if (errJson?.error === 'EMAIL_NOT_VERIFIED') {
+                if (needsAuth && !refreshedOnce) {
+                  refreshedOnce = true;
+                  const fresh = await getCurrentAuthToken(true);
+                  if (fresh && fresh !== token) {
+                    idToken = fresh;
+                    return await runFollowupFetch(fresh);
+                  }
+                }
+                throw new Error(
+                  'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
+                );
+              }
+              if (!localKey) {
+                throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
+              }
+            } else if (res.status === 401) {
+              if (needsAuth && !refreshedOnce) {
+                refreshedOnce = true;
+                const fresh = await getCurrentAuthToken(true);
+                if (fresh) {
+                  idToken = fresh;
+                  return await runFollowupFetch(fresh);
+                }
+              }
+              if (!localKey) {
+                throw new Error('Accedi con un account registrato e verificato per chiedere al Deck Coach AI.');
+              }
+            } else if (!localKey) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              throw new Error(errJson?.message || `Errore risposta Coach AI (${res.status}).`);
+            }
+          }
+          return null;
+        } finally {
+          cleanup();
         }
-      } finally {
-        cleanup();
-      }
+      };
+      const followupRes = await runFollowupFetch(idToken);
+      if (followupRes) return followupRes;
     }
   }
 

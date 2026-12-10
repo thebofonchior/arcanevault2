@@ -852,16 +852,18 @@ export const StatsPage: React.FC = () => {
         </div>
       </section>
 
-      <CardDetailModal card={inspectCard} onClose={() => setInspectCardId(null)} />
-      <ConfirmModal
-        open={confirmTradeOpen}
-        title="Conferma Applicazione Scambio"
-        message={`Applicare lo scambio? Cederai ${liveGivenRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(givenTotal)}) e riceverai ${receivedRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(receivedTotal)}).`}
-        confirmLabel="Applica Scambio"
-        danger={false}
-        onConfirm={handleApplyTrade}
-        onCancel={() => setConfirmTradeOpen(false)}
-      />
+      {inspectCard && <CardDetailModal card={inspectCard} onClose={() => setInspectCardId(null)} />}
+      {confirmTradeOpen && (
+        <ConfirmModal
+          open={true}
+          title="Conferma Applicazione Scambio"
+          message={`Applicare lo scambio? Cederai ${liveGivenRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(givenTotal)}) e riceverai ${receivedRows.reduce((s, r) => s + r.qty, 0)} carte (${formatEur(receivedTotal)}).`}
+          confirmLabel="Applica Scambio"
+          danger={false}
+          onConfirm={handleApplyTrade}
+          onCancel={() => setConfirmTradeOpen(false)}
+        />
+      )}
     </div>
   );
 };

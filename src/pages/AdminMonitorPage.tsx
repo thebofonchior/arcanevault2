@@ -38,6 +38,7 @@ import {
   subscribeAllUserPresence,
 } from '../lib/activityTracker';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { sanitizeDomainHttpsUrl } from '../lib/mtgUtils';
 import type {
   ActivityCategory,
   ActivityLogRecord,
@@ -776,6 +777,7 @@ export const AdminMonitorPage: React.FC = () => {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {filteredActiveUsers.map((u) => {
                   const isSelected = selectedUid === u.uid;
+                  const safeAvatarUrl = sanitizeDomainHttpsUrl(u.photoUrl, ['googleusercontent.com']);
                   return (
                     <article
                       key={u.uid}
@@ -790,9 +792,9 @@ export const AdminMonitorPage: React.FC = () => {
                       {/* Top row: identity + status */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          {u.photoUrl && !brokenAvatarUids.has(u.uid) ? (
+                          {safeAvatarUrl && !brokenAvatarUids.has(u.uid) ? (
                             <img
-                              src={u.photoUrl}
+                              src={safeAvatarUrl}
                               alt={u.displayName}
                               referrerPolicy="no-referrer"
                               onError={() =>

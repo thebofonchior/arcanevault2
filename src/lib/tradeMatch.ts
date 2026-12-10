@@ -36,18 +36,27 @@ export const ALLOWED_FRIEND_FORMATS: DeckFormat[] = [
 ];
 
 export function generateFriendCode(): string {
-  const bytes = new Uint8Array(8);
-  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
+  const len = FRIEND_CODE_ALPHABET.length;
+  const maxUnbiased = Math.floor(256 / len) * len; // Rejection sampling threshold eliminates modulo bias
+  const chars: string[] = [];
+  const hasCrypto =
+    typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function';
+  while (chars.length < 8) {
+    const buf = new Uint8Array(16);
+    if (hasCrypto) {
+      globalThis.crypto.getRandomValues(buf);
+    } else {
+      for (let i = 0; i < buf.length; i++) {
+        buf[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    for (let i = 0; i < buf.length && chars.length < 8; i++) {
+      if (buf[i] < maxUnbiased) {
+        chars.push(FRIEND_CODE_ALPHABET[buf[i] % len]);
+      }
     }
   }
-  let raw = '';
-  for (let i = 0; i < 8; i++) {
-    raw += FRIEND_CODE_ALPHABET[bytes[i] % FRIEND_CODE_ALPHABET.length];
-  }
+  const raw = chars.join('');
   return `AV-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
 }
 
@@ -116,35 +125,38 @@ export function parseInviteCodeFromSearch(search: string): string | null {
 const PENDING_INVITE_TTL_MS = 30 * 60 * 1000;
 
 export function readPendingFriendInvite(): string | null {
+  const parseStoredInvite = (raw: string | null, storage: Storage | null): string | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { code?: string; savedAt?: number };
+      if (parsed?.savedAt && Date.now() - parsed.savedAt > PENDING_INVITE_TTL_MS) {
+        try {
+          storage?.removeItem(PENDING_INVITE_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+        return null;
+      }
+      if (parsed?.code && isValidFriendCode(parsed.code)) {
+        return normalizeFriendCode(parsed.code);
+      }
+    } catch {
+      if (isValidFriendCode(raw)) return normalizeFriendCode(raw);
+    }
+    return null;
+  };
   try {
     if (typeof sessionStorage !== 'undefined') {
-      const ss = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY);
-      if (ss && isValidFriendCode(ss)) return normalizeFriendCode(ss);
+      const code = parseStoredInvite(sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY), sessionStorage);
+      if (code) return code;
     }
   } catch {
     // ignore
   }
   try {
     if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(PENDING_INVITE_STORAGE_KEY);
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as { code?: string; savedAt?: number };
-          if (parsed?.savedAt && Date.now() - parsed.savedAt > PENDING_INVITE_TTL_MS) {
-            try {
-              localStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
-            } catch {
-              // ignore
-            }
-            return null;
-          }
-          if (parsed?.code && isValidFriendCode(parsed.code)) {
-            return normalizeFriendCode(parsed.code);
-          }
-        } catch {
-          if (isValidFriendCode(raw)) return normalizeFriendCode(raw);
-        }
-      }
+      const code = parseStoredInvite(localStorage.getItem(PENDING_INVITE_STORAGE_KEY), localStorage);
+      if (code) return code;
     }
   } catch {
     // ignore
@@ -203,10 +215,21 @@ export function buildTradeBinderPayload(
   albums: Album[],
   tradeBinderAlbumId = 'album_trades'
 ): FriendTradeBinderPayload {
-  const { albumId: effectiveAlbumId, albumName } = resolveEffectiveTradeBinderAlbumId(
-    albums,
-    tradeBinderAlbumId
-  );
+  // Privacy fail-closed: if the user has albums defined and the configured tradeBinderAlbumId
+  // no longer exists, NEVER silently fall back to albums[0] (`album_main`, private collection)!
+  const explicitAlbum = albums.find((a) => a.id === tradeBinderAlbumId);
+  if (albums.length > 0 && !explicitAlbum) {
+    return {
+      ownerUid,
+      albumName: 'Trade Binder',
+      items: [],
+      totalCopies: 0,
+      truncated: false,
+      updatedAt: Date.now(),
+    };
+  }
+  const effectiveAlbumId = explicitAlbum?.id || tradeBinderAlbumId || 'album_trades';
+  const albumName = (explicitAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
 
   const matching = collection
     .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
@@ -366,9 +389,28 @@ export function buildDecksIndexPayload(
     );
     const safeCover = sanitizeScryfallImageUrl(d.coverImage || d.commander?.image || d.mainboard?.[0]?.image);
     const safeCmdImg = sanitizeScryfallImageUrl(d.commander?.image);
-    const dedupColors = Array.isArray(d.colorIdentity)
-      ? Array.from(new Set(d.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c)))).slice(0, 5)
-      : undefined;
+    let dedupColors =
+      Array.isArray(d.colorIdentity) && d.colorIdentity.length > 0
+        ? Array.from(new Set(d.colorIdentity.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c)))).slice(0, 5)
+        : undefined;
+    if (!dedupColors || dedupColors.length === 0) {
+      const derived = new Set<string>();
+      const sources =
+        d.commander || d.partnerCommander
+          ? [
+              ...(d.commander ? [d.commander] : []),
+              ...(d.format !== 'Oathbreaker' && d.partnerCommander ? [d.partnerCommander] : []),
+            ]
+          : d.mainboard || [];
+      for (const card of sources) {
+        for (const c of card.colorIdentity || card.colors || []) {
+          if (['W', 'U', 'B', 'R', 'G'].includes(c)) derived.add(c);
+        }
+      }
+      if (derived.size > 0) {
+        dedupColors = ['W', 'U', 'B', 'R', 'G'].filter((c) => derived.has(c));
+      }
+    }
     const rawUpdated = Number(d.updatedAt);
     const safeUpdatedAt = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? rawUpdated : Date.now();
     const safeFormat: DeckFormat = d.format
@@ -432,127 +474,132 @@ function priorityRank(p?: string): number {
   return 2;
 }
 
-/**
- * Computes two-way trade matches between the current user's Trade Binder / Wishlist
- * and a single friend's shared Trade Binder / Wishlist.
- */
-export function computeFriendTradeMatches(params: {
+interface IndexedWishGroup<T> {
+  wish: T;
+  wishes: T[];
+  totalWantedQty: number;
+}
+
+function indexWishlistByKey<
+  T extends { name: string; qty?: number; priority?: string }
+>(list: T[]): Map<string, IndexedWishGroup<T>> {
+  const map = new Map<string, IndexedWishGroup<T>>();
+  for (const w of list) {
+    const rawQty = Number(w.qty);
+    if (!Number.isFinite(rawQty) || rawQty <= 0) continue;
+    const qty = Math.max(1, Math.min(9999, Math.round(rawQty)));
+    const k = getCanonicalCardKey(w.name);
+    if (!k) continue;
+    const existing = map.get(k);
+    if (!existing) {
+      map.set(k, { wish: w, wishes: [w], totalWantedQty: qty });
+    } else {
+      existing.totalWantedQty += qty;
+      existing.wishes.push(w);
+      if (priorityRank(w.priority) < priorityRank(existing.wish.priority)) {
+        existing.wish = w;
+      }
+    }
+  }
+  return map;
+}
+
+function computeFriendTradeMatchesWithIndexes(params: {
   friendUid: string;
   friendName: string;
+  myWishByKey: Map<string, IndexedWishGroup<WishlistRecord>>;
   myTradeBinder: CardRecord[];
-  myWishlist: WishlistRecord[];
   friendTradeBinder?: FriendSharedCard[] | null;
   friendWishlist?: FriendSharedWishlistItem[] | null;
 }): FriendTradeMatchSummary {
   const {
     friendUid,
     friendName,
+    myWishByKey,
     myTradeBinder,
-    myWishlist,
     friendTradeBinder,
     friendWishlist,
   } = params;
 
-  // 1. Cards friend has in Trade Binder that match my Wishlist (summing wantedQty across wishlists)
-  const myWishByKey = new Map<string, { wish: WishlistRecord; totalWantedQty: number }>();
-  for (const w of myWishlist) {
-    const qty = Math.max(1, Math.round(Number(w.qty) || 1));
-    const k = getCanonicalCardKey(w.name);
-    if (!k) continue;
-    const existing = myWishByKey.get(k);
-    if (!existing) {
-      myWishByKey.set(k, { wish: w, totalWantedQty: qty });
-    } else {
-      existing.totalWantedQty += qty;
-      if (priorityRank(w.priority) < priorityRank(existing.wish.priority)) {
-        existing.wish = w;
-      }
-    }
-  }
-
   const friendHasByDedup = new Map<string, TradeMatchItem>();
   for (const fc of friendTradeBinder || []) {
-    if ((fc.qty || 0) <= 0) continue;
+    const fcRawQty = Number(fc.qty);
+    if (!Number.isFinite(fcRawQty) || fcRawQty <= 0) continue;
+    const fcQty = Math.max(1, Math.min(9999, Math.round(fcRawQty)));
     const matchedKey = getCanonicalCardKey(fc.name);
     const matchedEntry = matchedKey ? myWishByKey.get(matchedKey) : undefined;
     if (!matchedEntry) continue;
-    const { wish: matchedWish, totalWantedQty } = matchedEntry;
+    const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
+    const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, fc));
+    const displayWish = exactMatchWish || matchedWish;
     const dedupKey = `${matchedKey}|${(fc.setCode || '').toUpperCase()}|${fc.collectorNumber || ''}|${fc.foil ? '1' : '0'}|${fc.condition || ''}|${(fc.language || '').toUpperCase()}`;
     const existingItem = friendHasByDedup.get(dedupKey);
     if (existingItem) {
-      existingItem.availableQty += Math.max(1, Math.round(Number(fc.qty) || 1));
+      existingItem.availableQty += fcQty;
       continue;
     }
 
     friendHasByDedup.set(dedupKey, {
       normalizedName: matchedKey,
       cardName: fc.name,
-      printedName: fc.printedName || matchedWish.printedName,
-      image: fc.image || matchedWish.image,
+      printedName: fc.printedName || displayWish.printedName,
+      image: fc.image || displayWish.image,
       setCode: fc.setCode,
       setName: fc.setName,
       collectorNumber: fc.collectorNumber,
       foil: fc.foil,
       condition: fc.condition,
       language: fc.language,
-      availableQty: Math.max(1, Math.round(Number(fc.qty) || 1)),
+      availableQty: fcQty,
       wantedQty: totalWantedQty,
-      priceEur: fc.priceEur || matchedWish.priceEur || 0,
-      priority: matchedWish.priority,
-      targetPriceEur: matchedWish.targetPriceEur,
-      exactPrintMatch: isExactPrintMatch(matchedWish, fc),
+      priceEur: clampPrice(fc.priceEur) || clampPrice(displayWish.priceEur),
+      priority: displayWish.priority,
+      targetPriceEur: displayWish.targetPriceEur,
+      exactPrintMatch: Boolean(exactMatchWish),
     });
   }
   const friendHasForMe: TradeMatchItem[] = Array.from(friendHasByDedup.values());
 
   // 2. Cards I have in my Trade Binder that match friend's Wishlist (summing wantedQty across duplicate rows)
-  const friendWishByKey = new Map<string, { wish: FriendSharedWishlistItem; totalWantedQty: number }>();
-  for (const fw of friendWishlist || []) {
-    const qty = Math.max(1, Math.round(Number(fw.qty) || 1));
-    const k = getCanonicalCardKey(fw.name);
-    if (!k) continue;
-    const existing = friendWishByKey.get(k);
-    if (!existing) {
-      friendWishByKey.set(k, { wish: fw, totalWantedQty: qty });
-    } else {
-      existing.totalWantedQty += qty;
-      if (priorityRank(fw.priority) < priorityRank(existing.wish.priority)) {
-        existing.wish = fw;
-      }
-    }
-  }
+  const friendWishByKey = indexWishlistByKey(friendWishlist || []);
 
   const iHaveByDedup = new Map<string, TradeMatchItem>();
-  for (const mc of myTradeBinder) {
-    if ((mc.qty || 0) <= 0) continue;
-    const matchedKey = getCanonicalCardKey(mc.name);
-    const matchedEntry = matchedKey ? friendWishByKey.get(matchedKey) : undefined;
-    if (!matchedEntry) continue;
-    const { wish: matchedWish, totalWantedQty } = matchedEntry;
-    const dedupKey = `${matchedKey}|${(mc.setCode || '').toUpperCase()}|${mc.collectorNumber || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}|${(mc.language || '').toUpperCase()}`;
-    const existingItem = iHaveByDedup.get(dedupKey);
-    if (existingItem) {
-      existingItem.availableQty += Math.max(1, Math.round(Number(mc.qty) || 1));
-      continue;
-    }
+  if (friendWishByKey.size > 0) {
+    for (const mc of myTradeBinder) {
+      const mcRawQty = Number(mc.qty);
+      if (!Number.isFinite(mcRawQty) || mcRawQty <= 0) continue;
+      const mcQty = Math.max(1, Math.min(9999, Math.round(mcRawQty)));
+      const matchedKey = getCanonicalCardKey(mc.name);
+      const matchedEntry = matchedKey ? friendWishByKey.get(matchedKey) : undefined;
+      if (!matchedEntry) continue;
+      const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
+      const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, mc));
+      const displayWish = exactMatchWish || matchedWish;
+      const dedupKey = `${matchedKey}|${(mc.setCode || '').toUpperCase()}|${mc.collectorNumber || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}|${(mc.language || '').toUpperCase()}`;
+      const existingItem = iHaveByDedup.get(dedupKey);
+      if (existingItem) {
+        existingItem.availableQty += mcQty;
+        continue;
+      }
 
-    iHaveByDedup.set(dedupKey, {
-      normalizedName: matchedKey,
-      cardName: mc.name,
-      printedName: mc.printedName || matchedWish.printedName,
-      image: mc.image || matchedWish.image,
-      setCode: mc.setCode,
-      setName: mc.setName,
-      collectorNumber: mc.collectorNumber,
-      foil: mc.foil,
-      condition: mc.condition,
-      language: mc.language,
-      availableQty: Math.max(1, Math.round(Number(mc.qty) || 1)),
-      wantedQty: totalWantedQty,
-      priceEur: mc.priceEur || matchedWish.priceEur || 0,
-      priority: matchedWish.priority,
-      exactPrintMatch: isExactPrintMatch(matchedWish, mc),
-    });
+      iHaveByDedup.set(dedupKey, {
+        normalizedName: matchedKey,
+        cardName: mc.name,
+        printedName: mc.printedName || displayWish.printedName,
+        image: mc.image || displayWish.image,
+        setCode: mc.setCode,
+        setName: mc.setName,
+        collectorNumber: mc.collectorNumber,
+        foil: mc.foil,
+        condition: mc.condition,
+        language: mc.language,
+        availableQty: mcQty,
+        wantedQty: totalWantedQty,
+        priceEur: clampPrice(mc.priceEur) || clampPrice(displayWish.priceEur),
+        priority: displayWish.priority,
+        exactPrintMatch: Boolean(exactMatchWish),
+      });
+    }
   }
   const iHaveForFriend: TradeMatchItem[] = Array.from(iHaveByDedup.values());
 
@@ -579,6 +626,28 @@ export function computeFriendTradeMatches(params: {
   };
 }
 
+/**
+ * Computes two-way trade matches between the current user's Trade Binder / Wishlist
+ * and a single friend's shared Trade Binder / Wishlist.
+ */
+export function computeFriendTradeMatches(params: {
+  friendUid: string;
+  friendName: string;
+  myTradeBinder: CardRecord[];
+  myWishlist: WishlistRecord[];
+  friendTradeBinder?: FriendSharedCard[] | null;
+  friendWishlist?: FriendSharedWishlistItem[] | null;
+}): FriendTradeMatchSummary {
+  return computeFriendTradeMatchesWithIndexes({
+    friendUid: params.friendUid,
+    friendName: params.friendName,
+    myWishByKey: indexWishlistByKey(params.myWishlist),
+    myTradeBinder: params.myTradeBinder,
+    friendTradeBinder: params.friendTradeBinder,
+    friendWishlist: params.friendWishlist,
+  });
+}
+
 export function computeAllTradeMatches(params: {
   myUid: string;
   acceptedFriendships: FriendshipRecord[];
@@ -586,17 +655,19 @@ export function computeAllTradeMatches(params: {
   myTradeBinder: CardRecord[];
   myWishlist: WishlistRecord[];
 }): FriendTradeMatchSummary[] {
+  const myWishByKey = indexWishlistByKey(params.myWishlist);
   const results: FriendTradeMatchSummary[] = [];
   for (const fs of params.acceptedFriendships) {
     const fUid = getOtherFriendUid(fs, params.myUid);
+    if (!Object.hasOwn(params.friendBundles, fUid)) continue;
     const bundle = params.friendBundles[fUid];
     if (!bundle) continue;
     const friendName = bundle.profile?.displayName || getOtherFriendName(fs, params.myUid);
-    const summary = computeFriendTradeMatches({
+    const summary = computeFriendTradeMatchesWithIndexes({
       friendUid: fUid,
       friendName,
+      myWishByKey,
       myTradeBinder: params.myTradeBinder,
-      myWishlist: params.myWishlist,
       friendTradeBinder: bundle.profile?.shareTradeBinder ? bundle.tradeBinder?.items : [],
       friendWishlist: bundle.profile?.shareWishlist ? bundle.wishlist?.items : [],
     });
@@ -620,12 +691,14 @@ export function computeCappedTradeMatchesTotalEur(items: TradeMatchItem[]): numb
   for (const m of items) {
     const canonicalKey = getCanonicalCardKey(m.normalizedName || m.cardName);
     if (!canonicalKey) continue;
+    const safeWanted = Number.isFinite(Number(m.wantedQty)) ? Math.max(0, Number(m.wantedQty)) : 0;
+    const safeAvail = Number.isFinite(Number(m.availableQty)) ? Math.max(0, Number(m.availableQty)) : 0;
     const need = remainingNeed.has(canonicalKey)
       ? remainingNeed.get(canonicalKey)!
-      : Math.max(0, m.wantedQty);
+      : safeWanted;
     if (need <= 0) continue;
-    const take = Math.min(Math.max(0, m.availableQty), need);
-    total += (m.priceEur || 0) * take;
+    const take = Math.min(safeAvail, need);
+    total += clampPrice(m.priceEur) * take;
     remainingNeed.set(canonicalKey, need - take);
   }
   return Math.round(total * 100) / 100;

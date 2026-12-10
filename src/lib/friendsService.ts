@@ -459,14 +459,51 @@ export async function sendFriendRequestToTarget(params: {
     updatedAt: now,
   };
 
-  await setDoc(
-    ref,
-    stripUndefined({
-      ...record,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
+  try {
+    await setDoc(
+      ref,
+      stripUndefined({
+        ...record,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied') {
+      // Handle simultaneous mutual friend request or race where friendship doc already exists
+      try {
+        const racedSnap = await getDocPreferServer(ref);
+        if (racedSnap.exists()) {
+          const raced = parseFriendshipDoc(racedSnap.id, racedSnap.data() as Record<string, unknown>);
+          if (raced) {
+            if (raced.status === 'accepted') {
+              throw new Error(`Sei già amico di ${targetDisplayName}.`);
+            }
+            if (raced.status === 'pending') {
+              if (raced.requesterUid === myUid) {
+                throw new Error(`Hai già inviato una richiesta a ${targetDisplayName}.`);
+              }
+              throw new Error(`${targetDisplayName} ti ha già inviato una richiesta: accettala nella sezione Richieste!`);
+            }
+            if (raced.status === 'blocked') {
+              throw new Error(
+                raced.blockedBy === myUid
+                  ? 'Hai bloccato questo utente. Sbloccalo prima di inviare una nuova richiesta.'
+                  : 'Impossibile inviare la richiesta a questo utente.'
+              );
+            }
+          }
+        }
+      } catch (innerErr) {
+        if (innerErr instanceof Error && !((innerErr as { code?: string }).code)) {
+          throw innerErr;
+        }
+      }
+      throw new Error('Impossibile inviare la richiesta: controlla se esiste già una richiesta o verifica il tuo account.');
+    }
+    throw err;
+  }
   return record;
 }
 
@@ -520,9 +557,13 @@ async function safeDeleteDoc(
       try {
         const snap = await getDocPreferServer(ref);
         if (!snap.exists()) return;
-      } catch {
-        // Non-readable (already deleted or unowned); treat as absent
-        return;
+      } catch (checkErr) {
+        const checkCode = (checkErr as { code?: string })?.code || '';
+        // Only treat as absent when Firestore explicitly reports missing or non-readable (not transient network failures)
+        if (checkCode === 'permission-denied' || checkCode === 'not-found') {
+          return;
+        }
+        throw checkErr;
       }
     }
     throw err;
@@ -619,10 +660,13 @@ export async function syncFriendShareSnapshots(params: {
       const indexPayload = buildDecksIndexPayload(uid, eligible);
       const ownerName = clampDisplayName(profile.displayName);
 
-      // Diff against existing shared deck docs to avoid rewriting all up to 100 decks on every 1-card edit!
+      // Diff against existing shared deck docs to avoid rewriting all up to 100 decks on every 1-card edit
+      // AND reuse the fetched IDs to prune removed decks without a second full subcollection read!
       const existingDeckMeta = new Map<string, { deckUpdatedAt: number; ownerName: string }>();
+      let existingDeckSnapLoaded = false;
       try {
         const existingSnap = await getDocsPreferServer(collection(db, 'friend_shares', uid, 'decks'));
+        existingDeckSnapLoaded = true;
         for (const docSnap of existingSnap.docs) {
           const data = docSnap.data() as Record<string, unknown>;
           const dObj = data.deck && typeof data.deck === 'object' ? (data.deck as Record<string, unknown>) : null;
@@ -687,7 +731,18 @@ export async function syncFriendShareSnapshots(params: {
         doc(db, 'friend_shares', uid, 'payloads', 'decks_index'),
         stripUndefined({ ...indexPayload, updatedAt: serverTimestamp() })
       );
-      await clearUserFriendSharedDecks(uid, keepIds);
+      if (existingDeckSnapLoaded) {
+        const obsoleteDeckIds = Array.from(existingDeckMeta.keys()).filter((id) => !keepIds.has(id));
+        for (let i = 0; i < obsoleteDeckIds.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const oldId of obsoleteDeckIds.slice(i, i + 400)) {
+            batch.delete(doc(db, 'friend_shares', uid, 'decks', oldId));
+          }
+          await batch.commit();
+        }
+      } else {
+        await clearUserFriendSharedDecks(uid, keepIds);
+      }
       sharedDecksCount = indexPayload.decks.length;
     } else {
       await safeDeleteDoc(['friend_shares', uid, 'payloads', 'decks_index']);
@@ -703,10 +758,25 @@ export async function syncFriendShareSnapshots(params: {
     sharedDecksCount,
     updatedAt: Date.now(),
   });
-  await setDoc(
-    doc(db, 'friend_profiles', uid),
-    stripUndefined({ ...nextProfile, updatedAt: serverTimestamp() })
-  );
+  // Partial update of counts ONLY — never full-doc setDoc with a captured profile, so concurrent
+  // privacy opt-outs, displayName changes, or friendCode rotations can NEVER be reverted!
+  const countsChanged =
+    sharedTradeCount !== profile.sharedTradeCount ||
+    sharedWishlistCount !== profile.sharedWishlistCount ||
+    sharedDecksCount !== profile.sharedDecksCount;
+  if (countsChanged) {
+    try {
+      await updateDoc(doc(db, 'friend_profiles', uid), {
+        sharedTradeCount: nextProfile.sharedTradeCount,
+        sharedWishlistCount: nextProfile.sharedWishlistCount,
+        sharedDecksCount: nextProfile.sharedDecksCount,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code !== 'not-found') throw err;
+    }
+  }
   return nextProfile;
 }
 
@@ -926,21 +996,36 @@ export async function fetchFriendBundle(friendUid: string, forceServer = false):
     if (snap.exists()) {
       profile = parseFriendProfileDoc(friendUid, snap.data() as Record<string, unknown>);
     }
-  } catch {
-    return empty;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied' || code === 'not-found') {
+      return empty;
+    }
+    // Rethrow transient network/timeout errors so caller doesn't cache an empty bundle for 60s
+    throw err;
   }
 
   if (!profile) return empty;
 
+  const readOptionalShare = async (ref: ReturnType<typeof doc>) => {
+    try {
+      return await readDoc(ref);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'permission-denied' || code === 'not-found') return null;
+      throw err;
+    }
+  };
+
   const [decksRes, tradeRes, wishRes] = await Promise.all([
     profile.shareDecks
-      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'decks_index')).catch(() => null)
+      ? readOptionalShare(doc(db, 'friend_shares', friendUid, 'payloads', 'decks_index'))
       : Promise.resolve(null),
     profile.shareTradeBinder
-      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'trade_binder')).catch(() => null)
+      ? readOptionalShare(doc(db, 'friend_shares', friendUid, 'payloads', 'trade_binder'))
       : Promise.resolve(null),
     profile.shareWishlist
-      ? readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'wishlist')).catch(() => null)
+      ? readOptionalShare(doc(db, 'friend_shares', friendUid, 'payloads', 'wishlist'))
       : Promise.resolve(null),
   ]);
 

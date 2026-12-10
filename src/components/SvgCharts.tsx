@@ -27,11 +27,12 @@ export const StackedBarChart: React.FC<{
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
+  const safeHoverIdx = hoverIdx !== null && hoverIdx < data.length ? hoverIdx : null;
   const maxVal = Math.max(
     1,
     ...data.map((d) => Math.max(0, Number(d.primary) || 0) + Math.max(0, Number(d.secondary) || 0))
   );
-  const activeDatum = hoverIdx !== null ? data[hoverIdx] : null;
+  const activeDatum = safeHoverIdx !== null ? data[safeHoverIdx] : null;
   const activeTotal = activeDatum
     ? Math.round((Math.max(0, Number(activeDatum.primary) || 0) + Math.max(0, Number(activeDatum.secondary) || 0)) * 10) / 10
     : 0;
@@ -47,14 +48,25 @@ export const StackedBarChart: React.FC<{
             const total = Math.round(rawTotal * 10) / 10;
             const hTotal = Math.min(100, (rawTotal / maxVal) * 100);
             const hSec = rawTotal > 0 ? Math.min(100, Math.max(0, (rawSecondary / rawTotal) * 100)) : 0;
-            const isHover = hoverIdx === idx;
+            const isHover = safeHoverIdx === idx;
             const barPrimaryColor = d.highlight ? highlightColor : primaryColor;
             return (
               <div
-                key={d.label}
-                className="flex-1 h-full flex flex-col items-center justify-end group relative mobile-tablet:cursor-pointer"
+                key={`${d.label}-${idx}`}
+                role="button"
+                tabIndex={0}
+                aria-label={`${d.label}: ${total}${valueSuffix}`}
+                className="flex-1 h-full flex flex-col items-center justify-end group relative mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 rounded"
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
+                onFocus={() => setHoverIdx(idx)}
+                onBlur={() => setHoverIdx(null)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setHoverIdx((cur) => (cur === idx ? null : idx));
+                  }
+                }}
                 onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === idx ? null : idx))}
               >
                 {isHover && !isMobileOrTablet && (
@@ -77,7 +89,7 @@ export const StackedBarChart: React.FC<{
                     className="w-full max-w-[38px] rounded-t-md overflow-hidden flex flex-col justify-end transition-all duration-200"
                     style={{
                       height: `${rawTotal > 0 ? Math.max(5, hTotal) : 0}%`,
-                      opacity: hoverIdx === null || isHover ? 1 : 0.65,
+                      opacity: safeHoverIdx === null || isHover ? 1 : 0.65,
                     }}
                   >
                     {rawSecondary > 0 ? (
@@ -133,12 +145,13 @@ export const MultiStackedBarChart: React.FC<{
 }> = ({ data, height = 180 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
+  const safeHoverIdx = hoverIdx !== null && hoverIdx < data.length ? hoverIdx : null;
   const safeVal = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
   const maxVal = Math.max(
     1,
     ...data.map((d) => d.segments.reduce((s, seg) => s + safeVal(seg.value), 0))
   );
-  const activeBar = hoverIdx !== null ? data[hoverIdx] : null;
+  const activeBar = safeHoverIdx !== null ? data[safeHoverIdx] : null;
   const activeBarTotal = activeBar ? activeBar.segments.reduce((s, seg) => s + safeVal(seg.value), 0) : 0;
   const activeBarSegs = activeBar ? activeBar.segments.filter((s) => safeVal(s.value) > 0) : [];
 
@@ -150,13 +163,24 @@ export const MultiStackedBarChart: React.FC<{
             const total = d.segments.reduce((s, seg) => s + safeVal(seg.value), 0);
             const nonZeroSegs = d.segments.filter((s) => safeVal(s.value) > 0);
             const hTotal = Math.min(100, (total / maxVal) * 100);
-            const isHover = hoverIdx === idx;
+            const isHover = safeHoverIdx === idx;
             return (
               <div
-                key={d.label}
-                className="flex-1 h-full flex flex-col items-center justify-end relative mobile-tablet:cursor-pointer"
+                key={`${d.label}-${idx}`}
+                role="button"
+                tabIndex={0}
+                aria-label={`CMC ${d.label}: ${total}`}
+                className="flex-1 h-full flex flex-col items-center justify-end relative mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 rounded"
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
+                onFocus={() => setHoverIdx(idx)}
+                onBlur={() => setHoverIdx(null)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setHoverIdx((cur) => (cur === idx ? null : idx));
+                  }
+                }}
                 onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === idx ? null : idx))}
               >
                 {isHover && !isMobileOrTablet && (
@@ -235,6 +259,7 @@ export const ScatterPlotChart: React.FC<{
   const padB = 26;
 
   const safePoints = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  const safeHoverIdx = hoverIdx !== null && hoverIdx < safePoints.length ? hoverIdx : null;
   const rawMaxX = Math.max(7, ...safePoints.map((p) => p.x));
   const maxX = Math.ceil(rawMaxX);
   const maxY = Math.max(10, ...safePoints.map((p) => p.y));
@@ -275,13 +300,24 @@ export const ScatterPlotChart: React.FC<{
           const jitter = (((i * 37) % 11) - 5) * 0.045;
           const x = padL + (Math.max(0, Math.min(maxX, pt.x + jitter)) / maxX) * (w - padL - padR);
           const y = h - padB - (Math.max(0, pt.y) / maxY) * (h - padT - padB);
-          const isHover = hoverIdx === i;
+          const isHover = safeHoverIdx === i;
           return (
             <g
               key={`${pt.label}-${i}`}
-              className="cursor-pointer"
+              role="button"
+              tabIndex={0}
+              aria-label={`${pt.label}, ${xLabel} ${pt.x}, ${yLabel} ${pt.y.toFixed(1)}`}
+              className="cursor-pointer focus:outline-none"
               onMouseEnter={() => setHoverIdx(i)}
               onMouseLeave={() => setHoverIdx(null)}
+              onFocus={() => setHoverIdx(i)}
+              onBlur={() => setHoverIdx(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setHoverIdx((cur) => (cur === i ? null : i));
+                }
+              }}
               onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === i ? null : i))}
             >
               {isMobileOrTablet && <circle cx={x} cy={y} r={14} fill="transparent" />}
@@ -303,9 +339,9 @@ export const ScatterPlotChart: React.FC<{
         <span className="shrink-0">
           Assi: {xLabel} / {yLabel}
         </span>
-        {hoverIdx !== null && safePoints[hoverIdx] ? (
+        {safeHoverIdx !== null && safePoints[safeHoverIdx] ? (
           <span className="text-indigo-200 font-semibold min-w-0">
-            {safePoints[hoverIdx].label} — {yLabel} {safePoints[hoverIdx].y.toFixed(1)} (CMC {safePoints[hoverIdx].x})
+            {safePoints[safeHoverIdx].label} — {yLabel} {safePoints[safeHoverIdx].y.toFixed(1)} (CMC {safePoints[safeHoverIdx].x})
           </span>
         ) : (
           <span className="text-slate-500">
@@ -335,11 +371,11 @@ export const GroupedPercentageBars: React.FC<{ items: GroupedPctItem[] }> = ({ i
   }
   return (
     <div className="space-y-2.5 text-xs">
-      {items.map((item) => {
+      {items.map((item, idx) => {
         const pipPct = Number.isFinite(item.pipPct) ? Math.max(0, item.pipPct) : 0;
         const sourcePct = Number.isFinite(item.sourcePct) ? Math.max(0, item.sourcePct) : 0;
         return (
-          <div key={item.label} className="space-y-1">
+          <div key={`${item.label}-${idx}`} className="space-y-1">
             <div className="flex items-center justify-between text-[11px] gap-2">
               <span className="inline-flex items-center gap-2 font-bold text-slate-200 min-w-0">
                 {item.icon ? <span className="shrink-0 inline-flex items-center">{item.icon}</span> : null}
@@ -391,6 +427,7 @@ export const DonutChart: React.FC<{
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
   const filtered = data.filter((d) => Number.isFinite(d.value) && d.value > 0);
+  const safeHoverIdx = hoverIdx !== null && hoverIdx < filtered.length ? hoverIdx : null;
   const total = filtered.reduce((s, d) => s + d.value, 0);
   const r = 56;
   const c = 2 * Math.PI * r;
@@ -412,10 +449,10 @@ export const DonutChart: React.FC<{
             const dash = frac * c;
             const curOffset = offset;
             offset += dash;
-            const active = hoverIdx === idx;
+            const active = safeHoverIdx === idx;
             return (
               <circle
-                key={d.label}
+                key={`${d.label}-${idx}`}
                 cx="75"
                 cy="75"
                 r={r}
@@ -434,10 +471,10 @@ export const DonutChart: React.FC<{
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-4">
           <span className="text-lg font-bold text-white leading-tight">
-            {hoverIdx !== null && filtered[hoverIdx] ? filtered[hoverIdx].value : centerLabel ?? total}
+            {safeHoverIdx !== null && filtered[safeHoverIdx] ? filtered[safeHoverIdx].value : centerLabel ?? total}
           </span>
           <span className="text-[11px] text-slate-400 truncate max-w-full">
-            {hoverIdx !== null && filtered[hoverIdx] ? filtered[hoverIdx].label : centerSub || 'Totale'}
+            {safeHoverIdx !== null && filtered[safeHoverIdx] ? filtered[safeHoverIdx].label : centerSub || 'Totale'}
           </span>
         </div>
       </div>
@@ -447,12 +484,23 @@ export const DonutChart: React.FC<{
           const pct = total > 0 ? Math.round((d.value / total) * 100) : 0;
           return (
             <div
-              key={d.label}
-              className={`flex items-center justify-between gap-2 px-2 py-1 mobile-tablet:py-1.5 rounded transition mobile-tablet:cursor-pointer ${
-                hoverIdx === idx ? 'bg-white/5' : ''
+              key={`${d.label}-${idx}`}
+              role="button"
+              tabIndex={0}
+              aria-label={`${d.label}: ${d.value} (${pct}%)`}
+              className={`flex items-center justify-between gap-2 px-2 py-1 mobile-tablet:py-1.5 rounded transition mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 ${
+                safeHoverIdx === idx ? 'bg-white/5' : ''
               }`}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
+              onFocus={() => setHoverIdx(idx)}
+              onBlur={() => setHoverIdx(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setHoverIdx((cur) => (cur === idx ? null : idx));
+                }
+              }}
               onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === idx ? null : idx))}
             >
               <span className="flex items-center gap-2 min-w-0">
@@ -493,6 +541,7 @@ export const AreaLineChart: React.FC<{
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const { isMobileOrTablet, isPhone } = useDeviceMode();
   const gradId = useId();
+  const safeHoverIdx = hoverIdx !== null && hoverIdx < points.length ? hoverIdx : null;
 
   if (points.length === 0) {
     return (
@@ -504,10 +553,6 @@ export const AreaLineChart: React.FC<{
 
   const w = isPhone ? 440 : 540;
   const h = height;
-  const padL = 64;
-  const padR = 18;
-  const padT = 18;
-  const padB = 26;
   const vals = points.map((p) => (Number.isFinite(p.value) ? p.value : 0));
   const rawMin = Math.min(...vals);
   const rawMax = Math.max(...vals);
@@ -518,6 +563,24 @@ export const AreaLineChart: React.FC<{
   const minV = rawMin < 0 ? rawMin - padVal : Math.max(0, rawMin - padVal);
   const maxV = rawMax + padVal;
   const ySpan = Math.max(1e-6, maxV - minV);
+  const formatCompactY = (val: number): string => {
+    const formatted = valueFormatter(val);
+    if (formatted.length <= 9) return formatted;
+    if (Math.abs(val) >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
+    if (Math.abs(val) >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
+    return formatted;
+  };
+  const maxYLabelLen = Math.max(
+    ...[0, 0.5, 1].map((frac) => {
+      const v = minV + frac * ySpan;
+      const displayV = ySpan < 10 ? Math.round(v * 100) / 100 : Math.round(v);
+      return formatCompactY(displayV).length;
+    })
+  );
+  const padL = Math.max(64, Math.min(92, maxYLabelLen * (isPhone ? 7.2 : 6.2) + 12));
+  const padR = 18;
+  const padT = 18;
+  const padB = 26;
 
   const coords = points.map((p, i) => {
     const val = Number.isFinite(p.value) ? p.value : 0;
@@ -561,7 +624,7 @@ export const AreaLineChart: React.FC<{
             <g key={frac}>
               <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="#20273d" strokeWidth="1" />
               <text x={padL - 6} y={y + 3} textAnchor="end" fontSize={isPhone ? '11' : '9'} fill="#64748b">
-                {valueFormatter(displayV)}
+                {formatCompactY(displayV)}
               </text>
             </g>
           );
@@ -588,17 +651,28 @@ export const AreaLineChart: React.FC<{
         {coords.map((pt, i) => (
           <g
             key={`${pt.label}-${i}`}
-            className="cursor-pointer"
+            role="button"
+            tabIndex={0}
+            aria-label={`${pt.label}: ${valueFormatter(pt.value)}`}
+            className="cursor-pointer focus:outline-none"
             onMouseEnter={() => setHoverIdx(i)}
             onMouseLeave={() => setHoverIdx(null)}
+            onFocus={() => setHoverIdx(i)}
+            onBlur={() => setHoverIdx(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setHoverIdx((cur) => (cur === i ? null : i));
+              }
+            }}
             onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === i ? null : i))}
           >
             {isMobileOrTablet && <circle cx={pt.x} cy={pt.y} r={15} fill="transparent" />}
             <circle
               cx={pt.x}
               cy={pt.y}
-              r={hoverIdx === i ? 6 : 3.5}
-              fill={hoverIdx === i ? '#fff' : stroke}
+              r={safeHoverIdx === i ? 6 : 3.5}
+              fill={safeHoverIdx === i ? '#fff' : stroke}
               stroke={stroke}
               strokeWidth="2"
             />
@@ -606,13 +680,13 @@ export const AreaLineChart: React.FC<{
         ))}
       </svg>
 
-      {hoverIdx !== null && coords[hoverIdx] && (
+      {safeHoverIdx !== null && coords[safeHoverIdx] && (
         <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-slate-300 bg-slate-900/90 border border-slate-700/70 rounded px-2.5 py-1">
           <span>
-            Data: <strong>{coords[hoverIdx].label}</strong>
-            {coords[hoverIdx].meta && <span className="text-slate-400 ml-2">({coords[hoverIdx].meta})</span>}
+            Data: <strong>{coords[safeHoverIdx].label}</strong>
+            {coords[safeHoverIdx].meta && <span className="text-slate-400 ml-2">({coords[safeHoverIdx].meta})</span>}
           </span>
-          <span className="text-emerald-300 font-semibold">{valueFormatter(coords[hoverIdx].value)}</span>
+          <span className="text-emerald-300 font-semibold">{valueFormatter(coords[safeHoverIdx].value)}</span>
         </div>
       )}
     </div>

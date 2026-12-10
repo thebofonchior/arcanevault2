@@ -74,7 +74,17 @@ interface FriendsStoreState {
   reset: () => void;
 }
 
-let syncSharesChain: Promise<void> = Promise.resolve();
+let friendsMutationChain: Promise<void> = Promise.resolve();
+const inFlightBundleLoads = new Map<string, Promise<FriendBundleData | null>>();
+
+function enqueueFriendsMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = friendsMutationChain.then(fn, fn);
+  friendsMutationChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
 
 export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   listeningUid: null,
@@ -92,12 +102,48 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     const cur = get();
     if (cur.listeningUid === uid && cur._unsub) return;
     cur._unsub?.();
+    inFlightBundleLoads.clear();
+
+    // Set listeningUid and reset stale state BEFORE attaching onSnapshot so synchronous callbacks are never dropped
+    set({
+      listeningUid: uid,
+      myProfile: null,
+      profileLoaded: false,
+      profileError: null,
+      friendships: [],
+      friendshipsLoaded: false,
+      friendBundles: {},
+      loadingBundles: {},
+      error: null,
+      _unsub: null,
+    });
 
     const unsubFriendships = subscribeFriendships(
       uid,
       (friendships) => {
         if (get().listeningUid !== uid) return;
-        set({ friendships, friendshipsLoaded: true, error: null });
+        const acceptedOtherUids = new Set(
+          friendships
+            .filter((f) => f.status === 'accepted')
+            .map((f) => getOtherFriendUid(f, uid))
+        );
+        set((st) => {
+          let pruned = false;
+          const nextBundles: Record<string, FriendBundleData> = {};
+          for (const [k, v] of Object.entries(st.friendBundles)) {
+            if (acceptedOtherUids.has(k)) {
+              nextBundles[k] = v;
+            } else {
+              pruned = true;
+            }
+          }
+          return {
+            friendships,
+            friendshipsLoaded: true,
+            error: null,
+            ...(pruned ? { friendBundles: nextBundles } : {}),
+          };
+        });
       },
       (err) => {
         if (get().listeningUid !== uid) return;
@@ -122,11 +168,6 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     );
 
     set({
-      listeningUid: uid,
-      profileLoaded: false,
-      profileError: null,
-      friendshipsLoaded: false,
-      error: null,
       _unsub: () => {
         unsubFriendships();
         unsubProfile();
@@ -137,6 +178,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   stopListening: () => {
     const prev = get()._unsub;
     if (prev) prev();
+    inFlightBundleLoads.clear();
     set({
       listeningUid: null,
       myProfile: null,
@@ -160,15 +202,20 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   regenerateCode: async (uid) => {
-    const current = get().myProfile;
-    if (!current) {
-      throw new Error('Profilo amici non inizializzato.');
-    }
-    const updated = await regenerateUserFriendCode(uid, current);
-    if (get().listeningUid === uid) {
-      set({ myProfile: updated });
-    }
-    return updated;
+    return enqueueFriendsMutation(async () => {
+      const current = get().myProfile;
+      if (!current) {
+        throw new Error('Profilo amici non inizializzato.');
+      }
+      if (get().listeningUid !== uid) {
+        throw new Error('Sessione amici cambiata.');
+      }
+      const updated = await regenerateUserFriendCode(uid, current);
+      if (get().listeningUid === uid) {
+        set({ myProfile: updated });
+      }
+      return updated;
+    });
   },
 
   lookupCode: async (code) => {
@@ -241,25 +288,28 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   updatePrivacy: async ({ uid, displayName, patch, collection, wishlist, decks, albums }) => {
-    const base = get().myProfile || (await ensureUserFriendProfile(uid, displayName));
-    const updated = await updateFriendPrivacySettings({
-      uid,
-      currentProfile: base,
-      patch,
-      collection,
-      wishlist,
-      decks,
-      albums,
+    // Serialize ALL profile & share writers so an in-flight syncShares can NEVER revert a privacy opt-out
+    return enqueueFriendsMutation(async () => {
+      const base = get().myProfile || (await ensureUserFriendProfile(uid, displayName));
+      const updated = await updateFriendPrivacySettings({
+        uid,
+        currentProfile: base,
+        patch,
+        collection,
+        wishlist,
+        decks,
+        albums,
+      });
+      if (get().listeningUid === uid) {
+        set({ myProfile: updated, profileLoaded: true, profileError: null });
+      }
+      return updated;
     });
-    if (get().listeningUid === uid) {
-      set({ myProfile: updated, profileLoaded: true, profileError: null });
-    }
-    return updated;
   },
 
   syncShares: async ({ uid, collection, wishlist, decks, albums, targets }) => {
-    // Serialize share syncs so concurrent triggers cannot overwrite newer snapshots with older ones
-    const run = async () => {
+    // Serialize share syncs on the same queue as updatePrivacy/regenerateCode and re-read latest profile inside the lock
+    return enqueueFriendsMutation(async () => {
       const profile = get().myProfile;
       if (!profile || get().listeningUid !== uid) return;
       const updated = await syncFriendShareSnapshots({
@@ -272,12 +322,19 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
         targets,
       });
       if (get().listeningUid === uid) {
-        set({ myProfile: updated });
+        set((st) => ({
+          myProfile: st.myProfile
+            ? {
+                ...st.myProfile,
+                sharedTradeCount: updated.sharedTradeCount,
+                sharedWishlistCount: updated.sharedWishlistCount,
+                sharedDecksCount: updated.sharedDecksCount,
+                updatedAt: updated.updatedAt,
+              }
+            : updated,
+        }));
       }
-    };
-    const next = syncSharesChain.then(run, run);
-    syncSharesChain = next.catch(() => {});
-    return next;
+    });
   },
 
   loadFriendBundle: async (friendUid, force = false) => {
@@ -288,33 +345,52 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     if (!force && existing && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
       return existing;
     }
-    if (s.loadingBundles[friendUid]) return existing || null;
+    const existingPromise = inFlightBundleLoads.get(friendUid);
+    if (existingPromise) {
+      if (!force) return existingPromise;
+      await existingPromise.catch(() => null);
+      if (get().listeningUid !== startUid) return null;
+    }
 
     set((st) => ({
       loadingBundles: { ...st.loadingBundles, [friendUid]: true },
     }));
-    try {
-      const bundle = await fetchFriendBundle(friendUid, force);
-      if (get().listeningUid !== startUid) return null;
-      set((st) => ({
-        friendBundles: { ...st.friendBundles, [friendUid]: bundle },
-        loadingBundles: { ...st.loadingBundles, [friendUid]: false },
-      }));
-      return bundle;
-    } catch {
-      if (get().listeningUid === startUid) {
+    let reqPromise: Promise<FriendBundleData | null> = Promise.resolve(null);
+    reqPromise = (async () => {
+      try {
+        const bundle = await fetchFriendBundle(friendUid, force);
+        if (get().listeningUid !== startUid) return null;
         set((st) => ({
+          friendBundles: { ...st.friendBundles, [friendUid]: bundle },
           loadingBundles: { ...st.loadingBundles, [friendUid]: false },
         }));
+        return bundle;
+      } catch {
+        if (get().listeningUid === startUid) {
+          set((st) => ({
+            loadingBundles: { ...st.loadingBundles, [friendUid]: false },
+          }));
+        }
+        return existing || null;
+      } finally {
+        if (inFlightBundleLoads.get(friendUid) === reqPromise) {
+          inFlightBundleLoads.delete(friendUid);
+        }
       }
-      return existing || null;
-    }
+    })();
+    inFlightBundleLoads.set(friendUid, reqPromise);
+    return reqPromise;
   },
 
   loadAllAcceptedFriendBundles: async (myUid, force = false) => {
     const accepted = get().friendships.filter((f) => f.status === 'accepted');
     const otherUids = accepted.map((f) => getOtherFriendUid(f, myUid));
-    await Promise.all(otherUids.map((uid) => get().loadFriendBundle(uid, force)));
+    // Bound concurrency to 5 friends at a time to avoid Firestore read bursts
+    const CONCURRENCY = 5;
+    for (let i = 0; i < otherUids.length; i += CONCURRENCY) {
+      const slice = otherUids.slice(i, i + CONCURRENCY);
+      await Promise.all(slice.map((uid) => get().loadFriendBundle(uid, force)));
+    }
   },
 
   reset: () => {

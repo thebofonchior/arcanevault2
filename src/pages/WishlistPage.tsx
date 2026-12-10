@@ -26,6 +26,7 @@ import { CardAddModal } from '../components/CardAddModal';
 import { CardDetailModal } from '../components/CardDetailModal';
 import { CardmarketDealsModal } from '../components/CardmarketDealsModal';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import { ManaCost } from '../components/ManaSymbol';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
@@ -182,8 +183,17 @@ export const WishlistPage: React.FC = () => {
               return (
                 <div
                   key={wl.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Apri wishlist ${wl.name}`}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      setActiveList(wl.id);
+                    }
+                  }}
                   onClick={() => setActiveList(wl.id)}
-                  className="rounded-2xl bg-slate-900/85 border border-slate-800 hover:border-amber-500/50 overflow-hidden transition cursor-pointer flex flex-col"
+                  className="rounded-2xl bg-slate-900/85 border border-slate-800 hover:border-amber-500/50 overflow-hidden transition cursor-pointer flex flex-col focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                 >
                   <div className="h-1.5 w-full" style={{ backgroundColor: resolveColorHex(wl.color) }} />
                   <div className="p-3.5 flex items-center justify-between gap-3">
@@ -297,8 +307,17 @@ export const WishlistPage: React.FC = () => {
             return (
               <div
                 key={item.id}
+                role="button"
+                tabIndex={0}
+                aria-label={`Dettagli ${item.printedName || item.name}`}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    setInspectItemId(item.id);
+                  }
+                }}
                 onClick={() => setInspectItemId(item.id)}
-                className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 cursor-pointer hover:border-amber-500/50 transition ${
+                className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 cursor-pointer hover:border-amber-500/50 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
                   dealAlert ? 'border-emerald-500/60' : ''
                 }`}
               >
@@ -438,9 +457,7 @@ export const WishlistPage: React.FC = () => {
 
       {/* Create / Edit Wishlist Modal */}
       {wlModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label={editingWl ? 'Modifica Wishlist' : 'Nuova Wishlist'}
           onClick={(e) => {
             if (e.target === e.currentTarget && isMobileOrTablet && !savingWl) setWlModalOpen(false);
@@ -524,17 +541,19 @@ export const WishlistPage: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </FocusTrapDialog>
       )}
 
-      <CardAddModal
-        open={addOpen}
-        onClose={() => setAddOpen(false)}
-        defaultTarget="wishlist"
-        defaultWishlistId={activeList !== 'ALL' ? activeList : undefined}
-      />
-      {(() => {
-        const idx = inspectItem ? filtered.findIndex((w) => w.id === inspectItem.id) : -1;
+      {addOpen && (
+        <CardAddModal
+          open={true}
+          onClose={() => setAddOpen(false)}
+          defaultTarget="wishlist"
+          defaultWishlistId={activeList !== 'ALL' ? activeList : undefined}
+        />
+      )}
+      {inspectItem && (() => {
+        const idx = filtered.findIndex((w) => w.id === inspectItem.id);
         return (
           <CardDetailModal
             card={null}
@@ -550,15 +569,17 @@ export const WishlistPage: React.FC = () => {
           />
         );
       })()}
-      <CardmarketDealsModal open={dealsOpen} onClose={() => setDealsOpen(false)} />
-      <ConfirmModal
-        open={Boolean(confirmState)}
-        title={confirmState?.title || ''}
-        message={confirmState?.message || ''}
-        confirmLabel="Elimina"
-        onConfirm={() => confirmState?.onConfirm()}
-        onCancel={() => setConfirmState(null)}
-      />
+      {dealsOpen && <CardmarketDealsModal open={true} onClose={() => setDealsOpen(false)} />}
+      {confirmState && (
+        <ConfirmModal
+          open={true}
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel="Elimina"
+          onConfirm={() => confirmState.onConfirm()}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
     </div>
   );
 };

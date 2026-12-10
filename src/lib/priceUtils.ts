@@ -7,21 +7,55 @@ export const DEFAULT_PRICE_SETTINGS: PriceSettings = {
   currency: 'EUR',
 };
 
+const MAX_SAFE_PRICE_EUR = 10_000_000;
+
+function parseSafePositivePrice(v: unknown): number | undefined {
+  if (typeof v === 'number') {
+    return Number.isFinite(v) && v > 0 ? Math.min(MAX_SAFE_PRICE_EUR, v) : undefined;
+  }
+  if (typeof v !== 'string') return undefined;
+  let cleaned = v.trim().replace(/[€$£\s\u00A0]/g, '');
+  if (!cleaned) return undefined;
+  // Handle both EU ("1.250,50") and US ("1,250.50") thousands/decimal formats accurately
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (/^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    cleaned = cleaned.replace(/,/g, '');
+  } else if (cleaned.includes(',') && cleaned.includes('.')) {
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (cleaned.includes(',')) {
+    cleaned = cleaned.replace(',', '.');
+  }
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0 ? Math.min(MAX_SAFE_PRICE_EUR, n) : undefined;
+}
+
+function roundSafePrice(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return Math.min(MAX_SAFE_PRICE_EUR, Math.round(val * 100) / 100);
+}
+
 export function sanitizePricesSnapshot(raw: unknown): PricesSnapshot | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
-  const toNum = (v: unknown): number | undefined => {
-    if (v === null || v === undefined || v === '') return undefined;
-    const n = typeof v === 'number' ? v : parseFloat(String(v).replace(',', '.'));
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-  };
-  // Include Foil-Etched prices (eur_etched / usd_etched) as fallback inside foil slots
-  // so Foil-Etched cards never collapse to €0.00 while staying 100% compatible with firestore.rules
+  // Evaluate each candidate individually so 0 / "" / "0.00" never short-circuit Foil-Etched fallback
   const snap: PricesSnapshot = {
-    eur: toNum(obj.eur),
-    eurFoil: toNum(obj.eurFoil ?? obj.eur_foil ?? obj.eurEtched ?? obj.eur_etched),
-    usd: toNum(obj.usd),
-    usdFoil: toNum(obj.usdFoil ?? obj.usd_foil ?? obj.usdEtched ?? obj.usd_etched),
+    eur: parseSafePositivePrice(obj.eur),
+    eurFoil:
+      parseSafePositivePrice(obj.eurFoil) ??
+      parseSafePositivePrice(obj.eur_foil) ??
+      parseSafePositivePrice(obj.eurEtched) ??
+      parseSafePositivePrice(obj.eur_etched),
+    usd: parseSafePositivePrice(obj.usd),
+    usdFoil:
+      parseSafePositivePrice(obj.usdFoil) ??
+      parseSafePositivePrice(obj.usd_foil) ??
+      parseSafePositivePrice(obj.usdEtched) ??
+      parseSafePositivePrice(obj.usd_etched),
   };
   if (!snap.eur && !snap.eurFoil && !snap.usd && !snap.usdFoil) return undefined;
   return snap;
@@ -40,29 +74,29 @@ export function computePriceFromSnapshot(
 
   if (mode === 'cardmarket_live') {
     const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
-    return cmVal ? Number(cmVal.toFixed(2)) : 0;
+    return cmVal ? roundSafePrice(cmVal) : 0;
   }
   if (mode === 'tcgplayer') {
     const tcgExact = foil ? clean.usdFoil : clean.usd;
-    if (tcgExact) return Number((tcgExact * rate).toFixed(2));
+    if (tcgExact) return roundSafePrice(tcgExact * rate);
     const cmExact = foil ? clean.eurFoil : clean.eur;
-    if (cmExact) return Number(cmExact.toFixed(2));
+    if (cmExact) return roundSafePrice(cmExact);
     const tcgCross = foil ? clean.usd : clean.usdFoil;
-    if (tcgCross) return Number((tcgCross * rate).toFixed(2));
+    if (tcgCross) return roundSafePrice(tcgCross * rate);
     const cmCross = foil ? clean.eur : clean.eurFoil;
-    return cmCross ? Number(cmCross.toFixed(2)) : 0;
+    return cmCross ? roundSafePrice(cmCross) : 0;
   }
   // hybrid: prioritize matching finish (Cardmarket EUR -> TCGplayer USD * rate) before cross-finish fallback
   if (foil) {
-    if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
-    if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
-    if (clean.eur) return Number(clean.eur.toFixed(2));
-    if (clean.usd) return Number((clean.usd * rate).toFixed(2));
+    if (clean.eurFoil) return roundSafePrice(clean.eurFoil);
+    if (clean.usdFoil) return roundSafePrice(clean.usdFoil * rate);
+    if (clean.eur) return roundSafePrice(clean.eur);
+    if (clean.usd) return roundSafePrice(clean.usd * rate);
     return 0;
   }
-  if (clean.eur) return Number(clean.eur.toFixed(2));
-  if (clean.usd) return Number((clean.usd * rate).toFixed(2));
-  if (clean.eurFoil) return Number(clean.eurFoil.toFixed(2));
-  if (clean.usdFoil) return Number((clean.usdFoil * rate).toFixed(2));
+  if (clean.eur) return roundSafePrice(clean.eur);
+  if (clean.usd) return roundSafePrice(clean.usd * rate);
+  if (clean.eurFoil) return roundSafePrice(clean.eurFoil);
+  if (clean.usdFoil) return roundSafePrice(clean.usdFoil * rate);
   return 0;
 }

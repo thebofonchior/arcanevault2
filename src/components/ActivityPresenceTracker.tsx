@@ -22,6 +22,7 @@ import type { PresenceStatus } from '../types/monitoring';
 export const ActivityPresenceTracker: React.FC = () => {
   const location = useLocation();
   const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
   const userUid = user?.uid ?? null;
   const isDemo = useVaultStore((s) => s.isDemo);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
@@ -37,8 +38,10 @@ export const ActivityPresenceTracker: React.FC = () => {
   const sessionLoggedUidRef = useRef<string | null>(null);
   const lastLoggedPathRef = useRef<string>('');
   const lastSentStatusRef = useRef<PresenceStatus | null>(null);
+  const lastStatsKeyRef = useRef<string>('');
   const latestStateRef = useRef({
     user,
+    emailVerified,
     isDemo,
     trackingActive,
     metaDisplayName,
@@ -49,12 +52,13 @@ export const ActivityPresenceTracker: React.FC = () => {
   useEffect(() => {
     latestStateRef.current = {
       user,
+      emailVerified,
       isDemo,
       trackingActive,
       metaDisplayName,
       pathname: location.pathname,
     };
-  }, [user, isDemo, trackingActive, metaDisplayName, location.pathname]);
+  }, [user, emailVerified, isDemo, trackingActive, metaDisplayName, location.pathname]);
 
   // Synchronize runtime opt-in gate with store consent
   useEffect(() => {
@@ -129,18 +133,19 @@ export const ActivityPresenceTracker: React.FC = () => {
         'Collezionista';
 
       pushPresence('online');
-      if (st.user?.emailVerified) {
+      lastStatsKeyRef.current = `${st.metaDisplayName}|${useVaultStore.getState().collection.length}|${useVaultStore.getState().decks.length}|${useVaultStore.getState().wishlist.length}`;
+      if (st.emailVerified) {
         const vaultDecks = useVaultStore.getState().decks;
         void logUserActivity({
           uid,
-          email: st.user.email || '',
+          email: st.user?.email || '',
           displayName,
           category: 'auth',
           action: 'session_start',
           summary: 'Accesso ad Arcane Vault',
           detail: describeRoute(st.pathname, vaultDecks).section,
           path: st.pathname,
-          syncPresenceAction: true,
+          syncPresenceAction: false,
         });
       }
     }
@@ -210,7 +215,7 @@ export const ActivityPresenceTracker: React.FC = () => {
         st.user.email?.split('@')[0] ||
         'Collezionista';
 
-      if (st.user.emailVerified) {
+      if (st.emailVerified) {
         void logUserActivity({
           uid: st.user.uid,
           email: st.user.email || '',
@@ -228,11 +233,14 @@ export const ActivityPresenceTracker: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [location.pathname, trackingActive, userUid]);
 
-  // Sync updated vault stats / displayName into presence (debounced)
+  // Sync updated vault stats / displayName into presence (debounced; skips initial mount already sent by session_start)
   useEffect(() => {
     if (!trackingActive || !userUid) return;
+    const statsKey = `${metaDisplayName}|${collectionRowCount}|${decksCount}|${wishlistCount}`;
+    if (lastStatsKeyRef.current === statsKey) return;
     const timer = window.setTimeout(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      lastStatsKeyRef.current = statsKey;
       pushPresence();
     }, 1500);
     return () => window.clearTimeout(timer);

@@ -1044,13 +1044,28 @@ const VALID_SCRYFALL_SET_RE = /^[a-z0-9]{2,6}$/;
 
 async function fetchCollectionChunkWithBisect(
   chunk: BatchIdentifier[],
-  depth = 0
+  depth = 0,
+  externalSignal?: AbortSignal
 ): Promise<{ cards: ScryfallCard[]; ok: boolean }> {
   let attempts = 0;
   while (attempts < 4) {
+    if (externalSignal?.aborted) {
+      throw externalSignal.reason || new DOMException('Aborted', 'AbortError');
+    }
     attempts++;
-    await waitScryfallSlot();
-    const { signal, cleanup } = createTimeoutSignal(15000);
+    await waitScryfallSlot(externalSignal);
+    const { signal: timeoutSig, cleanup } = createTimeoutSignal(15000);
+    const combinedCtrl = externalSignal ? new AbortController() : null;
+    const onAbort = () => combinedCtrl?.abort(externalSignal?.reason || timeoutSig.reason);
+    if (combinedCtrl) {
+      if (externalSignal!.aborted || timeoutSig.aborted) {
+        onAbort();
+      } else {
+        externalSignal!.addEventListener('abort', onAbort, { once: true });
+        timeoutSig.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    const effectiveSignal = combinedCtrl ? combinedCtrl.signal : timeoutSig;
     try {
       const res = await fetch('https://api.scryfall.com/cards/collection', {
         method: 'POST',
@@ -1059,7 +1074,7 @@ async function fetchCollectionChunkWithBisect(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ identifiers: chunk }),
-        signal,
+        signal: effectiveSignal,
       });
       if (res.status === 429 || res.status >= 500) {
         const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
@@ -1069,7 +1084,7 @@ async function fetchCollectionChunkWithBisect(
         );
         if (res.status === 429) applyScryfallBackoff(waitMs);
         if (attempts < 4) {
-          await delay(waitMs);
+          await delayWithAbort(waitMs, externalSignal);
           continue;
         }
         return { cards: [], ok: false };
@@ -1081,8 +1096,8 @@ async function fetchCollectionChunkWithBisect(
       if (res.status === 400 && chunk.length > 1 && depth < 6) {
         // Isolate a single malformed identifier instead of discarding up to 75 valid cards in the batch!
         const mid = Math.floor(chunk.length / 2);
-        const left = await fetchCollectionChunkWithBisect(chunk.slice(0, mid), depth + 1);
-        const right = await fetchCollectionChunkWithBisect(chunk.slice(mid), depth + 1);
+        const left = await fetchCollectionChunkWithBisect(chunk.slice(0, mid), depth + 1, externalSignal);
+        const right = await fetchCollectionChunkWithBisect(chunk.slice(mid), depth + 1, externalSignal);
         return {
           cards: [...left.cards, ...right.cards],
           ok: left.ok || right.ok,
@@ -1092,10 +1107,15 @@ async function fetchCollectionChunkWithBisect(
         return { cards: [], ok: true };
       }
       return { cards: [], ok: false };
-    } catch {
-      if (attempts < 4) await delay(800 * attempts);
+    } catch (err) {
+      if (externalSignal?.aborted || isAbortError(err)) throw err;
+      if (attempts < 4) await delayWithAbort(800 * attempts, externalSignal);
     } finally {
       cleanup();
+      if (combinedCtrl) {
+        externalSignal?.removeEventListener('abort', onAbort);
+        timeoutSig.removeEventListener('abort', onAbort);
+      }
     }
   }
   return { cards: [], ok: false };
@@ -1107,20 +1127,24 @@ async function fetchCollectionChunkWithBisect(
  */
 export async function resolveScryfallBatch(
   identifiers: BatchIdentifier[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<ScryfallCard[]> {
   const results: ScryfallCard[] = [];
   const CHUNK = 75;
   let succeededChunks = 0;
   let failedChunks = 0;
   for (let i = 0; i < identifiers.length; i += CHUNK) {
+    if (signal?.aborted) {
+      throw signal.reason || new DOMException('Aborted', 'AbortError');
+    }
     const chunk = identifiers.slice(i, i + CHUNK);
-    const { cards, ok } = await fetchCollectionChunkWithBisect(chunk);
+    const { cards, ok } = await fetchCollectionChunkWithBisect(chunk, 0, signal);
     if (cards.length) results.push(...cards);
     if (ok) succeededChunks++;
     else failedChunks++;
     onProgress?.(Math.min(i + CHUNK, identifiers.length), identifiers.length);
-    if (i + CHUNK < identifiers.length) await delay(110);
+    if (i + CHUNK < identifiers.length) await delayWithAbort(110, signal);
   }
   if (identifiers.length > 0 && succeededChunks === 0 && failedChunks > 0) {
     throw new Error('Scryfall non raggiungibile o temporaneamente sovraccarico. Riprova tra poco.');
@@ -1157,14 +1181,15 @@ function cardMatchesRequestedNameStrict(card: ScryfallCard, requestedName: strin
  */
 export async function resolveScryfallEntriesBatch(
   entries: ResolvableEntry[],
-  onProgressOrOptions?: ((done: number, total: number) => void) | { strict?: boolean },
-  options?: { strict?: boolean }
+  onProgressOrOptions?: ((done: number, total: number) => void) | { strict?: boolean; signal?: AbortSignal },
+  options?: { strict?: boolean; signal?: AbortSignal }
 ): Promise<ResolvedCardLookup> {
   const onProgress = typeof onProgressOrOptions === 'function' ? onProgressOrOptions : undefined;
   const effectiveOptions =
     typeof onProgressOrOptions === 'object' && onProgressOrOptions !== null
       ? onProgressOrOptions
       : options;
+  const signal = effectiveOptions?.signal;
   const identifiers: BatchIdentifier[] = [];
   const seen = new Set<string>();
 
@@ -1202,7 +1227,7 @@ export async function resolveScryfallEntriesBatch(
     }
   }
 
-  const pass1Cards = await resolveScryfallBatch(identifiers, onProgress);
+  const pass1Cards = await resolveScryfallBatch(identifiers, onProgress, signal);
   const lookup = indexResolvedCards(pass1Cards);
 
   // Pass 2: retry missed printings by full name AND front-face name (for DFCs where only front face is accepted)
@@ -1218,7 +1243,7 @@ export async function resolveScryfallEntriesBatch(
   }
   if (missedNames.size > 0) {
     const pass2Ids = Array.from(missedNames).map((name) => ({ name }));
-    const pass2Cards = await resolveScryfallBatch(pass2Ids);
+    const pass2Cards = await resolveScryfallBatch(pass2Ids, undefined, signal);
     indexResolvedCards(pass2Cards, lookup);
   }
 

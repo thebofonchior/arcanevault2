@@ -35,7 +35,7 @@ import {
   getFallbackCardSvg,
   handleCardImgError,
   normalizeCardName,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
 import { ManaCost, ManaPip } from '../components/ManaSymbol';
@@ -1062,7 +1062,7 @@ export const SearchPage: React.FC = () => {
                   </span>
                   <span className="flex items-center gap-1.5 shrink-0">
                     <a
-                      href={sanitizeExternalUrl(c.purchase_uris?.cardmarket) || buildCardmarketSearchUrl(c.name)}
+                      href={sanitizeDomainHttpsUrl(c.purchase_uris?.cardmarket, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name)}
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`Apri ${c.name} su Cardmarket`}
@@ -1071,7 +1071,7 @@ export const SearchPage: React.FC = () => {
                       CM<ExternalLink className="w-2.5 h-2.5" />
                     </a>
                     <a
-                      href={sanitizeExternalUrl(c.related_uris?.edhrec) || buildEdhrecUrl(c.name)}
+                      href={sanitizeDomainHttpsUrl(c.related_uris?.edhrec, ['edhrec.com']) || buildEdhrecUrl(c.name)}
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`Apri ${c.name} su EDHREC`}
@@ -1203,13 +1203,15 @@ export const SearchPage: React.FC = () => {
         </div>
       )}
 
-      <CardAddModal
-        open={Boolean(modalCard)}
-        onClose={() => setModalCard(null)}
-        prefillCard={modalCard}
-        defaultAlbumId={targetAlbumId}
-        defaultWishlistId={targetWishlistId}
-      />
+      {modalCard && (
+        <CardAddModal
+          open={true}
+          onClose={() => setModalCard(null)}
+          prefillCard={modalCard}
+          defaultAlbumId={targetAlbumId}
+          defaultWishlistId={targetWishlistId}
+        />
+      )}
     </div>
   );
 };

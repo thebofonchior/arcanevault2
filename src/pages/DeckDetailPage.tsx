@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -54,7 +54,6 @@ import {
   isBasicLandName,
   matchesSearchQuery,
   normalizeCardName,
-  sanitizeExternalUrl,
   sanitizeScryfallImageUrl,
   type StrategicRole,
 } from '../lib/mtgUtils';
@@ -87,6 +86,7 @@ import { ColorIdentityPips, MANA_COLOR_NAMES, ManaCost, ManaPip, OracleText } fr
 import { DonutChart, HorizontalBars, StackedBarChart } from '../components/SvgCharts';
 import { DeckCardActionModal } from '../components/DeckCardActionModal';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import {
   computeDeckBalanceReport,
   type DeckArchetype,
@@ -185,7 +185,7 @@ const DeckStickyCardPreview: React.FC<{
     return deck.commander || deck.mainboard[0] || null;
   }, [hoveredId, deck]);
 
-  const safePreviewBack = previewTarget ? sanitizeExternalUrl(previewTarget.imageBack) : undefined;
+  const safePreviewBack = previewTarget ? sanitizeScryfallImageUrl(previewTarget.imageBack) : undefined;
 
   return (
     <div className="vault-panel rounded-2xl p-4 space-y-3 max-lg:hidden">
@@ -608,6 +608,20 @@ export const DeckDetailPage: React.FC = () => {
   }, [collection, decks]);
 
   const report = useMemo(() => (deck ? computeDeckPlayabilityReport(deck) : null), [deck]);
+  const currentDeckId = deck?.id || '';
+  const handleAddCardFromBalance = useCallback(
+    async (dc: Omit<DeckCard, 'id'>, zone: DeckZone) => {
+      if (!currentDeckId) return;
+      await addCardToDeck(currentDeckId, dc, zone);
+      addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
+    },
+    [currentDeckId, addCardToDeck, addToast]
+  );
+  const handleJumpToBuilderRole = useCallback((role: StrategicRole) => {
+    setFilterRole(role);
+    setActiveZone('mainboard');
+    setTab('builder');
+  }, []);
   const bracketReport = useMemo(
     () =>
       deck
@@ -2537,6 +2551,16 @@ export const DeckDetailPage: React.FC = () => {
                             return (
                               <div
                                 key={c.id}
+                                role="button"
+                                tabIndex={0}
+                                aria-label={`Gestisci ${c.name} (${c.qty}x)`}
+                                onKeyDown={(e) => {
+                                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                    e.preventDefault();
+                                    if (selectMode) toggleSelectCard(c.id);
+                                    else setActionCardId(c.id);
+                                  }
+                                }}
                                 onClick={(e) => {
                                   if (selectMode || e.ctrlKey || e.metaKey) {
                                     setSelectMode(true);
@@ -2545,7 +2569,7 @@ export const DeckDetailPage: React.FC = () => {
                                     setActionCardId(c.id);
                                   }
                                 }}
-                                className={`relative rounded-xl overflow-hidden border transition cursor-pointer shadow-lg ${
+                                className={`relative rounded-xl overflow-hidden border transition cursor-pointer shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
                                   isSel ? 'border-indigo-400 ring-2 ring-indigo-500/50' : 'border-slate-700'
                                 }`}
                               >
@@ -2917,16 +2941,9 @@ export const DeckDetailPage: React.FC = () => {
               archetype={balanceArchetype}
               onArchetypeChange={setBalanceArchetype}
               priceSettings={priceSettings}
-              onAddCard={async (dc, zone) => {
-                await addCardToDeck(deck.id, dc, zone);
-                addToast(`"${dc.name}" aggiunta in ${zone}!`, 'success');
-              }}
+              onAddCard={handleAddCardFromBalance}
               onSaveDeck={saveDeck}
-              onJumpToBuilderRole={(role) => {
-                setFilterRole(role);
-                setActiveZone('mainboard');
-                setTab('builder');
-              }}
+              onJumpToBuilderRole={handleJumpToBuilderRole}
               onNotify={addToast}
             />
           </Suspense>
@@ -3104,7 +3121,7 @@ export const DeckDetailPage: React.FC = () => {
       </div>
 
       {/* ================= MODALS ================= */}
-      {(() => {
+      {actionCard && (() => {
         const orderedCards: DeckCard[] = [];
         const seen = new Set<string>();
         for (const sec of groupedSections) {
@@ -3118,7 +3135,7 @@ export const DeckDetailPage: React.FC = () => {
             }
           }
         }
-        const actIdx = actionCard ? orderedCards.findIndex((c) => c.id === actionCard.id) : -1;
+        const actIdx = orderedCards.findIndex((c) => c.id === actionCard.id);
         return (
           <DeckCardActionModal
             deck={deck}
@@ -3161,9 +3178,7 @@ export const DeckDetailPage: React.FC = () => {
 
       {/* Deck Settings Edit Modal */}
       {settingsOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Impostazioni Mazzo"
           onClick={(e) => {
             if (isMobileOrTablet && !savingSettings && e.target === e.currentTarget) setSettingsOpen(false);
@@ -3359,14 +3374,12 @@ export const DeckDetailPage: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Import into Existing Deck Modal (with Replace Mode!) */}
       {importOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Importa Carte nel Mazzo"
           onClick={(e) => {
             if (isMobileOrTablet && !importing && e.target === e.currentTarget) {
@@ -3456,14 +3469,12 @@ export const DeckDetailPage: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Export / Chat Share Modal */}
       {exportOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Esporta e Condividi Lista"
           onClick={(e) => {
             if (isMobileOrTablet && e.target === e.currentTarget) setExportOpen(false);
@@ -3534,14 +3545,12 @@ export const DeckDetailPage: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Proxy A4 Modal (with Scope, Exclude Basics, Page Count, Standalone HTML Export!) */}
       {proxyOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Generatore Proxy A4"
           className="fixed inset-0 z-50 bg-black/90 overflow-y-auto overscroll-contain p-4 av-safe-all proxy-print-overlay"
         >
@@ -3625,14 +3634,12 @@ export const DeckDetailPage: React.FC = () => {
               )}
             </div>
           </div>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Dynamic Hypergeometric Info Modal */}
       {hyperInfoOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Distribuzione Ipergeometrica"
           onClick={(e) => {
             if (isMobileOrTablet && e.target === e.currentTarget) setHyperInfoOpen(false);
@@ -3658,16 +3665,14 @@ export const DeckDetailPage: React.FC = () => {
               Le carte assegnate a più Gruppi Custom contribuiscono a ciascuno dei gruppi di appartenenza.
             </p>
           </div>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Touch Quick Commander Preview Modal (compact viewport only — avoids duplicate preview on landscape tablets) */}
       {commanderPreview && isCompactViewport && (() => {
         const backUrl = sanitizeScryfallImageUrl(commanderPreview.imageBack);
         return (
-          <div
-            role="dialog"
-            aria-modal="true"
+          <FocusTrapDialog
             aria-label={`Anteprima ${commanderPreview.name}`}
             onClick={(e) => {
               if (e.target === e.currentTarget) setCommanderPreview(null);
@@ -3722,19 +3727,21 @@ export const DeckDetailPage: React.FC = () => {
                 </button>
               )}
             </div>
-          </div>
+          </FocusTrapDialog>
         );
       })()}
 
-      <ConfirmModal
-        open={Boolean(confirmState)}
-        title={confirmState?.title || ''}
-        message={confirmState?.message || ''}
-        confirmLabel={confirmState?.confirmLabel || 'Conferma'}
-        danger={confirmState?.danger ?? true}
-        onConfirm={() => confirmState?.onConfirm()}
-        onCancel={() => setConfirmState(null)}
-      />
+      {confirmState && (
+        <ConfirmModal
+          open={true}
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel={confirmState.confirmLabel || 'Conferma'}
+          danger={confirmState.danger ?? true}
+          onConfirm={() => confirmState.onConfirm()}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
     </div>
   );
 };

@@ -84,27 +84,31 @@ export const HomePage: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
-    loadDailyCardPool(priceSettings)
+    const ctrl = new AbortController();
+    loadDailyCardPool(priceSettings, ctrl.signal)
       .then((pool) => {
         if (alive) setCardPool(pool);
       })
       .catch(() => {});
     return () => {
       alive = false;
+      ctrl.abort();
     };
-    // Re-load daily card pricing only when pricing source/rate changes
+    // Re-compute daily card pricing only when pricing source/rate changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [priceSettings.priceSource, priceSettings.usdToEurRate]);
 
   useEffect(() => {
     let alive = true;
-    loadDailyComboPool()
+    const ctrl = new AbortController();
+    loadDailyComboPool(ctrl.signal)
       .then((pool) => {
         if (alive) setComboPool(pool);
       })
       .catch(() => {});
     return () => {
       alive = false;
+      ctrl.abort();
     };
   }, []);
 
@@ -117,9 +121,10 @@ export const HomePage: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
+    const ctrl = new AbortController();
     setHydratingCombo(true);
     setActiveCombo(rawCombo);
-    hydrateComboImages(rawCombo, priceSettings)
+    hydrateComboImages(rawCombo, priceSettings, ctrl.signal)
       .then((hydrated) => {
         if (alive) setActiveCombo(hydrated);
       })
@@ -129,6 +134,7 @@ export const HomePage: React.FC = () => {
       });
     return () => {
       alive = false;
+      ctrl.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawCombo, priceSettings.priceSource, priceSettings.usdToEurRate]);
@@ -934,16 +940,20 @@ export const HomePage: React.FC = () => {
         </div>
       </div>
 
-      <CardDetailModal
-        card={inspectCard}
-        onClose={() => setInspectCardId(null)}
-        onAddAnotherEdition={(n) => setAddModalQuery(n)}
-      />
-      <CardAddModal
-        open={addModalQuery !== null}
-        onClose={() => setAddModalQuery(null)}
-        prefillQuery={addModalQuery || ''}
-      />
+      {inspectCard && (
+        <CardDetailModal
+          card={inspectCard}
+          onClose={() => setInspectCardId(null)}
+          onAddAnotherEdition={(n) => setAddModalQuery(n)}
+        />
+      )}
+      {addModalQuery !== null && (
+        <CardAddModal
+          open={true}
+          onClose={() => setAddModalQuery(null)}
+          prefillQuery={addModalQuery}
+        />
+      )}
     </div>
   );
 };

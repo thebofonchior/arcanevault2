@@ -120,6 +120,9 @@ export const AiDeckBuilderPage: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [touchPreviewCard, isCompactViewport]);
+  const user = useVaultStore((s) => s.user);
+  const isDemo = useVaultStore((s) => s.isDemo);
+  const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
   const collection = useVaultStore((s) => s.collection);
   const folders = useVaultStore((s) => s.meta.deckFolders);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
@@ -188,18 +191,33 @@ export const AiDeckBuilderPage: React.FC = () => {
   const refineReqIdRef = useRef(0);
   const ideasReqIdRef = useRef(0);
   const blueprintReqIdRef = useRef(0);
+  const ideasAbortRef = useRef<AbortController | null>(null);
+  const blueprintAbortRef = useRef<AbortController | null>(null);
+  const genAbortRef = useRef<AbortController | null>(null);
+  const refineAbortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    checkAiBackendStatus()
+  const refreshAiStatus = (force = false) => {
+    if (force) setAiStatus(null);
+    checkAiBackendStatus(force)
       .then((st) => {
         if (mountedRef.current) setAiStatus(st);
       })
       .catch(() => {
-        // non-fatal status check error
+        if (mountedRef.current) {
+          setAiStatus({ workerReachable: false, workerConfigured: false, hasLocalKey: false, ready: false });
+        }
       });
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    refreshAiStatus(false);
     return () => {
       mountedRef.current = false;
+      ideasAbortRef.current?.abort();
+      blueprintAbortRef.current?.abort();
+      genAbortRef.current?.abort();
+      refineAbortRef.current?.abort();
     };
   }, []);
 
@@ -444,6 +462,9 @@ export const AiDeckBuilderPage: React.FC = () => {
   };
 
   const handleSuggestIdeas = async () => {
+    ideasAbortRef.current?.abort();
+    const controller = new AbortController();
+    ideasAbortRef.current = controller;
     const reqId = ++ideasReqIdRef.current;
     setIdeasLoading(true);
     setIdeasError(null);
@@ -457,16 +478,18 @@ export const AiDeckBuilderPage: React.FC = () => {
         targetBracket: format === 'Commander' ? targetBracket : undefined,
         collection,
         priceSettings,
+        signal: controller.signal,
       });
       if (!mountedRef.current || reqId !== ideasReqIdRef.current) return;
       setIdeas(res.ideas);
       addToast(`3 idee generate con ${res.modelUsed}!`, 'success');
     } catch (err) {
-      if (!mountedRef.current || reqId !== ideasReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== ideasReqIdRef.current || isAbortError(err)) return;
       const msg = (err as Error).message || 'Errore generazione idee AI.';
       setIdeasError(msg);
       addToast(msg, 'error');
     } finally {
+      if (ideasAbortRef.current === controller) ideasAbortRef.current = null;
       if (mountedRef.current && reqId === ideasReqIdRef.current) {
         setIdeasLoading(false);
       }
@@ -495,6 +518,9 @@ export const AiDeckBuilderPage: React.FC = () => {
   };
 
   const handleGoToBlueprintAi = async () => {
+    blueprintAbortRef.current?.abort();
+    const controller = new AbortController();
+    blueprintAbortRef.current = controller;
     const reqId = ++blueprintReqIdRef.current;
     setBlueprintLoading(true);
     setGenError(null);
@@ -511,6 +537,7 @@ export const AiDeckBuilderPage: React.FC = () => {
         mustInclude,
         notes,
         priceSettings,
+        signal: controller.signal,
       });
       if (!mountedRef.current || reqId !== blueprintReqIdRef.current) return;
       setBlueprint(bp);
@@ -523,11 +550,12 @@ export const AiDeckBuilderPage: React.FC = () => {
       }
       setStep(2);
     } catch (err) {
-      if (!mountedRef.current || reqId !== blueprintReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== blueprintReqIdRef.current || isAbortError(err)) return;
       const msg = (err as Error).message || 'Errore generazione piano AI.';
       setGenError(msg);
       addToast(msg, 'error');
     } finally {
+      if (blueprintAbortRef.current === controller) blueprintAbortRef.current = null;
       if (mountedRef.current && reqId === blueprintReqIdRef.current) {
         setBlueprintLoading(false);
       }
@@ -555,15 +583,26 @@ export const AiDeckBuilderPage: React.FC = () => {
     slots.protection +
     slots.core;
 
+  const handleCancelGeneration = () => {
+    genReqIdRef.current++;
+    genAbortRef.current?.abort();
+    genAbortRef.current = null;
+    setGenError(null);
+    setStep(2);
+  };
+
   const handleGenerateFullDeck = async () => {
     if (refining) return;
+    genAbortRef.current?.abort();
+    const controller = new AbortController();
+    genAbortRef.current = controller;
     const reqId = ++genReqIdRef.current;
     const balancedSlots = normalizeSlotDistribution(slots, format, archetype, Boolean(partnerCommander));
     setSlots(balancedSlots);
     setGenError(null);
     setLastRefineSummary(null);
     setStep(3);
-    setGenStageText('Gemini sta costruendo la lista sinergica e la manabase...');
+    setGenStageText('Gemini 4 sta ragionando su sinergie, curva, manabase e legalità...');
 
     try {
       const res = await generateVerifiedAiDeck({
@@ -583,6 +622,7 @@ export const AiDeckBuilderPage: React.FC = () => {
         vaultMode,
         collection,
         priceSettings,
+        signal: controller.signal,
         onProgress: (stageMsg) => {
           if (mountedRef.current && reqId === genReqIdRef.current) {
             setGenStageText(stageMsg);
@@ -596,15 +636,20 @@ export const AiDeckBuilderPage: React.FC = () => {
       setStep(4);
       addToast(`Mazzo generato e verificato su Scryfall (${res.modelUsed})!`, 'success');
     } catch (err) {
-      if (!mountedRef.current || reqId !== genReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== genReqIdRef.current || isAbortError(err)) return;
       setGenError((err as Error).message || 'Errore durante la generazione del mazzo.');
       setStep(2);
+    } finally {
+      if (genAbortRef.current === controller) genAbortRef.current = null;
     }
   };
 
   const handleRefineDraft = async (instructionText?: string) => {
     const instr = (instructionText ?? refineInput).trim();
     if (!draftDeck || !instr || refining) return;
+    refineAbortRef.current?.abort();
+    const controller = new AbortController();
+    refineAbortRef.current = controller;
     const reqId = ++refineReqIdRef.current;
     setRefining(true);
     setGenError(null);
@@ -615,7 +660,10 @@ export const AiDeckBuilderPage: React.FC = () => {
         collection,
         vaultMode,
         archetype,
+        budgetTier,
+        targetBracket: draftDeck.format === 'Commander' ? targetBracket : undefined,
         priceSettings,
+        signal: controller.signal,
       });
       if (!mountedRef.current || reqId !== refineReqIdRef.current) return;
       setDraftDeck(res.deck);
@@ -630,9 +678,10 @@ export const AiDeckBuilderPage: React.FC = () => {
         );
       }
     } catch (err) {
-      if (!mountedRef.current || reqId !== refineReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== refineReqIdRef.current || isAbortError(err)) return;
       setGenError((err as Error).message || 'Errore durante la rifinitura AI.');
     } finally {
+      if (refineAbortRef.current === controller) refineAbortRef.current = null;
       if (mountedRef.current && reqId === refineReqIdRef.current) {
         setRefining(false);
       }
@@ -750,21 +799,38 @@ export const AiDeckBuilderPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="text-xs">
+          <div className="text-xs" data-auth-nonce={authRefreshNonce}>
             {aiStatus === null ? (
               <span className="px-3 py-1.5 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-300 font-semibold inline-flex items-center gap-1.5">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" /> Verifica Gemini...
               </span>
-            ) : aiStatus.workerConfigured ? (
-              <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-semibold inline-flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" /> Servizio AI Attivo
-              </span>
-            ) : (
-              <span
-                title="Il servizio AI richiede un account verificato con backend proxy configurato."
-                className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-semibold inline-flex items-center gap-1.5"
+            ) : !aiStatus.workerConfigured && !aiStatus.hasLocalKey ? (
+              <button
+                type="button"
+                onClick={() => refreshAiStatus(true)}
+                title="Impossibile contattare il servizio AI. Clicca per riprovare la verifica."
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 hover:bg-amber-500/25 font-semibold inline-flex items-center gap-1.5 cursor-pointer transition"
               >
                 <AlertTriangle className="w-3.5 h-3.5" /> Servizio AI non disponibile
+                <RefreshCw className="w-3 h-3 opacity-80" />
+              </button>
+            ) : aiStatus.workerRequiresAuth && (isDemo || !user) && !aiStatus.hasLocalKey ? (
+              <span
+                title="Accedi con un account registrato e verificato per usare l'AI Deck Builder."
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-semibold inline-flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" /> Richiede Account
+              </span>
+            ) : aiStatus.workerRequiresAuth && user && !user.emailVerified && !aiStatus.hasLocalKey ? (
+              <span
+                title="Verifica il tuo indirizzo email nelle Impostazioni Account per usare l'AI Deck Builder."
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-semibold inline-flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" /> Verifica Email Richiesta
+              </span>
+            ) : (
+              <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-semibold inline-flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" /> Servizio AI Attivo
               </span>
             )}
           </div>
@@ -1625,6 +1691,15 @@ export const AiDeckBuilderPage: React.FC = () => {
               3. ⚖️ Pulizia automatica duplicati/fuori-colore e bilanciamento terre base
             </div>
           </div>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={handleCancelGeneration}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 hover:text-white font-semibold cursor-pointer"
+            >
+              Annulla e torna agli slot
+            </button>
+          </div>
         </section>
       )}
 
@@ -1639,13 +1714,14 @@ export const AiDeckBuilderPage: React.FC = () => {
                   <input
                     type="text"
                     maxLength={150}
+                    size={Math.max(18, Math.min(46, (draftDeck.name || '').length + 2))}
                     value={draftDeck.name}
                     onChange={(e) => {
                       const nextName = e.target.value;
                       setDeckName(nextName);
                       setDraftDeck({ ...draftDeck, name: nextName });
                     }}
-                    className="font-display text-xl font-bold text-white bg-transparent border-b border-slate-700 focus:border-indigo-400 focus:outline-none pb-0.5 max-w-full min-w-0 phone:w-full"
+                    className="font-display text-xl font-bold text-white bg-transparent border-b border-slate-700 focus:border-indigo-400 focus:outline-none pb-0.5 w-auto max-w-full min-w-0 phone:w-full"
                   />
                   <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/35 text-indigo-200 text-xs font-semibold">
                     {draftDeck.format}

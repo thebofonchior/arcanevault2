@@ -25,6 +25,8 @@ import {
   enableNetwork,
   disableNetwork,
   waitForPendingWrites,
+  terminate,
+  clearIndexedDbPersistence,
   type Firestore,
 } from 'firebase/firestore';
 
@@ -63,63 +65,81 @@ const app = getApps().length ? getApps()[0] : initializeApp(FIREBASE_CONFIG);
 
 export const auth = getAuth(app);
 
-let dbInstance: Firestore;
-try {
-  dbInstance = initializeFirestore(app, {
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager(),
-    }),
-    experimentalAutoDetectLongPolling: true,
-  });
-} catch {
+function createFirestoreInstance(): Firestore {
   try {
-    // Fallback to memory cache while still preserving auto-detected long polling (safari/corporate proxies)
-    dbInstance = initializeFirestore(app, {
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
       experimentalAutoDetectLongPolling: true,
     });
   } catch {
-    dbInstance = getFirestore(app);
+    try {
+      // Fallback to memory cache while still preserving auto-detected long polling (safari/corporate proxies)
+      return initializeFirestore(app, {
+        experimentalAutoDetectLongPolling: true,
+      });
+    } catch {
+      return getFirestore(app);
+    }
   }
 }
-export const db = dbInstance;
+
+export let db: Firestore = createFirestoreInstance();
 
 /**
- * Best-effort scrub of local Firestore IndexedDB caches after GDPR Art. 17 account deletion
- * so deleted vault data does not linger on shared devices.
+ * Scrubs local Firestore IndexedDB caches on logout, account switch, and GDPR Art. 17 deletion
+ * by terminating the active Firestore handle first so `clearIndexedDbPersistence` / `deleteDatabase`
+ * does not silently fail with `onblocked`, then re-initializing a clean Firestore instance.
  */
 export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
   try {
-    if (typeof indexedDB === 'undefined') return;
-    const idb = indexedDB as IDBFactory & {
-      databases?: () => Promise<Array<{ name?: string }>>;
-    };
-    const names = new Set<string>();
-    if (ENV_FIREBASE_PROJECT_ID) {
-      names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
+    const prevDb = db;
+    try {
+      await terminate(prevDb);
+    } catch {
+      // ignore if already terminated or unsupported
     }
-    if (typeof idb.databases === 'function') {
-      const list = await idb.databases().catch(() => []);
-      for (const entry of list) {
-        if (entry?.name && entry.name.startsWith('firestore/')) {
-          names.add(entry.name);
+    try {
+      await clearIndexedDbPersistence(prevDb);
+    } catch {
+      // Fall back to direct IndexedDB deletion when multi-tab or unsupported
+      if (typeof indexedDB !== 'undefined') {
+        const idb = indexedDB as IDBFactory & {
+          databases?: () => Promise<Array<{ name?: string }>>;
+        };
+        const names = new Set<string>();
+        if (ENV_FIREBASE_PROJECT_ID) {
+          names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
         }
-      }
-    }
-    await Promise.all(
-      Array.from(names).map(
-        (name) =>
-          new Promise<void>((resolve) => {
-            try {
-              const req = indexedDB.deleteDatabase(name);
-              req.onsuccess = () => resolve();
-              req.onerror = () => resolve();
-              req.onblocked = () => resolve();
-            } catch {
-              resolve();
+        if (typeof idb.databases === 'function') {
+          const list = await idb.databases().catch(() => []);
+          for (const entry of list) {
+            if (entry?.name && entry.name.startsWith('firestore/')) {
+              names.add(entry.name);
             }
-          })
-      )
-    );
+          }
+        }
+        await Promise.all(
+          Array.from(names).map(
+            (name) =>
+              new Promise<void>((resolve) => {
+                try {
+                  const req = indexedDB.deleteDatabase(name);
+                  req.onsuccess = () => resolve();
+                  req.onerror = () => resolve();
+                  req.onblocked = () => resolve();
+                } catch {
+                  resolve();
+                }
+              })
+          )
+        );
+      }
+    } finally {
+      // Re-initialize live ES module binding so subsequent logins in the same tab work cleanly
+      db = createFirestoreInstance();
+    }
   } catch {
     // Non-fatal
   }

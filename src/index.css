@@ -412,43 +412,6 @@ dialog.av-native-modal::backdrop {
     backdrop-filter: blur(8px);
   }
 
-  /* Single-row touch-scrollable tab strips and pill toolbars */
-  .av-scroll-tabs {
-    flex-wrap: nowrap !important;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scroll-snap-type: inline proximity;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    scroll-padding-inline: 1.5rem;
-  }
-
-  .av-scroll-tabs::-webkit-scrollbar {
-    display: none;
-  }
-
-  .av-scroll-tabs > * {
-    flex-shrink: 0;
-    scroll-snap-align: start;
-  }
-
-  @supports (animation-timeline: scroll()) {
-    .av-scroll-tabs {
-      --av-fade-size: 1.75rem;
-      mask-image:
-        linear-gradient(black, black),
-        linear-gradient(to right, black, transparent),
-        linear-gradient(to right, transparent, black);
-      mask-position: 0 0, 0 0, 100% 0;
-      mask-size: 100% 100%, var(--av-fade-start) 100%, var(--av-fade-end) 100%;
-      mask-repeat: no-repeat;
-      mask-composite: subtract, add;
-      animation: av-reveal-fade-start linear both, av-hide-fade-end linear both;
-      animation-timeline: scroll(self inline);
-      animation-range: 0 var(--av-fade-size), calc(100% - var(--av-fade-size)) 100%;
-    }
-  }
-
   /* Touch-sized interactive controls */
   .av-touch-btn {
     min-height: 40px;
@@ -498,6 +461,46 @@ dialog.av-native-modal::backdrop {
 
   .av-touch-reveal {
     opacity: 1 !important;
+  }
+}
+
+/* Single-row touch-scrollable tab strips scoped strictly to phones (< 768px) or touch-primary devices
+   so narrow desktop/laptop windows (768px-1023px with mouse) naturally flex-wrap without clipping! */
+@media (max-width: 767.98px), (pointer: coarse) and (hover: none) {
+  .av-scroll-tabs {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: inline proximity;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    scroll-padding-inline: 1.5rem;
+  }
+
+  .av-scroll-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .av-scroll-tabs > * {
+    flex-shrink: 0;
+    scroll-snap-align: start;
+  }
+
+  @supports (animation-timeline: scroll()) {
+    .av-scroll-tabs {
+      --av-fade-size: 1.75rem;
+      mask-image:
+        linear-gradient(black, black),
+        linear-gradient(to right, black, transparent),
+        linear-gradient(to right, transparent, black);
+      mask-position: 0 0, 0 0, 100% 0;
+      mask-size: 100% 100%, var(--av-fade-start) 100%, var(--av-fade-end) 100%;
+      mask-repeat: no-repeat;
+      mask-composite: subtract, add;
+      animation: av-reveal-fade-start linear both, av-hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--av-fade-size), calc(100% - var(--av-fade-size)) 100%;
+    }
   }
 }
 
@@ -559,5 +562,14 @@ dialog.av-native-modal::backdrop {
   .av-touch-btn {
     min-height: 44px;
     min-width: 44px;
+  }
+}
+
+/* Narrow phone screens (< 420px): keep header icon buttons compact enough to prevent horizontal overflow */
+@media (max-width: 419.98px) {
+  .av-header-btn {
+    min-height: 36px !important;
+    min-width: 36px !important;
+    padding: 0.45rem !important;
   }
 }

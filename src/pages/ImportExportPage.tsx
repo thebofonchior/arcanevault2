@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Upload,
@@ -23,6 +23,7 @@ import {
 } from '../lib/parsers';
 import {
   findResolvedCard,
+  isAbortError,
   resolveScryfallEntriesBatch,
   scryfallToCardBase,
   scryfallToWishlistBase,
@@ -101,6 +102,23 @@ export const ImportExportPage: React.FC = () => {
     return parseImportContentAuto(deferredBulkText, fileName);
   }, [deferredBulkText, fileName]);
 
+  const mountedRef = useRef(true);
+  const fileReaderRef = useRef<FileReader | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      try {
+        fileReaderRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      importAbortRef.current?.abort();
+    };
+  }, []);
+
   const anyBusy = importing || readingJson || restoringJson || actionBusy;
 
   const readFileIntoImport = (file: File) => {
@@ -110,31 +128,57 @@ export const ImportExportPage: React.FC = () => {
       return;
     }
     setFileName(file.name);
+    try {
+      fileReaderRef.current?.abort();
+    } catch {
+      // ignore
+    }
     const r = new FileReader();
-    r.onload = () => setBulkText(String(r.result || ''));
-    r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
+    fileReaderRef.current = r;
+    r.onload = () => {
+      if (mountedRef.current && fileReaderRef.current === r) {
+        setBulkText(String(r.result || ''));
+      }
+    };
+    r.onerror = () => {
+      if (mountedRef.current && fileReaderRef.current === r) {
+        addToast('Errore lettura file selezionato.', 'error');
+      }
+    };
     r.readAsText(file);
   };
 
   const handleBulkImport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (anyBusy) return;
-    if (!parsedPreview || !parsedPreview.entries.length) {
+    // Parse live bulkText synchronously so immediate submit after paste/drop never uses stale useDeferredValue preview
+    const liveParsed = bulkText.trim() ? parseImportContentAuto(bulkText, fileName) : null;
+    if (!liveParsed || !liveParsed.entries.length) {
       addToast('Nessuna carta riconosciuta nel testo o file.', 'warning');
       return;
     }
 
+    const controller = new AbortController();
+    importAbortRef.current?.abort();
+    importAbortRef.current = controller;
+
     setImporting(true);
     setProgressPct(10);
-    setProgressLabel(`Risoluzione Scryfall (${parsedPreview.entries.length} righe)...`);
+    setProgressLabel(`Risoluzione Scryfall (${liveParsed.entries.length} righe)...`);
 
     try {
       // Exact printing resolver (id -> set+cn -> name+set -> name + Pass 2 + Pass 3 multilingual!)
-      const lookup = await resolveScryfallEntriesBatch(parsedPreview.entries, (done, total) => {
-        const pct = 10 + Math.round((done / Math.max(1, total)) * 70);
-        setProgressPct(pct);
-        setProgressLabel(`Risoluzione carte su Scryfall (${done}/${total})...`);
-      });
+      const lookup = await resolveScryfallEntriesBatch(
+        liveParsed.entries,
+        (done, total) => {
+          if (!mountedRef.current || controller.signal.aborted) return;
+          const pct = 10 + Math.round((done / Math.max(1, total)) * 70);
+          setProgressPct(pct);
+          setProgressLabel(`Risoluzione carte su Scryfall (${done}/${total})...`);
+        },
+        { signal: controller.signal }
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
 
       setProgressPct(85);
       setProgressLabel('Salvataggio su Cloud...');
@@ -144,7 +188,7 @@ export const ImportExportPage: React.FC = () => {
           meta.albums.map((a) => [a.name.trim().toLowerCase(), a.id])
         );
         const fallbackAlbumId = targetAlbum || meta.albums[0]?.id || 'album_main';
-        const records: CardRecord[] = parsedPreview.entries.map((p) => {
+        const records: CardRecord[] = liveParsed.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
           const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
           const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
@@ -191,7 +235,7 @@ export const ImportExportPage: React.FC = () => {
         addToast(`Importate ${records.length} carte nella Collezione!`, 'success');
       } else {
         const wlId = targetWishlist || meta.wishlists[0]?.id || 'wish_main';
-        const items: WishlistRecord[] = parsedPreview.entries.map((p) => {
+        const items: WishlistRecord[] = liveParsed.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
           const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
           const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
@@ -235,15 +279,23 @@ export const ImportExportPage: React.FC = () => {
         addToast(`Importate ${items.length} carte nella Wishlist!`, 'success');
       }
 
-      setProgressPct(100);
-      setBulkText('');
-      setFileName('');
+      if (mountedRef.current) {
+        setProgressPct(100);
+        setBulkText('');
+        setFileName('');
+      }
     } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
       addToast((err as Error).message || 'Errore durante l\'importazione massiva.', 'error');
     } finally {
-      setImporting(false);
-      setProgressPct(0);
-      setProgressLabel('');
+      if (importAbortRef.current === controller) {
+        importAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setImporting(false);
+        setProgressPct(0);
+        setProgressLabel('');
+      }
     }
   };
 

@@ -11,6 +11,7 @@ const LOCAL_EXACT_KEYS = [
   'arcane_vault_gemini_model',
   'av2_deck_bracket_combos_v1',
   'av2_pending_friend_invite',
+  'arcane_vault_pending_friend_invite_v1',
 ];
 
 const LOCAL_KEY_PREFIXES = [
@@ -21,7 +22,10 @@ const LOCAL_KEY_PREFIXES = [
   'av2_friends_synced_fp_v2_',
 ];
 
-const SESSION_EXACT_KEYS = ['av2_pending_friend_invite'];
+const SESSION_EXACT_KEYS = [
+  'av2_pending_friend_invite',
+  'arcane_vault_pending_friend_invite_v1',
+];
 
 const cleanupHooks = new Set<() => void>();
 
@@ -76,13 +80,18 @@ export interface CrossTabSessionEvent {
   type: 'account-deleting' | 'account-deleted' | 'signed-out';
   uid?: string;
   ts: number;
+  eventId?: string;
 }
+
+let sessionEventCounter = 0;
 
 export function broadcastSessionEvent(
   type: CrossTabSessionEvent['type'],
   uid?: string
 ): void {
-  const payload: CrossTabSessionEvent = { type, uid, ts: Date.now() };
+  const ts = Date.now();
+  const eventId = `${ts}_${++sessionEventCounter}_${Math.random().toString(36).slice(2, 8)}`;
+  const payload: CrossTabSessionEvent = { type, uid, ts, eventId };
   try {
     if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel(SESSION_CHANNEL_NAME);
@@ -106,7 +115,7 @@ export function subscribeSessionEvents(
   handler: (event: CrossTabSessionEvent) => void
 ): () => void {
   let channel: BroadcastChannel | null = null;
-  let lastHandledTs = 0;
+  const handledEventKeys = new Set<string>();
 
   const dispatch = (raw: unknown) => {
     if (!raw || typeof raw !== 'object') return;
@@ -119,13 +128,22 @@ export function subscribeSessionEvents(
       return;
     }
     const ts = Number(evt.ts) || Date.now();
-    // Deduplicate when both BroadcastChannel and storage event fire
-    if (ts === lastHandledTs) return;
-    lastHandledTs = ts;
+    const dedupKey =
+      typeof evt.eventId === 'string' && evt.eventId
+        ? evt.eventId
+        : `${evt.type}:${evt.uid || ''}:${ts}`;
+    // Deduplicate when both BroadcastChannel and storage event fire without dropping same-ms distinct events
+    if (handledEventKeys.has(dedupKey)) return;
+    handledEventKeys.add(dedupKey);
+    if (handledEventKeys.size > 64) {
+      const oldest = handledEventKeys.values().next().value;
+      if (oldest) handledEventKeys.delete(oldest);
+    }
     handler({
       type: evt.type,
       uid: typeof evt.uid === 'string' ? evt.uid : undefined,
       ts,
+      eventId: typeof evt.eventId === 'string' ? evt.eventId : undefined,
     });
   };
 

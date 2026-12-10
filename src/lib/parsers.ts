@@ -54,6 +54,7 @@ export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: 
   let row: string[] = [];
   let cur = '';
   let inQuotes = false;
+  let quoteStartIdx = -1;
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -64,11 +65,13 @@ export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: 
           i++;
         } else {
           inQuotes = false;
+          quoteStartIdx = -1;
         }
       } else if (cur.trim().length === 0) {
         // RFC-4180 (tolerant of leading spaces before opening quote): start quoted field; preserve mid-field quotes in card names
         cur = '';
         inQuotes = true;
+        quoteStartIdx = i;
       } else {
         cur += '"';
       }
@@ -83,6 +86,28 @@ export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: 
       cur = '';
     } else {
       cur += ch;
+    }
+  }
+  // Malformed CSV unclosed-quote recovery: if an unclosed quote swallowed multiple rows, re-parse from that quote as literal text
+  if (inQuotes && quoteStartIdx >= 0 && /\r|\n/.test(cur)) {
+    const tail = clean.slice(quoteStartIdx + 1);
+    const tailLines = tail.split(/\r\n|\r|\n/);
+    if (tailLines.length > 1) {
+      // First segment completes the malformed cell/row as literal text
+      const firstSeg = `"${tailLines[0]}`;
+      const firstCells = firstSeg.split(delimiter);
+      for (let c = 0; c < firstCells.length; c++) {
+        row.push(firstCells[c].trim());
+      }
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      // Parse remaining lines normally
+      for (let li = 1; li < tailLines.length; li++) {
+        const line = tailLines[li];
+        if (!line.trim()) continue;
+        const parsedLine = parseCsvMatrix(line).rows;
+        for (const r of parsedLine) rows.push(r);
+      }
+      return { rows, delimiter };
     }
   }
   if (cur.length > 0 || row.length > 0) {
@@ -169,8 +194,8 @@ function parsePrice(raw?: string, currencyHint?: string): number | undefined {
       cleaned = cleaned.replace(/,/g, '');
     }
   } else if (lastComma >= 0) {
-    // Distinguish US thousands like "1,200" or "12,500" from EU decimal like "12,50"
-    if (/^\d{1,3}(,\d{3})+$/.test(cleaned)) {
+    // Distinguish US thousands like "1,200" or "12,500" from EU decimal like "0,050" or "12,50"
+    if (/^[1-9]\d{0,2}(,\d{3})+$/.test(cleaned)) {
       cleaned = cleaned.replace(/,/g, '');
     } else {
       cleaned = cleaned.replace(',', '.');
@@ -206,7 +231,7 @@ const HEADER_ALIASES = {
 const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function unescapeFormulaPrefix(val: string): string {
-  return val.replace(/^'(?=[\s\r\n\u0000-\u001F\u200B-\u200D\uFEFF]*[=+\-@|\t\r])/, '');
+  return val.replace(/^'(?=[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2060\uFEFF]*[=+\-@|\t\r])/, '');
 }
 
 /**
@@ -457,7 +482,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
   const companionNamesSeen = new Set<string>();
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
+    const line = rawLine.trim().slice(0, 500);
     if (!line) {
       inMetadataSection = false;
       // Moxfield / MTGA plain exports put a blank line after `Commander\n1 Atraxa` or `Companion\n1 Lurrus`
@@ -536,6 +561,9 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     // Strip Archidekt trailing collection tags like ^Have,#37d67a^
     body = body.replace(/\s+\^[^^]+\^\s*$/, '').trim();
 
+    // Normalize collector number prefixed with `#` right after (SET) / [SET] (e.g. "(CMM) #410") before #Tag parsing
+    body = body.replace(/(\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s+#([A-Za-z0-9★†‡φ\-]+\*?)(?=\s|$)/, '$1 $2');
+
     // Extract inline Moxfield/Archidekt custom group tags like #Ramp #!Card_Draw
     const customGroups: string[] = [];
     body = body
@@ -545,7 +573,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       })
       .trim();
 
-    // Detect *CMDR* and Foil/Etched markers
+    // Detect *CMDR* and Foil/Etched markers (including trailing `410*` or ` *` notation)
     let foil = false;
     if (/\*CMDR\*/i.test(body)) {
       lineZone = 'commander';
@@ -554,6 +582,10 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     if (/\*[fFeE]\*|\([fFeE]\)|\[[fFeE]\]|\(foil\)|\[foil\]|\(etched\)|\[etched\]/i.test(body)) {
       foil = true;
       body = body.replace(/\*[fFeE]\*|\([fFeE]\)|\[[fFeE]\]|\(foil\)|\[foil\]|\(etched\)|\[etched\]/gi, '').trim();
+    }
+    if (/\*(?=\s+(?:\[|$))|\*$/.test(body)) {
+      foil = true;
+      body = body.replace(/\*(?=\s+(?:\[|$))|\*$/g, '').trim();
     }
 
     const applyArchidektCategories = (rawCatsStr: string) => {
@@ -600,10 +632,10 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       }
     }
 
-    // Match: "2x Sol Ring (CMM) 410" or "1 Atraxa, Praetors' Voice [2XM] 190★" or Phyrexian "415φ"
-    // Require explicit `x` for 3+ digit quantities so card names like "1996 World Champion" keep their name intact.
+    // Match: "2x Sol Ring (CMM) 410", "100 Island", or "1 Atraxa, Praetors' Voice [2XM] 190★" or Phyrexian "415φ"
+    // Require matching bracket delimiters ((SET) or [SET]) and explicit `x` for 4+ digit quantities so "1996 World Champion" stays intact.
     const match = body.match(
-      /^(?:(?:(\d+)\s*[xX×]|(\d{1,2}))\s+)?(.+?)(?:\s+[\(\[]([A-Za-z0-9]{2,6})[\)\]]\s*([A-Za-z0-9★†‡φ\-]+)?)?$/
+      /^(?:(?:(\d+)\s*[xX×]|(\d{1,3}))\s+)?(.+?)(?:\s+(?:\(([A-Za-z0-9]{2,6})\)|\[([A-Za-z0-9]{2,6})\])(?:\s+([A-Za-z0-9★†‡φ\-]+))?)?$/
     );
     if (!match) continue;
 
@@ -612,8 +644,9 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     let qty = rawQtyStr ? Math.max(1, Math.min(9999, parseInt(rawQtyStr, 10))) : 1;
     // Normalize single-slash or triple-slash split/DFC cards (e.g. "Fire / Ice" or "Fire /// Ice" -> "Fire // Ice")
     const name = match[3].trim().replace(/\s+\/{1,3}\s+/g, ' // ');
-    const setCode = match[4] ? match[4].toUpperCase() : undefined;
-    const collectorNumber = match[5] ? match[5].trim() : undefined;
+    const rawSet = match[4] || match[5];
+    const setCode = rawSet ? rawSet.toUpperCase() : undefined;
+    const collectorNumber = match[6] ? match[6].trim() : undefined;
 
     if (!name) continue;
     if (lineZone === 'commander') seenCommanderCards = true;
@@ -731,13 +764,15 @@ export function exportDeckToChatSummary(
     (deck.partnerCommander?.priceEur || 0) +
     [...mainboard, ...sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
 
+  const safeAvgCmc = Number.isFinite(stats.avgCmc) ? stats.avgCmc : 0;
+  const safePowerScore = Number.isFinite(stats.powerScore) ? stats.powerScore : 0;
+  const commanderNames = [deck.commander?.name, deck.partnerCommander?.name].filter(Boolean);
+
   const lines: string[] = [
     `🃏 *${deck.name}* (${deck.format})`,
-    deck.commander
-      ? `👑 Comandante: ${deck.commander.name}${deck.partnerCommander ? ` + ${deck.partnerCommander.name}` : ''}`
-      : '',
-    `📊 ${totalMain} carte • ${stats.totalLands} terre • CMC medio ${stats.avgCmc.toFixed(2)}`,
-    `⚡ Power Level: ${stats.powerScore}/10${stats.bracket ? ` • 🏆 Bracket ${stats.bracket}` : ''} • 💶 Stima: ${formatEur(totalValue)}`,
+    commanderNames.length > 0 ? `👑 Comandante: ${commanderNames.join(' + ')}` : '',
+    `📊 ${totalMain} carte • ${stats.totalLands} terre • CMC medio ${safeAvgCmc.toFixed(2)}`,
+    `⚡ Power Level: ${safePowerScore}/10${stats.bracket ? ` • 🏆 Bracket ${stats.bracket}` : ''} • 💶 Stima: ${formatEur(totalValue)}`,
     '',
   ].filter((x, idx) => idx === 4 || Boolean(x));
 
@@ -764,11 +799,11 @@ export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = [])
   const albumById = new Map(albums.map((a) => [a.id, a.name]));
   const esc = (v: unknown) => {
     let s = String(v ?? '');
-    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width/control char bypasses)
-    if (/^[\s\r\n\u0000-\u001F\u200B-\u200D\uFEFF]*[=+\-@|\t\r]/.test(s)) {
+    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, bidi & control char bypasses)
+    if (/^[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2060\uFEFF]*[=+\-@|\t\r]/.test(s)) {
       s = `'${s}`;
     }
-    return /[",\n\r;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = [
     'Quantity',
@@ -796,7 +831,7 @@ export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = [])
       c.condition,
       c.language || 'IT',
       c.foil ? 'foil' : 'normal',
-      (c.priceEur || 0).toFixed(2),
+      (Number.isFinite(Number(c.priceEur)) ? Number(c.priceEur) : 0).toFixed(2),
       albumById.get(c.albumId) || c.albumId,
       c.rarity || '',
       c.typeLine || '',

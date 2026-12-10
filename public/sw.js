@@ -75,7 +75,9 @@ self.addEventListener('fetch', (event) => {
           const ct = (response.headers.get('content-type') || '').toLowerCase();
           if (response.ok && ct.includes('text/html')) {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {})
+            );
           }
           return response;
         })
@@ -128,7 +130,9 @@ self.addEventListener('fetch', (event) => {
             const ct = (response.headers.get('content-type') || '').toLowerCase();
             if (response.ok && !ct.includes('text/html')) {
               const copy = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+              event.waitUntil(
+                caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
+              );
             }
             return response;
           })

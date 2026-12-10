@@ -90,6 +90,7 @@ function getInitials(name: string): string {
 export const FriendsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
   const meta = useVaultStore((s) => s.meta);
   const collection = useVaultStore((s) => s.collection);
@@ -179,9 +180,16 @@ export const FriendsPage: React.FC = () => {
     };
   }, []);
 
-  const isVerified = !isDemo && Boolean(user) && Boolean(user?.emailVerified);
+  const isVerified = !isDemo && Boolean(user) && emailVerified;
   const myUid = user?.uid || '';
   const myName = meta.displayName || user?.displayName || 'Collezionista';
+  const albumCardCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of collection) {
+      counts.set(c.albumId, (counts.get(c.albumId) || 0) + 1);
+    }
+    return counts;
+  }, [collection]);
 
   // Sync bio & formats draft when profile loads
   useEffect(() => {
@@ -719,7 +727,7 @@ export const FriendsPage: React.FC = () => {
   }
 
   // Unverified email guard
-  if (!user.emailVerified) {
+  if (!emailVerified) {
     return (
       <div className="max-w-2xl mx-auto py-8">
         <div className="vault-panel rounded-2xl p-6 sm:p-8 text-center space-y-4 border border-amber-500/35">
@@ -2080,7 +2088,7 @@ export const FriendsPage: React.FC = () => {
                     {meta.albums.map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.icon ? `${a.icon} ` : ''}
-                        {a.name} ({collection.filter((c) => c.albumId === a.id).length})
+                        {a.name} ({albumCardCounts.get(a.id) || 0})
                       </option>
                     ))}
                   </select>
@@ -2195,34 +2203,36 @@ export const FriendsPage: React.FC = () => {
         )}
       </div>
 
-      {/* Modals */}
-      <FriendDeckPreviewModal
-        open={previewDeckOpen}
-        loading={previewDeckLoading}
-        deckShare={previewDeckShare}
-        onClose={() => setPreviewDeckOpen(false)}
-        onCompare={(share) => setCompareTarget(share)}
-      />
+      {/* Modals (conditionally mounted when open) */}
+      {previewDeckOpen && (
+        <FriendDeckPreviewModal
+          open={true}
+          loading={previewDeckLoading}
+          deckShare={previewDeckShare}
+          onClose={() => setPreviewDeckOpen(false)}
+          onCompare={(share) => setCompareTarget(share)}
+        />
+      )}
 
-      <DeckCompareModal
-        open={Boolean(compareTarget)}
-        onClose={() => setCompareTarget(null)}
-        externalDeck={
-          compareTarget
-            ? { deck: compareTarget.deck, ownerLabel: compareTarget.ownerName }
-            : null
-        }
-      />
+      {compareTarget && (
+        <DeckCompareModal
+          open={true}
+          onClose={() => setCompareTarget(null)}
+          externalDeck={{ deck: compareTarget.deck, ownerLabel: compareTarget.ownerName }}
+        />
+      )}
 
-      <ConfirmModal
-        open={Boolean(confirmState)}
-        title={confirmState?.title || ''}
-        message={confirmState?.message || ''}
-        confirmLabel={confirmState?.confirmLabel}
-        danger={confirmState?.danger ?? true}
-        onConfirm={() => confirmState?.onConfirm()}
-        onCancel={() => setConfirmState(null)}
-      />
+      {confirmState && (
+        <ConfirmModal
+          open={true}
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger ?? true}
+          onConfirm={() => confirmState.onConfirm()}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
     </div>
   );
 };

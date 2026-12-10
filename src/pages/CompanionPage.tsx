@@ -368,10 +368,32 @@ function formatTimer(totalSec: number, mode: 'stopwatch' | 'round50'): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+/** Canonical signature of cloud-persisted gameplay fields so React StrictMode remounts & remote snapshots never trigger spurious cloud writes */
+function serializeCompanionCloudSignature(board: CompanionBoardState): string {
+  const payload = toCompanionCloudPayload(board, 0);
+  return JSON.stringify({ ...payload, updatedAt: 0 });
+}
+
+/** Isolated 1Hz timer text leaf so ticking every second never re-renders the full 2,200-line CompanionPage */
+const MatchTimerText: React.FC<{
+  mode: 'stopwatch' | 'round50';
+  getSeconds: () => number;
+  subscribe: (fn: (sec: number) => void) => () => void;
+}> = React.memo(({ mode, getSeconds, subscribe }) => {
+  const [sec, setSec] = useState<number>(() => getSeconds());
+  useEffect(() => {
+    setSec(getSeconds());
+    return subscribe(setSec);
+  }, [getSeconds, subscribe]);
+  return <>{formatTimer(sec, mode)}</>;
+});
+MatchTimerText.displayName = 'MatchTimerText';
+
 export const CompanionPage: React.FC = () => {
   const { isMobileOrTablet } = useDeviceMode();
   const [fullscreenControlsOpen, setFullscreenControlsOpen] = useState(false);
   const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
   const decks = useVaultStore((s) => s.decks);
   const meta = useVaultStore((s) => s.meta);
@@ -407,13 +429,39 @@ export const CompanionPage: React.FC = () => {
   );
 
   const [sectionTab, setSectionTab] = useState<'table' | 'history'>('table');
+  const initialLoadedRef = useRef<CompanionSavedState | null>(null);
+  if (initialLoadedRef.current === null) {
+    initialLoadedRef.current = loadInitialState(ownerName, storageKey);
+  }
   const [state, setState] = useState<CompanionBoardState>(() => {
-    const { timerSeconds: _ts, ...board } = loadInitialState(ownerName, storageKey);
+    const { timerSeconds: _ts, ...board } = initialLoadedRef.current!;
     return board;
   });
-  const [timerSeconds, setTimerSeconds] = useState<number>(
-    () => loadInitialState(ownerName, storageKey).timerSeconds
-  );
+  const timerSecondsRef = useRef<number>(initialLoadedRef.current.timerSeconds);
+  const [hasTimerElapsed, setHasTimerElapsed] = useState<boolean>(() => initialLoadedRef.current!.timerSeconds > 0);
+  const timerSubscribersRef = useRef<Set<(sec: number) => void>>(new Set());
+  const subscribeTimer = React.useCallback((fn: (sec: number) => void) => {
+    timerSubscribersRef.current.add(fn);
+    return () => {
+      timerSubscribersRef.current.delete(fn);
+    };
+  }, []);
+  const getTimerSeconds = React.useCallback(() => timerSecondsRef.current, []);
+  const updateTimerSeconds = React.useCallback((nextSec: number, persistNow = false) => {
+    timerSecondsRef.current = nextSec;
+    setHasTimerElapsed((prev) => (prev === (nextSec > 0) ? prev : nextSec > 0));
+    timerSubscribersRef.current.forEach((fn) => fn(nextSec));
+    if (persistNow) {
+      try {
+        localStorage.setItem(
+          latestKeyRef.current,
+          JSON.stringify({ ...latestStateRef.current, timerSeconds: nextSec })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, []);
   const [timerRunning, setTimerRunning] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const prevStorageKeyRef = useRef(storageKey);
@@ -454,23 +502,18 @@ export const CompanionPage: React.FC = () => {
 
   // Persist live tabletop state without 1Hz localStorage thrashing or cloud-sync starvation while timer runs
   const latestStateRef = useRef<CompanionBoardState>(state);
-  const timerSecondsRef = useRef<number>(timerSeconds);
   const timerModeRef = useRef<'stopwatch' | 'round50'>(state.timerMode);
   const latestKeyRef = useRef(storageKey);
   const localSaveTimerRef = useRef<number | null>(null);
   const cloudSaveTimerRef = useRef<number | null>(null);
   const pendingCloudPushRef = useRef<{ uid: string; payload: CompanionCloudPayload } | null>(null);
-  const suppressNextCloudPushRef = useRef(true);
+  const lastSyncedCloudSigRef = useRef<string>(serializeCompanionCloudSignature(state));
   const lastAppliedCloudTsRef = useRef<number>(state.updatedAt || 0);
 
   useEffect(() => {
     latestStateRef.current = state;
     timerModeRef.current = state.timerMode;
   }, [state]);
-
-  useEffect(() => {
-    timerSecondsRef.current = timerSeconds;
-  }, [timerSeconds]);
 
   const flushPendingCloudPush = () => {
     if (cloudSaveTimerRef.current !== null) {
@@ -487,9 +530,9 @@ export const CompanionPage: React.FC = () => {
 
   // Preload accepted friends' shared decks when opening Companion
   useEffect(() => {
-    if (isDemo || !user || !user.emailVerified || acceptedFriends.length === 0) return;
+    if (isDemo || !user || !emailVerified || acceptedFriends.length === 0) return;
     void loadAllAcceptedFriendBundles(user.uid);
-  }, [isDemo, user, acceptedFriends.length, loadAllAcceptedFriendBundles]);
+  }, [isDemo, user, emailVerified, acceptedFriends.length, loadAllAcceptedFriendBundles]);
 
   // Cross-device Companion Cloud Sync (users/{uid}/meta/companion)
   useEffect(() => {
@@ -501,9 +544,9 @@ export const CompanionPage: React.FC = () => {
       const localTs = Math.max(latestStateRef.current.updatedAt || 0, lastAppliedCloudTsRef.current);
       if (remote.updatedAt > localTs) {
         lastAppliedCloudTsRef.current = remote.updatedAt;
-        suppressNextCloudPushRef.current = true;
         pendingCloudPushRef.current = null;
         const merged = hydrateStateFromCloud(remote, latestStateRef.current);
+        lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(merged);
         latestStateRef.current = merged;
         try {
           localStorage.setItem(
@@ -542,20 +585,19 @@ export const CompanionPage: React.FC = () => {
       prevStorageKeyRef.current = storageKey;
       latestKeyRef.current = storageKey;
       latestStateRef.current = nextBoard;
-      timerSecondsRef.current = nextSec;
       lastAppliedCloudTsRef.current = nextBoard.updatedAt || 0;
-      suppressNextCloudPushRef.current = true;
+      lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(nextBoard);
       setTimerRunning(false);
-      setTimerSeconds(nextSec);
+      updateTimerSeconds(nextSec, false);
       setState(nextBoard);
     }
-  }, [storageKey, ownerName]);
+  }, [storageKey, ownerName, updateTimerSeconds]);
 
-  // Persist on real gameplay mutations ONLY (decoupled from 1Hz timerSeconds ticks!)
+  // Persist on real gameplay mutations ONLY (decoupled from 1Hz timer ticks and StrictMode-safe!)
   useEffect(() => {
     const targetKey = storageKey;
-    const isInitialOrRemote = suppressNextCloudPushRef.current;
-    suppressNextCloudPushRef.current = false;
+    const currentCloudSig = serializeCompanionCloudSignature(state);
+    const isInitialOrRemote = currentCloudSig === lastSyncedCloudSigRef.current;
 
     const mutationTs = isInitialOrRemote ? state.updatedAt || 0 : Date.now();
     const snapBoard: CompanionBoardState = {
@@ -563,6 +605,7 @@ export const CompanionPage: React.FC = () => {
       updatedAt: Math.max(state.updatedAt || 0, mutationTs),
     };
     if (!isInitialOrRemote) {
+      lastSyncedCloudSigRef.current = currentCloudSig;
       lastAppliedCloudTsRef.current = snapBoard.updatedAt || mutationTs;
       latestStateRef.current = snapBoard;
     }
@@ -610,18 +653,18 @@ export const CompanionPage: React.FC = () => {
     };
   }, [state, storageKey, isDemo, user?.uid]);
 
-  // Persist timer checkpoints every 15s while running, and once immediately when paused/reset
+  // Persist timer immediately when paused
   useEffect(() => {
-    if (timerRunning && (timerSeconds === 0 || timerSeconds % 15 !== 0)) return;
+    if (timerRunning) return;
     try {
       localStorage.setItem(
         latestKeyRef.current,
-        JSON.stringify({ ...latestStateRef.current, timerSeconds })
+        JSON.stringify({ ...latestStateRef.current, timerSeconds: timerSecondsRef.current })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [timerRunning, timerSeconds]);
+  }, [timerRunning]);
 
   // Flush local storage & any pending cloud sync on unmount or pagehide
   useEffect(() => {
@@ -662,25 +705,23 @@ export const CompanionPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [fullscreen, toolsOpen, lookupOpen, saveMatchOpen, confirmResetOpen, deleteMatchId]);
 
-  // Match timer tick (auto-stops at 00:00 in round50 mode)
+  // Match timer tick (updates isolated leaf subscribers without re-rendering CompanionPage at 1Hz!)
   useEffect(() => {
     if (!timerRunning) return;
     const id = window.setInterval(() => {
-      setTimerSeconds((prev) => {
-        if (timerModeRef.current === 'round50' && prev >= 50 * 60) {
-          return prev;
-        }
-        return prev + 1;
-      });
+      const cur = timerSecondsRef.current;
+      if (timerModeRef.current === 'round50' && cur >= 50 * 60) {
+        setTimerRunning(false);
+        return;
+      }
+      const next = cur + 1;
+      updateTimerSeconds(next, next % 15 === 0);
+      if (timerModeRef.current === 'round50' && next >= 50 * 60) {
+        setTimerRunning(false);
+      }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerRunning]);
-
-  useEffect(() => {
-    if (timerRunning && state.timerMode === 'round50' && timerSeconds >= 50 * 60) {
-      setTimerRunning(false);
-    }
-  }, [timerRunning, state.timerMode, timerSeconds]);
+  }, [timerRunning, updateTimerSeconds]);
 
   // Cleanup delta timers on unmount
   const clearAllDeltaTimers = () => {
@@ -769,7 +810,7 @@ export const CompanionPage: React.FC = () => {
   const applyFormatPreset = (key: FormatPresetKey) => {
     const target = FORMAT_PRESETS.find((f) => f.key === key) || FORMAT_PRESETS[0];
     setTimerRunning(false);
-    setTimerSeconds(0);
+    updateTimerSeconds(0, true);
     clearAllDeltaTimers();
     setRecentDeltas({});
     setState((prev) => ({
@@ -831,7 +872,7 @@ export const CompanionPage: React.FC = () => {
 
   const resetGameConfirmed = () => {
     setTimerRunning(false);
-    setTimerSeconds(0);
+    updateTimerSeconds(0, true);
     clearAllDeltaTimers();
     setState((prev) => ({
       ...prev,
@@ -1106,7 +1147,11 @@ export const CompanionPage: React.FC = () => {
                   Passa <SkipForward className="w-3.5 h-3.5" />
                 </button>
                 <span className="font-mono text-slate-300 text-[11px]">
-                  {formatTimer(timerSeconds, state.timerMode)}
+                  <MatchTimerText
+                    mode={state.timerMode}
+                    getSeconds={getTimerSeconds}
+                    subscribe={subscribeTimer}
+                  />
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
@@ -1215,13 +1260,17 @@ export const CompanionPage: React.FC = () => {
                   title="Clicca per alternare Cronometro / Round 50 min"
                   className="font-mono font-bold text-slate-200 hover:text-white cursor-pointer mobile-tablet:py-1"
                 >
-                  {formatTimer(timerSeconds, state.timerMode)}
+                  <MatchTimerText
+                    mode={state.timerMode}
+                    getSeconds={getTimerSeconds}
+                    subscribe={subscribeTimer}
+                  />
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    if (!timerRunning && state.timerMode === 'round50' && timerSeconds >= 50 * 60) {
-                      setTimerSeconds(0);
+                    if (!timerRunning && state.timerMode === 'round50' && timerSecondsRef.current >= 50 * 60) {
+                      updateTimerSeconds(0, true);
                     }
                     setTimerRunning((r) => !r);
                   }}
@@ -1231,12 +1280,12 @@ export const CompanionPage: React.FC = () => {
                 >
                   {timerRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 </button>
-                {timerSeconds > 0 && (
+                {hasTimerElapsed && (
                   <button
                     type="button"
                     onClick={() => {
                       setTimerRunning(false);
-                      setTimerSeconds(0);
+                      updateTimerSeconds(0, true);
                     }}
                     title="Azzera timer"
                     aria-label="Azzera timer"
@@ -2211,54 +2260,62 @@ export const CompanionPage: React.FC = () => {
         </div>
       )}
 
-      {/* Modals */}
-      <TabletopToolsModal
-        open={toolsOpen}
-        players={simplePlayers}
-        onClose={() => setToolsOpen(false)}
-        onSelectFirstPlayer={(idx) =>
-          setState((prev) => ({ ...prev, firstPlayerIdx: idx, activePlayerIdx: idx }))
-        }
-      />
-
-      <QuickCardLookupModal open={lookupOpen} onClose={() => setLookupOpen(false)} />
-
-      <SaveMatchModal
-        open={saveMatchOpen}
-        formatLabel={preset.label}
-        players={simplePlayers}
-        turns={state.turnCount}
-        durationSeconds={timerSeconds}
-        onClose={() => setSaveMatchOpen(false)}
-        onSave={recordMatchHistory}
-      />
-
-      <ConfirmModal
-        open={confirmResetOpen}
-        title="Nuova Partita"
-        message={`Vuoi azzerare tutte le vite a ${state.startingLife}, rimuovere veleno, danni da comandante e pedine mantenendo i giocatori e i mazzi collegati?`}
-        confirmLabel="Inizia Nuova Partita"
-        onConfirm={resetGameConfirmed}
-        onCancel={() => setConfirmResetOpen(false)}
-      />
-
-      <ConfirmModal
-        open={Boolean(deleteMatchId)}
-        title="Elimina Partita"
-        message="Sei sicuro di voler rimuovere questa partita dallo storico?"
-        confirmLabel="Elimina"
-        onConfirm={async () => {
-          const idToDel = deleteMatchId;
-          setDeleteMatchId(null);
-          if (!idToDel) return;
-          try {
-            await deleteMatchHistory(idToDel);
-          } catch {
-            // Error toast already emitted by useVaultStore.deleteMatchHistory
+      {/* Modals (conditionally mounted when open) */}
+      {toolsOpen && (
+        <TabletopToolsModal
+          open={true}
+          players={simplePlayers}
+          onClose={() => setToolsOpen(false)}
+          onSelectFirstPlayer={(idx) =>
+            setState((prev) => ({ ...prev, firstPlayerIdx: idx, activePlayerIdx: idx }))
           }
-        }}
-        onCancel={() => setDeleteMatchId(null)}
-      />
+        />
+      )}
+
+      {lookupOpen && <QuickCardLookupModal open={true} onClose={() => setLookupOpen(false)} />}
+
+      {saveMatchOpen && (
+        <SaveMatchModal
+          open={true}
+          formatLabel={preset.label}
+          players={simplePlayers}
+          turns={state.turnCount}
+          durationSeconds={timerSecondsRef.current}
+          onClose={() => setSaveMatchOpen(false)}
+          onSave={recordMatchHistory}
+        />
+      )}
+
+      {confirmResetOpen && (
+        <ConfirmModal
+          open={true}
+          title="Nuova Partita"
+          message={`Vuoi azzerare tutte le vite a ${state.startingLife}, rimuovere veleno, danni da comandante e pedine mantenendo i giocatori e i mazzi collegati?`}
+          confirmLabel="Inizia Nuova Partita"
+          onConfirm={resetGameConfirmed}
+          onCancel={() => setConfirmResetOpen(false)}
+        />
+      )}
+
+      {Boolean(deleteMatchId) && (
+        <ConfirmModal
+          open={true}
+          title="Elimina Partita"
+          message="Sei sicuro di voler rimuovere questa partita dallo storico?"
+          confirmLabel="Elimina"
+          onConfirm={async () => {
+            const idToDel = deleteMatchId;
+            setDeleteMatchId(null);
+            if (!idToDel) return;
+            try {
+              await deleteMatchHistory(idToDel);
+            } catch {
+              // Error toast already emitted by useVaultStore.deleteMatchHistory
+            }
+          }}
+          onCancel={() => setDeleteMatchId(null)}
+        />
+      )}
     </div>
   );
 };

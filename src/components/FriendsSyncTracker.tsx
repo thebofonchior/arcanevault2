@@ -6,6 +6,7 @@ import {
   computeTradeBinderFingerprint,
   computeWishlistFingerprint,
 } from '../lib/tradeMatch';
+import type { FriendProfileRecord } from '../types/friends';
 
 const SYNC_DEBOUNCE_MS = 1800;
 const LEGACY_FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v1_';
@@ -57,26 +58,19 @@ function savePersistedFingerprints(uid: string, fp: { trade: string; wish: strin
 }
 
 /**
- * Headless component mounted inside Layout:
- * 1) Keeps real-time listeners on friendships + own friend_profile active for verified users
- *    (so header badge updates immediately when incoming friend requests arrive).
- * 2) Debounces automatic snapshot syncs ONLY when the user has explicitly opted in
- *    to share Trade Binder, Wishlist, or Decks with friends, persisting confirmed fingerprints
- *    so edits made right before closing a mobile tab/app catch up automatically on next open.
+ * Mounted ONLY when at least one opt-in sharing toggle is enabled, so users with
+ * sharing disabled never subscribe to collection/wishlist/decks changes.
  */
-export const FriendsSyncTracker: React.FC = () => {
-  const user = useVaultStore((s) => s.user);
-  const isDemo = useVaultStore((s) => s.isDemo);
+const FriendsShareAutoSync: React.FC<{ userUid: string; myProfile: FriendProfileRecord }> = ({
+  userUid,
+  myProfile,
+}) => {
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const syncStatus = useVaultStore((s) => s.syncStatus);
   const meta = useVaultStore((s) => s.meta);
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
   const decks = useVaultStore((s) => s.decks);
-
-  const myProfile = useFriendsStore((s) => s.myProfile);
-  const startListening = useFriendsStore((s) => s.startListening);
-  const stopListening = useFriendsStore((s) => s.stopListening);
   const syncShares = useFriendsStore((s) => s.syncShares);
 
   const lastSyncedRef = useRef<{
@@ -87,27 +81,8 @@ export const FriendsSyncTracker: React.FC = () => {
   }>({ uid: null, trade: '', wish: '', decks: '' });
   const timerRef = useRef<number | null>(null);
 
-  const isEligible = !isDemo && Boolean(user) && Boolean(user?.emailVerified);
-  const userUid = user?.uid ?? null;
-
-  useEffect(() => {
-    if (!isEligible || !userUid) {
-      stopListening();
-      lastSyncedRef.current = { uid: null, trade: '', wish: '', decks: '' };
-      return;
-    }
-    startListening(userUid);
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      stopListening();
-    };
-  }, [isEligible, userUid, startListening, stopListening]);
-
   const tradeFp = useMemo(() => {
-    if (!myProfile?.shareTradeBinder) return '';
+    if (!myProfile.shareTradeBinder) return '';
     return hashFingerprint(
       computeTradeBinderFingerprint(
         collection,
@@ -115,39 +90,38 @@ export const FriendsSyncTracker: React.FC = () => {
         myProfile.tradeBinderAlbumId || 'album_trades'
       )
     );
-  }, [myProfile?.shareTradeBinder, myProfile?.tradeBinderAlbumId, collection, meta.albums]);
+  }, [myProfile.shareTradeBinder, myProfile.tradeBinderAlbumId, collection, meta.albums]);
 
   const wishFp = useMemo(() => {
-    if (!myProfile?.shareWishlist) return '';
+    if (!myProfile.shareWishlist) return '';
     return hashFingerprint(computeWishlistFingerprint(wishlist));
-  }, [myProfile?.shareWishlist, wishlist]);
+  }, [myProfile.shareWishlist, wishlist]);
 
   const decksFp = useMemo(() => {
-    if (!myProfile?.shareDecks) return '';
+    if (!myProfile.shareDecks) return '';
     return hashFingerprint(
       computeSharedDecksFingerprint(decks, myProfile.displayName || meta.displayName)
     );
-  }, [myProfile?.shareDecks, myProfile?.displayName, decks, meta.displayName]);
+  }, [myProfile.shareDecks, myProfile.displayName, decks, meta.displayName]);
 
   useEffect(() => {
-    if (!isEligible || !user || !myProfile || !metaHydrated || syncStatus !== 'synced') {
+    if (!metaHydrated || syncStatus !== 'synced') {
       return;
     }
 
-    if (lastSyncedRef.current.uid !== user.uid) {
-      const persisted = loadPersistedFingerprints(user.uid);
+    if (lastSyncedRef.current.uid !== userUid) {
+      const persisted = loadPersistedFingerprints(userUid);
       if (persisted) {
-        // Restore last server-confirmed fingerprints so any edit missed before tab close catches up!
         lastSyncedRef.current = {
-          uid: user.uid,
+          uid: userUid,
           trade: persisted.trade,
           wish: persisted.wish,
           decks: persisted.decks,
         };
       } else {
         const baseline = { trade: tradeFp, wish: wishFp, decks: decksFp };
-        lastSyncedRef.current = { uid: user.uid, ...baseline };
-        savePersistedFingerprints(user.uid, baseline);
+        lastSyncedRef.current = { uid: userUid, ...baseline };
+        savePersistedFingerprints(userUid, baseline);
         return;
       }
     }
@@ -156,10 +130,27 @@ export const FriendsSyncTracker: React.FC = () => {
     const wishChanged = Boolean(myProfile.shareWishlist) && wishFp !== lastSyncedRef.current.wish;
     const decksChanged = Boolean(myProfile.shareDecks) && decksFp !== lastSyncedRef.current.decks;
 
-    // Keep disabled trackers cleared so re-enabling doesn't skip sync
-    if (!myProfile.shareTradeBinder) lastSyncedRef.current.trade = '';
-    if (!myProfile.shareWishlist) lastSyncedRef.current.wish = '';
-    if (!myProfile.shareDecks) lastSyncedRef.current.decks = '';
+    // Keep disabled trackers cleared and persisted so re-enabling after reload doesn't skip sync
+    let clearedDisabled = false;
+    if (!myProfile.shareTradeBinder && lastSyncedRef.current.trade !== '') {
+      lastSyncedRef.current.trade = '';
+      clearedDisabled = true;
+    }
+    if (!myProfile.shareWishlist && lastSyncedRef.current.wish !== '') {
+      lastSyncedRef.current.wish = '';
+      clearedDisabled = true;
+    }
+    if (!myProfile.shareDecks && lastSyncedRef.current.decks !== '') {
+      lastSyncedRef.current.decks = '';
+      clearedDisabled = true;
+    }
+    if (clearedDisabled) {
+      savePersistedFingerprints(userUid, {
+        trade: lastSyncedRef.current.trade,
+        wish: lastSyncedRef.current.wish,
+        decks: lastSyncedRef.current.decks,
+      });
+    }
 
     if (!tradeChanged && !wishChanged && !decksChanged) return;
 
@@ -167,7 +158,7 @@ export const FriendsSyncTracker: React.FC = () => {
       window.clearTimeout(timerRef.current);
     }
 
-    const uid = user.uid;
+    const uid = userUid;
 
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
@@ -176,7 +167,6 @@ export const FriendsSyncTracker: React.FC = () => {
       const prof = latestFriends.myProfile;
       if (!latestVault.user || latestVault.user.uid !== uid || !prof) return;
 
-      // Recompute exact fingerprints from latest state right before uploading so we never persist stale hashes
       const liveTradeFp = prof.shareTradeBinder
         ? hashFingerprint(
             computeTradeBinderFingerprint(
@@ -237,7 +227,52 @@ export const FriendsSyncTracker: React.FC = () => {
         timerRef.current = null;
       }
     };
-  }, [isEligible, user, myProfile, metaHydrated, syncStatus, tradeFp, wishFp, decksFp, syncShares]);
+  }, [userUid, myProfile, metaHydrated, syncStatus, tradeFp, wishFp, decksFp, syncShares]);
 
   return null;
+};
+
+/**
+ * Headless component mounted inside Layout:
+ * 1) Keeps real-time listeners on friendships + own friend_profile active for verified users
+ *    (so header badge updates immediately when incoming friend requests arrive).
+ * 2) Mounts FriendsShareAutoSync ONLY when at least one sharing toggle is opted-in.
+ */
+export const FriendsSyncTracker: React.FC = () => {
+  const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
+  const isDemo = useVaultStore((s) => s.isDemo);
+
+  const myProfile = useFriendsStore((s) => s.myProfile);
+  const startListening = useFriendsStore((s) => s.startListening);
+  const stopListening = useFriendsStore((s) => s.stopListening);
+
+  const isEligible = !isDemo && Boolean(user) && emailVerified;
+  const userUid = user?.uid ?? null;
+
+  useEffect(() => {
+    if (!isEligible || !userUid) {
+      stopListening();
+      return;
+    }
+    startListening(userUid);
+    return () => {
+      stopListening();
+    };
+  }, [isEligible, userUid, startListening, stopListening]);
+
+  // Clear persisted fingerprints whenever all 3 toggles are turned off
+  const hasAnyShare = Boolean(
+    myProfile && (myProfile.shareTradeBinder || myProfile.shareWishlist || myProfile.shareDecks)
+  );
+  useEffect(() => {
+    if (isEligible && userUid && myProfile && !hasAnyShare) {
+      savePersistedFingerprints(userUid, { trade: '', wish: '', decks: '' });
+    }
+  }, [isEligible, userUid, myProfile, hasAnyShare]);
+
+  if (!isEligible || !userUid || !myProfile || !hasAnyShare) {
+    return null;
+  }
+  return <FriendsShareAutoSync userUid={userUid} myProfile={myProfile} />;
 };

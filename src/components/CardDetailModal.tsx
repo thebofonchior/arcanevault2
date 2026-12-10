@@ -27,7 +27,8 @@ import {
   getCardImageUrl,
   handleCardImgError,
   normalizeCardName,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
+  sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
   computePriceFromSnapshot,
@@ -221,23 +222,27 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [active, confirmDel, busy, hasPrev, hasNext, onPrev, onNext, onClose]);
 
-  if (!active) return null;
-
-  // Deck usage across ALL 4 zones with exact copy counts
-  const usedInDecks = decks
-    .map((d) => {
-      const target = normalizeCardName(active.name);
-      let count = 0;
-      if (d.commander && normalizeCardName(d.commander.name) === target) count += 1;
-      if (d.partnerCommander && normalizeCardName(d.partnerCommander.name) === target) count += 1;
-      for (const z of [d.mainboard, d.sideboard, d.maybeboard]) {
-        for (const dc of z) {
-          if (normalizeCardName(dc.name) === target) count += dc.qty || 1;
+  // Deck usage across ALL 4 zones with exact copy counts (memoized above early return)
+  const activeCardName = active?.name || '';
+  const usedInDecks = React.useMemo(() => {
+    if (!activeCardName) return [];
+    const target = normalizeCardName(activeCardName);
+    return decks
+      .map((d) => {
+        let count = 0;
+        if (d.commander && normalizeCardName(d.commander.name) === target) count += 1;
+        if (d.partnerCommander && normalizeCardName(d.partnerCommander.name) === target) count += 1;
+        for (const z of [d.mainboard, d.sideboard, d.maybeboard]) {
+          for (const dc of z) {
+            if (normalizeCardName(dc.name) === target) count += dc.qty || 1;
+          }
         }
-      }
-      return { id: d.id, name: d.name, count };
-    })
-    .filter((x) => x.count > 0);
+        return { id: d.id, name: d.name, count };
+      })
+      .filter((x) => x.count > 0);
+  }, [decks, activeCardName]);
+
+  if (!active) return null;
 
   const handleToggleFoil = (nextFoil: boolean) => {
     setFoil(nextFoil);
@@ -425,7 +430,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const parsedInitPrice = Number.isFinite(rawParsedInit) && rawParsedInit >= 0 ? rawParsedInit : 0;
   const delta = computePriceDelta(parsedPriceEur, parsedInitPrice, qty);
   const rarInfo = RARITY_LABELS[(activeRarity || '').toLowerCase()];
-  const safeImageBack = sanitizeExternalUrl(activeImageBack);
+  const safeImageBack = sanitizeScryfallImageUrl(activeImageBack);
   const shownImg =
     flipped && safeImageBack
       ? safeImageBack
@@ -440,6 +445,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   return (
     <>
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label={active.printedName || active.name}
@@ -463,7 +469,6 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         )}
 
         <div
-          ref={panelRef}
           {...swipeHandlers}
           className="vault-panel w-full max-w-3xl max-h-[92vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
         >
@@ -591,7 +596,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
               <div className="flex gap-2 w-full">
                 <a
-                  href={sanitizeExternalUrl(activeCardmarketUrl) || buildCardmarketSearchUrl(active.name, activeSetName)}
+                  href={sanitizeDomainHttpsUrl(activeCardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(active.name, activeSetName)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-xs font-medium text-center hover:bg-blue-500/25 flex items-center justify-center gap-1"
@@ -599,7 +604,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   Cardmarket <ExternalLink className="w-3 h-3" />
                 </a>
                 <a
-                  href={sanitizeExternalUrl(activeEdhrecUrl) || buildEdhrecUrl(active.name)}
+                  href={sanitizeDomainHttpsUrl(activeEdhrecUrl, ['edhrec.com']) || buildEdhrecUrl(active.name)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-purple-500/15 border border-purple-400/30 text-purple-200 text-xs font-medium text-center hover:bg-purple-500/25 flex items-center justify-center gap-1"
@@ -782,8 +787,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       setActiveImage(extractScryfallImage(chosen, 'normal') || activeImage);
                       setActiveImageBack(extractScryfallBackImage(chosen));
                       setActiveSnap(snap);
-                      setActiveCardmarketUrl(sanitizeExternalUrl(chosen.purchase_uris?.cardmarket) || activeCardmarketUrl);
-                      setActiveEdhrecUrl(sanitizeExternalUrl(chosen.related_uris?.edhrec) || activeEdhrecUrl);
+                      setActiveCardmarketUrl(sanitizeDomainHttpsUrl(chosen.purchase_uris?.cardmarket, ['cardmarket.com']) || activeCardmarketUrl);
+                      setActiveEdhrecUrl(sanitizeDomainHttpsUrl(chosen.related_uris?.edhrec, ['edhrec.com']) || activeEdhrecUrl);
                       setActiveLegalities(chosen.legalities || activeLegalities);
                       if (nextPrice > 0) setPriceEur(nextPrice.toFixed(2));
                     }
@@ -1012,14 +1017,16 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         )}
       </div>
 
-      <ConfirmModal
-        open={confirmDel}
-        title="Conferma Eliminazione"
-        message={`Sei sicuro di voler eliminare "${active.name}"?`}
-        confirmLabel="Elimina definitivamente"
-        onConfirm={handleDeleteConfirmed}
-        onCancel={() => setConfirmDel(false)}
-      />
+      {confirmDel && (
+        <ConfirmModal
+          open={true}
+          title="Conferma Eliminazione"
+          message={`Sei sicuro di voler eliminare "${active.name}"?`}
+          confirmLabel="Elimina definitivamente"
+          onConfirm={handleDeleteConfirmed}
+          onCancel={() => setConfirmDel(false)}
+        />
+      )}
     </>
   );
 };

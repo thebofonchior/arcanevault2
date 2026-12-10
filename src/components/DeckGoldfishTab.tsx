@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, SkipForward, RotateCcw, Undo2, Crown, Skull } from 'lucide-react';
 import type { DeckCard, DeckRecord } from '../types/mtg';
 import {
@@ -99,8 +99,11 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     .map((c) => `${c.name}:${c.qty || 1}`)
     .sort()
     .join('|')}`;
+  const prevDeckListSigRef = useRef(deckListSig);
 
   useEffect(() => {
+    if (prevDeckListSigRef.current === deckListSig) return;
+    prevDeckListSigRef.current = deckListSig;
     setSim(buildInitialState(deck, 0));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckListSig]);
@@ -161,15 +164,24 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   const playFromHand = (uid: string, forceLand = false) => {
     const entrySnapshot = sim.hand.find((x) => x.uid === uid);
     if (!entrySnapshot) return;
-    const asLandSnap = forceLand || isLandCard(entrySnapshot.card.typeLine);
-    const typeLabelSnap = getPrimaryCardTypeLabel(entrySnapshot.card.typeLine);
-    const alreadyPlayedLand = sim.landPlayedUidsThisTurn.length > 0;
+    let toastPayload: { message: string; type: 'warning' | 'info' } | null = null;
 
     setSim((prev) => {
       const entry = prev.hand.find((x) => x.uid === uid);
       if (!entry) return prev;
       const asLand = forceLand || isLandCard(entry.card.typeLine);
       const typeLabel = getPrimaryCardTypeLabel(entry.card.typeLine);
+      if (asLand && prev.landPlayedUidsThisTurn.length > 0) {
+        toastPayload = {
+          message: 'Nota: hai già giocato una terra in questo turno!',
+          type: 'warning',
+        };
+      } else if (!asLand && (typeLabel === 'Istantanei' || typeLabel === 'Stregonerie')) {
+        toastPayload = {
+          message: `Lanciata "${entry.card.name}" → Cimitero`,
+          type: 'info',
+        };
+      }
       const nextLandUids = asLand ? [...prev.landPlayedUidsThisTurn, entry.uid] : prev.landPlayedUidsThisTurn;
       const nextHand = prev.hand.filter((x) => x.uid !== uid);
       if (!asLand && (typeLabel === 'Istantanei' || typeLabel === 'Stregonerie')) {
@@ -191,11 +203,9 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
       };
     });
 
-    if (asLandSnap && alreadyPlayedLand) {
-      addToast('Nota: hai già giocato una terra in questo turno!', 'warning');
-    } else if (!asLandSnap && (typeLabelSnap === 'Istantanei' || typeLabelSnap === 'Stregonerie')) {
-      addToast(`Lanciata "${entrySnapshot.card.name}" → Cimitero`, 'info');
-    }
+    queueMicrotask(() => {
+      if (toastPayload) addToast(toastPayload.message, toastPayload.type);
+    });
   };
 
   const castFromCommandZone = (uid: string) => {

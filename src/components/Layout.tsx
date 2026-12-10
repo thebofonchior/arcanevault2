@@ -60,6 +60,9 @@ class RouteErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error) {
     return { hasError: true, message: error?.message || 'Errore imprevisto nella sezione.' };
   }
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('[ArcaneVault RouteErrorBoundary]', this.props.routeKey, error, info.componentStack);
+  }
   componentDidUpdate(prevProps: { routeKey: string }) {
     if (prevProps.routeKey !== this.props.routeKey && this.state.hasError) {
       this.setState({ hasError: false, message: '' });
@@ -113,6 +116,7 @@ const NAV_ITEMS = [
 export const Layout: React.FC = () => {
   const location = useLocation();
   const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const meta = useVaultStore((s) => s.meta);
@@ -335,7 +339,7 @@ export const Layout: React.FC = () => {
     };
   }, [isDemo, user]);
 
-  const unverifiedEmail = !isDemo && Boolean(user) && !user?.emailVerified;
+  const unverifiedEmail = !isDemo && Boolean(user) && !emailVerified;
 
   const navItems = useMemo(
     () =>
@@ -350,18 +354,32 @@ export const Layout: React.FC = () => {
       if (isDemo) {
         exitDemoMode();
       } else {
-        if (user) {
-          await logUserActivity({
-            uid: user.uid,
-            email: user.email || '',
-            displayName: meta.displayName || user.displayName || user.email?.split('@')[0] || 'Collezionista',
-            category: 'auth',
-            action: 'logout',
-            summary: 'Disconnessione effettuata',
-            path: location.pathname,
-            syncPresenceAction: false,
-          });
-          await markUserOffline(user.uid);
+        const uid = user?.uid;
+        if (user && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          // Bound telemetry writes so persistentLocalCache NEVER hangs logout while offline or on a stalled network
+          const telemetryWork = (async () => {
+            await logUserActivity({
+              uid: user.uid,
+              email: user.email || '',
+              displayName: meta.displayName || user.displayName || user.email?.split('@')[0] || 'Collezionista',
+              category: 'auth',
+              action: 'logout',
+              summary: 'Disconnessione effettuata',
+              path: location.pathname,
+              syncPresenceAction: false,
+            });
+            await markUserOffline(user.uid);
+          })().catch(() => {});
+          await Promise.race([
+            telemetryWork,
+            new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+          ]);
+        }
+        try {
+          const { broadcastSessionEvent } = await import('../lib/sessionCleanup');
+          broadcastSessionEvent('signed-out', uid);
+        } catch {
+          // non-fatal
         }
         await logoutUser();
       }
@@ -380,21 +398,21 @@ export const Layout: React.FC = () => {
     location.pathname.startsWith('/admin');
 
   return (
-    <div className="min-h-screen mobile-tablet:min-h-dvh flex flex-col bg-[#0a0b10] text-slate-100">
+    <div className="min-h-screen mobile-tablet:min-h-dvh flex flex-col bg-[#0a0b10] text-slate-100 overflow-x-clip">
       {/* Top Navigation */}
       <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#0d0f17]/90 backdrop-blur-md no-print av-safe-top">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 max-lg:h-14 flex items-center justify-between gap-3 av-safe-x">
+        <div className="max-w-[1440px] mx-auto px-2.5 sm:px-3.5 2xl:px-5 h-16 max-lg:h-14 flex items-center justify-between gap-1.5 sm:gap-2 2xl:gap-3 av-safe-x">
           {/* Brand */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <NavLink to="/" className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
-              <Sparkles className="w-5 h-5 text-indigo-300" />
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 lg:flex-none lg:shrink-0">
+            <NavLink to="/" className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
+              <Sparkles className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" />
             </NavLink>
-            <div className="leading-tight">
-              <NavLink to="/" className="font-display font-bold text-base sm:text-lg tracking-wide text-white hover:text-indigo-100 transition block">
-                Arcane Vault <span className="text-indigo-400 text-xs font-sans align-top">2.0</span>
+            <div className="leading-tight min-w-0">
+              <NavLink to="/" className="font-display font-bold text-sm sm:text-base md:text-lg tracking-wide text-white hover:text-indigo-100 transition block truncate">
+                Arcane Vault <span className="hidden min-[420px]:inline text-indigo-400 text-xs font-sans align-top">2.0</span>
               </NavLink>
               {isDemo ? (
-                <div className="text-[10px] text-slate-400 hidden sm:block">
+                <div className="text-[10px] text-slate-400 hidden sm:block truncate">
                   Modalità Demo Locale
                 </div>
               ) : (
@@ -402,26 +420,26 @@ export const Layout: React.FC = () => {
                   type="button"
                   onClick={() => setEditNicknameOpen(true)}
                   title="Clicca per modificare il tuo nickname"
-                  className="group hidden sm:inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-indigo-300 transition cursor-pointer"
+                  className="group hidden sm:inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-indigo-300 transition cursor-pointer max-w-full"
                 >
                   <span className="truncate max-w-[140px]">
                     {meta.displayName || user?.email}
                   </span>
-                  <Pencil className="w-2.5 h-2.5 opacity-40 group-hover:opacity-100 transition" />
+                  <Pencil className="w-2.5 h-2.5 shrink-0 opacity-40 group-hover:opacity-100 transition" />
                 </button>
               )}
             </div>
           </div>
 
           {/* Desktop Nav */}
-          <nav className="hidden lg:flex items-center gap-0.5 2xl:gap-1 min-w-0 overflow-x-auto py-1">
+          <nav className="hidden lg:flex items-center gap-0.5 2xl:gap-1 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden py-1">
             {navItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `px-2 2xl:px-3 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                  `px-1.5 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
                     isActive
                       ? to === '/admin'
                         ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
@@ -439,7 +457,7 @@ export const Layout: React.FC = () => {
           </nav>
 
           {/* Actions */}
-          <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
             <button
               type="button"
               disabled={manualSyncRunning}
@@ -499,7 +517,7 @@ export const Layout: React.FC = () => {
               ) : (
                 <Cloud className="w-3.5 h-3.5 sm:w-3 sm:h-3 shrink-0" />
               )}
-              <span className={syncStatus === 'synced' ? 'hidden sm:inline' : 'inline'}>
+              <span className="hidden md:inline">
                 {syncStatus === 'demo'
                   ? 'Demo'
                   : syncStatus === 'synced'
@@ -528,7 +546,7 @@ export const Layout: React.FC = () => {
                   : 'Amici & Playgroup'
               }
               className={({ isActive }) =>
-                `relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl border transition ${
+                `relative p-2 av-touch-btn av-header-btn inline-flex items-center justify-center rounded-xl border transition ${
                   isActive
                     ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200'
                     : pendingIncomingRequests > 0
@@ -557,7 +575,7 @@ export const Layout: React.FC = () => {
                     ? `${priceAlerts.length} alert calo prezzi in Wishlist`
                     : 'Nessun alert calo prezzi al momento'
                 }
-                className={`relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl border transition cursor-pointer ${
+                className={`relative p-2 av-touch-btn av-header-btn inline-flex items-center justify-center rounded-xl border transition cursor-pointer ${
                   priceAlerts.length > 0
                     ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
                     : 'bg-slate-800/80 border-slate-700/80 text-slate-400 hover:text-white'
@@ -672,10 +690,10 @@ export const Layout: React.FC = () => {
               type="button"
               onClick={() => setAddOpen(true)}
               aria-label={defaultAddTarget === 'wishlist' ? 'Aggiungi carta in Wishlist' : 'Aggiungi carta in Collezione'}
-              className="px-3 py-2 av-touch-btn rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
+              className="px-2.5 md:px-3 py-2 av-touch-btn av-header-btn rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
-              <span className="hidden sm:inline">
+              <Plus className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline">
                 {defaultAddTarget === 'wishlist' ? 'Wishlist' : 'Carta'}
               </span>
             </button>
@@ -685,7 +703,7 @@ export const Layout: React.FC = () => {
               onClick={() => setPrivacyModalOpen(true)}
               aria-label="Impostazioni Account e Privacy"
               title={unverifiedEmail ? 'Account & Privacy — Verifica email consigliata' : 'Account & Privacy'}
-              className="relative p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-sm:hidden"
+              className="relative p-2 av-touch-btn av-header-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-md:hidden"
             >
               <Shield className="w-4 h-4" />
               {unverifiedEmail && (
@@ -698,7 +716,7 @@ export const Layout: React.FC = () => {
               onClick={handleLogout}
               aria-label={isDemo ? 'Esci dalla Demo o Accedi' : 'Disconnetti'}
               title={isDemo ? 'Esci dalla Demo / Accedi' : 'Disconnetti'}
-              className="p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-sm:hidden"
+              className="p-2 av-touch-btn av-header-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer max-md:hidden"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -708,7 +726,7 @@ export const Layout: React.FC = () => {
               onClick={() => (mobileMenu ? closeDrawer() : openDrawer())}
               aria-label={mobileMenu ? 'Chiudi menu navigazione' : 'Apri menu navigazione'}
               aria-expanded={mobileMenu}
-              className="lg:hidden p-2 av-touch-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 text-slate-300 cursor-pointer"
+              className="lg:hidden p-2 av-touch-btn av-header-btn inline-flex items-center justify-center rounded-xl bg-slate-800/80 text-slate-300 cursor-pointer"
             >
               {mobileMenu ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
             </button>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type TouchEvent } from 'react';
+import { useRef, useSyncExternalStore, type TouchEvent } from 'react';
 
 export const DEVICE_MEDIA_QUERIES = {
   phone: '(max-width: 767.98px)',
@@ -21,6 +21,14 @@ export interface DeviceMode {
   isLandscape: boolean;
 }
 
+const SERVER_DEVICE_SNAPSHOT: DeviceMode = {
+  isPhone: false,
+  isCompactViewport: false,
+  isTouchDevice: false,
+  isMobileOrTablet: false,
+  isLandscape: false,
+};
+
 function readMatch(query: string): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
@@ -28,7 +36,7 @@ function readMatch(query: string): boolean {
   return window.matchMedia(query).matches;
 }
 
-function getSnapshot(): DeviceMode {
+function computeDeviceMode(): DeviceMode {
   const isPhone = readMatch(DEVICE_MEDIA_QUERIES.phone);
   const isCompactViewport = readMatch(DEVICE_MEDIA_QUERIES.compactViewport);
   const isTouchDevice = readMatch(DEVICE_MEDIA_QUERIES.touchDevice);
@@ -42,51 +50,83 @@ function getSnapshot(): DeviceMode {
   };
 }
 
-export function useDeviceMode(): DeviceMode {
-  const [mode, setMode] = useState<DeviceMode>(() => getSnapshot());
+let sharedSnapshot: DeviceMode | null = null;
+const deviceListeners = new Set<() => void>();
+let activeMediaQueries: MediaQueryList[] | null = null;
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const queries = [
+function refreshSharedSnapshot(): void {
+  const next = computeDeviceMode();
+  if (
+    sharedSnapshot &&
+    sharedSnapshot.isPhone === next.isPhone &&
+    sharedSnapshot.isCompactViewport === next.isCompactViewport &&
+    sharedSnapshot.isTouchDevice === next.isTouchDevice &&
+    sharedSnapshot.isMobileOrTablet === next.isMobileOrTablet &&
+    sharedSnapshot.isLandscape === next.isLandscape
+  ) {
+    return;
+  }
+  sharedSnapshot = next;
+  deviceListeners.forEach((listener) => listener());
+}
+
+function getDeviceSnapshot(): DeviceMode {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return SERVER_DEVICE_SNAPSHOT;
+  }
+  if (!sharedSnapshot) {
+    sharedSnapshot = computeDeviceMode();
+  }
+  return sharedSnapshot;
+}
+
+function getServerDeviceSnapshot(): DeviceMode {
+  return SERVER_DEVICE_SNAPSHOT;
+}
+
+function subscribeDeviceMode(listener: () => void): () => void {
+  deviceListeners.add(listener);
+  if (
+    !activeMediaQueries &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function'
+  ) {
+    activeMediaQueries = [
       window.matchMedia(DEVICE_MEDIA_QUERIES.phone),
       window.matchMedia(DEVICE_MEDIA_QUERIES.compactViewport),
       window.matchMedia(DEVICE_MEDIA_QUERIES.touchDevice),
       window.matchMedia(DEVICE_MEDIA_QUERIES.landscape),
     ];
-    const update = () =>
-      setMode((prev) => {
-        const next = getSnapshot();
-        if (
-          prev.isPhone === next.isPhone &&
-          prev.isCompactViewport === next.isCompactViewport &&
-          prev.isTouchDevice === next.isTouchDevice &&
-          prev.isMobileOrTablet === next.isMobileOrTablet &&
-          prev.isLandscape === next.isLandscape
-        ) {
-          return prev;
-        }
-        return next;
-      });
-    update();
-    for (const mq of queries) {
+    for (const mq of activeMediaQueries) {
       if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', update);
+        mq.addEventListener('change', refreshSharedSnapshot);
       } else if (typeof mq.addListener === 'function') {
-        mq.addListener(update);
+        mq.addListener(refreshSharedSnapshot);
       }
     }
-    return () => {
-      for (const mq of queries) {
+    refreshSharedSnapshot();
+  }
+  return () => {
+    deviceListeners.delete(listener);
+    if (deviceListeners.size === 0 && activeMediaQueries) {
+      for (const mq of activeMediaQueries) {
         if (typeof mq.removeEventListener === 'function') {
-          mq.removeEventListener('change', update);
+          mq.removeEventListener('change', refreshSharedSnapshot);
         } else if (typeof mq.removeListener === 'function') {
-          mq.removeListener(update);
+          mq.removeListener(refreshSharedSnapshot);
         }
       }
-    };
-  }, []);
+      activeMediaQueries = null;
+    }
+  };
+}
 
-  return mode;
+/**
+ * Shared singleton media-query hook backed by useSyncExternalStore:
+ * attaches at most 4 matchMedia listeners app-wide regardless of mounted components.
+ */
+export function useDeviceMode(): DeviceMode {
+  return useSyncExternalStore(subscribeDeviceMode, getDeviceSnapshot, getServerDeviceSnapshot);
 }
 
 export interface HorizontalSwipeOptions {
@@ -97,9 +137,23 @@ export interface HorizontalSwipeOptions {
   onSwipeRight?: () => void;
 }
 
+function isInsideHorizontallyScrollable(startEl: Element | null, boundary: EventTarget | null): boolean {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return false;
+  let cur: Element | null = startEl;
+  while (cur && cur !== boundary) {
+    if (cur.scrollWidth > cur.clientWidth + 2) {
+      const ox = window.getComputedStyle(cur).overflowX;
+      if (ox === 'auto' || ox === 'scroll') return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 /**
  * Lightweight horizontal touch-swipe detector (for Binder pages, Card Detail prev/next, etc.).
- * Completely inert on mouse/PC since it only handles TouchEvent.
+ * Tracks touch identifier, ignores multi-touch gestures and horizontally scrollable descendants,
+ * and is completely inert on mouse/PC since it only handles TouchEvent.
  */
 export function useHorizontalTouchSwipe({
   enabled = true,
@@ -108,7 +162,7 @@ export function useHorizontalTouchSwipe({
   onSwipeLeft,
   onSwipeRight,
 }: HorizontalSwipeOptions) {
-  const startRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const startRef = useRef<{ id: number; x: number; y: number; t: number } | null>(null);
 
   const onTouchStart = (e: TouchEvent) => {
     if (!enabled || e.touches.length !== 1) {
@@ -117,24 +171,37 @@ export function useHorizontalTouchSwipe({
     }
     const rawTarget = e.target;
     const targetEl = rawTarget instanceof Element ? rawTarget : (rawTarget as Node | null)?.parentElement ?? null;
-    if (targetEl && targetEl.closest('input, select, textarea, [data-no-swipe="true"]')) {
+    if (
+      targetEl &&
+      (targetEl.closest('input, select, textarea, [data-no-swipe="true"]') ||
+        isInsideHorizontallyScrollable(targetEl, e.currentTarget))
+    ) {
       startRef.current = null;
       return;
     }
     const touch = e.touches[0];
-    startRef.current = { x: touch.clientX, y: touch.clientY, t: Date.now() };
+    startRef.current = { id: touch.identifier, x: touch.clientX, y: touch.clientY, t: Date.now() };
   };
 
   const onTouchEnd = (e: TouchEvent) => {
-    if (!enabled || !startRef.current || e.changedTouches.length !== 1) {
+    if (!enabled || !startRef.current || e.touches.length > 0) {
       startRef.current = null;
       return;
     }
-    const touch = e.changedTouches[0];
-    const dx = touch.clientX - startRef.current.x;
-    const dy = touch.clientY - startRef.current.y;
-    const dt = Date.now() - startRef.current.t;
+    const start = startRef.current;
     startRef.current = null;
+    let matchedTouch: React.Touch | null = null;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === start.id) {
+        matchedTouch = e.changedTouches[i];
+        break;
+      }
+    }
+    if (!matchedTouch) return;
+
+    const dx = matchedTouch.clientX - start.x;
+    const dy = matchedTouch.clientY - start.y;
+    const dt = Date.now() - start.t;
 
     if (dt > 750) return;
     if (Math.abs(dy) > maxVerticalDriftPx) return;

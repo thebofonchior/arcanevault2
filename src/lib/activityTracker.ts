@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -350,14 +351,18 @@ export function buildSafePresencePayload(
   };
 }
 
+let lastPresenceWriteAt = 0;
+const PRESENCE_SYNC_MIN_INTERVAL_MS = 3000;
+
 export async function writeUserPresence(input: PresenceWriteInput): Promise<void> {
   if (!telemetryConsentEnabled || !input.uid) return;
   const payload = buildSafePresencePayload(input);
   lastPresenceSnapshot = payload;
+  lastPresenceWriteAt = Date.now();
   try {
     await setDoc(
       doc(db, 'user_presence', payload.uid),
-      stripUndefined({ ...payload, updatedAt: serverTimestamp() })
+      stripUndefined({ ...payload, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() })
     );
   } catch {
     // Non-fatal: telemetry must never disrupt user workflows
@@ -379,7 +384,7 @@ export async function markUserOffline(uid?: string): Promise<void> {
   try {
     await setDoc(
       doc(db, 'user_presence', targetUid),
-      stripUndefined({ ...offlinePayload, updatedAt: serverTimestamp() })
+      stripUndefined({ ...offlinePayload, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() })
     );
   } catch {
     // Non-fatal best-effort offline transition
@@ -467,12 +472,18 @@ export async function logUserActivity(input: LogActivityInput): Promise<void> {
   if (
     input.syncPresenceAction !== false &&
     lastPresenceSnapshot &&
-    lastPresenceSnapshot.uid === input.uid
+    lastPresenceSnapshot.uid === input.uid &&
+    now - lastPresenceWriteAt >= PRESENCE_SYNC_MIN_INTERVAL_MS
   ) {
+    lastPresenceWriteAt = now;
     try {
       await setDoc(
         doc(db, 'user_presence', input.uid),
-        stripUndefined({ ...lastPresenceSnapshot, updatedAt: serverTimestamp() })
+        stripUndefined({
+          ...lastPresenceSnapshot,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
       );
     } catch {
       // Non-fatal: telemetry must never interrupt user actions
@@ -588,8 +599,9 @@ export async function deleteActivityLogsBatch(eventIds: string[]): Promise<numbe
  * GDPR Art. 7(3) consent revocation & Art. 17 self-erasure on Firebase Spark Free Plan:
  * deletes all `activity_logs` documents owned by `uid` (allowed by owner-scoped rule).
  */
-export async function deleteOwnActivityLogs(uid: string, maxBatches = 25): Promise<number> {
+export async function deleteOwnActivityLogs(uid: string, maxBatches = 100): Promise<number> {
   if (!uid) return 0;
+  const fetchDocs = typeof getDocsFromServer === 'function' ? getDocsFromServer : getDocs;
   let totalDeleted = 0;
   for (let pass = 0; pass < maxBatches; pass++) {
     const q = query(
@@ -597,7 +609,7 @@ export async function deleteOwnActivityLogs(uid: string, maxBatches = 25): Promi
       where('uid', '==', uid),
       limit(400)
     );
-    const snap = await getDocs(q);
+    const snap = await fetchDocs(q);
     if (!snap.docs.length) break;
     const batch = writeBatch(db);
     for (const d of snap.docs) {

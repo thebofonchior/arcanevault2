@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Search,
@@ -42,7 +42,7 @@ import {
   matchesSearchQuery,
   normalizeCardName,
   resolveColorHex,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
 import {
   extractScryfallImage,
@@ -84,6 +84,7 @@ export const CollectionPage: React.FC = () => {
     searchParams.get('view') === 'binder' ? 'binder' : 'grid'
   );
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [colorFilter, setColorFilter] = useState<string[]>([]);
   const [setFilter, setSetFilter] = useState('ALL');
   const [priceRange, setPriceRange] = useState('ALL');
@@ -147,6 +148,13 @@ export const CollectionPage: React.FC = () => {
     const next = new URLSearchParams(searchParams);
     if (mode === 'grid') next.delete('view');
     else next.set('view', mode);
+    setSearchParams(next, { replace: true });
+  };
+
+  const updateAlbumParam = (albumId: string | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (!albumId || albumId === 'ALL') next.delete('album');
+    else next.set('album', albumId);
     setSearchParams(next, { replace: true });
   };
 
@@ -293,7 +301,7 @@ export const CollectionPage: React.FC = () => {
   const unownedResults = useMemo(() => catalogResults.slice(0, 15), [catalogResults]);
 
   const filtered = useMemo(() => {
-    const q = search.trim();
+    const q = deferredSearch.trim();
     return collection
       .filter((c) => {
         if (activeAlbum !== 'ALL' && c.albumId !== activeAlbum) return false;
@@ -353,7 +361,7 @@ export const CollectionPage: React.FC = () => {
   }, [
     collection,
     activeAlbum,
-    search,
+    deferredSearch,
     colorFilter,
     setFilter,
     priceRange,
@@ -648,7 +656,7 @@ export const CollectionPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setActiveAlbum(a.id);
-                    setSearchParams({ album: a.id });
+                    updateAlbumParam(a.id);
                     setBinderPage(0);
                   }}
                   className="text-left rounded-2xl bg-slate-900/85 border border-slate-800 hover:border-indigo-500/50 overflow-hidden transition flex flex-col cursor-pointer group"
@@ -697,7 +705,7 @@ export const CollectionPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setActiveAlbum('ALL');
-                  setSearchParams({});
+                  updateAlbumParam(null);
                   setBinderPage(0);
                 }}
                 className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer mobile-tablet:py-1.5"
@@ -762,7 +770,7 @@ export const CollectionPage: React.FC = () => {
                         try {
                           await deleteAlbum(activeAlbumObj.id);
                           setActiveAlbum('ALL');
-                          setSearchParams({});
+                          updateAlbumParam(null);
                         } catch {
                           // Error toast already emitted by store
                         } finally {
@@ -1163,6 +1171,16 @@ export const CollectionPage: React.FC = () => {
               return (
                 <div
                   key={c.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${c.printedName || c.name} (${c.qty}x)`}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      if (selectMode) toggleSelect(c.id);
+                      else setInspectCardId(c.id);
+                    }
+                  }}
                   onClick={(e) => {
                     if (selectMode || e.ctrlKey || e.metaKey) {
                       setSelectMode(true);
@@ -1171,7 +1189,7 @@ export const CollectionPage: React.FC = () => {
                       setInspectCardId(c.id);
                     }
                   }}
-                  className={`group rounded-2xl bg-slate-900/85 border transition p-2 cursor-pointer flex flex-col gap-1.5 ${
+                  className={`group rounded-2xl bg-slate-900/85 border transition p-2 cursor-pointer flex flex-col gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
                     isSel
                       ? 'border-indigo-400 ring-2 ring-indigo-500/40'
                       : 'border-slate-800 hover:border-indigo-500/50'
@@ -1214,7 +1232,7 @@ export const CollectionPage: React.FC = () => {
                       <div className="flex items-center justify-between gap-1 mt-0.5">
                         <ManaCost cost={c.manaCost} size="xs" />
                         <a
-                          href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
+                          href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => e.stopPropagation()}
@@ -1323,8 +1341,16 @@ export const CollectionPage: React.FC = () => {
                 return (
                   <tr
                     key={c.id}
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        if (selectMode) toggleSelect(c.id);
+                        else setInspectCardId(c.id);
+                      }
+                    }}
                     onClick={() => (selectMode ? toggleSelect(c.id) : setInspectCardId(c.id))}
-                    className="hover:bg-white/5 cursor-pointer"
+                    className="hover:bg-white/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                   >
                     {selectMode && (
                       <td className="p-3">
@@ -1418,7 +1444,7 @@ export const CollectionPage: React.FC = () => {
                     </td>
                     <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <a
-                        href={sanitizeExternalUrl(c.cardmarketUrl) || buildCardmarketSearchUrl(c.name, c.setName)}
+                        href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-blue-300 hover:underline inline-flex items-center gap-0.5 mobile-tablet:px-2 mobile-tablet:py-1.5"
@@ -1535,6 +1561,16 @@ export const CollectionPage: React.FC = () => {
                     >
                       {card ? (
                         <div
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${card.printedName || card.name} (${card.qty}x)`}
+                          onKeyDown={(e) => {
+                            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                              e.preventDefault();
+                              if (selectMode) toggleSelect(card.id);
+                              else setInspectCardId(card.id);
+                            }
+                          }}
                           onClick={(e) => {
                             if (selectMode || e.ctrlKey || e.metaKey) {
                               setSelectMode(true);
@@ -1543,7 +1579,7 @@ export const CollectionPage: React.FC = () => {
                               setInspectCardId(card.id);
                             }
                           }}
-                          className="w-full h-full flex flex-col gap-1.5 phone:gap-1 text-left group cursor-pointer"
+                          className="w-full h-full flex flex-col gap-1.5 phone:gap-1 text-left group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-xl"
                         >
                           <div className={`relative flex-1 rounded-xl phone:rounded-lg overflow-hidden ${card.foil ? 'foil-shimmer' : ''}`}>
                             <img
@@ -1741,9 +1777,9 @@ export const CollectionPage: React.FC = () => {
         </section>
       )}
 
-      {/* Modals */}
-      {(() => {
-        const inspectIdx = inspectCard ? filtered.findIndex((c) => c.id === inspectCard.id) : -1;
+      {/* Modals (conditionally mounted so closed heavy modals pay zero hook/render overhead) */}
+      {inspectCard && (() => {
+        const inspectIdx = filtered.findIndex((c) => c.id === inspectCard.id);
         return (
           <CardDetailModal
             card={inspectCard}
@@ -1765,36 +1801,42 @@ export const CollectionPage: React.FC = () => {
           />
         );
       })()}
-      <CardAddModal
-        open={addOpen}
-        onClose={() => {
-          setAddOpen(false);
-          setAddPrefillCard(null);
-          setAddPrefillQuery('');
-        }}
-        defaultAlbumId={addPrefillCard ? unownedTargetAlbum : activeAlbum !== 'ALL' ? activeAlbum : undefined}
-        prefillQuery={addPrefillQuery}
-        prefillCard={addPrefillCard}
-      />
-      <SetTrackerModal open={setTrackerOpen} onClose={() => setSetTrackerOpen(false)} />
-      <DuplicatesModal open={duplicatesOpen} onClose={() => setDuplicatesOpen(false)} />
-      <AlbumModal
-        open={albumModalOpen}
-        editAlbum={editingAlbum}
-        onClose={() => setAlbumModalOpen(false)}
-        onSaved={(id) => {
-          setActiveAlbum(id);
-          setSearchParams({ album: id });
-        }}
-      />
-      <ConfirmModal
-        open={Boolean(confirmState)}
-        title={confirmState?.title || ''}
-        message={confirmState?.message || ''}
-        confirmLabel="Conferma"
-        onConfirm={() => confirmState?.onConfirm()}
-        onCancel={() => setConfirmState(null)}
-      />
+      {addOpen && (
+        <CardAddModal
+          open={true}
+          onClose={() => {
+            setAddOpen(false);
+            setAddPrefillCard(null);
+            setAddPrefillQuery('');
+          }}
+          defaultAlbumId={addPrefillCard ? unownedTargetAlbum : activeAlbum !== 'ALL' ? activeAlbum : undefined}
+          prefillQuery={addPrefillQuery}
+          prefillCard={addPrefillCard}
+        />
+      )}
+      {setTrackerOpen && <SetTrackerModal open={true} onClose={() => setSetTrackerOpen(false)} />}
+      {duplicatesOpen && <DuplicatesModal open={true} onClose={() => setDuplicatesOpen(false)} />}
+      {albumModalOpen && (
+        <AlbumModal
+          open={true}
+          editAlbum={editingAlbum}
+          onClose={() => setAlbumModalOpen(false)}
+          onSaved={(id) => {
+            setActiveAlbum(id);
+            updateAlbumParam(id);
+          }}
+        />
+      )}
+      {confirmState && (
+        <ConfirmModal
+          open={true}
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel="Conferma"
+          onConfirm={() => confirmState.onConfirm()}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
     </div>
   );
 };

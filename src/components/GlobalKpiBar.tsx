@@ -441,9 +441,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
       </section>
       )}
 
-      <PriceSourceModal open={priceModalOpen} onClose={() => setPriceModalOpen(false)} />
-      {!onOpenDeals && (
-        <CardmarketDealsModal open={dealsModalOpen} onClose={() => setDealsModalOpen(false)} />
+      {priceModalOpen && <PriceSourceModal open={true} onClose={() => setPriceModalOpen(false)} />}
+      {!onOpenDeals && dealsModalOpen && (
+        <CardmarketDealsModal open={true} onClose={() => setDealsModalOpen(false)} />
       )}
     </>
   );

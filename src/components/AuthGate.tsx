@@ -108,7 +108,19 @@ export const AuthGate: React.FC = () => {
         await loginWithEmail(email, password);
         addToast('Accesso effettuato! Sincronizzazione vault...', 'success');
       } else if (mode === 'register') {
-        await registerWithEmail(email, password, displayName);
+        const createdUser = await registerWithEmail(email, password, displayName);
+        const trimmedName = displayName.trim();
+        useVaultStore.getState().setAuthUser(createdUser);
+        if (trimmedName) {
+          useVaultStore.setState((st) => ({
+            meta: !st.meta.nicknameConfirmed ? { ...st.meta, displayName: trimmedName } : st.meta,
+          }));
+          void import('../lib/firestoreVault')
+            .then(({ saveProfileMetaPatch }) =>
+              saveProfileMetaPatch(createdUser.uid, { displayName: trimmedName, nicknameConfirmed: true })
+            )
+            .catch(() => {});
+        }
         addToast('Account creato! Ti abbiamo inviato un’email di verifica.', 'success');
       } else {
         await resetPassword(email);

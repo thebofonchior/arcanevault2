@@ -18,6 +18,7 @@ import {
   ScatterPlotChart,
   StackedBarChart,
 } from './SvgCharts';
+import { FocusTrapDialog } from './FocusTrapDialog';
 
 interface DeckPlayabilityTabProps {
   deck: DeckRecord;
@@ -670,9 +671,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
 
       {/* Interactive Metric Detail Modal (6-tab switcher!) */}
       {metricModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Dettaglio Metriche EDHPowerLevel"
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
           onClick={() => setMetricModal(null)}
@@ -788,7 +787,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
               )}
             </div>
           </div>
-        </div>
+        </FocusTrapDialog>
       )}
     </div>
   );

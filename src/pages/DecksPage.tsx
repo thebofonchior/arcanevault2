@@ -25,6 +25,7 @@ import {
   ACCENT_COLORS,
   formatEur,
   generateId,
+  getCardImageUrl,
   getFallbackCardSvg,
   handleCardImgError,
   matchesSearchQuery,
@@ -56,6 +57,7 @@ import { ColorIdentityPips, ManaPip } from '../components/ManaSymbol';
 import { DeckCompareModal } from '../components/DeckCompareModal';
 import { ShoppingListModal } from '../components/ShoppingListModal';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 const FORMATS: DeckFormat[] = [
@@ -928,9 +930,7 @@ export const DecksPage: React.FC = () => {
 
       {/* New Deck + Commander Picker + Initial Import Modal */}
       {newModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label="Nuovo Mazzo / Importa Lista"
           onClick={(e) => {
             if (e.target === e.currentTarget && isMobileOrTablet && !creating) setNewModal(false);
@@ -1031,8 +1031,9 @@ export const DecksPage: React.FC = () => {
                         className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-100"
                       >
                         <img
-                          src={cmd.image || getFallbackCardSvg(cmd.name)}
+                          src={getCardImageUrl(cmd)}
                           alt={cmd.name}
+                          onError={(e) => handleCardImgError(e, cmd.name, cmd.scryfallId)}
                           className="w-6 h-8 rounded object-cover"
                         />
                         <span className="font-semibold">
@@ -1223,14 +1224,12 @@ export const DecksPage: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </FocusTrapDialog>
       )}
 
       {/* Create / Edit Folder Modal with Multi-Deck Picker */}
       {folderModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <FocusTrapDialog
           aria-label={editingFolder ? 'Modifica Cartella Mazzi' : 'Nuova Cartella Mazzi'}
           onClick={(e) => {
             if (e.target === e.currentTarget && isMobileOrTablet && !savingFolder) setFolderModalOpen(false);
@@ -1341,19 +1340,21 @@ export const DecksPage: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </FocusTrapDialog>
       )}
 
-      <DeckCompareModal open={compareOpen} onClose={() => setCompareOpen(false)} />
-      <ShoppingListModal open={wantsOpen} initialDeckId="ALL" onClose={() => setWantsOpen(false)} />
-      <ConfirmModal
-        open={Boolean(confirmState)}
-        title={confirmState?.title || ''}
-        message={confirmState?.message || ''}
-        confirmLabel="Elimina"
-        onConfirm={() => confirmState?.onConfirm()}
-        onCancel={() => setConfirmState(null)}
-      />
+      {compareOpen && <DeckCompareModal open={true} onClose={() => setCompareOpen(false)} />}
+      {wantsOpen && <ShoppingListModal open={true} initialDeckId="ALL" onClose={() => setWantsOpen(false)} />}
+      {confirmState && (
+        <ConfirmModal
+          open={true}
+          title={confirmState.title}
+          message={confirmState.message}
+          confirmLabel="Elimina"
+          onConfirm={() => confirmState.onConfirm()}
+          onCancel={() => setConfirmState(null)}
+        />
+      )}
     </div>
   );
 };

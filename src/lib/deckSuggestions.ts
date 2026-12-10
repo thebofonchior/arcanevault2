@@ -100,6 +100,71 @@ export function getCardColorIdentityLoose(card: {
   return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
 }
 
+const BASIC_LAND_BY_COLOR_RX: Record<'W' | 'U' | 'B' | 'R' | 'G', RegExp> = {
+  W: /\bplains\b/,
+  U: /\bisland\b/,
+  B: /\bswamp\b/,
+  R: /\bmountain\b/,
+  G: /\bforest\b/,
+};
+
+const COLOR_ADD_BY_COLOR_RX: Record<'W' | 'U' | 'B' | 'R' | 'G', RegExp> = {
+  W: /add[^.\n]*\{w\}/,
+  U: /add[^.\n]*\{u\}/,
+  B: /add[^.\n]*\{b\}/,
+  R: /add[^.\n]*\{r\}/,
+  G: /add[^.\n]*\{g\}/,
+};
+
+function getSuggestionFormatRule(format: DeckRecord['format'] | string) {
+  return Object.hasOwn(FORMAT_RULES, format)
+    ? FORMAT_RULES[format as DeckRecord['format']]
+    : FORMAT_RULES.Casual;
+}
+
+const uniqueVaultCache = new WeakMap<CardRecord[], Map<string, { card: CardRecord; totalQty: number }>>();
+const ownedQtyCache = new WeakMap<CardRecord[], Map<string, number>>();
+
+function getDeduplicatedVault(collection: CardRecord[]): Map<string, { card: CardRecord; totalQty: number }> {
+  const cached = uniqueVaultCache.get(collection);
+  if (cached) return cached;
+  const uniqueVault = new Map<string, { card: CardRecord; totalQty: number }>();
+  for (const c of collection) {
+    const k = normalizeCardName(c.name);
+    const prev = uniqueVault.get(k);
+    if (!prev) {
+      uniqueVault.set(k, { card: c, totalQty: c.qty || 1 });
+    } else {
+      prev.totalQty += c.qty || 1;
+      prev.card = {
+        ...prev.card,
+        oracleText: prev.card.oracleText || c.oracleText,
+        image: prev.card.image || c.image,
+        imageBack: prev.card.imageBack || c.imageBack,
+        typeLine: prev.card.typeLine || c.typeLine,
+        manaCost: prev.card.manaCost || c.manaCost,
+        legalities: prev.card.legalities || c.legalities,
+      };
+    }
+  }
+  uniqueVaultCache.set(collection, uniqueVault);
+  return uniqueVault;
+}
+
+function getOwnedQtyMap(collection: CardRecord[]): Map<string, number> {
+  const cached = ownedQtyCache.get(collection);
+  if (cached) return cached;
+  const ownedMap = new Map<string, number>();
+  for (const c of collection) {
+    const qty = c.qty || 1;
+    for (const k of getCardNameKeys(c.name)) {
+      ownedMap.set(k, (ownedMap.get(k) || 0) + qty);
+    }
+  }
+  ownedQtyCache.set(collection, ownedMap);
+  return ownedMap;
+}
+
 function cardProducesColorLoose(
   card: Pick<CardRecord, 'name' | 'typeLine' | 'oracleText' | 'colorIdentity'>,
   color: 'W' | 'U' | 'B' | 'R' | 'G'
@@ -121,23 +186,15 @@ function cardProducesColorLoose(
     return true;
   }
 
-  const basicByColor: Record<'W' | 'U' | 'B' | 'R' | 'G', RegExp> = {
-    W: /\bplains\b/,
-    U: /\bisland\b/,
-    B: /\bswamp\b/,
-    R: /\bmountain\b/,
-    G: /\bforest\b/,
-  };
-  const sym = color.toLowerCase();
-  if (new RegExp(`add[^.\\n]*\\{${sym}\\}`).test(text)) return true;
-  if (basicByColor[color].test(type)) return true;
+  if (COLOR_ADD_BY_COLOR_RX[color].test(text)) return true;
+  if (BASIC_LAND_BY_COLOR_RX[color].test(type)) return true;
   // Detect fetchlands searching for a basic land or matching basic land type (exclude opponent land destruction like Demolition Field / Ghost Quarter)
   const isOpponentLandRemoval =
     /destroy target (?:nonbasic )?land an opponent controls|destroy target nonbasic land\b/.test(text);
   if (
     !isOpponentLandRemoval &&
     /search your library for (?:a|an) /.test(text) &&
-    (/\bbasic land\b/.test(text) || basicByColor[color].test(text))
+    (/\bbasic land\b/.test(text) || BASIC_LAND_BY_COLOR_RX[color].test(text))
   ) {
     return true;
   }
@@ -168,19 +225,36 @@ function buildDeckCountsMap(deck: DeckRecord): Map<string, number> {
   return map;
 }
 
+function getCardCastableColors(card: {
+  colors?: string[];
+  manaCost?: string;
+}): string[] {
+  const set = new Set<string>();
+  for (const c of card.colors || []) {
+    if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
+  }
+  const pips = parseColoredManaPips(card.manaCost);
+  for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
+    if (pips[k] > 0) set.add(k);
+  }
+  return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
+}
+
 function isCardLegalAndOnColor(
   card: {
     name: string;
     colorIdentity?: string[];
     colors?: string[];
     manaCost?: string;
+    typeLine?: string;
+    oracleText?: string;
     legalities?: Record<string, string>;
   },
   deck: DeckRecord,
   allowedColors: Set<string>,
   enforceColorIdentity: boolean
 ): boolean {
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const rule = getSuggestionFormatRule(deck.format);
   if (rule.scryfallKey && card.legalities) {
     const st = card.legalities[rule.scryfallKey];
     if (st === 'banned' || st === 'not_legal') return false;
@@ -192,9 +266,11 @@ function isCardLegalAndOnColor(
       if (!allowedColors.has(col)) return false;
     }
   } else if (allowedColors.size > 0) {
-    // For non-commander formats, prefer cards within the deck's existing colors (plus colorless)
-    const ci = getCardColorIdentityLoose(card);
-    for (const col of ci) {
+    // For non-Commander Constructed formats, check castable spell colors (not Commander Color Identity),
+    // so off-color activated abilities (e.g. Tasigur, Noble Hierarch, Kenrith) remain eligible!
+    const isLand = isLandCard(card.typeLine) || isModalDfcLandHeuristic(card);
+    const cols = isLand ? getCardColorIdentityLoose(card) : getCardCastableColors(card);
+    for (const col of cols) {
       if (!allowedColors.has(col)) return false;
     }
   }
@@ -251,7 +327,7 @@ export function findVaultSuggestionsForNeed(
   const synergyProfile = prioritizeSynergy
     ? options?.synergyProfile || extractDeckSynergyProfile(deck)
     : null;
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const rule = getSuggestionFormatRule(deck.format);
   const deckColors = getDeckColorIdentity(deck);
   const allowedColors = new Set(deckColors);
   const enforceColorIdentity = Boolean(
@@ -260,26 +336,8 @@ export function findVaultSuggestionsForNeed(
   const existingCounts = buildDeckCountsMap(deck);
   const targetRole = ROLE_TO_EXTENDED[need.role];
 
-  // Deduplicate collection by normalized name (keep richest record + sum qty)
-  const uniqueVault = new Map<string, { card: CardRecord; totalQty: number }>();
-  for (const c of collection) {
-    const k = normalizeCardName(c.name);
-    const prev = uniqueVault.get(k);
-    if (!prev) {
-      uniqueVault.set(k, { card: c, totalQty: c.qty || 1 });
-    } else {
-      prev.totalQty += c.qty || 1;
-      prev.card = {
-        ...prev.card,
-        oracleText: prev.card.oracleText || c.oracleText,
-        image: prev.card.image || c.image,
-        imageBack: prev.card.imageBack || c.imageBack,
-        typeLine: prev.card.typeLine || c.typeLine,
-        manaCost: prev.card.manaCost || c.manaCost,
-        legalities: prev.card.legalities || c.legalities,
-      };
-    }
-  }
+  // Memoized per-collection deduplication (avoids O(N) rebuilds on every need/page call)
+  const uniqueVault = getDeduplicatedVault(collection);
 
   const scored: Array<{ item: SmartCardSuggestion; score: number }> = [];
 
@@ -295,6 +353,12 @@ export function findVaultSuggestionsForNeed(
     if (basic && !need.color) continue;
 
     if (!isCardLegalAndOnColor(card, deck, allowedColors, enforceColorIdentity)) continue;
+
+    // Short-circuit land need before running full strategic role regexes on every non-land spell
+    if (need.role === 'lands') {
+      const cardIsLand = isLandCard(card.typeLine) || isModalDfcLandHeuristic(card);
+      if (!cardIsLand) continue;
+    }
 
     const roles = inferCardStrategicRoles(card);
     let matches = false;
@@ -410,6 +474,7 @@ interface CachedScryfallSuggestionPage {
 const scryfallSuggestionCache = new Map<string, CachedScryfallSuggestionPage>();
 const MAX_SUGGESTION_CACHE = 80;
 const SUGGESTION_CACHE_TTL_MS = 10 * 60 * 1000;
+const SUGGESTION_NEGATIVE_CACHE_TTL_MS = 60 * 1000;
 
 export function clearScryfallSuggestionCache(): void {
   scryfallSuggestionCache.clear();
@@ -424,7 +489,7 @@ export function buildScryfallSuggestionQuery(
     synergyProfile?: DeckSynergyProfile;
   }
 ): { primary: string; fallback: string; synergyPrimary?: string } {
-  const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const rule = getSuggestionFormatRule(deck.format);
   const deckColors = getDeckColorIdentity(deck);
 
   const parts: string[] = ['game:paper'];
@@ -432,7 +497,9 @@ export function buildScryfallSuggestionQuery(
     parts.push(`f:${rule.scryfallKey}`);
   }
   if (deckColors.length > 0) {
-    parts.push(`id<=${deckColors.join('').toLowerCase()}`);
+    // Use Commander color identity (`id<=`) for Commander formats & lands; use castable colors (`c<=`) for Constructed spells
+    const colorOp = rule.requiresCommander || need.role === 'lands' ? 'id<=' : 'c<=';
+    parts.push(`${colorOp}${deckColors.join('').toLowerCase()}`);
   } else if (rule.requiresCommander && (deck.commander || deck.partnerCommander)) {
     parts.push('id=c');
   }
@@ -543,7 +610,8 @@ export async function fetchScryfallSuggestionPageForNeed(
   let hasMore = false;
   let resolvedStage: 0 | 1 | 2 = preferredStage;
   const cached = scryfallSuggestionCache.get(cacheKey);
-  if (cached && now - cached.ts < SUGGESTION_CACHE_TTL_MS) {
+  const cacheTtl = cached && cached.data.length === 0 ? SUGGESTION_NEGATIVE_CACHE_TTL_MS : SUGGESTION_CACHE_TTL_MS;
+  if (cached && now - cached.ts < cacheTtl) {
     rawCards = cached.data;
     hasMore = cached.hasMore;
     resolvedStage = cached.queryStage;
@@ -598,7 +666,7 @@ export async function fetchScryfallSuggestionPageForNeed(
         hasMore = false;
       }
     }
-    if (rawCards.length > 0) {
+    if (!options?.signal?.aborted) {
       if (scryfallSuggestionCache.size >= MAX_SUGGESTION_CACHE) {
         const oldest = scryfallSuggestionCache.keys().next().value;
         if (oldest) scryfallSuggestionCache.delete(oldest);
@@ -608,13 +676,7 @@ export async function fetchScryfallSuggestionPageForNeed(
   }
 
   const existingCounts = buildDeckCountsMap(deck);
-  const ownedMap = new Map<string, number>();
-  for (const c of collection) {
-    const qty = c.qty || 1;
-    for (const k of getCardNameKeys(c.name)) {
-      ownedMap.set(k, (ownedMap.get(k) || 0) + qty);
-    }
-  }
+  const ownedMap = getOwnedQtyMap(collection);
 
   const filterRawCardsToSuggestions = (cards: ScryfallCard[]): SmartCardSuggestion[] => {
     const list: SmartCardSuggestion[] = [];
@@ -677,6 +739,7 @@ export async function fetchScryfallSuggestionPageForNeed(
         if (fbOut.length > 0) {
           out = fbOut;
           hasMore = Boolean(fbRes.has_more);
+          scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes.data || [], hasMore, queryStage: 1 });
         }
       }
       if (out.length === 0 && resolvedStage < 2 && effectiveFallback !== fallback && !options?.signal?.aborted) {
@@ -690,6 +753,7 @@ export async function fetchScryfallSuggestionPageForNeed(
         if (fbOut2.length > 0) {
           out = fbOut2;
           hasMore = Boolean(fbRes2.has_more);
+          scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes2.data || [], hasMore, queryStage: 2 });
         }
       }
     } catch (err) {

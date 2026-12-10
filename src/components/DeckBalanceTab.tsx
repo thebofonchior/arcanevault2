@@ -337,15 +337,6 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     [visibleSuggestionIds, eligiblePool]
   );
 
-  useEffect(() => {
-    const resolvedIds = visibleSuggestions.map((s) => s.id);
-    setVisibleSuggestionIds((prev) =>
-      prev.length === resolvedIds.length && prev.every((id, i) => id === resolvedIds[i])
-        ? prev
-        : resolvedIds
-    );
-  }, [visibleSuggestions]);
-
   const dismissedCountInPool = Math.max(0, totalSourcePool.length - eligiblePool.length);
 
   const openSuggestionModal = (suggestionId: string, tab: SuggestionModalTab = 'details') => {
@@ -629,6 +620,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   const [followupLoading, setFollowupLoading] = useState(false);
   const aiReqIdRef = useRef(0);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const rerollReqIdRef = useRef(0);
+  const rerollAbortRef = useRef<AbortController | null>(null);
+  const followupReqIdRef = useRef(0);
+  const followupAbortRef = useRef<AbortController | null>(null);
   const deckIdRef = useRef(deck.id);
   const mountedRef = useRef(true);
 
@@ -642,6 +637,8 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       mountedRef.current = false;
       scryfallMoreAbortRef.current?.abort();
       aiAbortRef.current?.abort();
+      rerollAbortRef.current?.abort();
+      followupAbortRef.current?.abort();
     };
   }, []);
 
@@ -662,7 +659,13 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   useEffect(() => {
     aiAbortRef.current?.abort();
     aiAbortRef.current = null;
+    rerollAbortRef.current?.abort();
+    rerollAbortRef.current = null;
+    followupAbortRef.current?.abort();
+    followupAbortRef.current = null;
     aiReqIdRef.current++;
+    rerollReqIdRef.current++;
+    followupReqIdRef.current++;
     setAiResult(null);
     setAiError(null);
     setAiLoading(false);
@@ -705,6 +708,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       return;
     }
     aiAbortRef.current?.abort();
+    rerollAbortRef.current?.abort();
+    rerollAbortRef.current = null;
+    followupAbortRef.current?.abort();
+    followupAbortRef.current = null;
     const controller = new AbortController();
     aiAbortRef.current = controller;
     const reqId = ++aiReqIdRef.current;
@@ -789,6 +796,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     if (!aiResult || rerollingSwapId) return;
     const reqDeckId = deck.id;
     const reqReviewGen = aiReqIdRef.current;
+    rerollAbortRef.current?.abort();
+    const rerollController = new AbortController();
+    rerollAbortRef.current = rerollController;
+    const rerollReqId = ++rerollReqIdRef.current;
     setRerollingSwapId(swap.id);
     setRerollMenuSwapId(null);
     const nextDismissed = Array.from(new Set([...dismissedAddHistory, swap.addName]));
@@ -803,7 +814,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         balanceReport,
         playabilityReport,
         bracketReport,
-        options: buildCurrentAiOptions(true, aiAbortRef.current?.signal),
+        options: buildCurrentAiOptions(true, rerollController.signal),
         rejectedSwap: swap,
         rejectReason,
         keepSameCut,
@@ -811,7 +822,12 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         existingCutNames: existingCuts,
         priceSettings,
       });
-      if (!mountedRef.current || reqDeckId !== deckIdRef.current || reqReviewGen !== aiReqIdRef.current) {
+      if (
+        !mountedRef.current ||
+        reqDeckId !== deckIdRef.current ||
+        reqReviewGen !== aiReqIdRef.current ||
+        rerollReqId !== rerollReqIdRef.current
+      ) {
         return;
       }
       if (!res.swap) {
@@ -848,7 +864,12 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       onNotify(`Nuova alternativa proposta: "${newSwap.addName}"!`, 'success');
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'TimeoutError';
-      if (mountedRef.current && reqDeckId === deckIdRef.current && (isTimeout || !isAbortError(err))) {
+      if (
+        mountedRef.current &&
+        reqDeckId === deckIdRef.current &&
+        rerollReqId === rerollReqIdRef.current &&
+        (isTimeout || !isAbortError(err))
+      ) {
         onNotify(
           isTimeout
             ? 'Tempo scaduto durante la rigenerazione dello swap. Riprova tra poco.'
@@ -857,7 +878,12 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         );
       }
     } finally {
-      if (mountedRef.current && reqDeckId === deckIdRef.current) setRerollingSwapId(null);
+      if (rerollAbortRef.current === rerollController) {
+        rerollAbortRef.current = null;
+      }
+      if (mountedRef.current && reqDeckId === deckIdRef.current && rerollReqId === rerollReqIdRef.current) {
+        setRerollingSwapId(null);
+      }
     }
   };
 
@@ -866,6 +892,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     if (!q || !aiResult || followupLoading) return;
     const reqDeckId = deck.id;
     const reqReviewGen = aiReqIdRef.current;
+    followupAbortRef.current?.abort();
+    const followupController = new AbortController();
+    followupAbortRef.current = followupController;
+    const followupReqId = ++followupReqIdRef.current;
     setFollowupLoading(true);
     setFollowupInput('');
     const nextHist: AiFollowupTurn[] = [...followupHistory, { role: 'user', text: q }];
@@ -877,12 +907,17 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         balanceReport,
         playabilityReport,
         bracketReport,
-        options: buildCurrentAiOptions(false, aiAbortRef.current?.signal),
+        options: buildCurrentAiOptions(false, followupController.signal),
         review: aiResult,
         history: followupHistory,
         question: q,
       });
-      if (!mountedRef.current || reqDeckId !== deckIdRef.current || reqReviewGen !== aiReqIdRef.current) {
+      if (
+        !mountedRef.current ||
+        reqDeckId !== deckIdRef.current ||
+        reqReviewGen !== aiReqIdRef.current ||
+        followupReqId !== followupReqIdRef.current
+      ) {
         return;
       }
       setFollowupHistory([
@@ -894,7 +929,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         },
       ]);
     } catch (err) {
-      if (!mountedRef.current || reqDeckId !== deckIdRef.current) return;
+      if (!mountedRef.current || reqDeckId !== deckIdRef.current || followupReqId !== followupReqIdRef.current) return;
       const isTimeout = err instanceof Error && err.name === 'TimeoutError';
       if (!isTimeout && isAbortError(err)) return;
       setFollowupHistory([
@@ -909,7 +944,12 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         },
       ]);
     } finally {
-      if (mountedRef.current && reqDeckId === deckIdRef.current) setFollowupLoading(false);
+      if (followupAbortRef.current === followupController) {
+        followupAbortRef.current = null;
+      }
+      if (mountedRef.current && reqDeckId === deckIdRef.current && followupReqId === followupReqIdRef.current) {
+        setFollowupLoading(false);
+      }
     }
   };
 

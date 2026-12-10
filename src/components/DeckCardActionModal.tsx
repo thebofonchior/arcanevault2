@@ -302,6 +302,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
 
   return (
     <div
+      ref={modalPanelRef}
       role="dialog"
       aria-modal="true"
       aria-label={`Gestisci ${activeCard.name}`}
@@ -324,7 +325,6 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       )}
 
       <div
-        ref={modalPanelRef}
         {...swipeHandlers}
         className="vault-panel max-w-2xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
       >

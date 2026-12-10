@@ -46,6 +46,8 @@ export const getFirestore = () => ({});
 export const enableNetwork = async () => {};
 export const disableNetwork = async () => {};
 export const waitForPendingWrites = async () => {};
+export const terminate = async () => {};
+export const clearIndexedDbPersistence = async () => {};
 export const serverTimestamp = () => new Date();
 export const collection = () => ({});
 export const doc = () => ({});

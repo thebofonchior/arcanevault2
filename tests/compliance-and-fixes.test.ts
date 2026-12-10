@@ -445,7 +445,7 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
       const genCfg = (capturedBody.generation_config as Record<string, unknown>) || {};
       assert.equal('temperature' in genCfg, false);
       assert.equal(genCfg.thinking_level, 'medium');
-      assert.equal(genCfg.max_output_tokens, 32768);
+      assert.equal(genCfg.max_output_tokens, 65536);
       assert.equal(resOk.headers.get('X-RateLimit-Remaining'), '0');
       assert.ok(kvMap.size > 0, 'Expected Cloudflare KV buckets to be persisted');
 

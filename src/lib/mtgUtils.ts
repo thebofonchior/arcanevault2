@@ -19,11 +19,11 @@ export function formatEur(value: number | undefined | null): string {
 }
 
 export function sanitizeExternalUrl(url?: string | null): string | undefined {
-  const raw = (url || '').trim();
+  const raw = typeof url === 'string' ? url.trim() : '';
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
       return parsed.toString();
     }
   } catch {
@@ -48,19 +48,20 @@ export function sanitizeHttpsUrl(url?: string | null): string | undefined {
 
 export function sanitizeDomainHttpsUrl(
   url: string | null | undefined,
-  allowedDomains: readonly string[]
+  allowedDomains: readonly string[],
+  exactHostOnly = false
 ): string | undefined {
   const raw = typeof url === 'string' ? url.trim() : '';
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
       return undefined;
     }
     const host = parsed.hostname.toLowerCase();
     const ok = allowedDomains.some((d) => {
       const domain = d.toLowerCase();
-      return host === domain || host.endsWith(`.${domain}`);
+      return exactHostOnly ? host === domain : host === domain || host.endsWith(`.${domain}`);
     });
     return ok ? parsed.toString() : undefined;
   } catch {
@@ -73,11 +74,10 @@ export const SCRYFALL_IMAGE_DOMAINS = [
   'api.scryfall.com',
   'c1.scryfall.com',
   'c2.scryfall.com',
-  'scryfall.com',
 ] as const;
 
 export function sanitizeScryfallImageUrl(url?: string | null): string | undefined {
-  return sanitizeDomainHttpsUrl(url, SCRYFALL_IMAGE_DOMAINS);
+  return sanitizeDomainHttpsUrl(url, SCRYFALL_IMAGE_DOMAINS, true);
 }
 
 export function sanitizeCardmarketUrl(url?: string | null): string | undefined {
@@ -104,25 +104,42 @@ const SCRYFALL_LANG_MAP: Record<string, string> = {
 
 export function mapScryfallLangToCardLanguage(lang?: string | null): string {
   const key = typeof lang === 'string' ? lang.trim().toLowerCase() : '';
-  return SCRYFALL_LANG_MAP[key] || 'EN';
+  return Object.hasOwn(SCRYFALL_LANG_MAP, key) ? SCRYFALL_LANG_MAP[key] : 'EN';
 }
 
 /** Browser-safe AbortSignal timeout helper (fallback for Safari < 16 where AbortSignal.timeout is absent) */
-export function createTimeoutSignal(ms: number): { signal: AbortSignal; cleanup: () => void } {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+export function createTimeoutSignal(
+  ms: number,
+  parentSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!parentSignal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
     return { signal: AbortSignal.timeout(ms), cleanup: () => {} };
   }
   const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort(parentSignal.reason);
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
   const timer = setTimeout(() => ctrl.abort(new DOMException('Timeout', 'TimeoutError')), ms);
   return {
     signal: ctrl.signal,
-    cleanup: () => clearTimeout(timer),
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
   };
 }
 
 export function normalizeCardName(name: string): string {
   return (name || '')
     .trim()
+    .replace(/[Ææ]/g, 'ae')
+    .replace(/[Œœ]/g, 'oe')
+    .replace(/[–—]/g, '-')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[’‘`´]/g, "'")
@@ -178,6 +195,7 @@ const BASIC_LAND_NAMES = new Set([
   'montagna',
   'foresta',
   'lande',
+  'distesa',
   'distese',
   'pianura innevata',
   'isola innevata',
@@ -185,6 +203,7 @@ const BASIC_LAND_NAMES = new Set([
   'montagna innevata',
   'foresta innevata',
   'lande innevate',
+  'distesa innevata',
   'distese innevate',
 ]);
 
@@ -505,9 +524,9 @@ export function inferCardStrategicRoles(card: {
         text
       )) ||
     /target creature gets -[x\d]+\/-[x\d]+/.test(text) ||
-    /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]* to its owner's hand/.test(text) ||
-    /shuffles? it into (its|their)( owner's)? library/.test(text) ||
-    /put target [^.\n]* on (top|the bottom) of its owner's library/.test(text) ||
+    /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]{0,80} to its owner's hand/.test(text) ||
+    /(?:target [^.\n]{0,80}|owner of target [^.\n]{0,80})shuffles? it into (?:its|their)(?: owner's)? library/.test(text) ||
+    /put target [^.\n]{0,80} on (top|the bottom) of its owner's library/.test(text) ||
     /target (opponent|player) sacrifices (a|an|two) (creature|permanent|nonland)/.test(text) ||
     /each opponent sacrifices (a|an) (creature|permanent|nonland)/.test(text) ||
     /deals (\d+|x) damage to (any target|target creature|target planeswalker|target creature or planeswalker)/.test(
@@ -532,7 +551,7 @@ export function inferCardStrategicRoles(card: {
     /you may play an additional land|play (an )?additional lands?/.test(spellText) ||
     /put a(n)? (basic )?land card from your hand onto the battlefield/.test(spellText);
   const landRampSearch =
-    /search your library for[^.\n]*(basic |forest|plains|island|swamp|mountain|land)[^.\n]*onto the battlefield/.test(
+    /search your library for[^.\n]{0,100}(basic |forest|plains|island|swamp|mountain|land)[^.\n]{0,100}onto the battlefield/.test(
       spellText
     );
   const treasureGen =
@@ -572,7 +591,7 @@ export function inferCardStrategicRoles(card: {
   const cantripOrFilter =
     (/look at the top (three|four|five|\d+) cards of your library/.test(text) &&
       /put (one|two|up to two|any number)[^.\n]*into your hand/.test(text)) ||
-    (/reveal the top [^.\n]*put [^.\n]*into your hand/.test(text) && cmc <= 4);
+    (/reveal the top [^.\n]{0,80}put [^.\n]{0,80}into your hand/.test(text) && cmc <= 4);
 
   if (KNOWN_DRAW_NAMES.has(normName) || standardDraw || impulseDraw || cantripOrFilter) {
     roles.add('draw');
@@ -594,9 +613,9 @@ export function inferCardStrategicRoles(card: {
   // 7. Non-land Tutors (clause-level so cards with BOTH a basic-land search and a creature/nonland search like Traverse the Ulvenwald still qualify, while Tithe / Boreas Charger do not!)
   const tutorClauses = text.split(/(?:\r?\n|\.(?:\s+|$))/);
   const hasNonLandTutorClause = tutorClauses.some((clause) => {
-    if (!/search your library for (?:a|an|up to|any|three|two|\d+) /.test(clause)) return false;
+    if (!/search your library for (?:a|an|up to|any|two|three|four|five|\d+) /.test(clause)) return false;
     const isLandOnlySearch =
-      /search your library for (?:a |an |up to [a-z0-9 ]+ )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)\b/.test(
+      /search your library for (?:a number of |any number of |a |an |up to [a-z0-9 ]{1,24} )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)s?\b/.test(
         clause
       ) && !/\b(?:creature|artifact|enchantment|instant|sorcery|planeswalker|battle|card with)\b/.test(clause);
     return !isLandOnlySearch;
@@ -704,14 +723,20 @@ export function computePriceDelta(current: number, baseline?: number, qty = 1): 
   pct: number;
   hasDelta: boolean;
 } {
-  if (!baseline || baseline <= 0 || !Number.isFinite(current)) {
+  if (
+    baseline === undefined ||
+    !Number.isFinite(baseline) ||
+    baseline <= 0 ||
+    !Number.isFinite(current) ||
+    !Number.isFinite(qty)
+  ) {
     return { diff: 0, pct: 0, hasDelta: false };
   }
   const diff = (current - baseline) * qty;
   const pct = ((current - baseline) / baseline) * 100;
   return {
-    diff,
-    pct,
+    diff: Number.isFinite(diff) ? diff : 0,
+    pct: Number.isFinite(pct) ? pct : 0,
     hasDelta: Math.abs(current - baseline) >= 0.01,
   };
 }
@@ -813,6 +838,7 @@ export function handleCardImgError(
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -855,9 +881,9 @@ export const LANGUAGE_OPTIONS = [
   { value: 'FR', label: '🇫🇷 Francese (FR)' },
   { value: 'ES', label: '🇪🇸 Spagnolo (ES)' },
   { value: 'PT', label: '🇵🇹 Portoghese (PT)' },
-  { value: 'KO', label: '🇰🇷 Coreano (KO)' },
+  { value: 'KR', label: '🇰🇷 Coreano (KR)' },
   { value: 'RU', label: '🇷🇺 Russo (RU)' },
-  { value: 'ZH', label: '🇨🇳 Cinese (ZH)' },
+  { value: 'CN', label: '🇨🇳 Cinese (CN)' },
 ];
 
 export const PRESET_CARD_TAGS = ['Trade', 'Da vendere', 'Prestata', 'Keep'];
