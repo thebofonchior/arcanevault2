@@ -30,6 +30,7 @@ export const PRESENCE_IDLE_AFTER_MS = 180_000; // 3 minutes without interaction 
 export const PRESENCE_OFFLINE_THRESHOLD_MS = 375_000; // > 2.5 heartbeats without update -> offline (active tab)
 export const PRESENCE_IDLE_OFFLINE_THRESHOLD_MS = 30 * 60_000; // 30 minutes idle without heartbeat -> offline
 export const ACTIVITY_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day retention TTL
+const TAB_SESSION_MAX_AGE_MS = 29 * 24 * 60 * 60 * 1000; // Refresh before firestore.rules 30-day sessionStartedAt floor
 
 const FIRESTORE_GOOGLE_AVATAR_RE =
   /^https:\/\/([a-z0-9-]+\.)*googleusercontent\.com\/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+$/;
@@ -84,11 +85,55 @@ let lastActivitySignatureAt = 0;
 let liveDetailOverride: { path: string; detail: string } | null = null;
 let lastDetailWriteAt = 0;
 let telemetryConsentEnabled = false;
+let presenceRevokeGen = 0;
 const LIVE_DETAIL_MIN_INTERVAL_MS = 10_000;
 
+function ensureFreshTabSession(nowMs = Date.now()): void {
+  if (nowMs - tabSessionStartedAt >= TAB_SESSION_MAX_AGE_MS) {
+    // Rotate sessionId together with sessionStartedAt to satisfy firestore.rules sessionStartedAt immutability per sessionId
+    tabSessionId = generateId('sess');
+    tabSessionStartedAt = nowMs;
+    if (lastPresenceSnapshot) {
+      lastPresenceSnapshot = {
+        ...lastPresenceSnapshot,
+        sessionId: clampString(tabSessionId, 80),
+        sessionStartedAt: tabSessionStartedAt,
+      };
+    }
+  }
+}
+
+async function writePresenceDocGuarded(
+  uid: string,
+  snapshot: UserPresenceRecord,
+  gen: number
+): Promise<void> {
+  if (!telemetryConsentEnabled || presenceRevokeGen !== gen || !uid) return;
+  try {
+    await setDoc(
+      doc(db, 'user_presence', uid),
+      stripUndefined({
+        ...snapshot,
+        ...(snapshot.lastActionAt !== undefined ? { lastActionAt: serverTimestamp() } : {}),
+        lastSeenAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    // If consent was revoked or deleteOwnUserPresence ran while this write was on the wire,
+    // immediately remove the document so an in-flight write can NEVER resurrect user_presence/{uid}.
+    if (presenceRevokeGen !== gen && !telemetryConsentEnabled) {
+      await deleteDoc(doc(db, 'user_presence', uid)).catch(() => {});
+    }
+  } catch {
+    // Non-fatal: telemetry must never disrupt user workflows
+  }
+}
+
 export function setTelemetryConsentRuntime(enabled: boolean): void {
-  telemetryConsentEnabled = Boolean(enabled);
-  if (!telemetryConsentEnabled) {
+  const next = Boolean(enabled);
+  telemetryConsentEnabled = next;
+  if (!next) {
+    presenceRevokeGen++;
     lastPresenceSnapshot = null;
     liveDetailOverride = null;
   }
@@ -122,6 +167,7 @@ export function setLiveContextDetail(path: string, detail?: string): void {
   liveDetailOverride = { path: normPath, detail: clean };
   if (lastPresenceSnapshot && lastPresenceSnapshot.currentPath === normPath) {
     const now = Date.now();
+    ensureFreshTabSession(now);
     const detailChanged = lastPresenceSnapshot.currentDetail !== clean;
     lastPresenceSnapshot = {
       ...lastPresenceSnapshot,
@@ -130,18 +176,12 @@ export function setLiveContextDetail(path: string, detail?: string): void {
       updatedAt: now,
       status: 'online',
     };
-    // Throttle detail-only presence writes (>= 10s) to protect Spark quota and send serverTimestamp() for lastSeenAt (H-FS-2)
+    // Throttle detail-only presence writes (>= 10s) to protect Spark quota and use serverTimestamp()
     if (detailChanged && now - lastDetailWriteAt >= LIVE_DETAIL_MIN_INTERVAL_MS) {
       lastDetailWriteAt = now;
       lastPresenceWriteAt = now;
-      void setDoc(
-        doc(db, 'user_presence', lastPresenceSnapshot.uid),
-        stripUndefined({
-          ...lastPresenceSnapshot,
-          lastSeenAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      ).catch(() => {});
+      const gen = presenceRevokeGen;
+      void writePresenceDocGuarded(lastPresenceSnapshot.uid, lastPresenceSnapshot, gen);
     }
   }
 }
@@ -346,7 +386,9 @@ export function buildSafePresencePayload(
   return {
     uid: clampString(input.uid, 128),
     email: clampString(input.email, 200),
-    displayName: clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100),
+    displayName:
+      clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100) ||
+      'Collezionista',
     photoUrl: safePhoto ? clampOptionalString(safePhoto, 500) : undefined,
     status: input.status,
     currentPath: normalizedPath,
@@ -375,24 +417,22 @@ const PRESENCE_SYNC_MIN_INTERVAL_MS = 3000;
 
 export async function writeUserPresence(input: PresenceWriteInput): Promise<void> {
   if (!telemetryConsentEnabled || !input.uid) return;
-  const payload = buildSafePresencePayload(input);
+  const gen = presenceRevokeGen;
+  const now = Date.now();
+  ensureFreshTabSession(now);
+  const payload = buildSafePresencePayload(input, now);
   lastPresenceSnapshot = payload;
-  lastPresenceWriteAt = Date.now();
-  try {
-    await setDoc(
-      doc(db, 'user_presence', payload.uid),
-      stripUndefined({ ...payload, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() })
-    );
-  } catch {
-    // Non-fatal: telemetry must never disrupt user workflows
-  }
+  lastPresenceWriteAt = now;
+  await writePresenceDocGuarded(payload.uid, payload, gen);
 }
 
 export async function markUserOffline(uid?: string): Promise<void> {
   if (!telemetryConsentEnabled) return;
+  const gen = presenceRevokeGen;
   const targetUid = uid || lastPresenceSnapshot?.uid;
   if (!targetUid || !lastPresenceSnapshot || lastPresenceSnapshot.uid !== targetUid) return;
   const now = Date.now();
+  ensureFreshTabSession(now);
   const offlinePayload: UserPresenceRecord = {
     ...lastPresenceSnapshot,
     status: 'offline',
@@ -400,18 +440,12 @@ export async function markUserOffline(uid?: string): Promise<void> {
     updatedAt: now,
   };
   lastPresenceSnapshot = offlinePayload;
-  try {
-    await setDoc(
-      doc(db, 'user_presence', targetUid),
-      stripUndefined({ ...offlinePayload, lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() })
-    );
-  } catch {
-    // Non-fatal best-effort offline transition
-  }
+  await writePresenceDocGuarded(targetUid, offlinePayload, gen);
 }
 
 export async function deleteOwnUserPresence(uid: string): Promise<void> {
   if (!uid) return;
+  presenceRevokeGen++;
   if (lastPresenceSnapshot?.uid === uid) {
     lastPresenceSnapshot = null;
   }
@@ -445,7 +479,9 @@ export function buildSafeActivityPayload(
     id: clampString(eventId, 80),
     uid: clampString(input.uid, 128),
     email: clampString(input.email, 200),
-    displayName: clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100),
+    displayName:
+      clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100) ||
+      'Collezionista',
     category: input.category,
     action: clampString(input.action, 60) || 'event',
     summary: clampString(input.summary, 250) || 'Attività utente',
@@ -459,7 +495,9 @@ export function buildSafeActivityPayload(
 
 export async function logUserActivity(input: LogActivityInput): Promise<void> {
   if (!telemetryConsentEnabled || !input.uid) return;
+  const gen = presenceRevokeGen;
   const now = Date.now();
+  ensureFreshTabSession(now);
 
   // Deduplicate identical rapid-fire events (e.g., double navigation or repeated clicks within 2s)
   const sig = `${input.uid}|${input.category}|${input.action}|${input.summary}|${input.detail || ''}`;
@@ -483,30 +521,25 @@ export async function logUserActivity(input: LogActivityInput): Promise<void> {
   }
 
   try {
-    await setDoc(doc(db, 'activity_logs', payload.id), stripUndefined(payload));
+    // Use serverTimestamp() for live Firestore writes to prevent clock-skew permission-denied and future-pinning
+    await setDoc(
+      doc(db, 'activity_logs', payload.id),
+      stripUndefined({ ...payload, timestamp: serverTimestamp() })
+    );
   } catch {
     // Non-fatal: e.g. unverified email or offline
   }
 
   if (
+    telemetryConsentEnabled &&
+    presenceRevokeGen === gen &&
     input.syncPresenceAction !== false &&
     lastPresenceSnapshot &&
     lastPresenceSnapshot.uid === input.uid &&
     now - lastPresenceWriteAt >= PRESENCE_SYNC_MIN_INTERVAL_MS
   ) {
     lastPresenceWriteAt = now;
-    try {
-      await setDoc(
-        doc(db, 'user_presence', input.uid),
-        stripUndefined({
-          ...lastPresenceSnapshot,
-          lastSeenAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
-    } catch {
-      // Non-fatal: telemetry must never interrupt user actions
-    }
+    await writePresenceDocGuarded(input.uid, lastPresenceSnapshot, gen);
   }
 }
 
@@ -539,9 +572,7 @@ export function subscribeAllUserPresence(
           currentSection: String(raw.currentSection || 'Home'),
           currentDetail: raw.currentDetail ? String(raw.currentDetail) : undefined,
           lastAction: raw.lastAction ? String(raw.lastAction) : undefined,
-          lastActionAt: Number.isFinite(Number(raw.lastActionAt))
-            ? Number(raw.lastActionAt)
-            : undefined,
+          lastActionAt: parseFirestoreMillis(raw.lastActionAt) || undefined,
           lastSeenAt,
           sessionStartedAt: parseFirestoreMillis(raw.sessionStartedAt) || lastSeenAt,
           cardsCount: Number(raw.cardsCount) || 0,
@@ -589,7 +620,7 @@ export function subscribeActivityLogs(
           detail: raw.detail ? String(raw.detail) : undefined,
           path: String(raw.path || '/'),
           sessionId: String(raw.sessionId || ''),
-          timestamp: Number(raw.timestamp) || 0,
+          timestamp: parseFirestoreMillis(raw.timestamp),
         });
       });
       onData(list);
@@ -660,21 +691,28 @@ export async function deleteOwnActivityLogs(uid: string, maxBatches = 100): Prom
 
 export async function deleteActivityLogsOlderThan(cutoffMs: number, maxBatches = 15): Promise<number> {
   let totalDeleted = 0;
-  for (let pass = 0; pass < maxBatches; pass++) {
-    const q = query(
-      collection(db, 'activity_logs'),
-      where('timestamp', '<', cutoffMs),
-      limit(400)
-    );
-    const snap = await getDocs(q);
-    if (!snap.docs.length) break;
-    const batch = writeBatch(db);
-    for (const d of snap.docs) {
-      batch.delete(d.ref);
+  let remainingBatches = maxBatches;
+  // Query both Firestore Timestamp (serverTimestamp writes) and legacy numeric-ms timestamp documents
+  const cutoffs: Array<Date | number> = [new Date(cutoffMs), cutoffMs];
+  for (const cutoffValue of cutoffs) {
+    for (let pass = 0; pass < remainingBatches; pass++) {
+      const q = query(
+        collection(db, 'activity_logs'),
+        where('timestamp', '<', cutoffValue),
+        limit(400)
+      );
+      const snap = await getDocs(q);
+      if (!snap.docs.length) break;
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
+      totalDeleted += snap.docs.length;
+      remainingBatches--;
+      if (snap.docs.length < 400 || remainingBatches <= 0) break;
     }
-    await batch.commit();
-    totalDeleted += snap.docs.length;
-    if (snap.docs.length < 400) break;
+    if (remainingBatches <= 0) break;
   }
   return totalDeleted;
 }

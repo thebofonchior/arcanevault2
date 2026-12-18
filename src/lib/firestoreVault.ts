@@ -16,7 +16,7 @@ import {
   type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { auth, db } from './firebase';
 import {
   generateId,
   resolveColorHex,
@@ -90,6 +90,8 @@ export function stripUndefined<T>(obj: T): T {
 
 const MAX_PRICE_EUR = 10_000_000;
 const MAX_CMC = 1_000_000;
+const MAX_EPOCH_MS = 8_640_000_000_000_000;
+const PUBLIC_SHARE_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const utf8Encoder = new TextEncoder();
 
 export const MAX_JSON_BACKUP_MB = 200;
@@ -281,6 +283,7 @@ export function sanitizeCardForFirestore(card: CardRecord): CardRecord {
   const safeNotes = typeof card.notes === 'string' ? card.notes.slice(0, 2000) : undefined;
   const safeTags = clampStringList(card.tags, 50, 60);
   const safePricesSnap = clampPricesSnapshotForFirestore(card.pricesSnapshot);
+  const safeLayout = clampOptionalString(card.layout, 40);
   return {
     id: sanitizeFirestoreDocId(card.id, 'card'),
     scryfallId: clampOptionalString(card.scryfallId, 64),
@@ -300,6 +303,7 @@ export function sanitizeCardForFirestore(card: CardRecord): CardRecord {
     power: clampOptionalString(card.power, 20),
     toughness: clampOptionalString(card.toughness, 20),
     loyalty: clampOptionalString(card.loyalty, 20),
+    ...(safeLayout ? { layout: safeLayout } : {}),
     image: clampScryfallUrl(card.image, 600),
     imageBack: clampScryfallUrl(card.imageBack, 600),
     foil: Boolean(card.foil),
@@ -316,8 +320,8 @@ export function sanitizeCardForFirestore(card: CardRecord): CardRecord {
     tags: safeTags,
     notes: safeNotes,
     legalities: clampLegalitiesMap(card.legalities),
-    addedAt: clampFiniteNonNeg(card.addedAt, Number.MAX_SAFE_INTEGER, Date.now()),
-    updatedAt: clampOptionalFiniteNonNeg(card.updatedAt, Number.MAX_SAFE_INTEGER),
+    addedAt: clampFiniteNonNeg(card.addedAt, MAX_EPOCH_MS, Date.now()),
+    updatedAt: clampOptionalFiniteNonNeg(card.updatedAt, MAX_EPOCH_MS),
   };
 }
 
@@ -365,7 +369,7 @@ export function sanitizeWishlistForFirestore(item: WishlistRecord): WishlistReco
     wishlistId: (typeof item.wishlistId === 'string' && item.wishlistId.trim() ? item.wishlistId.trim() : 'wish_main').slice(0, 128),
     priority: safePriority,
     notes: typeof item.notes === 'string' ? item.notes.slice(0, 2000) : undefined,
-    addedAt: clampFiniteNonNeg(item.addedAt, Number.MAX_SAFE_INTEGER, Date.now()),
+    addedAt: clampFiniteNonNeg(item.addedAt, MAX_EPOCH_MS, Date.now()),
   };
 }
 
@@ -456,8 +460,8 @@ export function sanitizeDeckForFirestore(deck: DeckRecord): DeckRecord {
     shareWithFriends: deck.shareWithFriends === true ? true : undefined,
     shareId: clampOptionalString(deck.shareId, 64),
     legalityEpoch: clampOptionalString(deck.legalityEpoch, 32),
-    createdAt: clampFiniteNonNeg(deck.createdAt, Number.MAX_SAFE_INTEGER, Date.now()),
-    updatedAt: clampFiniteNonNeg(deck.updatedAt, Number.MAX_SAFE_INTEGER, Date.now()),
+    createdAt: clampFiniteNonNeg(deck.createdAt, MAX_EPOCH_MS, Date.now()),
+    updatedAt: clampFiniteNonNeg(deck.updatedAt, MAX_EPOCH_MS, Date.now()),
   });
 }
 
@@ -471,25 +475,33 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
     out.albums = patch.albums
       .filter((a) => Boolean(a && typeof a === 'object'))
       .slice(0, 100)
-      .map((a) => ({
-        id: sanitizeFirestoreDocId(a.id, 'album'),
-        name: (String(a.name || 'Album').trim().slice(0, 80)) || 'Album',
-        description: clampOptionalString(a.description, 300),
-        icon: clampOptionalString(a.icon, 12),
-        color: typeof a.color === 'string' && a.color.trim() ? resolveColorHex(a.color) : undefined,
-      }));
+      .map((a) => {
+        const createdAt = clampOptionalFiniteNonNeg(a.createdAt, MAX_EPOCH_MS);
+        return {
+          id: sanitizeFirestoreDocId(a.id, 'album'),
+          name: (String(a.name || 'Album').trim().slice(0, 80)) || 'Album',
+          description: clampOptionalString(a.description, 300),
+          icon: clampOptionalString(a.icon, 12),
+          color: typeof a.color === 'string' && a.color.trim() ? resolveColorHex(a.color) : undefined,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+        };
+      });
   }
   if (Array.isArray(patch.wishlists)) {
     out.wishlists = patch.wishlists
       .filter((w) => Boolean(w && typeof w === 'object'))
       .slice(0, 100)
-      .map((w) => ({
-        id: sanitizeFirestoreDocId(w.id, 'wl'),
-        name: (String(w.name || 'Wishlist').trim().slice(0, 80)) || 'Wishlist',
-        description: clampOptionalString(w.description, 300),
-        icon: clampOptionalString(w.icon, 12),
-        color: typeof w.color === 'string' && w.color.trim() ? resolveColorHex(w.color) : undefined,
-      }));
+      .map((w) => {
+        const createdAt = clampOptionalFiniteNonNeg(w.createdAt, MAX_EPOCH_MS);
+        return {
+          id: sanitizeFirestoreDocId(w.id, 'wl'),
+          name: (String(w.name || 'Wishlist').trim().slice(0, 80)) || 'Wishlist',
+          description: clampOptionalString(w.description, 300),
+          icon: clampOptionalString(w.icon, 12),
+          color: typeof w.color === 'string' && w.color.trim() ? resolveColorHex(w.color) : undefined,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+        };
+      });
   }
   if (Array.isArray(patch.deckFolders)) {
     out.deckFolders = patch.deckFolders
@@ -509,7 +521,7 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
       .slice(-365)
       .map((p) => ({
         date: String(p.date).trim().slice(0, 32),
-        totalValue: clampFiniteNonNeg(p.totalValue, 1_000_000_000, 0),
+        totalValue: clampFiniteNonNeg(p.totalValue, 10_000_000, 0),
         totalCards: Math.round(clampFiniteNonNeg(p.totalCards, 10_000_000, 0)),
       }));
   }
@@ -519,7 +531,7 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
       .slice(0, 250)
       .map((m) => ({
         id: sanitizeFirestoreDocId(m.id, 'match'),
-        date: clampFiniteNonNeg(m.date, Number.MAX_SAFE_INTEGER, Date.now()),
+        date: clampFiniteNonNeg(m.date, MAX_EPOCH_MS, Date.now()),
         format: (String(m.format || 'Commander').trim().slice(0, 40)) || 'Commander',
         winnerName: (String(m.winnerName || 'Sconosciuto').trim().slice(0, 60)) || 'Sconosciuto',
         winnerDeckId: clampOptionalString(m.winnerDeckId, 128),
@@ -564,17 +576,17 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
         typeof ps.autoSyncOnLoad === 'boolean'
           ? ps.autoSyncOnLoad
           : DEFAULT_PRICE_SETTINGS.autoSyncOnLoad,
-      lastSyncedAt: clampOptionalFiniteNonNeg(ps.lastSyncedAt, Number.MAX_SAFE_INTEGER),
+      lastSyncedAt: clampOptionalFiniteNonNeg(ps.lastSyncedAt, MAX_EPOCH_MS),
       currency: 'EUR',
     };
   }
   if (patch.telemetryConsent !== undefined) out.telemetryConsent = Boolean(patch.telemetryConsent);
   if (patch.telemetryConsentUpdatedAt !== undefined) {
-    out.telemetryConsentUpdatedAt = clampFiniteNonNeg(patch.telemetryConsentUpdatedAt, Number.MAX_SAFE_INTEGER, Date.now());
+    out.telemetryConsentUpdatedAt = clampFiniteNonNeg(patch.telemetryConsentUpdatedAt, MAX_EPOCH_MS, Date.now());
   }
   if (patch.migratedFromV1 !== undefined) out.migratedFromV1 = Boolean(patch.migratedFromV1);
   if (patch.updatedAt !== undefined) {
-    out.updatedAt = clampFiniteNonNeg(patch.updatedAt, Number.MAX_SAFE_INTEGER, Date.now());
+    out.updatedAt = clampFiniteNonNeg(patch.updatedAt, MAX_EPOCH_MS, Date.now());
   }
   return out;
 }
@@ -821,8 +833,8 @@ export function sanitizeDeckForPublicShare(deck: DeckRecord): DeckRecord {
     versions: [],
     isPublic: Boolean(deck.isPublic),
     shareId: clampOptionalString(deck.shareId, 64),
-    createdAt: clampFiniteNonNeg(deck.createdAt, Number.MAX_SAFE_INTEGER, Date.now()),
-    updatedAt: clampFiniteNonNeg(deck.updatedAt, Number.MAX_SAFE_INTEGER, Date.now()),
+    createdAt: clampFiniteNonNeg(deck.createdAt, MAX_EPOCH_MS, Date.now()),
+    updatedAt: clampFiniteNonNeg(deck.updatedAt, MAX_EPOCH_MS, Date.now()),
   };
 
   // Enforce safe <780 KiB budget (well under Firestore 1 MiB limit after Protobuf overhead) on large shared decks
@@ -919,11 +931,14 @@ function parseProfileMetaDoc(
 }
 
 function parseCardDoc(id: string, raw: CardRecord): CardRecord {
+  const { layout: rawLayout, ...restRaw } = raw;
+  const safeLayout = clampOptionalString(rawLayout, 40);
   return {
-    ...raw,
+    ...restRaw,
     id,
+    ...(safeLayout ? { layout: safeLayout } : {}),
     qty: Math.max(1, Math.min(9999, Math.round(Number(raw.qty) || 1))),
-    cmc: Number.isFinite(Number(raw.cmc)) ? Math.max(0, Number(raw.cmc)) : 0,
+    cmc: Number.isFinite(Number(raw.cmc)) ? Math.max(0, Math.min(MAX_CMC, Number(raw.cmc))) : 0,
     priceEur: Number.isFinite(Number(raw.priceEur)) ? Math.max(0, Number(raw.priceEur)) : 0,
     initialPrice: parseFiniteNonNeg(raw.initialPrice),
     previousPriceEur: parseFiniteNonNeg(raw.previousPriceEur),
@@ -1007,16 +1022,70 @@ export function subscribeUserVault(
         if (snap.exists()) {
           metaHasExisted = true;
           const data = snap.data() as Partial<UserProfileMeta>;
-          cb.onMeta(parseProfileMetaDoc(data, displayName, email), info);
+          const preferredName =
+            (auth.currentUser?.uid === uid && auth.currentUser.displayName?.trim()) || displayName;
+          cb.onMeta(parseProfileMetaDoc(data, preferredName, email), info);
         } else {
-          const initial = DEFAULT_PROFILE_META(displayName, email);
+          // Never overwrite existing store meta with defaults when the missing snapshot came from cold/offline cache
+          if (info.fromCache) {
+            cb.onStreamMeta?.('meta', info);
+            return;
+          }
+          const preferredName =
+            (auth.currentUser?.uid === uid && auth.currentUser.displayName?.trim()) || displayName;
+          const initial = DEFAULT_PROFILE_META(preferredName, email);
           cb.onMeta(initial, info);
           // Never overwrite remote profile from an empty offline cache AND NEVER resurrect a profile
           // that previously existed in this session (e.g. deleted from another tab during GDPR Art. 17 erasure)
-          if (!info.fromCache && !cancelled && !metaHasExisted && !initialProfileCreated) {
+          if (!cancelled && !metaHasExisted && !initialProfileCreated) {
             initialProfileCreated = true;
             try {
-              await setDoc(metaRef, stripUndefined(sanitizeProfileMetaPatch(initial)), { merge: true });
+              const fetchDoc = typeof getDocFromServer === 'function' ? getDocFromServer : getDoc;
+              const serverSnap = await fetchDoc(metaRef);
+              if (cancelled) return;
+              const liveName =
+                (auth.currentUser?.uid === uid && auth.currentUser.displayName?.trim()) ||
+                preferredName;
+              const freshInitial = DEFAULT_PROFILE_META(liveName, email);
+              if (!serverSnap.exists()) {
+                await setDoc(metaRef, stripUndefined(sanitizeProfileMetaPatch(freshInitial)), {
+                  merge: true,
+                });
+              } else {
+                // If registration concurrently patched displayName/nicknameConfirmed, only backfill missing defaults
+                const existing = serverSnap.data() as Partial<UserProfileMeta>;
+                const backfill: Partial<UserProfileMeta> = {};
+                if (!Array.isArray(existing.albums) || existing.albums.length === 0) {
+                  backfill.albums = freshInitial.albums;
+                }
+                if (!Array.isArray(existing.wishlists) || existing.wishlists.length === 0) {
+                  backfill.wishlists = freshInitial.wishlists;
+                }
+                if (!Array.isArray(existing.deckFolders)) {
+                  backfill.deckFolders = freshInitial.deckFolders;
+                }
+                if (!Array.isArray(existing.valueHistory)) {
+                  backfill.valueHistory = freshInitial.valueHistory;
+                }
+                if (!existing.priceSettings) {
+                  backfill.priceSettings = freshInitial.priceSettings;
+                }
+                if (existing.telemetryConsent === undefined) {
+                  backfill.telemetryConsent = freshInitial.telemetryConsent;
+                }
+                if (!existing.email && freshInitial.email) {
+                  backfill.email = freshInitial.email;
+                }
+                if (!existing.displayName && !existing.nicknameConfirmed) {
+                  backfill.displayName = freshInitial.displayName;
+                }
+                if (Object.keys(backfill).length > 0) {
+                  backfill.updatedAt = Date.now();
+                  await setDoc(metaRef, stripUndefined(sanitizeProfileMetaPatch(backfill)), {
+                    merge: true,
+                  });
+                }
+              }
             } catch (e) {
               initialProfileCreated = false;
               if (!cancelled) cb.onError(e as Error, 'meta');
@@ -1222,8 +1291,14 @@ export async function saveProfileMetaPatch(uid: string, patch: Partial<UserProfi
   await setDoc(ref, stripUndefined(safe), { merge: true });
 }
 
-export async function upsertCard(uid: string, card: CardRecord): Promise<void> {
-  const safe = sanitizeCardForFirestore({ ...card, updatedAt: Date.now() });
+export async function upsertCard(
+  uid: string,
+  card: CardRecord,
+  options?: { alreadySanitized?: boolean }
+): Promise<void> {
+  const safe = options?.alreadySanitized
+    ? { ...card, updatedAt: card.updatedAt ?? Date.now() }
+    : sanitizeCardForFirestore({ ...card, updatedAt: Date.now() });
   const ref = doc(db, 'users', uid, 'cards', safe.id);
   await setDoc(ref, stripUndefined(safe));
 }
@@ -1231,15 +1306,19 @@ export async function upsertCard(uid: string, card: CardRecord): Promise<void> {
 export async function upsertCardsBatch(
   uid: string,
   cards: CardRecord[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  options?: { alreadySanitized?: boolean }
 ): Promise<void> {
   const now = Date.now();
+  const skipSanitize = Boolean(options?.alreadySanitized);
   await commitSanitizedSubcollectionBatches(
     uid,
     'cards',
     cards,
     (c) => {
-      const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+      const safe = skipSanitize
+        ? { ...c, updatedAt: c.updatedAt ?? now }
+        : sanitizeCardForFirestore({ ...c, updatedAt: now });
       return { id: safe.id, payload: stripUndefined(safe) };
     },
     FIRESTORE_MAX_CARD_BATCH_OPS,
@@ -1259,8 +1338,12 @@ export async function deleteCardsBatch(uid: string, cardIds: string[]): Promise<
   }
 }
 
-export async function upsertWishlistItem(uid: string, item: WishlistRecord): Promise<void> {
-  const safe = sanitizeWishlistForFirestore(item);
+export async function upsertWishlistItem(
+  uid: string,
+  item: WishlistRecord,
+  options?: { alreadySanitized?: boolean }
+): Promise<void> {
+  const safe = options?.alreadySanitized ? item : sanitizeWishlistForFirestore(item);
   const ref = doc(db, 'users', uid, 'wishlist', safe.id);
   await setDoc(ref, stripUndefined(safe));
 }
@@ -1268,14 +1351,16 @@ export async function upsertWishlistItem(uid: string, item: WishlistRecord): Pro
 export async function upsertWishlistBatch(
   uid: string,
   items: WishlistRecord[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  options?: { alreadySanitized?: boolean }
 ): Promise<void> {
+  const skipSanitize = Boolean(options?.alreadySanitized);
   await commitSanitizedSubcollectionBatches(
     uid,
     'wishlist',
     items,
     (it) => {
-      const safe = sanitizeWishlistForFirestore(it);
+      const safe = skipSanitize ? it : sanitizeWishlistForFirestore(it);
       return { id: safe.id, payload: stripUndefined(safe) };
     },
     FIRESTORE_MAX_CARD_BATCH_OPS,
@@ -1287,8 +1372,14 @@ export async function deleteWishlistItem(uid: string, itemId: string): Promise<v
   await deleteDoc(doc(db, 'users', uid, 'wishlist', itemId));
 }
 
-export async function upsertDeck(uid: string, deck: DeckRecord): Promise<void> {
-  const safe = sanitizeDeckForFirestore({ ...deck, updatedAt: Date.now() });
+export async function upsertDeck(
+  uid: string,
+  deck: DeckRecord,
+  options?: { alreadySanitized?: boolean }
+): Promise<void> {
+  const safe = options?.alreadySanitized
+    ? { ...deck, updatedAt: deck.updatedAt ?? Date.now() }
+    : sanitizeDeckForFirestore({ ...deck, updatedAt: Date.now() });
   const ref = doc(db, 'users', uid, 'decks', safe.id);
   await setDoc(ref, stripUndefined(safe));
 }
@@ -1296,16 +1387,20 @@ export async function upsertDeck(uid: string, deck: DeckRecord): Promise<void> {
 export async function upsertDecksBatch(
   uid: string,
   decks: DeckRecord[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  options?: { alreadySanitized?: boolean }
 ): Promise<void> {
   // Decks can be up to 850 KB each: enforce both op-count and byte-size batch ceilings safely under Firestore's 10 MiB limit
   const now = Date.now();
+  const skipSanitize = Boolean(options?.alreadySanitized);
   await commitSanitizedSubcollectionBatches(
     uid,
     'decks',
     decks,
     (d) => {
-      const safe = sanitizeDeckForFirestore({ ...d, updatedAt: now });
+      const safe = skipSanitize
+        ? { ...d, updatedAt: d.updatedAt ?? now }
+        : sanitizeDeckForFirestore({ ...d, updatedAt: now });
       return { id: safe.id, payload: stripUndefined(safe) };
     },
     FIRESTORE_MAX_DECK_BATCH_OPS,
@@ -1357,10 +1452,12 @@ export async function commitAtomicVaultOps(
   ops: AtomicVaultOpUnit & {
     /** Optional atomic groups (e.g. each duplicate merge group kept together in the same Firestore batch) */
     opGroups?: AtomicVaultOpUnit[];
+    alreadySanitized?: boolean;
   }
 ): Promise<void> {
   const now = Date.now();
   const MAX_BATCH_OPS = 450;
+  const skipSanitize = Boolean(ops.alreadySanitized);
 
   if (Array.isArray(ops.opGroups) && ops.opGroups.length > 0) {
     let batch = writeBatch(db);
@@ -1390,12 +1487,14 @@ export async function commitAtomicVaultOps(
 
     for (const group of ops.opGroups) {
       const upCards = (group.upsertCards || []).map((c) => {
-        const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+        const safe = skipSanitize
+          ? { ...c, updatedAt: c.updatedAt ?? now }
+          : sanitizeCardForFirestore({ ...c, updatedAt: now });
         return { id: safe.id, payload: stripUndefined(safe) };
       });
       const delCards = group.deleteCardIds || [];
       const upWish = (group.upsertWishlist || []).map((w) => {
-        const safe = sanitizeWishlistForFirestore(w);
+        const safe = skipSanitize ? w : sanitizeWishlistForFirestore(w);
         return { id: safe.id, payload: stripUndefined(safe) };
       });
       const delWish = group.deleteWishlistIds || [];
@@ -1412,16 +1511,36 @@ export async function commitAtomicVaultOps(
         await flush();
         try {
           if (upCards.length) {
-            await upsertCardsBatch(uid, group.upsertCards || []);
+            await upsertCardsBatch(
+              uid,
+              group.upsertCards || [],
+              (done) => {
+                if (done > 0) committedBatches++;
+              },
+              { alreadySanitized: skipSanitize }
+            );
             committedBatches++;
           }
           if (upWish.length) {
-            await upsertWishlistBatch(uid, group.upsertWishlist || []);
+            await upsertWishlistBatch(
+              uid,
+              group.upsertWishlist || [],
+              (done) => {
+                if (done > 0) committedBatches++;
+              },
+              { alreadySanitized: skipSanitize }
+            );
             committedBatches++;
           }
           if (delCards.length) {
-            await deleteCardsBatch(uid, delCards);
-            committedBatches++;
+            for (let i = 0; i < delCards.length; i += 400) {
+              const b = writeBatch(db);
+              for (const id of delCards.slice(i, i + 400)) {
+                b.delete(doc(db, 'users', uid, 'cards', id));
+              }
+              await b.commit();
+              committedBatches++;
+            }
           }
           if (delWish.length) {
             for (let i = 0; i < delWish.length; i += 400) {
@@ -1473,11 +1592,13 @@ export async function commitAtomicVaultOps(
   if (totalOps === 0) return;
 
   const preparedCards = upCards.map((c) => {
-    const safe = sanitizeCardForFirestore({ ...c, updatedAt: now });
+    const safe = skipSanitize
+      ? { ...c, updatedAt: c.updatedAt ?? now }
+      : sanitizeCardForFirestore({ ...c, updatedAt: now });
     return { id: safe.id, payload: stripUndefined(safe) };
   });
   const preparedWish = upWish.map((w) => {
-    const safe = sanitizeWishlistForFirestore(w);
+    const safe = skipSanitize ? w : sanitizeWishlistForFirestore(w);
     return { id: safe.id, payload: stripUndefined(safe) };
   });
   const estimatedBytes =
@@ -1503,18 +1624,61 @@ export async function commitAtomicVaultOps(
     return;
   }
 
-  if (upCards.length) await upsertCardsBatch(uid, upCards);
-  if (upWish.length) await upsertWishlistBatch(uid, upWish);
-  if (delCards.length) await deleteCardsBatch(uid, delCards);
-  if (delWish.length) {
-    const CHUNK = 400;
-    for (let i = 0; i < delWish.length; i += CHUNK) {
-      const batch = writeBatch(db);
-      for (const id of delWish.slice(i, i + CHUNK)) {
-        batch.delete(doc(db, 'users', uid, 'wishlist', id));
-      }
-      await batch.commit();
+  // Multi-batch flat fallback: tag `err.partialCommit = true` if any earlier batch already committed
+  let committedAny = false;
+  const tagPartialError = (err: unknown) => {
+    if (committedAny && err && typeof err === 'object') {
+      (err as { partialCommit?: boolean }).partialCommit = true;
     }
+    return err;
+  };
+  try {
+    if (upCards.length) {
+      await upsertCardsBatch(
+        uid,
+        upCards,
+        (done) => {
+          if (done > 0) committedAny = true;
+        },
+        { alreadySanitized: skipSanitize }
+      );
+      committedAny = true;
+    }
+    if (upWish.length) {
+      await upsertWishlistBatch(
+        uid,
+        upWish,
+        (done) => {
+          if (done > 0) committedAny = true;
+        },
+        { alreadySanitized: skipSanitize }
+      );
+      committedAny = true;
+    }
+    if (delCards.length) {
+      const CHUNK = 400;
+      for (let i = 0; i < delCards.length; i += CHUNK) {
+        const batch = writeBatch(db);
+        for (const id of delCards.slice(i, i + CHUNK)) {
+          batch.delete(doc(db, 'users', uid, 'cards', id));
+        }
+        await batch.commit();
+        committedAny = true;
+      }
+    }
+    if (delWish.length) {
+      const CHUNK = 400;
+      for (let i = 0; i < delWish.length; i += CHUNK) {
+        const batch = writeBatch(db);
+        for (const id of delWish.slice(i, i + CHUNK)) {
+          batch.delete(doc(db, 'users', uid, 'wishlist', id));
+        }
+        await batch.commit();
+        committedAny = true;
+      }
+    }
+  } catch (err) {
+    throw tagPartialError(err);
   }
 }
 
@@ -1582,7 +1746,8 @@ export async function publishDeckShare(
   if ((deck.sideboard || []).length > 100) {
     throw new Error('Un mazzo pubblico può contenere al massimo 100 righe nella sideboard.');
   }
-  const shareId = deck.shareId || generateId('share');
+  const candidateShareId = typeof deck.shareId === 'string' ? deck.shareId.trim() : '';
+  const shareId = PUBLIC_SHARE_ID_RE.test(candidateShareId) ? candidateShareId : generateId('share');
   const now = Date.now();
   const updatedDeck: DeckRecord = sanitizeDeckForFirestore({
     ...deck,
@@ -1611,7 +1776,8 @@ export async function syncPublicDeckShareOnly(
   ownerName: string,
   deck: DeckRecord
 ): Promise<void> {
-  if (!deck.shareId) return;
+  const cleanShareId = typeof deck.shareId === 'string' ? deck.shareId.trim() : '';
+  if (!cleanShareId || !PUBLIC_SHARE_ID_RE.test(cleanShareId)) return;
   if ((deck.mainboard || []).length > 300) {
     throw new Error('Un mazzo pubblico può contenere al massimo 300 righe nel mainboard.');
   }
@@ -1619,13 +1785,13 @@ export async function syncPublicDeckShareOnly(
     throw new Error('Un mazzo pubblico può contenere al massimo 100 righe nella sideboard.');
   }
   const payload = {
-    shareId: deck.shareId,
+    shareId: cleanShareId,
     ownerUid: uid,
     ownerName: (ownerName || 'Collezionista').slice(0, 100),
-    deck: sanitizeDeckForPublicShare(deck),
+    deck: sanitizeDeckForPublicShare({ ...deck, shareId: cleanShareId }),
     updatedAt: serverTimestamp(),
   };
-  await setDoc(doc(db, 'public_decks', deck.shareId), stripUndefined(payload));
+  await setDoc(doc(db, 'public_decks', cleanShareId), stripUndefined(payload));
 }
 
 export async function unpublishDeckShare(uid: string, deck: DeckRecord): Promise<void> {
@@ -1680,7 +1846,7 @@ export async function deleteDeckWithShare(uid: string, deckId: string, shareId?:
 
 export async function fetchPublicDeck(shareId: string): Promise<PublicDeckShare | null> {
   const cleanId = (shareId || '').trim();
-  if (!/^[A-Za-z0-9_-]{6,64}$/.test(cleanId)) return null;
+  if (!PUBLIC_SHARE_ID_RE.test(cleanId)) return null;
   const snap = await getDoc(doc(db, 'public_decks', cleanId));
   if (!snap.exists()) return null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1839,7 +2005,7 @@ export function normalizeV1DeckCard(raw: any, groupIdToName: Map<string, string>
     rarity: clampOptionalString(raw?.rarity, 30),
     typeLine: rawTypeLine,
     manaCost: rawManaCost,
-    cmc: Number.isFinite(Number(raw?.cmc)) ? Math.max(0, Math.min(100, Number(raw?.cmc))) : 0,
+    cmc: Number.isFinite(Number(raw?.cmc)) ? Math.max(0, Math.min(MAX_CMC, Number(raw?.cmc))) : 0,
     colors: clampStringList(raw?.colors, 10, 10) || [],
     colorIdentity: clampStringList(raw?.colorIdentity ?? raw?.color_identity, 10, 10) || [],
     oracleText: rawOracle,
@@ -1951,13 +2117,17 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       ? rawMeta.albums
           .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
           .slice(0, 100)
-          .map((a: Record<string, unknown>) => ({
-            id: dedupId(seenAlbumIds, a.id, 'album'),
-            name: String(a.name || 'Album').slice(0, 80),
-            description: a.description ? String(a.description).slice(0, 300) : undefined,
-            icon: a.icon ? String(a.icon).slice(0, 12) : '📚',
-            color: resolveColorHex(a.color ? String(a.color) : undefined),
-          }))
+          .map((a: Record<string, unknown>) => {
+            const createdAt = clampOptionalFiniteNonNeg(a.createdAt, Number.MAX_SAFE_INTEGER);
+            return {
+              id: dedupId(seenAlbumIds, a.id, 'album'),
+              name: String(a.name || 'Album').slice(0, 80),
+              description: a.description ? String(a.description).slice(0, 300) : undefined,
+              icon: a.icon ? String(a.icon).slice(0, 12) : '📚',
+              color: resolveColorHex(a.color ? String(a.color) : undefined),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+            };
+          })
       : fallbackMeta.albums;
 
   const seenWishMetaIds = new Set<string>();
@@ -1966,13 +2136,17 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       ? rawMeta.wishlists
           .filter((w: unknown): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
           .slice(0, 100)
-          .map((w: Record<string, unknown>) => ({
-            id: dedupId(seenWishMetaIds, w.id, 'wish'),
-            name: String(w.name || 'Wishlist').slice(0, 80),
-            description: w.description ? String(w.description).slice(0, 300) : undefined,
-            icon: w.icon ? String(w.icon).slice(0, 12) : '⭐',
-            color: resolveColorHex(w.color ? String(w.color) : '#f59e0b'),
-          }))
+          .map((w: Record<string, unknown>) => {
+            const createdAt = clampOptionalFiniteNonNeg(w.createdAt, Number.MAX_SAFE_INTEGER);
+            return {
+              id: dedupId(seenWishMetaIds, w.id, 'wish'),
+              name: String(w.name || 'Wishlist').slice(0, 80),
+              description: w.description ? String(w.description).slice(0, 300) : undefined,
+              icon: w.icon ? String(w.icon).slice(0, 12) : '⭐',
+              color: resolveColorHex(w.color ? String(w.color) : '#f59e0b'),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+            };
+          })
       : fallbackMeta.wishlists;
 
   const seenFolderIds = new Set<string>();
@@ -1998,7 +2172,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         .map((p: any) => ({
           date: String(p.date || '').slice(0, 32),
-          totalValue: clampFiniteNonNeg(p.totalValue ?? p.value, 1_000_000_000, 0),
+          totalValue: clampFiniteNonNeg(p.totalValue ?? p.value, 10_000_000, 0),
           totalCards: Math.round(clampFiniteNonNeg(p.totalCards ?? p.cards, 10_000_000, 0)),
         }))
         .filter((p: ValueHistoryPoint) => Boolean(p.date))
@@ -2040,7 +2214,8 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       rarity: clampOptionalString(c.rarity, 30) || 'common',
       typeLine: clampOptionalString(c.typeLine ?? c.type_line ?? c.type, 200) || '',
       manaCost: clampOptionalString(c.manaCost ?? c.mana_cost, 80) || '',
-      cmc: cmcParsed !== undefined ? Math.min(100, cmcParsed) : 0,
+      cmc: cmcParsed !== undefined ? Math.min(MAX_CMC, cmcParsed) : 0,
+      ...(clampOptionalString(c.layout, 40) ? { layout: clampOptionalString(c.layout, 40) } : {}),
       colors: Array.isArray(c.colors) ? c.colors.filter((x: unknown) => typeof x === 'string') : [],
       colorIdentity: Array.isArray(c.colorIdentity || c.color_identity)
         ? (c.colorIdentity || c.color_identity).filter((x: unknown) => typeof x === 'string')
@@ -2337,22 +2512,150 @@ export async function deleteUserProfileAndAccountData(
   await deleteOptionalDoc(doc(db, 'users', uid, 'meta', 'profile'));
 }
 
+export type CompanionManaPoolPayload = Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number>;
+
+export interface CompanionCloudPlayerPayload {
+  id: string;
+  name: string;
+  color: string;
+  life: number;
+  poison: number;
+  energy: number;
+  experience: number;
+  commanderTax: number;
+  commanderTaxB?: number;
+  storm: number;
+  rad?: number;
+  ringLevel?: number;
+  speed?: number;
+  dungeonRoom?: string | null;
+  station?: number;
+  ascend: boolean;
+  commanderDamage: Record<string, number>;
+  tokens: {
+    treasure: number;
+    clue: number;
+    food: number;
+    blood: number;
+    creature: number;
+  };
+  deckId?: string;
+  deckName?: string;
+  commanderImage?: string;
+  friendUid?: string;
+}
+
 export interface CompanionCloudPayload {
   presetKey: string;
   startingLife: number;
-  players: Array<Record<string, unknown>>;
+  players: Array<CompanionCloudPlayerPayload | Record<string, unknown>>;
   turnNumber?: number;
   activePlayerIdx?: number;
+  firstPlayerIdx?: number | null;
   cmdDamageReducesLife?: boolean;
   tabletopRotate?: boolean;
   monarchId?: string | null;
   initiativeId?: string | null;
+  dayNight?: 'day' | 'night' | null;
+  manaPool?: CompanionManaPoolPayload;
+  gameEpoch?: number;
   updatedAt: number;
+}
+
+function sanitizeCompanionManaPool(raw: unknown): CompanionManaPoolPayload | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const clampPool = (v: unknown) => Math.max(0, Math.min(999, Math.round(Number(v) || 0)));
+  return {
+    W: clampPool(r.W),
+    U: clampPool(r.U),
+    B: clampPool(r.B),
+    R: clampPool(r.R),
+    G: clampPool(r.G),
+    C: clampPool(r.C),
+  };
+}
+
+function sanitizeCompanionPlayerPayload(
+  raw: Record<string, unknown>,
+  idx: number,
+  fallbackLife: number
+): CompanionCloudPlayerPayload {
+  const rawCmdDmg =
+    raw.commanderDamage && typeof raw.commanderDamage === 'object' && !Array.isArray(raw.commanderDamage)
+      ? (raw.commanderDamage as Record<string, unknown>)
+      : {};
+  const cleanCmdDmg: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawCmdDmg).slice(0, 20)) {
+    const n = Number(v);
+    if (k && k.length <= 64 && Number.isFinite(n) && n >= 0) {
+      cleanCmdDmg[k] = Math.min(999, Math.round(n));
+    }
+  }
+  const rawTokens =
+    raw.tokens && typeof raw.tokens === 'object' && !Array.isArray(raw.tokens)
+      ? (raw.tokens as Record<string, unknown>)
+      : {};
+  const cleanTokens = {
+    treasure: Math.max(0, Math.min(999, Math.round(Number(rawTokens.treasure) || 0))),
+    clue: Math.max(0, Math.min(999, Math.round(Number(rawTokens.clue) || 0))),
+    food: Math.max(0, Math.min(999, Math.round(Number(rawTokens.food) || 0))),
+    blood: Math.max(0, Math.min(999, Math.round(Number(rawTokens.blood) || 0))),
+    creature: Math.max(0, Math.min(999, Math.round(Number(rawTokens.creature) || 0))),
+  };
+  const clampOptInt = (val: unknown, min: number, max: number): number | undefined => {
+    if (val === undefined || val === null || val === '') return undefined;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return undefined;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  const cleanDungeonRoom: string | null | undefined =
+    raw.dungeonRoom === null
+      ? null
+      : typeof raw.dungeonRoom === 'string'
+        ? raw.dungeonRoom.trim().slice(0, 80) || null
+        : undefined;
+
+  return {
+    id: clampOptionalString(raw.id, 64) || `p_${idx + 1}`,
+    name: clampOptionalString(raw.name, 60) || `Giocatore ${idx + 1}`,
+    color: clampOptionalString(raw.color, 32) || '#6366f1',
+    life: Math.max(
+      -9999,
+      Math.min(
+        9999,
+        Math.round(Number.isFinite(Number(raw.life)) ? Number(raw.life) : fallbackLife)
+      )
+    ),
+    poison: Math.max(0, Math.min(999, Math.round(Number(raw.poison) || 0))),
+    energy: Math.max(0, Math.min(999, Math.round(Number(raw.energy) || 0))),
+    experience: Math.max(0, Math.min(999, Math.round(Number(raw.experience) || 0))),
+    commanderTax: Math.max(0, Math.min(99, Math.round(Number(raw.commanderTax) || 0))),
+    commanderTaxB: clampOptInt(raw.commanderTaxB, 0, 99),
+    storm: Math.max(0, Math.min(999, Math.round(Number(raw.storm) || 0))),
+    rad: clampOptInt(raw.rad, 0, 999),
+    ringLevel: clampOptInt(raw.ringLevel, 0, 4),
+    speed: clampOptInt(raw.speed, 0, 4),
+    dungeonRoom: cleanDungeonRoom,
+    station: clampOptInt(raw.station, 0, 999),
+    ascend: Boolean(raw.ascend),
+    commanderDamage: cleanCmdDmg,
+    tokens: cleanTokens,
+    deckId: clampOptionalString(raw.deckId, 300),
+    deckName: clampOptionalString(raw.deckName, 200),
+    commanderImage: clampScryfallUrl(raw.commanderImage, 600),
+    friendUid: clampOptionalString(raw.friendUid, 128),
+  };
 }
 
 export function subscribeCompanionState(
   uid: string,
-  onData: (payload: CompanionCloudPayload | null, fromCache: boolean) => void
+  onData: (
+    payload: CompanionCloudPayload | null,
+    fromCache: boolean,
+    meta?: VaultSnapshotMeta
+  ) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
   const ref = doc(db, 'users', uid, 'meta', 'companion');
   return onSnapshot(
@@ -2360,8 +2663,13 @@ export function subscribeCompanionState(
     { includeMetadataChanges: true },
     (snap) => {
       const fromCache = Boolean(snap.metadata?.fromCache);
+      const meta: VaultSnapshotMeta = {
+        fromCache,
+        hasPendingWrites: Boolean(snap.metadata?.hasPendingWrites),
+        exists: snap.exists(),
+      };
       if (!snap.exists()) {
-        onData(null, fromCache);
+        onData(null, fromCache, meta);
         return;
       }
       const raw = snap.data() as Record<string, unknown>;
@@ -2370,24 +2678,56 @@ export function subscribeCompanionState(
         rawTs && typeof rawTs === 'object' && typeof rawTs.toMillis === 'function'
           ? rawTs.toMillis()
           : Number(rawTs) || 0;
+      const startingLife = Math.max(1, Math.min(1000, Math.round(Number(raw.startingLife) || 40)));
+      const parsedPlayers = Array.isArray(raw.players)
+        ? raw.players
+            .slice(0, 6)
+            .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+            .map((p, idx) => sanitizeCompanionPlayerPayload(p, idx, startingLife))
+        : [];
+      const dayNight: 'day' | 'night' | null | undefined =
+        raw.dayNight === 'day' || raw.dayNight === 'night'
+          ? raw.dayNight
+          : raw.dayNight === null
+            ? null
+            : undefined;
+      const manaPool = sanitizeCompanionManaPool(raw.manaPool);
+      const firstPlayerIdx: number | null | undefined =
+        raw.firstPlayerIdx === null
+          ? null
+          : raw.firstPlayerIdx !== undefined && Number.isFinite(Number(raw.firstPlayerIdx))
+            ? Math.max(0, Math.min(Math.max(0, parsedPlayers.length - 1), Math.round(Number(raw.firstPlayerIdx))))
+            : undefined;
+      const gameEpoch =
+        raw.gameEpoch !== undefined && Number.isFinite(Number(raw.gameEpoch))
+          ? Math.max(0, Math.min(1_000_000, Math.round(Number(raw.gameEpoch))))
+          : undefined;
+
       onData(
         {
           presetKey: typeof raw.presetKey === 'string' ? raw.presetKey.slice(0, 40) : 'commander',
-          startingLife: Math.max(1, Math.min(1000, Math.round(Number(raw.startingLife) || 40))),
-          players: Array.isArray(raw.players) ? (raw.players as Array<Record<string, unknown>>).slice(0, 6) : [],
+          startingLife,
+          players: parsedPlayers,
           turnNumber: Number.isFinite(Number(raw.turnNumber)) ? Math.max(1, Math.min(9999, Math.round(Number(raw.turnNumber)))) : 1,
-          activePlayerIdx: Number.isFinite(Number(raw.activePlayerIdx)) ? Math.max(0, Math.min(5, Math.round(Number(raw.activePlayerIdx)))) : 0,
+          activePlayerIdx: Number.isFinite(Number(raw.activePlayerIdx))
+            ? Math.max(0, Math.min(Math.max(0, parsedPlayers.length - 1), Math.round(Number(raw.activePlayerIdx))))
+            : 0,
+          ...(firstPlayerIdx !== undefined ? { firstPlayerIdx } : {}),
           cmdDamageReducesLife: typeof raw.cmdDamageReducesLife === 'boolean' ? raw.cmdDamageReducesLife : true,
           tabletopRotate: typeof raw.tabletopRotate === 'boolean' ? raw.tabletopRotate : false,
           monarchId: typeof raw.monarchId === 'string' ? raw.monarchId.slice(0, 64) : null,
           initiativeId: typeof raw.initiativeId === 'string' ? raw.initiativeId.slice(0, 64) : null,
+          ...(dayNight !== undefined ? { dayNight } : {}),
+          ...(manaPool ? { manaPool } : {}),
+          ...(gameEpoch !== undefined ? { gameEpoch } : {}),
           updatedAt,
         },
-        fromCache
+        fromCache,
+        meta
       );
     },
-    () => {
-      // Non-fatal: Companion remains fully functional offline via localStorage
+    (err) => {
+      onError?.(err);
     }
   );
 }
@@ -2397,70 +2737,42 @@ export async function saveCompanionStateCloud(
   payload: CompanionCloudPayload
 ): Promise<void> {
   if (!uid || !Array.isArray(payload.players) || payload.players.length === 0) return;
-  const safePlayers = payload.players.slice(0, 6).map((p, idx) => {
-    const rawCmdDmg =
-      p.commanderDamage && typeof p.commanderDamage === 'object' && !Array.isArray(p.commanderDamage)
-        ? (p.commanderDamage as Record<string, unknown>)
-        : {};
-    const cleanCmdDmg: Record<string, number> = {};
-    for (const [k, v] of Object.entries(rawCmdDmg).slice(0, 20)) {
-      const n = Number(v);
-      if (k && k.length <= 64 && Number.isFinite(n) && n >= 0) {
-        cleanCmdDmg[k] = Math.min(999, Math.round(n));
-      }
-    }
-    const rawTokens =
-      p.tokens && typeof p.tokens === 'object' && !Array.isArray(p.tokens)
-        ? (p.tokens as Record<string, unknown>)
-        : {};
-    const cleanTokens = {
-      treasure: Math.max(0, Math.min(999, Math.round(Number(rawTokens.treasure) || 0))),
-      clue: Math.max(0, Math.min(999, Math.round(Number(rawTokens.clue) || 0))),
-      food: Math.max(0, Math.min(999, Math.round(Number(rawTokens.food) || 0))),
-      blood: Math.max(0, Math.min(999, Math.round(Number(rawTokens.blood) || 0))),
-      creature: Math.max(0, Math.min(999, Math.round(Number(rawTokens.creature) || 0))),
-    };
-    return {
-      id: clampOptionalString(p.id, 64) || `p_${idx + 1}`,
-      name: clampOptionalString(p.name, 60) || `Giocatore ${idx + 1}`,
-      color: clampOptionalString(p.color, 40) || '#6366f1',
-      life: Math.max(
-        -9999,
-        Math.min(
-          9999,
-          Math.round(
-            Number.isFinite(Number(p.life))
-              ? Number(p.life)
-              : Number.isFinite(Number(payload.startingLife))
-              ? Number(payload.startingLife)
-              : 40
-          )
-        )
-      ),
-      poison: Math.max(0, Math.min(999, Math.round(Number(p.poison) || 0))),
-      energy: Math.max(0, Math.min(999, Math.round(Number(p.energy) || 0))),
-      experience: Math.max(0, Math.min(999, Math.round(Number(p.experience) || 0))),
-      commanderTax: Math.max(0, Math.min(99, Math.round(Number(p.commanderTax) || 0))),
-      storm: Math.max(0, Math.min(999, Math.round(Number(p.storm) || 0))),
-      ascend: Boolean(p.ascend),
-      commanderDamage: cleanCmdDmg,
-      tokens: cleanTokens,
-      deckId: clampOptionalString(p.deckId, 300),
-      deckName: clampOptionalString(p.deckName, 200),
-      commanderImage: clampScryfallUrl(p.commanderImage, 600),
-      friendUid: clampOptionalString(p.friendUid, 128),
-    };
-  });
+  const startingLife = Math.max(1, Math.min(1000, Math.round(Number(payload.startingLife) || 40)));
+  const safePlayers = payload.players
+    .slice(0, 6)
+    .map((p, idx) => sanitizeCompanionPlayerPayload(p as Record<string, unknown>, idx, startingLife));
+  const dayNight: 'day' | 'night' | null | undefined =
+    payload.dayNight === 'day' || payload.dayNight === 'night'
+      ? payload.dayNight
+      : payload.dayNight === null
+        ? null
+        : undefined;
+  const manaPool = sanitizeCompanionManaPool(payload.manaPool);
+  const firstPlayerIdx: number | null | undefined =
+    payload.firstPlayerIdx === null
+      ? null
+      : payload.firstPlayerIdx !== undefined && Number.isFinite(Number(payload.firstPlayerIdx))
+        ? Math.max(0, Math.min(Math.max(0, safePlayers.length - 1), Math.round(Number(payload.firstPlayerIdx))))
+        : undefined;
+  const gameEpoch =
+    payload.gameEpoch !== undefined && Number.isFinite(Number(payload.gameEpoch))
+      ? Math.max(0, Math.min(1_000_000, Math.round(Number(payload.gameEpoch))))
+      : undefined;
+
   const cleanPayload = {
     presetKey: clampOptionalString(payload.presetKey, 40) || 'commander',
-    startingLife: Math.max(1, Math.min(1000, Math.round(Number(payload.startingLife) || 40))),
+    startingLife,
     players: safePlayers,
     turnNumber: Math.max(1, Math.min(9999, Math.round(Number(payload.turnNumber) || 1))),
     activePlayerIdx: Math.max(0, Math.min(Math.max(0, safePlayers.length - 1), Math.round(Number(payload.activePlayerIdx) || 0))),
+    ...(firstPlayerIdx !== undefined ? { firstPlayerIdx } : {}),
     cmdDamageReducesLife: Boolean(payload.cmdDamageReducesLife),
     tabletopRotate: Boolean(payload.tabletopRotate),
     monarchId: typeof payload.monarchId === 'string' ? payload.monarchId.slice(0, 64) : null,
     initiativeId: typeof payload.initiativeId === 'string' ? payload.initiativeId.slice(0, 64) : null,
+    ...(dayNight !== undefined ? { dayNight } : {}),
+    ...(manaPool ? { manaPool } : {}),
+    ...(gameEpoch !== undefined ? { gameEpoch } : {}),
     updatedAt: serverTimestamp(),
   };
   await setDoc(doc(db, 'users', uid, 'meta', 'companion'), stripUndefined(cleanPayload));

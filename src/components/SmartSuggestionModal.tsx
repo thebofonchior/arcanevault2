@@ -448,9 +448,9 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
           <div className="flex items-center justify-between px-5 py-3.5 phone:px-4 phone:py-3 border-b border-slate-800 gap-3 shrink-0">
             <div className="min-w-0 space-y-0.5">
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 id={titleId} className="font-display text-lg phone:text-base font-bold text-white truncate">
+                <h2 id={titleId} className="font-display text-lg phone:text-base font-bold text-white truncate">
                   {activePayload.printedName || activePayload.name}
-                </h1>
+                </h2>
                 <ManaCost cost={activePayload.manaCost} />
                 {rarInfo && (
                   <span
@@ -530,16 +530,21 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
           {/* Body */}
           {zoomed ? (
             <div className="p-5 phone:p-4 overflow-y-auto flex flex-col items-center gap-3">
-              <div className="relative w-full max-w-[430px] flex justify-center">
+              <button
+                type="button"
+                onClick={() => setZoomed(false)}
+                aria-label={`Riduci anteprima ${activePayload.name}`}
+                title="Clicca per tornare ai dettagli"
+                className="relative w-full max-w-[430px] flex justify-center rounded-2xl cursor-zoom-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+              >
                 <img
                   key={shownImg}
                   src={shownImg}
                   alt={activePayload.name}
                   onError={(e) => handleCardImgError(e, activePayload.name, activePayload.scryfallId)}
-                  onClick={() => setZoomed(false)}
-                  className="w-full max-h-[70vh] mobile-tablet:max-h-[70dvh] aspect-[5/7] object-contain rounded-2xl shadow-2xl bg-slate-950 cursor-zoom-out"
+                  className="w-full max-h-[70vh] mobile-tablet:max-h-[70dvh] aspect-[5/7] object-contain rounded-2xl shadow-2xl bg-slate-950"
                 />
-              </div>
+              </button>
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {safeImageBack && (
                   <button

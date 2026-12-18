@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Upload,
@@ -34,18 +34,6 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
-
-async function readFileAsText(file: File): Promise<string> {
-  if (typeof file.text === 'function') {
-    return file.text();
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(reader.error || new Error('Errore lettura file'));
-    reader.readAsText(file);
-  });
-}
 
 export const ImportExportPage: React.FC = () => {
   const meta = useVaultStore((s) => s.meta);
@@ -105,7 +93,10 @@ export const ImportExportPage: React.FC = () => {
 
   const mountedRef = useRef(true);
   const fileReaderRef = useRef<FileReader | null>(null);
+  const jsonFileReaderRef = useRef<FileReader | null>(null);
   const importAbortRef = useRef<AbortController | null>(null);
+  const destSelectId = useId();
+  const targetSelectId = useId();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -116,6 +107,13 @@ export const ImportExportPage: React.FC = () => {
       } catch {
         // ignore
       }
+      fileReaderRef.current = null;
+      try {
+        jsonFileReaderRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      jsonFileReaderRef.current = null;
       importAbortRef.current?.abort();
     };
   }, []);
@@ -302,6 +300,38 @@ export const ImportExportPage: React.FC = () => {
     }
   };
 
+  const readJsonFileAsText = (file: File): Promise<string | null> =>
+    new Promise((resolve, reject) => {
+      try {
+        jsonFileReaderRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      const reader = new FileReader();
+      jsonFileReaderRef.current = reader;
+      reader.onload = () => {
+        if (jsonFileReaderRef.current === reader) jsonFileReaderRef.current = null;
+        if (!mountedRef.current) {
+          resolve(null);
+          return;
+        }
+        resolve(String(reader.result || ''));
+      };
+      reader.onerror = () => {
+        if (jsonFileReaderRef.current === reader) jsonFileReaderRef.current = null;
+        if (!mountedRef.current) {
+          resolve(null);
+          return;
+        }
+        reject(reader.error || new Error('Errore lettura file'));
+      };
+      reader.onabort = () => {
+        if (jsonFileReaderRef.current === reader) jsonFileReaderRef.current = null;
+        resolve(null);
+      };
+      reader.readAsText(file);
+    });
+
   const handleJsonRestoreFile = async (file: File) => {
     if (anyBusy) return;
     if (file.size > MAX_JSON_BACKUP_BYTES) {
@@ -316,13 +346,16 @@ export const ImportExportPage: React.FC = () => {
     setReadingJson(true);
     // Let the browser paint the loading state before reading & parsing large JSON files
     await new Promise((resolve) => setTimeout(resolve, 0));
+    if (!mountedRef.current) return;
 
     let parsed: Record<string, unknown>;
     try {
-      const rawText = await readFileAsText(file);
+      const rawText = await readJsonFileAsText(file);
+      if (rawText === null || !mountedRef.current) return;
       const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
       parsed = JSON.parse(cleanText) as Record<string, unknown>;
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof RangeError) {
         addToast(
           'Memoria del browser insufficiente per aprire questo file JSON così grande.',
@@ -335,9 +368,10 @@ export const ImportExportPage: React.FC = () => {
       }
       return;
     } finally {
-      setReadingJson(false);
+      if (mountedRef.current) setReadingJson(false);
     }
 
+    if (!mountedRef.current) return;
     const validation = validateBackupPayload(parsed);
     if (!validation.valid) {
       addToast(validation.reason || 'File JSON non riconosciuto come backup Arcane Vault.', 'error');
@@ -360,6 +394,7 @@ export const ImportExportPage: React.FC = () => {
         setRestoreProgressLabel('Preparazione ripristino...');
         try {
           const res = await restoreJsonBackup(parsed, (pct, label) => {
+            if (!mountedRef.current) return;
             setRestoreProgressPct(pct);
             setRestoreProgressLabel(label);
           });
@@ -370,9 +405,11 @@ export const ImportExportPage: React.FC = () => {
         } catch (err) {
           addToast((err as Error).message || 'Errore durante il ripristino del backup JSON.', 'error');
         } finally {
-          setRestoringJson(false);
-          setRestoreProgressPct(0);
-          setRestoreProgressLabel('');
+          if (mountedRef.current) {
+            setRestoringJson(false);
+            setRestoreProgressPct(0);
+            setRestoreProgressLabel('');
+          }
         }
       },
     });
@@ -435,8 +472,10 @@ export const ImportExportPage: React.FC = () => {
           {/* Destination Selector: Collection (Album) OR Wishlist */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-slate-400 mb-1">Destinazione</label>
+              <label htmlFor={destSelectId} className="block text-slate-400 mb-1">Destinazione</label>
               <select
+                id={destSelectId}
+                aria-label="Destinazione importazione"
                 disabled={anyBusy}
                 value={importDest}
                 onChange={(e) => setImportDest(e.target.value as typeof importDest)}
@@ -448,11 +487,13 @@ export const ImportExportPage: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-slate-400 mb-1">
+              <label htmlFor={targetSelectId} className="block text-slate-400 mb-1">
                 {importDest === 'collection' ? 'Album Target' : 'Wishlist Target'}
               </label>
               {importDest === 'collection' ? (
                 <select
+                  id={targetSelectId}
+                  aria-label="Album di destinazione per l'importazione"
                   disabled={anyBusy}
                   value={targetAlbum}
                   onChange={(e) => setTargetAlbum(e.target.value)}
@@ -466,6 +507,8 @@ export const ImportExportPage: React.FC = () => {
                 </select>
               ) : (
                 <select
+                  id={targetSelectId}
+                  aria-label="Wishlist di destinazione per l'importazione"
                   disabled={anyBusy}
                   value={targetWishlist}
                   onChange={(e) => setTargetWishlist(e.target.value)}
@@ -574,7 +617,14 @@ export const ImportExportPage: React.FC = () => {
                 <span className="min-w-0 truncate">{progressLabel}</span>
                 <span className="shrink-0 font-mono">{progressPct}%</span>
               </div>
-              <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                role="progressbar"
+                aria-label="Avanzamento importazione carte"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progressPct}
+                className="h-2 rounded-full bg-slate-800 overflow-hidden"
+              >
                 <div
                   className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-200"
                   style={{ width: `${progressPct}%` }}
@@ -708,7 +758,7 @@ export const ImportExportPage: React.FC = () => {
                       } catch (err) {
                         addToast((err as Error).message || 'Errore caricamento dati demo.', 'error');
                       } finally {
-                        setActionBusy(false);
+                        if (mountedRef.current) setActionBusy(false);
                       }
                     },
                   })
@@ -735,7 +785,7 @@ export const ImportExportPage: React.FC = () => {
                       } catch (err) {
                         addToast((err as Error).message || 'Errore svuotamento collezione.', 'error');
                       } finally {
-                        setActionBusy(false);
+                        if (mountedRef.current) setActionBusy(false);
                       }
                     },
                   })

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeftRight,
@@ -65,6 +65,7 @@ import type {
   FriendCodeRecord,
   FriendFullDeckShare,
   FriendSharedDeckSummary,
+  FriendTradeMatchSummary,
   FriendshipRecord,
 } from '../types/friends';
 
@@ -125,6 +126,9 @@ export const FriendsPage: React.FC = () => {
   const [selectedFriendUid, setSelectedFriendUid] = useState<string | null>(null);
   const [friendDetailTab, setFriendDetailTab] = useState<FriendDetailTab>('decks');
   const [detailSearch, setDetailSearch] = useState('');
+  const deferredDetailSearch = useDeferredValue(detailSearch);
+  const [tradeVisibleCount, setTradeVisibleCount] = useState(60);
+  const [wishlistVisibleCount, setWishlistVisibleCount] = useState(60);
 
   // Invite & add friend state
   const [codeInput, setCodeInput] = useState('');
@@ -378,6 +382,19 @@ export const FriendsPage: React.FC = () => {
     });
   }, [myUid, acceptedFriendships, friendBundles, myTradeBinderCards, wishlist]);
 
+  const tradeMatchByFriendUid = useMemo(() => {
+    const map = new Map<string, FriendTradeMatchSummary>();
+    for (const m of allTradeMatches) {
+      map.set(m.friendUid, m);
+    }
+    return map;
+  }, [allTradeMatches]);
+
+  const sharedDecksCountLocal = useMemo(
+    () => decks.filter(isDeckVisibleToFriends).length,
+    [decks]
+  );
+
   const filteredTradeMatches = useMemo(() => {
     const q = tradeSearch.trim().toLowerCase();
     return allTradeMatches
@@ -437,6 +454,44 @@ export const FriendsPage: React.FC = () => {
     });
   }, [selectedFriendUid, selectedBundle, selectedFriendName, myTradeBinderCards, wishlist]);
 
+  const filteredFriendTradeItems = useMemo(() => {
+    const items = selectedBundle?.tradeBinder?.items || [];
+    const q = deferredDetailSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        (c.printedName || '').toLowerCase().includes(q) ||
+        (c.setCode || '').toLowerCase().includes(q)
+    );
+  }, [selectedBundle?.tradeBinder?.items, deferredDetailSearch]);
+
+  const filteredFriendWishlistItems = useMemo(() => {
+    const items = selectedBundle?.wishlist?.items || [];
+    const q = deferredDetailSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (w) =>
+        w.name.toLowerCase().includes(q) ||
+        (w.printedName || '').toLowerCase().includes(q)
+    );
+  }, [selectedBundle?.wishlist?.items, deferredDetailSearch]);
+
+  useEffect(() => {
+    setTradeVisibleCount(60);
+    setWishlistVisibleCount(60);
+  }, [selectedFriendUid, friendDetailTab, deferredDetailSearch]);
+
+  const visibleFriendTradeItems = useMemo(
+    () => filteredFriendTradeItems.slice(0, tradeVisibleCount),
+    [filteredFriendTradeItems, tradeVisibleCount]
+  );
+
+  const visibleFriendWishlistItems = useMemo(
+    () => filteredFriendWishlistItems.slice(0, wishlistVisibleCount),
+    [filteredFriendWishlistItems, wishlistVisibleCount]
+  );
+
   const handleCopyCode = async () => {
     if (!myProfile?.friendCode) return;
     try {
@@ -479,22 +534,28 @@ export const FriendsPage: React.FC = () => {
       setResolvedTarget(null);
       return;
     }
+    const reqId = ++inviteLookupReqRef.current;
+    const currentUid = user.uid;
     setLookupError(null);
     setLookupBusy(true);
     setResolvedTarget(null);
     try {
       const found = await lookupCode(normalized);
+      if (!mountedRef.current || inviteLookupReqRef.current !== reqId) return;
       if (!found) {
         setLookupError('Nessun giocatore trovato con questo Codice Amico.');
-      } else if (found.uid === user.uid) {
+      } else if (found.uid === currentUid) {
         setLookupError('Non puoi aggiungere il tuo stesso Codice Amico.');
       } else {
         setResolvedTarget(found);
       }
     } catch {
+      if (!mountedRef.current || inviteLookupReqRef.current !== reqId) return;
       setLookupError('Errore durante la ricerca del codice. Riprova.');
     } finally {
-      setLookupBusy(false);
+      if (mountedRef.current && inviteLookupReqRef.current === reqId) {
+        setLookupBusy(false);
+      }
     }
   };
 
@@ -582,13 +643,13 @@ export const FriendsPage: React.FC = () => {
     setPreviewDeckShare(null);
     try {
       const full = await fetchFriendFullDeck(friendUid, deckSummary.id);
-      if (reqId !== previewDeckReqRef.current) return;
+      if (!mountedRef.current || reqId !== previewDeckReqRef.current) return;
       setPreviewDeckShare(full);
     } catch {
-      if (reqId !== previewDeckReqRef.current) return;
+      if (!mountedRef.current || reqId !== previewDeckReqRef.current) return;
       addToast('Impossibile caricare la lista completa del mazzo.', 'error');
     } finally {
-      if (reqId === previewDeckReqRef.current) {
+      if (mountedRef.current && reqId === previewDeckReqRef.current) {
         setPreviewDeckLoading(false);
       }
     }
@@ -778,8 +839,6 @@ export const FriendsPage: React.FC = () => {
       </div>
     );
   }
-
-  const sharedDecksCountLocal = decks.filter(isDeckVisibleToFriends).length;
 
   return (
     <div className="space-y-5">
@@ -1063,7 +1122,7 @@ export const FriendsPage: React.FC = () => {
                       const bundle = friendBundles[fUid];
                       const fName = bundle?.profile?.displayName || getOtherFriendName(fs, myUid);
                       const isSelected = selectedFriendUid === fUid;
-                      const matchSummary = allTradeMatches.find((m) => m.friendUid === fUid);
+                      const matchSummary = tradeMatchByFriendUid.get(fUid);
                       const matchCount = matchSummary
                         ? matchSummary.friendHasForMe.length + matchSummary.iHaveForFriend.length
                         : 0;
@@ -1252,7 +1311,7 @@ export const FriendsPage: React.FC = () => {
 
                       {/* Sub-tabs inside Friend Hub */}
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-900/90 border border-slate-800 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-900/90 border border-slate-800 text-xs max-w-full overflow-x-auto">
                           {(
                             [
                               {
@@ -1332,6 +1391,8 @@ export const FriendsPage: React.FC = () => {
                                   <img
                                     src={sanitizeScryfallImageUrl(d.coverImage) || getFallbackCardSvg(d.name)}
                                     alt={d.name}
+                                    loading="lazy"
+                                    decoding="async"
                                     onError={(e) => handleCardImgError(e, d.commanderName || d.name)}
                                     className="w-full h-full object-cover object-top opacity-75"
                                   />
@@ -1397,77 +1458,89 @@ export const FriendsPage: React.FC = () => {
                                 {selectedBundle.tradeBinder.totalCopies} copie totali
                               </span>
                             </div>
-                            <div className="max-h-[460px] overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/50">
-                              {selectedBundle.tradeBinder.items
-                                .filter((c) => {
-                                  const q = detailSearch.trim().toLowerCase();
-                                  if (!q) return true;
-                                  return (
-                                    c.name.toLowerCase().includes(q) ||
-                                    (c.printedName || '').toLowerCase().includes(q) ||
-                                    (c.setCode || '').toLowerCase().includes(q)
-                                  );
-                                })
-                                .map((c) => {
-                                  const key = normalizeCardName(c.name);
-                                  const inMyWish =
-                                    myWishlistNamesSet.has(key) ||
-                                    (c.name.includes('//') &&
-                                      myWishlistNamesSet.has(normalizeCardName(c.name.split('//')[0])));
-                                  return (
-                                    <div
-                                      key={c.id}
-                                      className={`p-2.5 flex items-center justify-between gap-3 text-xs ${
-                                        inMyWish ? 'bg-emerald-500/10' : 'hover:bg-white/5'
-                                      }`}
-                                    >
-                                      <div className="flex items-center gap-2.5 min-w-0">
-                                        <img
-                                          src={getCardImageUrl(c)}
-                                          alt={c.name}
-                                          onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
-                                          className="w-9 h-12 rounded object-cover shrink-0 bg-slate-900"
-                                        />
-                                        <div className="min-w-0">
-                                          <div className="font-semibold text-white truncate flex items-center gap-1.5">
-                                            <span className="truncate">{c.printedName || c.name}</span>
-                                            {inMyWish && (
-                                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold shrink-0">
-                                                ⭐ In tua Wishlist
-                                              </span>
-                                            )}
-                                          </div>
-                                          <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
-                                            <span className="font-mono text-indigo-300">{c.qty}x</span>
-                                            <span>{c.setCode}</span>
-                                            <span>· {c.condition}</span>
-                                            {c.language && <span>· {c.language}</span>}
-                                            {c.foil && (
-                                              <span className="px-1 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
-                                                FOIL
-                                              </span>
-                                            )}
+                            {filteredFriendTradeItems.length === 0 ? (
+                              <div className="p-8 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-xs text-slate-400">
+                                Nessuna carta corrisponde alla ricerca.
+                              </div>
+                            ) : (
+                              <>
+                                <div className="max-h-[460px] overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/50">
+                                  {visibleFriendTradeItems.map((c) => {
+                                    const key = normalizeCardName(c.name);
+                                    const inMyWish =
+                                      myWishlistNamesSet.has(key) ||
+                                      (c.name.includes('//') &&
+                                        myWishlistNamesSet.has(normalizeCardName(c.name.split('//')[0])));
+                                    return (
+                                      <div
+                                        key={c.id}
+                                        style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 68px' }}
+                                        className={`p-2.5 flex items-center justify-between gap-3 text-xs ${
+                                          inMyWish ? 'bg-emerald-500/10' : 'hover:bg-white/5'
+                                        }`}
+                                      >
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <img
+                                            src={getCardImageUrl(c)}
+                                            alt={c.name}
+                                            loading="lazy"
+                                            decoding="async"
+                                            onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
+                                            className="w-9 h-12 rounded object-cover shrink-0 bg-slate-900"
+                                          />
+                                          <div className="min-w-0">
+                                            <div className="font-semibold text-white truncate flex items-center gap-1.5">
+                                              <span className="truncate">{c.printedName || c.name}</span>
+                                              {inMyWish && (
+                                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold shrink-0">
+                                                  ⭐ In tua Wishlist
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                              <span className="font-mono text-indigo-300">{c.qty}x</span>
+                                              <span>{c.setCode}</span>
+                                              <span>· {c.condition}</span>
+                                              {c.language && <span>· {c.language}</span>}
+                                              {c.foil && (
+                                                <span className="px-1 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                                                  FOIL
+                                                </span>
+                                              )}
+                                            </div>
                                           </div>
                                         </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <span className="font-bold text-emerald-300">
+                                            {formatEur(c.priceEur)}
+                                          </span>
+                                          <a
+                                            href={buildCardmarketSearchUrl(c.name, c.setName)}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            aria-label={`Apri ${c.name} su Cardmarket`}
+                                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300"
+                                          >
+                                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                                          </a>
+                                        </div>
                                       </div>
-                                      <div className="flex items-center gap-2 shrink-0">
-                                        <span className="font-bold text-emerald-300">
-                                          {formatEur(c.priceEur)}
-                                        </span>
-                                        <a
-                                          href={buildCardmarketSearchUrl(c.name, c.setName)}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          aria-label={`Apri ${c.name} su Cardmarket`}
-                                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300"
-                                        >
-                                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                                        </a>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                            </div>
+                                    );
+                                  })}
+                                </div>
+                                {filteredFriendTradeItems.length > tradeVisibleCount && (
+                                  <div className="flex justify-center pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setTradeVisibleCount((n) => n + 60)}
+                                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                                    >
+                                      Mostra altri ({filteredFriendTradeItems.length - tradeVisibleCount} rimanenti)
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </div>
                         )
                       ) : !selectedBundle?.profile?.shareWishlist ? (
@@ -1478,18 +1551,14 @@ export const FriendsPage: React.FC = () => {
                         <div className="p-8 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-xs text-slate-400">
                           La Wishlist di {selectedFriendName} è attualmente vuota.
                         </div>
+                      ) : filteredFriendWishlistItems.length === 0 ? (
+                        <div className="p-8 rounded-xl bg-slate-900/60 border border-slate-800 text-center text-xs text-slate-400">
+                          Nessuna carta corrisponde alla ricerca.
+                        </div>
                       ) : (
-                        <div className="max-h-[460px] overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/50">
-                          {selectedBundle.wishlist.items
-                            .filter((w) => {
-                              const q = detailSearch.trim().toLowerCase();
-                              if (!q) return true;
-                              return (
-                                w.name.toLowerCase().includes(q) ||
-                                (w.printedName || '').toLowerCase().includes(q)
-                              );
-                            })
-                            .map((w) => {
+                        <div className="space-y-2">
+                          <div className="max-h-[460px] overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-900/50">
+                            {visibleFriendWishlistItems.map((w) => {
                               const key = normalizeCardName(w.name);
                               const frontKey = w.name.includes('//')
                                 ? normalizeCardName(w.name.split('//')[0])
@@ -1502,6 +1571,7 @@ export const FriendsPage: React.FC = () => {
                               return (
                                 <div
                                   key={w.id}
+                                  style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 68px' }}
                                   className={`p-2.5 flex items-center justify-between gap-3 text-xs ${
                                     inMyTrade ? 'bg-indigo-500/15' : 'hover:bg-white/5'
                                   }`}
@@ -1510,6 +1580,8 @@ export const FriendsPage: React.FC = () => {
                                     <img
                                       src={getCardImageUrl(w)}
                                       alt={w.name}
+                                      loading="lazy"
+                                      decoding="async"
                                       onError={(e) => handleCardImgError(e, w.name, w.scryfallId)}
                                       className="w-9 h-12 rounded object-cover shrink-0 bg-slate-900"
                                     />
@@ -1552,6 +1624,18 @@ export const FriendsPage: React.FC = () => {
                                 </div>
                               );
                             })}
+                          </div>
+                          {filteredFriendWishlistItems.length > wishlistVisibleCount && (
+                            <div className="flex justify-center pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setWishlistVisibleCount((n) => n + 60)}
+                                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                              >
+                                Mostra altri ({filteredFriendWishlistItems.length - wishlistVisibleCount} rimanenti)
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </>
@@ -1677,7 +1761,7 @@ export const FriendsPage: React.FC = () => {
                           </h3>
                           <div className="text-[11px] text-slate-400">
                             Ha per te: <strong className="text-emerald-300">{formatEur(m.totalValueFriendHasEur)}</strong> ·
-                            Hai per lui: <strong className="text-indigo-300">{formatEur(m.totalValueIHaveEur)}</strong>
+                            Hai per {m.friendName}: <strong className="text-indigo-300">{formatEur(m.totalValueIHaveEur)}</strong>
                           </div>
                         </div>
                       </div>
@@ -1714,6 +1798,8 @@ export const FriendsPage: React.FC = () => {
                                   <img
                                     src={getCardImageUrl({ name: item.cardName, image: item.image })}
                                     alt={item.cardName}
+                                    loading="lazy"
+                                    decoding="async"
                                     onError={(e) => handleCardImgError(e, item.cardName)}
                                     className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
                                   />
@@ -1757,6 +1843,8 @@ export const FriendsPage: React.FC = () => {
                                   <img
                                     src={getCardImageUrl({ name: item.cardName, image: item.image })}
                                     alt={item.cardName}
+                                    loading="lazy"
+                                    decoding="async"
                                     onError={(e) => handleCardImgError(e, item.cardName)}
                                     className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
                                   />
@@ -2243,7 +2331,11 @@ export const FriendsPage: React.FC = () => {
           open={true}
           loading={previewDeckLoading}
           deckShare={previewDeckShare}
-          onClose={() => setPreviewDeckOpen(false)}
+          onClose={() => {
+            previewDeckReqRef.current++;
+            setPreviewDeckLoading(false);
+            setPreviewDeckOpen(false);
+          }}
           onCompare={(share) => setCompareTarget(share)}
         />
       )}

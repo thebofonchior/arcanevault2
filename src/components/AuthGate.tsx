@@ -1,5 +1,5 @@
 import React, { useId, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   Sparkles,
   Mail,
@@ -20,9 +20,10 @@ import {
   registerWithEmail,
   resetPassword,
   translateFirebaseAuthError,
+  wasLastRegistrationVerificationEmailSent,
 } from '../lib/firebase';
 import { MTG_LORE_QUOTES } from '../lib/mtgLoreQuotes';
-import { parseInviteCodeFromSearch } from '../lib/tradeMatch';
+import { parseInviteCodeFromSearch, readPendingFriendInvite } from '../lib/tradeMatch';
 import { useVaultStore } from '../store/useVaultStore';
 import { LegalFooter } from './LegalFooter';
 
@@ -56,12 +57,13 @@ export const AuthGate: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const location = useLocation();
   const nameId = useId();
   const emailId = useId();
   const passwordId = useId();
   const confirmPasswordId = useId();
   const pendingInviteCode =
-    typeof window !== 'undefined' ? parseInviteCodeFromSearch(window.location.search) : null;
+    parseInviteCodeFromSearch(location.search) || readPendingFriendInvite();
 
   const currentQuote = MTG_LORE_QUOTES[quoteIdx];
   const nextQuote = () => {
@@ -92,6 +94,10 @@ export const AuthGate: React.FC = () => {
     setAuthRedirectError(null);
 
     if (mode === 'register') {
+      if (!displayName.trim()) {
+        setError('Inserisci un nome profilo valido.');
+        return;
+      }
       if (password.length < 8) {
         setError('La password deve avere almeno 8 caratteri.');
         return;
@@ -121,7 +127,14 @@ export const AuthGate: React.FC = () => {
             )
             .catch(() => {});
         }
-        addToast('Account creato! Ti abbiamo inviato un’email di verifica.', 'success');
+        if (wasLastRegistrationVerificationEmailSent()) {
+          addToast('Account creato! Ti abbiamo inviato un’email di verifica.', 'success');
+        } else {
+          addToast(
+            'Account creato, ma non è stato possibile inviare l’email di verifica. Puoi reinviarla da Account & Privacy.',
+            'warning'
+          );
+        }
       } else {
         await resetPassword(email);
         addToast('Email di recupero password inviata!', 'success');

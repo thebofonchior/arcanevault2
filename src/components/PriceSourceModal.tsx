@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { X, Settings2, RefreshCw } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -22,8 +22,16 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
   const [autoSync, setAutoSync] = useState(Boolean(settings.autoSyncEnabled));
   const [saving, setSaving] = useState(false);
   const { isMobileOrTablet } = useDeviceMode();
+  const titleId = useId();
+  const sourceId = useId();
+  const rateId = useId();
+  const autoSyncId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!saving) onClose();
+    },
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -32,15 +40,6 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
     setAutoSync(Boolean(settings.autoSyncEnabled));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, saving, onClose]);
 
   if (!open) return null;
 
@@ -73,7 +72,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="price-source-modal-title"
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
       }}
@@ -81,7 +80,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
     >
       <div ref={panelRef} className="vault-panel max-w-lg w-full rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
-          <h3 id="price-source-modal-title" className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+          <h3 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <Settings2 className="w-5 h-5 text-emerald-400 shrink-0" /> Fonti Prezzi Cardmarket & Auto-Sync
           </h3>
           <button
@@ -97,8 +96,9 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
 
         <div className="space-y-3 text-xs">
           <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Fonte Quotazioni Principale</label>
+            <label htmlFor={sourceId} className="block text-slate-400 mb-1 font-semibold">Fonte Quotazioni Principale</label>
             <select
+              id={sourceId}
               value={source}
               onChange={(e) => setSource(e.target.value as PriceSourceMode)}
               className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-100"
@@ -110,8 +110,9 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Tasso di Cambio USD → EUR</label>
+            <label htmlFor={rateId} className="block text-slate-400 mb-1 font-semibold">Tasso di Cambio USD → EUR</label>
             <input
+              id={rateId}
               type="number"
               inputMode="decimal"
               step="0.01"
@@ -126,7 +127,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
             </p>
           </div>
 
-          <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer">
+          <label htmlFor={autoSyncId} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer">
             <div>
               <div className="font-semibold text-slate-100">⏱ Auto-Sync Cardmarket ogni 2 ore</div>
               <div className="text-[11px] text-slate-400">
@@ -134,6 +135,7 @@ export const PriceSourceModal: React.FC<PriceSourceModalProps> = ({ open, onClos
               </div>
             </div>
             <input
+              id={autoSyncId}
               type="checkbox"
               checked={autoSync}
               onChange={(e) => setAutoSync(e.target.checked)}

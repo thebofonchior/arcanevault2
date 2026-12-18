@@ -22,7 +22,7 @@ import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { CardCondition } from '../types/mtg';
-import { ManaCost, OracleText } from './ManaSymbol';
+import { ManaCost } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
 
 interface CardAddModalProps {
@@ -64,7 +64,11 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!saving) onClose();
+    },
+  });
 
   const [target, setTarget] = useState<'collection' | 'wishlist'>(defaultTarget);
   const [albumId, setAlbumId] = useState(defaultAlbumId || albums[0]?.id || 'album_main');
@@ -147,15 +151,6 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
       setWishlistId(wishlists[0].id);
     }
   }, [wishlists, wishlistId]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, saving, onClose]);
 
   useEffect(() => {
     if (!open || entryMode !== 'scryfall' || query.trim().length < 2) {
@@ -737,11 +732,6 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                       ];
                       return (
                         <div className="space-y-2.5 p-3 rounded-xl bg-slate-950/80 border border-slate-800">
-                          {oracleCombined && (
-                            <div className="text-xs text-slate-200 leading-relaxed max-h-36 overflow-y-auto av-untrap-scroll">
-                              <OracleText text={oracleCombined} size="xs" />
-                            </div>
-                          )}
                           {selected.legalities && (
                             <div className="flex flex-wrap gap-1.5">
                               {keyFormats.map(([fk, label]) => {

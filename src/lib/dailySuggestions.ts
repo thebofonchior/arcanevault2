@@ -6,6 +6,7 @@ import {
   extractScryfallPriceEur,
   resolveScryfallEntriesBatch,
   findResolvedCard,
+  throttledScryfallFetch,
   type ScryfallCard,
 } from './scryfall';
 import { computePriceFromSnapshot, sanitizePricesSnapshot } from './priceUtils';
@@ -291,25 +292,31 @@ function pruneOldDailyStorageKeys(prefix: string, keepKey: string): void {
   }
 }
 
-function combineDailyAbortSignal(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
-  const timeout = createTimeoutSignal(timeoutMs);
-  if (!externalSignal) return timeout;
-  const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort(externalSignal.reason || timeout.signal.reason);
-  if (externalSignal.aborted || timeout.signal.aborted) {
-    onAbort();
-  } else {
-    externalSignal.addEventListener('abort', onAbort, { once: true });
-    timeout.signal.addEventListener('abort', onAbort, { once: true });
-  }
-  return {
-    signal: ctrl.signal,
-    cleanup: () => {
-      timeout.cleanup();
-      externalSignal.removeEventListener('abort', onAbort);
-      timeout.signal.removeEventListener('abort', onAbort);
-    },
-  };
+/**
+ * Races a shared module-level in-flight promise against an individual caller's AbortSignal
+ * without aborting the shared network request (prevents AbortSignal poisoning of concurrent callers).
+ */
+function raceWithCallerAbort<T>(
+  sharedPromise: Promise<T>,
+  signal: AbortSignal | undefined,
+  fallbackValue: T
+): Promise<T> {
+  if (!signal) return sharedPromise;
+  if (signal.aborted) return Promise.resolve(fallbackValue);
+  return new Promise<T>((resolve) => {
+    const onAbort = () => resolve(fallbackValue);
+    signal.addEventListener('abort', onAbort, { once: true });
+    sharedPromise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(fallbackValue);
+      }
+    );
+  });
 }
 
 let memoryCardPool: DailyCardItem[] = [];
@@ -406,71 +413,69 @@ export async function loadDailyCardPool(
     // ignore storage read error
   }
 
-  if (inFlightCardPool) {
-    const basePool = await inFlightCardPool;
-    return applyPriceSettingsToDailyCards(basePool, effectivePs);
+  if (signal?.aborted) {
+    return applyPriceSettingsToDailyCards(FALLBACK_CARDS, effectivePs);
   }
 
-  // Fetch 1 single rotated page (~175 curated EDHREC staples) instead of 3 pages on boot
-  const pageNum = (getTodaySeed() % 3) + 1;
-  const req = (async () => {
-    try {
-      if (signal?.aborted) return FALLBACK_CARDS;
-      const collected: DailyCardItem[] = [];
-      const { signal: reqSignal, cleanup } = combineDailyAbortSignal(12000, signal);
-      let res: Response;
+  if (!inFlightCardPool) {
+    // Fetch 1 single rotated page (~175 curated EDHREC staples) using shared rate-limited Scryfall fetch.
+    // Never bind the shared in-flight request to a single caller's AbortSignal (prevents Abort Poisoning).
+    const pageNum = (getTodaySeed() % 3) + 1;
+    const req = (async () => {
       try {
-        res = await fetch(
-          `https://api.scryfall.com/cards/search?q=game%3Apaper+f%3Acommander+-t%3Aland+eur%3E%3D0.5&order=edhrec&page=${pageNum}`,
-          { headers: { Accept: 'application/json' }, signal: reqSignal }
-        );
-      } finally {
-        cleanup();
-      }
-      if (res.ok) {
-        const json = await res.json();
-        if (Array.isArray(json.data)) {
-          for (const sc of json.data as ScryfallCard[]) {
-            const item = scryfallToDailyCard(sc, DEFAULT_PRICE_SETTINGS);
-            if (item) collected.push(item);
-          }
-        }
-      }
-      if (collected.length >= 20) {
-        memoryCardPool = collected;
-        memoryCardPoolDate = todayKey;
+        const collected: DailyCardItem[] = [];
+        const { signal: reqSignal, cleanup } = createTimeoutSignal(12000);
+        let res: Response;
         try {
-          if (typeof localStorage !== 'undefined') {
-            pruneOldDailyStorageKeys(DAILY_CARD_POOL_CACHE_PREFIX, storageKey);
-            localStorage.setItem(
-              storageKey,
-              JSON.stringify(collected.slice(0, 175).map(({ rawScryfall: _r, ...rest }) => rest))
-            );
-          }
-        } catch {
-          // ignore quota
+          res = await throttledScryfallFetch(
+            `https://api.scryfall.com/cards/search?q=game%3Apaper+f%3Acommander+-t%3Aland+eur%3E%3D0.5&order=edhrec&page=${pageNum}`,
+            { headers: { Accept: 'application/json' }, signal: reqSignal }
+          );
+        } finally {
+          cleanup();
         }
-        return collected;
+        if (res.ok) {
+          const json = await res.json();
+          if (Array.isArray(json.data)) {
+            for (const sc of json.data as ScryfallCard[]) {
+              const item = scryfallToDailyCard(sc, DEFAULT_PRICE_SETTINGS);
+              if (item) collected.push(item);
+            }
+          }
+        }
+        if (collected.length >= 20) {
+          memoryCardPool = collected;
+          memoryCardPoolDate = todayKey;
+          try {
+            if (typeof localStorage !== 'undefined') {
+              pruneOldDailyStorageKeys(DAILY_CARD_POOL_CACHE_PREFIX, storageKey);
+              localStorage.setItem(
+                storageKey,
+                JSON.stringify(collected.slice(0, 175).map(({ rawScryfall: _r, ...rest }) => rest))
+              );
+            }
+          } catch {
+            // ignore quota
+          }
+          return collected;
+        }
+      } catch {
+        // fallback
       }
-    } catch {
-      // fallback
-    }
-    if (!signal?.aborted) {
       memoryCardPoolDate = todayKey;
       lastCardPoolFailAt = Date.now();
-    }
-    return FALLBACK_CARDS;
-  })();
-
-  inFlightCardPool = req;
-  try {
-    const basePool = await req;
-    return applyPriceSettingsToDailyCards(basePool, effectivePs);
-  } finally {
-    if (inFlightCardPool === req) {
-      inFlightCardPool = null;
-    }
+      return FALLBACK_CARDS;
+    })();
+    inFlightCardPool = req;
+    req.finally(() => {
+      if (inFlightCardPool === req) {
+        inFlightCardPool = null;
+      }
+    });
   }
+
+  const basePool = await raceWithCallerAbort(inFlightCardPool, signal, FALLBACK_CARDS);
+  return applyPriceSettingsToDailyCards(basePool, effectivePs);
 }
 
 export function pickDailyCard(pool: DailyCardItem[], offset = 0): DailyCardItem {
@@ -525,7 +530,6 @@ export async function loadDailyComboPool(signal?: AbortSignal): Promise<DailyCom
   if (Date.now() - lastComboPoolFailAt < FAIL_BACKOFF_MS && memoryComboPoolDate === todayKey) {
     return FALLBACK_COMBOS;
   }
-  if (inFlightComboPool) return inFlightComboPool;
 
   try {
     if (typeof localStorage !== 'undefined') {
@@ -543,97 +547,100 @@ export async function loadDailyComboPool(signal?: AbortSignal): Promise<DailyCom
     // ignore
   }
 
-  // Fetch 1 single rotated page (60-90 curated popular combos) per day instead of 5 sequential calls per tab!
-  const rotatedOffsets = [0, 100, 300, 700, 1400];
-  const dailyOffset = rotatedOffsets[getTodaySeed() % rotatedOffsets.length];
+  if (signal?.aborted) return FALLBACK_COMBOS;
 
-  inFlightComboPool = (async () => {
-    const bases = getVariantsProxyBases();
-    for (const base of bases) {
-      if (signal?.aborted) return FALLBACK_COMBOS;
-      try {
-        const results: DailyComboItem[] = [];
-        const { signal: reqSignal, cleanup } = combineDailyAbortSignal(12000, signal);
-        let res: Response;
+  if (!inFlightComboPool) {
+    // Fetch 1 single rotated page (60-90 curated popular combos) per day without binding to caller AbortSignal
+    const rotatedOffsets = [0, 100, 300, 700, 1400];
+    const dailyOffset = rotatedOffsets[getTodaySeed() % rotatedOffsets.length];
+
+    const req = (async () => {
+      const bases = getVariantsProxyBases();
+      for (const base of bases) {
         try {
-          res = await fetch(
-            `${base}?limit=100&offset=${dailyOffset}&ordering=-popularity&q=legal%3Acommander`,
-            { signal: reqSignal }
-          );
-        } finally {
-          cleanup();
-        }
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!res.ok || !ct.includes('application/json')) continue;
-        const json = await res.json();
-        const rows = Array.isArray(json?.results) ? json.results : [];
-        for (const v of rows) {
-          if (!v || typeof v !== 'object') continue;
-          const uses = Array.isArray(v.uses) ? v.uses : [];
-          if (uses.length < 2 || uses.length > 3) continue;
-          const cards: DailyComboCardInfo[] = uses
-            .map((u: { card?: { name?: string; imageUriFrontNormal?: string } }) => ({
-              name: u?.card?.name || '',
-              image: sanitizeScryfallImageUrl(u?.card?.imageUriFrontNormal),
-            }))
-            .filter((c: DailyComboCardInfo) => Boolean(c.name));
-          if (cards.length < 2) continue;
-
-          const identityStr = String(v.identity || '').toUpperCase();
-          const identity = ['W', 'U', 'B', 'R', 'G'].filter((c) => identityStr.includes(c));
-          const produces = Array.isArray(v.produces)
-            ? v.produces.map((p: { feature?: { name?: string } }) => p?.feature?.name).filter(Boolean)
-            : [];
-
-          const prereqParts = [
-            String(v.notablePrerequisites || '').trim(),
-            String(v.easyPrerequisites || '').trim(),
-            String(v.otherPrerequisites || '').trim(),
-          ].filter(Boolean);
-
-          results.push({
-            id: String(v.id || `csb_${results.length}`),
-            cards,
-            identity,
-            results: produces.length ? produces.slice(0, 4) : ['Vantaggio decisivo / Loop infinito'],
-            steps: String(v.description || '').trim(),
-            prerequisites: prereqParts.length ? prereqParts.join('\n') : undefined,
-            manaNeeded: String(v.manaNeeded || '').trim() || undefined,
-            popularity: typeof v.popularity === 'number' ? v.popularity : undefined,
-            source: 'Commander Spellbook / EDHREC',
-            url: v.id ? `https://commanderspellbook.com/combo/${encodeURIComponent(String(v.id))}/` : undefined,
-          });
-        }
-
-        if (results.length >= 5) {
-          memoryComboPool = results;
-          memoryComboPoolDate = todayKey;
+          const results: DailyComboItem[] = [];
+          const { signal: reqSignal, cleanup } = createTimeoutSignal(12000);
+          let res: Response;
           try {
-            if (typeof localStorage !== 'undefined') {
-              pruneOldDailyStorageKeys(DAILY_COMBO_POOL_CACHE_PREFIX, storageKey);
-              localStorage.setItem(storageKey, JSON.stringify(results.slice(0, 120)));
-            }
-          } catch {
-            // ignore quota
+            res = await fetch(
+              `${base}?limit=100&offset=${dailyOffset}&ordering=-popularity&q=legal%3Acommander`,
+              { signal: reqSignal }
+            );
+          } finally {
+            cleanup();
           }
-          return memoryComboPool;
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!res.ok || !ct.includes('application/json')) continue;
+          const json = await res.json();
+          const rows = Array.isArray(json?.results) ? json.results : [];
+          for (const v of rows) {
+            if (!v || typeof v !== 'object') continue;
+            const uses = Array.isArray(v.uses) ? v.uses : [];
+            if (uses.length < 2 || uses.length > 3) continue;
+            const cards: DailyComboCardInfo[] = uses
+              .map((u: { card?: { name?: string; imageUriFrontNormal?: string } }) => ({
+                name: u?.card?.name || '',
+                image: sanitizeScryfallImageUrl(u?.card?.imageUriFrontNormal),
+              }))
+              .filter((c: DailyComboCardInfo) => Boolean(c.name));
+            if (cards.length < 2) continue;
+
+            const identityStr = String(v.identity || '').toUpperCase();
+            const identity = ['W', 'U', 'B', 'R', 'G'].filter((c) => identityStr.includes(c));
+            const produces = Array.isArray(v.produces)
+              ? v.produces.map((p: { feature?: { name?: string } }) => p?.feature?.name).filter(Boolean)
+              : [];
+
+            const prereqParts = [
+              String(v.notablePrerequisites || '').trim(),
+              String(v.easyPrerequisites || '').trim(),
+              String(v.otherPrerequisites || '').trim(),
+            ].filter(Boolean);
+
+            results.push({
+              id: String(v.id || `csb_${results.length}`),
+              cards,
+              identity,
+              results: produces.length ? produces.slice(0, 4) : ['Vantaggio decisivo / Loop infinito'],
+              steps: String(v.description || '').trim(),
+              prerequisites: prereqParts.length ? prereqParts.join('\n') : undefined,
+              manaNeeded: String(v.manaNeeded || '').trim() || undefined,
+              popularity: typeof v.popularity === 'number' ? v.popularity : undefined,
+              source: 'Commander Spellbook / EDHREC',
+              url: v.id ? `https://commanderspellbook.com/combo/${encodeURIComponent(String(v.id))}/` : undefined,
+            });
+          }
+
+          if (results.length >= 5) {
+            memoryComboPool = results;
+            memoryComboPoolDate = todayKey;
+            try {
+              if (typeof localStorage !== 'undefined') {
+                pruneOldDailyStorageKeys(DAILY_COMBO_POOL_CACHE_PREFIX, storageKey);
+                localStorage.setItem(storageKey, JSON.stringify(results.slice(0, 120)));
+              }
+            } catch {
+              // ignore quota
+            }
+            return memoryComboPool;
+          }
+        } catch {
+          // try next base
         }
-      } catch {
-        // try next base
       }
-    }
-    if (!signal?.aborted) {
       memoryComboPoolDate = todayKey;
       lastComboPoolFailAt = Date.now();
-    }
-    return FALLBACK_COMBOS;
-  })();
-
-  try {
-    return await inFlightComboPool;
-  } finally {
-    inFlightComboPool = null;
+      return FALLBACK_COMBOS;
+    })();
+    inFlightComboPool = req;
+    req.finally(() => {
+      if (inFlightComboPool === req) {
+        inFlightComboPool = null;
+      }
+    });
   }
+
+  return raceWithCallerAbort(inFlightComboPool, signal, FALLBACK_COMBOS);
 }
 
 export function pickDailyCombo(pool: DailyComboItem[], offset = 0): DailyComboItem {
@@ -658,64 +665,65 @@ export async function hydrateComboImages(
   priceSettings?: PriceSettings,
   signal?: AbortSignal
 ): Promise<DailyComboItem> {
+  if (signal?.aborted) return combo;
   const effectiveSettings = priceSettings || DEFAULT_PRICE_SETTINGS;
   const priceKey = `${effectiveSettings.priceSource}|${effectiveSettings.usdToEurRate}`;
   const dedupKey = `${combo.id}|${priceKey}`;
-  const existingFlight = inFlightComboHydrations.get(dedupKey);
-  if (existingFlight) return existingFlight;
+  let sharedFlight = inFlightComboHydrations.get(dedupKey);
 
-  const missing = combo.cards.filter((c) => {
-    const key = `${normalizeCardName(c.name)}|${priceKey}`;
-    const cached = cardMetaCache.get(key);
-    return (!c.image || c.priceEur === undefined) && !cached;
-  });
+  if (!sharedFlight) {
+    const missing = combo.cards.filter((c) => {
+      const key = `${normalizeCardName(c.name)}|${priceKey}`;
+      const cached = cardMetaCache.get(key);
+      return (!c.image || c.priceEur === undefined) && !cached;
+    });
 
-  const work = (async (): Promise<DailyComboItem> => {
-    if (missing.length && !signal?.aborted) {
-      try {
-        const lookup = await resolveScryfallEntriesBatch(
-          missing.map((c) => ({ name: c.name })),
-          { signal }
-        );
-        for (const c of missing) {
-          const sc = findResolvedCard({ name: c.name }, lookup);
-          if (sc) {
-            if (cardMetaCache.size >= MAX_DAILY_META_CACHE) {
-              const oldest = cardMetaCache.keys().next().value;
-              if (oldest) cardMetaCache.delete(oldest);
+    const work = (async (): Promise<DailyComboItem> => {
+      if (missing.length) {
+        try {
+          // Never bind the shared hydration request to an individual caller's AbortSignal
+          const lookup = await resolveScryfallEntriesBatch(missing.map((c) => ({ name: c.name })));
+          for (const c of missing) {
+            const sc = findResolvedCard({ name: c.name }, lookup);
+            if (sc) {
+              if (cardMetaCache.size >= MAX_DAILY_META_CACHE) {
+                const oldest = cardMetaCache.keys().next().value;
+                if (oldest) cardMetaCache.delete(oldest);
+              }
+              cardMetaCache.set(`${normalizeCardName(c.name)}|${priceKey}`, {
+                image: sanitizeScryfallImageUrl(extractScryfallImage(sc, 'normal')),
+                priceEur: extractScryfallPriceEur(sc, false, effectiveSettings),
+                scryfallId: sc.id,
+              });
             }
-            cardMetaCache.set(`${normalizeCardName(c.name)}|${priceKey}`, {
-              image: sanitizeScryfallImageUrl(extractScryfallImage(sc, 'normal')),
-              priceEur: extractScryfallPriceEur(sc, false, effectiveSettings),
-              scryfallId: sc.id,
-            });
           }
+        } catch {
+          // keep existing fallback images if Scryfall is unreachable
         }
-      } catch {
-        // keep existing fallback images if Scryfall is unreachable
       }
-    }
 
-    return {
-      ...combo,
-      cards: combo.cards.map((c) => {
-        const cached = cardMetaCache.get(`${normalizeCardName(c.name)}|${priceKey}`);
-        return {
-          ...c,
-          image: sanitizeScryfallImageUrl(c.image) || cached?.image,
-          priceEur: cached?.priceEur ?? c.priceEur,
-          scryfallId: c.scryfallId || cached?.scryfallId,
-        };
-      }),
-    };
-  })();
+      return {
+        ...combo,
+        cards: combo.cards.map((c) => {
+          const cached = cardMetaCache.get(`${normalizeCardName(c.name)}|${priceKey}`);
+          return {
+            ...c,
+            image: sanitizeScryfallImageUrl(c.image) || cached?.image,
+            priceEur: cached?.priceEur ?? c.priceEur,
+            scryfallId: c.scryfallId || cached?.scryfallId,
+          };
+        }),
+      };
+    })();
 
-  inFlightComboHydrations.set(dedupKey, work);
-  try {
-    return await work;
-  } finally {
-    if (inFlightComboHydrations.get(dedupKey) === work) {
-      inFlightComboHydrations.delete(dedupKey);
-    }
+    sharedFlight = work;
+    inFlightComboHydrations.set(dedupKey, work);
+    work.finally(() => {
+      if (inFlightComboHydrations.get(dedupKey) === work) {
+        inFlightComboHydrations.delete(dedupKey);
+      }
+    });
   }
+
+  return raceWithCallerAbort(sharedFlight, signal, combo);
 }

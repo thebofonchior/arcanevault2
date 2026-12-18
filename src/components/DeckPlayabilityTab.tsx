@@ -341,6 +341,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
             <span className="text-rose-200 font-semibold">🔩 Mana Screw:</span>
             <span className="text-slate-300">mancare</span>
             <select
+              aria-label="Tolleranza land drop mancati Mana Screw"
               value={screwTolerance}
               onChange={(e) => setScrewTolerance(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
@@ -353,6 +354,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
             </select>
             <span className="text-slate-300">land drop prima di giocare</span>
             <select
+              aria-label="Obiettivo terre Mana Screw"
               value={targetLands}
               onChange={(e) => setTargetLands(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white max-w-full min-w-0"
@@ -371,6 +373,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
             <span className="text-amber-200 font-semibold">🌊 Mana Flood:</span>
             <span className="text-slate-300">avere</span>
             <select
+              aria-label="Terre extra tollerate Mana Flood"
               value={floodTolerance}
               onChange={(e) => setFloodTolerance(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white"
@@ -383,6 +386,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
             </select>
             <span className="text-slate-300">terre extra in mano al Turno</span>
             <select
+              aria-label="Turno obiettivo Mana Flood"
               value={targetLands}
               onChange={(e) => setTargetLands(Number(e.target.value))}
               className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white max-w-full min-w-0"
@@ -506,9 +510,10 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
           </h3>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <div className="relative phone:w-full">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
               <input
                 type="text"
+                aria-label="Cerca carta nella tabella giocabilità"
                 value={cardSearch}
                 onChange={(e) => setCardSearch(e.target.value)}
                 placeholder="Cerca carta..."
@@ -516,6 +521,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
               />
             </div>
             <select
+              aria-label="Filtra categoria carte giocabilità"
               value={cardFilter}
               onChange={(e) => setCardFilter(e.target.value as typeof cardFilter)}
               className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
@@ -526,6 +532,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
               <option value="lands">Solo Terre</option>
             </select>
             <select
+              aria-label="Ordina tabella giocabilità"
               value={cardSort}
               onChange={(e) => setCardSort(e.target.value as typeof cardSort)}
               className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
@@ -546,7 +553,7 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
           className="overflow-x-auto max-h-[460px] mobile-tablet:max-h-none av-table-scroll"
         >
           <table className="w-full text-xs text-left">
-            <thead className="border-b border-slate-800 text-slate-400 sticky top-0 z-[4] bg-[#121521]">
+            <thead className="border-b border-slate-800 text-slate-400 sticky top-0 mobile-tablet:top-14 z-[4] bg-[#121521]">
               <tr>
                 <th className="py-2 pr-2 whitespace-nowrap">Qtà</th>
                 <th className="py-2 px-2 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>

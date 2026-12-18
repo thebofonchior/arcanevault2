@@ -20,7 +20,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
   const mountedRef = useRef(true);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, { onEscape: onClose });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -32,14 +32,8 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
   useEffect(() => {
     if (!open) {
       setSearch('');
-      return;
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   const setRows = useMemo(() => {
     if (!open) return [];
@@ -155,6 +149,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
+              aria-label="Cerca espansione per codice set o nome"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Cerca per codice set (es. CMM, MH3, WOT) o nome espansione..."
@@ -186,7 +181,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
                         {verified?.name || s.name}
                       </div>
                       <div className="text-[11px] text-slate-400">
-                        {uniqueCount} uniche ({s.totalCopies} copie) •{' '}
+                        {uniqueCount} carte uniche ({s.totalCopies} copie) •{' '}
                         <span className="text-orange-300">{s.mythics} Mitiche</span> •{' '}
                         <span className="text-amber-300">{s.rares} Rare</span>
                       </div>
@@ -215,11 +210,16 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
 
                 {pct !== null && verified && (
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-slate-400">
-                        Completamento: <strong className="text-white">{uniqueCount}</strong> / {verified.cardCount} carte
+                    <div className="flex items-center justify-between text-[11px] gap-2">
+                      <span
+                        className="text-slate-400"
+                        title="Scryfall conteggia tutte le varianti e stampe del set (showcase, borderless, art alternative, ecc.)"
+                      >
+                        Completamento:{' '}
+                        <strong className="text-white">{uniqueCount}</strong> carte uniche /{' '}
+                        {verified.cardCount} totale varianti set
                       </span>
-                      <span className="font-bold text-indigo-300">{pct.toFixed(1)}%</span>
+                      <span className="font-bold text-indigo-300 shrink-0">{pct.toFixed(1)}%</span>
                     </div>
                     <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
                       <div

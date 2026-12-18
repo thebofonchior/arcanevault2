@@ -212,6 +212,8 @@ const KNOWN_TRIBES = [
   'Minotaur', 'Centaur', 'Satyr', 'Nymph', 'Dryad', 'Gorgon', 'Ooze', 'Myr',
   'Servo', 'Scarecrow', 'Wall', 'God', 'Demigod', 'Avatar', 'Praetor',
   'Tyranid', 'Necron', 'Astartes', 'Doctor', 'Time Lord', 'Dalek', 'Mutant', 'Hero',
+  'Kithkin', 'Robot', 'Alien', 'Pilot', 'Moogle', 'Chocobo', 'Borg', 'Klingon',
+  'Ferengi', 'Devil', 'Imp', 'Gnome', 'Drake', 'Griffin', 'Elephant', 'Monkey',
 ];
 
 const TRIBE_MAP_LOWER = new Map<string, string>(KNOWN_TRIBES.map((t) => [t.toLowerCase(), t]));
@@ -349,6 +351,10 @@ const IRREGULAR_TRIBE_PLURALS: Record<string, string> = {
   hero: 'heroes',
   fungus: 'fungi',
   'time lord': 'time lords',
+  kithkin: 'kithkin',
+  borg: 'borg',
+  ferengi: 'ferengi',
+  monkey: 'monkeys',
 };
 
 // Precompile tribe matchers ONCE at module load: single combined RegExp scan + per-tribe map (100x faster on 5k+ Vault scoring!)
@@ -396,6 +402,37 @@ function stripAntiTribeHateClauses(text: string): string {
   return cleaned;
 }
 
+/**
+ * Strips self-references to a card's own name from its oracle text so names containing a creature subtype
+ * (e.g. "The Locust God", "The Scarab God", "Dragonlord Ojutai") never falsely trigger tribal detection.
+ */
+function stripCardSelfName(text: string, cardName?: string): string {
+  if (!text || !cardName) return text;
+  let out = text;
+  const candidates: string[] = [];
+  const full = cardName.trim();
+  if (full.length >= 3) candidates.push(full);
+  if (full.includes('//')) {
+    for (const part of full.split('//')) {
+      const p = part.trim();
+      if (p.length >= 3 && !candidates.includes(p)) candidates.push(p);
+    }
+  }
+  const front = full.split('//')[0].trim();
+  const commaIdx = front.indexOf(',');
+  if (commaIdx > 0) {
+    const shortTitle = front.slice(0, commaIdx).trim();
+    if (shortTitle.length >= 3 && !TRIBE_MAP_LOWER.has(shortTitle.toLowerCase()) && !candidates.includes(shortTitle)) {
+      candidates.push(shortTitle);
+    }
+  }
+  candidates.sort((a, b) => b.length - a.length);
+  for (const name of candidates) {
+    out = out.replace(new RegExp(`\\b${escapeRegExp(name)}\\b`, 'gi'), ' ');
+  }
+  return out;
+}
+
 function detectTribeMentionsInText(text: string, includeItalianAliases = false): string[] {
   if (!text) return [];
   const scanText = includeItalianAliases ? text : stripAntiTribeHateClauses(text);
@@ -436,8 +473,10 @@ export function extractDeckSynergyProfile(
     ...(deck.partnerCommander ? [deck.partnerCommander] : []),
   ];
   const main = deck.mainboard || [];
+  // Match commander theme patterns against oracle text ONLY (not typeLine/name) so Theros Gods
+  // ("Legendary Enchantment Creature — God") or Artifact Creatures aren't falsely tagged Enchantress/Artifacts!
   const commanderText = commanders
-    .map((c) => `${c.name} ${c.typeLine || ''} ${c.oracleText || ''}`)
+    .map((c) => stripCardSelfName(c.oracleText || '', c.name))
     .join('\n');
   const hintsText = [deck.name || '', deck.description || '', extraHints || ''].join(' ').trim();
 
@@ -449,8 +488,10 @@ export function extractDeckSynergyProfile(
 
   const explicitCommanderMentions = new Set<string>();
   for (const cmd of commanders) {
-    // Commander English oracle text: NEVER apply Italian aliases ("fate counter" != Italian "fate"/Faerie!)
-    for (const t of detectTribeMentionsInText(cmd.oracleText || '', false)) {
+    // Commander English oracle text: strip commander's own name (fixes Locust/Scarab God -> false "Tribale God")
+    // and NEVER apply Italian aliases ("fate counter" != Italian "fate"/Faerie!)
+    const cmdOracleNoSelf = stripCardSelfName(cmd.oracleText || '', cmd.name);
+    for (const t of detectTribeMentionsInText(cmdOracleNoSelf, false)) {
       explicitCommanderMentions.add(t);
       addTribeScore(t, 12);
     }
@@ -481,7 +522,7 @@ export function extractDeckSynergyProfile(
   // Pass 2: score tribal payoff cards in mainboard using full subtype totals
   for (const c of main) {
     if (!c.oracleText) continue;
-    for (const t of detectTribeMentionsInText(c.oracleText, false)) {
+    for (const t of detectTribeMentionsInText(stripCardSelfName(c.oracleText, c.name), false)) {
       if ((mainTribeCounts.get(t) || 0) >= 2 || (tribeScores.get(t) || 0) >= 4) {
         addTribeScore(t, 1.5);
       }
@@ -597,7 +638,9 @@ export function scoreCardSynergyWithProfile(
   if (profile.primaryTribes.length > 0) {
     const isChangeling = Boolean(oracle && /\bchangeling\b/i.test(oracle));
     const subtypes = extractCreatureSubtypes(tl);
-    const cleanedOracleForTribes = oracle ? stripAntiTribeHateClauses(oracle) : '';
+    const cleanedOracleForTribes = oracle
+      ? stripAntiTribeHateClauses(stripCardSelfName(oracle, card.name))
+      : '';
     for (let i = 0; i < profile.primaryTribes.length; i++) {
       const tribe = profile.primaryTribes[i];
       const weight = i === 0 ? 1 : 0.7;

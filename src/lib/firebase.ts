@@ -88,8 +88,46 @@ function createFirestoreInstance(): Firestore {
 
 export let db: Firestore = createFirestoreInstance();
 
+let firestoreLifecyclePromise: Promise<void> | null = null;
 let pendingCacheClearPromise: Promise<void> | null = null;
 let appCheckInitPromise: Promise<{ getToken: (forceRefresh?: boolean) => Promise<{ token: string }> } | null> | null = null;
+
+function ensureAppCheckInitialized(): Promise<{ getToken: (forceRefresh?: boolean) => Promise<{ token: string }> } | null> {
+  if (!IS_FIREBASE_CONFIGURED || !ENV_FIREBASE_RECAPTCHA_SITE_KEY || typeof window === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (!appCheckInitPromise) {
+    appCheckInitPromise = (async () => {
+      const mod = await import('firebase/app-check');
+      const ac = mod.initializeAppCheck(app, {
+        provider: new mod.ReCaptchaV3Provider(ENV_FIREBASE_RECAPTCHA_SITE_KEY),
+        isTokenAutoRefreshEnabled: true,
+      });
+      return {
+        getToken: (force = false) => mod.getToken(ac, force),
+      };
+    })().catch(() => {
+      // Reset on transient offline/network error so a single failure never poisons App Check for the session
+      appCheckInitPromise = null;
+      return null;
+    });
+  }
+  return appCheckInitPromise;
+}
+
+/**
+ * Optional opt-in Firebase App Check (ReCaptchaV3Provider) boot initializer when
+ * VITE_FIREBASE_RECAPTCHA_SITE_KEY is configured. Safe no-op when unconfigured or non-browser.
+ */
+export function initAppCheckIfConfigured(): void {
+  if (!IS_FIREBASE_CONFIGURED || !ENV_FIREBASE_RECAPTCHA_SITE_KEY || typeof window === 'undefined') {
+    return;
+  }
+  void ensureAppCheckInitialized();
+}
+
+// Eagerly boot App Check when configured so early Firestore/Worker requests carry valid App Check tokens
+initAppCheckIfConfigured();
 
 /**
  * Optional opt-in Firebase App Check (ReCaptchaV3Provider) when VITE_FIREBASE_RECAPTCHA_SITE_KEY is configured.
@@ -100,19 +138,7 @@ export async function getAppCheckTokenBestEffort(forceRefresh = false): Promise<
     return null;
   }
   try {
-    if (!appCheckInitPromise) {
-      appCheckInitPromise = (async () => {
-        const mod = await import('firebase/app-check');
-        const ac = mod.initializeAppCheck(app, {
-          provider: new mod.ReCaptchaV3Provider(ENV_FIREBASE_RECAPTCHA_SITE_KEY),
-          isTokenAutoRefreshEnabled: true,
-        });
-        return {
-          getToken: (force = false) => mod.getToken(ac, force),
-        };
-      })().catch(() => null);
-    }
-    const handle = await appCheckInitPromise;
+    const handle = await ensureAppCheckInitialized();
     if (!handle) return null;
     const res = await handle.getToken(forceRefresh);
     return res?.token || null;
@@ -122,102 +148,185 @@ export async function getAppCheckTokenBestEffort(forceRefresh = false): Promise<
 }
 
 /**
+ * Waits until any in-flight Firestore terminate / IndexedDB cache clear lifecycle transition completes
+ * and a live `db` instance is ready, preventing calls on a terminated Firestore handle.
+ */
+export async function waitForFirestoreReady(): Promise<void> {
+  while (firestoreLifecyclePromise) {
+    try {
+      await firestoreLifecyclePromise;
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+async function terminateWithTimeout(instance: Firestore, timeoutMs = 1500): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const termPromise = terminate(instance).then(
+    () => undefined,
+    () => undefined
+  );
+  try {
+    await Promise.race([
+      termPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function deleteFirestoreIndexedDbFallback(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  const idb = indexedDB as IDBFactory & {
+    databases?: () => Promise<Array<{ name?: string }>>;
+  };
+  const names = new Set<string>();
+  if (ENV_FIREBASE_PROJECT_ID) {
+    names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
+  }
+  if (typeof idb.databases === 'function') {
+    let listTimer: ReturnType<typeof setTimeout> | null = null;
+    const list = await Promise.race<Array<{ name?: string }>>([
+      idb.databases().catch(() => []),
+      new Promise<Array<{ name?: string }>>((resolve) => {
+        listTimer = setTimeout(() => resolve([]), 400);
+      }),
+    ]);
+    if (listTimer !== null) clearTimeout(listTimer);
+    for (const entry of list) {
+      if (entry?.name && entry.name.startsWith('firestore/')) {
+        names.add(entry.name);
+      }
+    }
+  }
+  await Promise.all(
+    Array.from(names).map(
+      (name) =>
+        new Promise<void>((resolve) => {
+          let done = false;
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (fallbackTimer !== null) {
+              clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            resolve();
+          };
+          fallbackTimer = setTimeout(finish, 600);
+          try {
+            const req = indexedDB.deleteDatabase(name);
+            req.onsuccess = finish;
+            req.onerror = finish;
+            // Give secondary tabs a short window to terminate(db) before giving up on blocked
+            req.onblocked = () => {
+              if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+              fallbackTimer = setTimeout(finish, 600);
+            };
+          } catch {
+            finish();
+          }
+        })
+    )
+  );
+}
+
+/**
  * Terminates this tab's Firestore handle without touching IndexedDB so another tab executing
  * GDPR deletion / logout can delete IndexedDB cleanly without hitting `onblocked`, then
  * re-initializes a fresh Firestore handle for future logins in this tab.
+ * Unified behind `firestoreLifecyclePromise` so `waitForFirestoreReady()` prevents terminated-`db` races.
  */
 export async function terminateFirestoreForCrossTabCleanup(): Promise<void> {
-  if (pendingCacheClearPromise) {
-    await pendingCacheClearPromise;
+  if (firestoreLifecyclePromise) {
+    await firestoreLifecyclePromise;
     return;
   }
-  const prevDb = db;
-  try {
-    await terminate(prevDb);
-  } catch {
-    // ignore if already terminated or unsupported
-  }
-  // Brief yield so the deleting tab can finish deleteDatabase before this tab re-opens a fresh handle
-  await new Promise<void>((resolve) => setTimeout(resolve, 400));
-  try {
-    db = createFirestoreInstance();
-  } catch {
-    // Non-fatal
-  }
+  let runPromise: Promise<void> = Promise.resolve();
+  runPromise = (async () => {
+    try {
+      const prevDb = db;
+      try {
+        await terminateWithTimeout(prevDb, 1500);
+      } finally {
+        // Brief yield so the deleting tab can finish deleteDatabase before this tab re-opens a fresh handle
+        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+        try {
+          db = createFirestoreInstance();
+        } catch {
+          // Non-fatal
+        }
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      if (firestoreLifecyclePromise === runPromise) {
+        firestoreLifecyclePromise = null;
+      }
+    }
+  })();
+  firestoreLifecyclePromise = runPromise;
+  return runPromise;
 }
 
 /**
  * Scrubs local Firestore IndexedDB caches on logout, account switch, and GDPR Art. 17 deletion
  * by terminating the active Firestore handle first so `clearIndexedDbPersistence` / `deleteDatabase`
- * does not silently fail with `onblocked`, then re-initializing a clean Firestore instance.
- * Serialized behind a mutex Promise so concurrent callers (e.g. fast account switch) wait cleanly.
+ * does not deadlock on `onblocked`, then re-initializing a clean Firestore instance.
+ * Serialized behind `firestoreLifecyclePromise` so concurrent callers wait cleanly.
  */
 export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
   if (pendingCacheClearPromise) {
     return pendingCacheClearPromise;
   }
-  pendingCacheClearPromise = (async () => {
+  const priorLifecycle = firestoreLifecyclePromise;
+  let runPromise: Promise<void> = Promise.resolve();
+  runPromise = (async () => {
     try {
+      if (priorLifecycle) {
+        await priorLifecycle.catch(() => undefined);
+      }
       const prevDb = db;
       try {
-        await terminate(prevDb);
-      } catch {
-        // ignore if already terminated or unsupported
-      }
-      try {
-        await clearIndexedDbPersistence(prevDb);
-      } catch {
-        // Fall back to direct IndexedDB deletion when multi-tab or unsupported
-        if (typeof indexedDB !== 'undefined') {
-          const idb = indexedDB as IDBFactory & {
-            databases?: () => Promise<Array<{ name?: string }>>;
-          };
-          const names = new Set<string>();
-          if (ENV_FIREBASE_PROJECT_ID) {
-            names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
-          }
-          if (typeof idb.databases === 'function') {
-            const list = await idb.databases().catch(() => []);
-            for (const entry of list) {
-              if (entry?.name && entry.name.startsWith('firestore/')) {
-                names.add(entry.name);
-              }
-            }
-          }
-          await Promise.all(
-            Array.from(names).map(
-              (name) =>
-                new Promise<void>((resolve) => {
-                  let done = false;
-                  const finish = () => {
-                    if (done) return;
-                    done = true;
-                    resolve();
-                  };
-                  try {
-                    const req = indexedDB.deleteDatabase(name);
-                    req.onsuccess = finish;
-                    req.onerror = finish;
-                    // Give secondary tabs a short window to terminate(db) before giving up on blocked
-                    req.onblocked = () => setTimeout(finish, 600);
-                  } catch {
-                    finish();
-                  }
-                })
-            )
-          );
+        await terminateWithTimeout(prevDb, 1500);
+        // Race clearIndexedDbPersistence against a hard 1200ms timeout so cross-tab onblocked NEVER deadlocks!
+        let clearTimer: ReturnType<typeof setTimeout> | null = null;
+        const clearOutcome = await Promise.race<'completed' | 'error' | 'timeout'>([
+          clearIndexedDbPersistence(prevDb).then(
+            () => 'completed' as const,
+            () => 'error' as const
+          ),
+          new Promise<'timeout'>((resolve) => {
+            clearTimer = setTimeout(() => resolve('timeout'), 1200);
+          }),
+        ]);
+        if (clearTimer !== null) clearTimeout(clearTimer);
+        if (clearOutcome !== 'completed') {
+          await deleteFirestoreIndexedDbFallback();
         }
       } finally {
-        // Re-initialize live ES module binding so subsequent logins in the same tab work cleanly
+        // Re-initialize live ES module binding so subsequent logins in the same tab ALWAYS work cleanly
         db = createFirestoreInstance();
       }
     } catch {
       // Non-fatal
     } finally {
-      pendingCacheClearPromise = null;
+      if (pendingCacheClearPromise === runPromise) {
+        pendingCacheClearPromise = null;
+      }
+      if (firestoreLifecyclePromise === runPromise) {
+        firestoreLifecyclePromise = null;
+      }
     }
   })();
-  return pendingCacheClearPromise;
+  pendingCacheClearPromise = runPromise;
+  firestoreLifecyclePromise = runPromise;
+  return runPromise;
 }
 
 /**
@@ -228,6 +337,7 @@ export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
 export async function reconnectFirestoreNetwork(resetConnection = false): Promise<void> {
   if (!IS_FIREBASE_CONFIGURED) return;
   try {
+    await waitForFirestoreReady();
     if (resetConnection && typeof disableNetwork === 'function') {
       await disableNetwork(db);
     }
@@ -247,6 +357,7 @@ export async function flushPendingFirestoreWrites(timeoutMs = 15000): Promise<bo
   if (!IS_FIREBASE_CONFIGURED || typeof waitForPendingWrites !== 'function') return true;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
+    await waitForFirestoreReady();
     const flushed = await Promise.race<boolean>([
       waitForPendingWrites(db).then(() => true),
       new Promise<boolean>((resolve) => {
@@ -293,11 +404,19 @@ export async function loginWithEmail(email: string, password: string): Promise<U
   return cred.user;
 }
 
+export type RegisteredUser = User & { verificationEmailSent?: boolean };
+
+let lastRegistrationVerificationSent = true;
+
+export function wasLastRegistrationVerificationEmailSent(): boolean {
+  return lastRegistrationVerificationSent;
+}
+
 export async function registerWithEmail(
   email: string,
   password: string,
   displayName: string
-): Promise<User> {
+): Promise<RegisteredUser> {
   assertFirebaseConfigured();
   const cleanName = displayName.trim();
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
@@ -309,12 +428,26 @@ export async function registerWithEmail(
       // ignore non-fatal reload error
     }
   }
+  let verificationEmailSent = false;
   try {
     await sendEmailVerification(cred.user);
+    verificationEmailSent = true;
   } catch {
+    verificationEmailSent = false;
     // Non-fatal: user can request verification email again from account settings
   }
-  return cred.user;
+  lastRegistrationVerificationSent = verificationEmailSent;
+  try {
+    Object.defineProperty(cred.user, 'verificationEmailSent', {
+      value: verificationEmailSent,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+  } catch {
+    // Ignore if User instance is sealed/frozen
+  }
+  return cred.user as RegisteredUser;
 }
 
 export async function loginWithGoogle(): Promise<User | null> {
@@ -531,7 +664,7 @@ export function translateFirebaseAuthError(err: unknown): string {
     case 'auth/popup-closed-by-user':
       return 'Finestra di accesso Google chiusa prima del completamento.';
     case 'auth/popup-blocked':
-      return 'Popup bloccato dal browser. Reindirizzamento in corso per completare l’accesso.';
+      return 'Popup bloccato dal browser. Consenti i popup per questo sito o riprova.';
     case 'auth/cancelled-popup-request':
       return 'Richiesta di accesso interrotta da un nuovo tentativo.';
     case 'auth/account-exists-with-different-credential':

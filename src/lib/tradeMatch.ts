@@ -181,17 +181,22 @@ export function clearPendingFriendInvite(): void {
   }
 }
 
-/** Resolves a valid Trade Binder album ID, falling back gracefully if a custom album was deleted */
+/**
+ * Resolves the configured Trade Binder album ID with privacy fail-closed parity against `buildTradeBinderPayload`:
+ * if the user has albums defined and the explicit `tradeBinderAlbumId` was deleted/missing, returns empty `albumId`
+ * instead of silently falling back to `albums[0]` (the private main collection!).
+ */
 export function resolveEffectiveTradeBinderAlbumId(
   albums: Album[],
   tradeBinderAlbumId = 'album_trades'
 ): { albumId: string; albumName: string } {
-  const targetAlbum =
-    albums.find((a) => a.id === tradeBinderAlbumId) ||
-    albums.find((a) => a.id === 'album_trades') ||
-    albums[0];
-  const albumId = targetAlbum?.id || 'album_trades';
-  const albumName = (targetAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
+  const requestedId = tradeBinderAlbumId || 'album_trades';
+  const explicitAlbum = albums.find((a) => a.id === requestedId);
+  if (albums.length > 0 && !explicitAlbum) {
+    return { albumId: '', albumName: 'Trade Binder' };
+  }
+  const albumId = explicitAlbum?.id || requestedId;
+  const albumName = (explicitAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
   return { albumId, albumName };
 }
 
@@ -221,7 +226,8 @@ export function buildTradeBinderPayload(
 ): FriendTradeBinderPayload {
   // Privacy fail-closed: if the user has albums defined and the configured tradeBinderAlbumId
   // no longer exists, NEVER silently fall back to albums[0] (`album_main`, private collection)!
-  const explicitAlbum = albums.find((a) => a.id === tradeBinderAlbumId);
+  const requestedId = tradeBinderAlbumId || 'album_trades';
+  const explicitAlbum = albums.find((a) => a.id === requestedId);
   if (albums.length > 0 && !explicitAlbum) {
     return {
       ownerUid,
@@ -232,7 +238,7 @@ export function buildTradeBinderPayload(
       updatedAt: Date.now(),
     };
   }
-  const effectiveAlbumId = explicitAlbum?.id || tradeBinderAlbumId || 'album_trades';
+  const effectiveAlbumId = explicitAlbum?.id || requestedId;
   const albumName = (explicitAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
 
   const matching = collection
@@ -380,15 +386,24 @@ export function buildDecksIndexPayload(
 ): FriendDecksIndexPayload {
   const sharedDecks = selectEligibleFriendSharedDecks(decks);
 
+  const safeFinitePrice = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const safeDeckQty = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(9999, Math.round(n))) : 1;
+  };
+
   const summaries: FriendSharedDeckSummary[] = sharedDecks.map((d) => {
     const cmdCount = (d.commander ? 1 : 0) + (d.partnerCommander ? 1 : 0);
-    const mainCount = (d.mainboard || []).reduce((s, c) => s + Math.max(1, Math.round(Number(c.qty) || 1)), 0);
+    const mainCount = (d.mainboard || []).reduce((s, c) => s + safeDeckQty(c.qty), 0);
     const totalCards = Math.round(cmdCount + mainCount);
     const estimatedValueEur = clampPrice(
-      (d.commander?.priceEur || 0) +
-        (d.partnerCommander?.priceEur || 0) +
+      safeFinitePrice(d.commander?.priceEur) +
+        safeFinitePrice(d.partnerCommander?.priceEur) +
         [...(d.mainboard || []), ...(d.sideboard || [])].reduce(
-          (s, c) => s + (c.priceEur || 0) * Math.max(1, Math.round(Number(c.qty) || 1)),
+          (s, c) => s + safeFinitePrice(c.priceEur) * safeDeckQty(c.qty),
           0
         )
     );
@@ -537,10 +552,16 @@ function computeFriendTradeMatchesWithIndexes(params: {
     const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
     const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, fc));
     const displayWish = exactMatchWish || matchedWish;
-    const dedupKey = `${matchedKey}|${(fc.setCode || '').toUpperCase()}|${fc.collectorNumber || ''}|${fc.foil ? '1' : '0'}|${fc.condition || ''}|${(fc.language || '').toUpperCase()}`;
+    const normCn = (fc.collectorNumber || '').trim().toLowerCase();
+    const dedupKey = `${matchedKey}|${(fc.setCode || '').trim().toUpperCase()}|${normCn}|${fc.foil ? '1' : '0'}|${(fc.condition || '').trim().toUpperCase()}|${(fc.language || '').trim().toUpperCase()}`;
+    const incomingPrice = clampPrice(fc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0);
     const existingItem = friendHasByDedup.get(dedupKey);
     if (existingItem) {
       existingItem.availableQty += fcQty;
+      if (existingItem.priceEur <= 0 && incomingPrice > 0) existingItem.priceEur = incomingPrice;
+      if (!existingItem.image && (fc.image || displayWish.image)) {
+        existingItem.image = fc.image || displayWish.image;
+      }
       continue;
     }
 
@@ -557,7 +578,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
       language: fc.language,
       availableQty: fcQty,
       wantedQty: totalWantedQty,
-      priceEur: clampPrice(fc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0),
+      priceEur: incomingPrice,
       priority: displayWish.priority,
       targetPriceEur: displayWish.targetPriceEur,
       exactPrintMatch: Boolean(exactMatchWish),
@@ -580,10 +601,16 @@ function computeFriendTradeMatchesWithIndexes(params: {
       const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
       const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, mc));
       const displayWish = exactMatchWish || matchedWish;
-      const dedupKey = `${matchedKey}|${(mc.setCode || '').toUpperCase()}|${mc.collectorNumber || ''}|${mc.foil ? '1' : '0'}|${mc.condition || ''}|${(mc.language || '').toUpperCase()}`;
+      const normCn = (mc.collectorNumber || '').trim().toLowerCase();
+      const dedupKey = `${matchedKey}|${(mc.setCode || '').trim().toUpperCase()}|${normCn}|${mc.foil ? '1' : '0'}|${(mc.condition || '').trim().toUpperCase()}|${(mc.language || '').trim().toUpperCase()}`;
+      const incomingPrice = clampPrice(mc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0);
       const existingItem = iHaveByDedup.get(dedupKey);
       if (existingItem) {
         existingItem.availableQty += mcQty;
+        if (existingItem.priceEur <= 0 && incomingPrice > 0) existingItem.priceEur = incomingPrice;
+        if (!existingItem.image && (mc.image || displayWish.image)) {
+          existingItem.image = mc.image || displayWish.image;
+        }
         continue;
       }
 
@@ -600,7 +627,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
         language: mc.language,
         availableQty: mcQty,
         wantedQty: totalWantedQty,
-        priceEur: clampPrice(mc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0),
+        priceEur: incomingPrice,
         priority: displayWish.priority,
         exactPrintMatch: Boolean(exactMatchWish),
       });
@@ -608,22 +635,42 @@ function computeFriendTradeMatchesWithIndexes(params: {
   }
   const iHaveForFriend: TradeMatchItem[] = Array.from(iHaveByDedup.values());
 
-  const sortMatches = (a: TradeMatchItem, b: TradeMatchItem) => {
-    const prioDiff = priorityRank(a.priority) - priorityRank(b.priority);
-    if (prioDiff !== 0) return prioDiff;
-    const exactDiff = Number(Boolean(b.exactPrintMatch)) - Number(Boolean(a.exactPrintMatch));
-    if (exactDiff !== 0) return exactDiff;
-    // For multiple non-exact printings of the SAME card, prefer cheapest printing first so trade estimates
-    // don't value a €2 staple at a €600 Alpha printing when cheaper copies are available.
-    if (a.normalizedName === b.normalizedName && !a.exactPrintMatch && !b.exactPrintMatch) {
-      const cheapDiff = a.priceEur - b.priceEur;
-      if (cheapDiff !== 0) return cheapDiff;
+  // Strict weak ordering: compute a single canonical sort price per (priority, exactPrintMatch, normalizedName) group
+  // so cross-card comparisons are 100% transitive while keeping cheapest non-exact printings first within each card!
+  const sortTradeMatchList = (list: TradeMatchItem[]): void => {
+    const groupKey = (m: TradeMatchItem) =>
+      `${priorityRank(m.priority)}|${m.exactPrintMatch ? '1' : '0'}|${m.normalizedName}`;
+    const canonicalPriceByGroup = new Map<string, number>();
+    for (const item of list) {
+      const gk = groupKey(item);
+      const prev = canonicalPriceByGroup.get(gk);
+      if (prev === undefined) {
+        canonicalPriceByGroup.set(gk, item.priceEur);
+      } else if (!item.exactPrintMatch) {
+        if (item.priceEur < prev) canonicalPriceByGroup.set(gk, item.priceEur);
+      } else if (item.priceEur > prev) {
+        canonicalPriceByGroup.set(gk, item.priceEur);
+      }
     }
-    return b.priceEur - a.priceEur || a.cardName.localeCompare(b.cardName);
+    list.sort((a, b) => {
+      const prioDiff = priorityRank(a.priority) - priorityRank(b.priority);
+      if (prioDiff !== 0) return prioDiff;
+      const exactDiff = Number(Boolean(b.exactPrintMatch)) - Number(Boolean(a.exactPrintMatch));
+      if (exactDiff !== 0) return exactDiff;
+      const groupPriceA = canonicalPriceByGroup.get(groupKey(a)) ?? a.priceEur;
+      const groupPriceB = canonicalPriceByGroup.get(groupKey(b)) ?? b.priceEur;
+      if (groupPriceB !== groupPriceA) return groupPriceB - groupPriceA;
+      const nameGroupDiff = a.normalizedName.localeCompare(b.normalizedName);
+      if (nameGroupDiff !== 0) return nameGroupDiff;
+      // Within the same card group: cheapest printing first for non-exact matches, highest first for exact
+      const intraPriceDiff = !a.exactPrintMatch ? a.priceEur - b.priceEur : b.priceEur - a.priceEur;
+      if (intraPriceDiff !== 0) return intraPriceDiff;
+      return a.cardName.localeCompare(b.cardName);
+    });
   };
 
-  friendHasForMe.sort(sortMatches);
-  iHaveForFriend.sort(sortMatches);
+  sortTradeMatchList(friendHasForMe);
+  sortTradeMatchList(iHaveForFriend);
 
   const totalValueFriendHasEur = computeCappedTradeMatchesTotalEur(friendHasForMe);
   const totalValueIHaveEur = computeCappedTradeMatchesTotalEur(iHaveForFriend);
@@ -727,13 +774,15 @@ export function computeTradeBinderFingerprint(
     albums,
     tradeBinderAlbumId
   );
-  const parts = collection
-    .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
-    .map(
-      (c) =>
-        `${c.id}:${c.name}:${c.printedName || ''}:${c.setCode}:${c.collectorNumber || ''}:${c.language || ''}:${c.qty}:${c.foil ? 1 : 0}:${c.condition}:${Math.round((c.priceEur || 0) * 100)}:${c.image || ''}`
-    )
-    .sort();
+  const parts = effectiveAlbumId
+    ? collection
+        .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
+        .map(
+          (c) =>
+            `${c.id}:${c.name}:${c.printedName || ''}:${c.setCode}:${c.collectorNumber || ''}:${c.language || ''}:${c.qty}:${c.foil ? 1 : 0}:${c.condition}:${Math.round((c.priceEur || 0) * 100)}:${c.image || ''}`
+        )
+        .sort()
+    : [];
   return `${effectiveAlbumId}|${albumName}|${parts.join('|')}`;
 }
 

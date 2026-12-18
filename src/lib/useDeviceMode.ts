@@ -54,16 +54,19 @@ let sharedSnapshot: DeviceMode | null = null;
 const deviceListeners = new Set<() => void>();
 let activeMediaQueries: MediaQueryList[] | null = null;
 
+function isSameDeviceMode(a: DeviceMode, b: DeviceMode): boolean {
+  return (
+    a.isPhone === b.isPhone &&
+    a.isCompactViewport === b.isCompactViewport &&
+    a.isTouchDevice === b.isTouchDevice &&
+    a.isMobileOrTablet === b.isMobileOrTablet &&
+    a.isLandscape === b.isLandscape
+  );
+}
+
 function refreshSharedSnapshot(): void {
   const next = computeDeviceMode();
-  if (
-    sharedSnapshot &&
-    sharedSnapshot.isPhone === next.isPhone &&
-    sharedSnapshot.isCompactViewport === next.isCompactViewport &&
-    sharedSnapshot.isTouchDevice === next.isTouchDevice &&
-    sharedSnapshot.isMobileOrTablet === next.isMobileOrTablet &&
-    sharedSnapshot.isLandscape === next.isLandscape
-  ) {
+  if (sharedSnapshot && isSameDeviceMode(sharedSnapshot, next)) {
     return;
   }
   sharedSnapshot = next;
@@ -76,6 +79,13 @@ function getDeviceSnapshot(): DeviceMode {
   }
   if (!sharedSnapshot) {
     sharedSnapshot = computeDeviceMode();
+  } else if (!activeMediaQueries) {
+    // Re-evaluate lazily when no media-query listeners are attached (e.g. after dropping to 0 subscribers)
+    // while keeping object identity stable when values did not change (useSyncExternalStore contract).
+    const next = computeDeviceMode();
+    if (!isSameDeviceMode(sharedSnapshot, next)) {
+      sharedSnapshot = next;
+    }
   }
   return sharedSnapshot;
 }

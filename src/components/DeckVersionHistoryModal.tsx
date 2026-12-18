@@ -78,6 +78,13 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
   const [busy, setBusy] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<DeckVersionSnapshot | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DeckVersionSnapshot | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, panelRef);
@@ -189,13 +196,15 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                   setBusy(true);
                   try {
                     await saveDeckVersion(deck.id, verLabel.trim() || undefined, verNote.trim());
-                    setVerLabel('');
-                    setVerNote('');
-                    setSelectedId('');
+                    if (mountedRef.current) {
+                      setVerLabel('');
+                      setVerNote('');
+                      setSelectedId('');
+                    }
                   } catch (err) {
                     addToast((err as Error).message || 'Errore salvataggio versione.', 'error');
                   } finally {
-                    setBusy(false);
+                    if (mountedRef.current) setBusy(false);
                   }
                 }}
                 className="p-3.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2 text-xs"
@@ -203,6 +212,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                 <div className="font-semibold text-indigo-300">Salva Snapshot Corrente</div>
                 <input
                   type="text"
+                  aria-label="Etichetta versione snapshot"
                   maxLength={80}
                   value={verLabel}
                   onChange={(e) => setVerLabel(e.target.value)}
@@ -211,6 +221,7 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
                 />
                 <input
                   type="text"
+                  aria-label="Note sulle modifiche versione"
                   maxLength={300}
                   value={verNote}
                   onChange={(e) => setVerNote(e.target.value)}
@@ -453,8 +464,10 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
           } catch (err) {
             addToast((err as Error).message || 'Errore ripristino versione.', 'error');
           } finally {
-            setBusy(false);
-            setConfirmRestore(null);
+            if (mountedRef.current) {
+              setBusy(false);
+              setConfirmRestore(null);
+            }
           }
         }}
         onCancel={() => setConfirmRestore(null)}
@@ -474,8 +487,10 @@ export const DeckVersionHistoryModal: React.FC<DeckVersionHistoryModalProps> = (
           } catch (err) {
             addToast((err as Error).message || 'Errore eliminazione versione.', 'error');
           } finally {
-            setBusy(false);
-            setConfirmDelete(null);
+            if (mountedRef.current) {
+              setBusy(false);
+              setConfirmDelete(null);
+            }
           }
         }}
         onCancel={() => setConfirmDelete(null)}

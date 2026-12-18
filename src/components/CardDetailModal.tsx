@@ -13,7 +13,8 @@ import {
   Scale,
   SlidersHorizontal,
 } from 'lucide-react';
-import type { CardCondition, CardRecord, WishlistRecord } from '../types/mtg';
+import type { CardCondition, CardRecord, DeckCard, WishlistRecord } from '../types/mtg';
+import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
 import {
   CONDITION_OPTIONS,
@@ -85,7 +86,13 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const isWishlist = !card && Boolean(wishlistItem);
   const active = card || wishlistItem;
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(Boolean(active), panelRef);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useModalFocusTrap(Boolean(active), panelRef, {
+    onEscape: () => {
+      if (!busy && !confirmDel) onClose();
+    },
+  });
 
   const [flipped, setFlipped] = useState(false);
   const [qty, setQty] = useState(1);
@@ -113,8 +120,6 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [activeCardmarketUrl, setActiveCardmarketUrl] = useState<string | undefined>(undefined);
   const [activeEdhrecUrl, setActiveEdhrecUrl] = useState<string | undefined>(undefined);
   const [activeLegalities, setActiveLegalities] = useState<Record<string, string> | undefined>(undefined);
-  const [confirmDel, setConfirmDel] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [modalTab, setModalTab] = useState<'edit' | 'rulings'>('edit');
   const [rulingsCount, setRulingsCount] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
@@ -199,17 +204,13 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     }
   }, [decks, quickDeckId]);
 
-  // Keyboard shortcuts: Escape to close, ArrowLeft / ArrowRight to browse cards
+  // Keyboard shortcuts: ArrowLeft / ArrowRight to browse cards (Escape is managed by useModalFocusTrap stack)
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (confirmDel) return;
-      if (e.key === 'Escape') {
-        if (!busy) onClose();
-        return;
-      }
+      if (confirmDel || busy) return;
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || busy) return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowLeft' && hasPrev && onPrev) {
         e.preventDefault();
         onPrev();
@@ -220,7 +221,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [active, confirmDel, busy, hasPrev, hasNext, onPrev, onNext, onClose]);
+  }, [active, confirmDel, busy, hasPrev, hasNext, onPrev, onNext]);
 
   // Deck usage across ALL 4 zones with exact copy counts (memoized above early return)
   const activeCardName = active?.name || '';
@@ -241,6 +242,77 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       })
       .filter((x) => x.count > 0);
   }, [decks, activeCardName]);
+
+  const quickDeckCheck = React.useMemo(() => {
+    if (!active || !quickDeckId) return null;
+    const targetDeck = decks.find((d) => d.id === quickDeckId);
+    if (!targetDeck) return null;
+    const normTarget = normalizeCardName(active.name);
+    let existingActiveCopies = 0;
+    if (targetDeck.commander && normalizeCardName(targetDeck.commander.name) === normTarget) {
+      existingActiveCopies += 1;
+    }
+    if (targetDeck.partnerCommander && normalizeCardName(targetDeck.partnerCommander.name) === normTarget) {
+      existingActiveCopies += 1;
+    }
+    for (const zone of [targetDeck.mainboard || [], targetDeck.sideboard || []]) {
+      for (const dc of zone) {
+        if (normalizeCardName(dc.name) === normTarget) {
+          existingActiveCopies += Math.max(1, Math.round(Number(dc.qty) || 1));
+        }
+      }
+    }
+    const candidateCard: DeckCard = {
+      id: 'preview_quick_add',
+      scryfallId: activeScryfallId,
+      name: active.name,
+      printedName: active.printedName,
+      setCode: activeSet,
+      setName: activeSetName,
+      collectorNumber: activeCollector,
+      rarity: activeRarity,
+      typeLine: active.typeLine,
+      manaCost: active.manaCost,
+      cmc: active.cmc,
+      colors: active.colors,
+      colorIdentity: active.colorIdentity,
+      oracleText: active.oracleText,
+      image: activeImage,
+      imageBack: activeImageBack,
+      priceEur: Math.max(0, parseFloat(priceEur.replace(',', '.')) || 0),
+      qty: existingActiveCopies + 1,
+      foil,
+      legalities: activeLegalities,
+    };
+    const maxAllowed = getMaxAllowedCopiesForCard(candidateCard, targetDeck.format);
+    const issues = getCardLegalityIssues(candidateCard, targetDeck);
+    const blockedByCopies = existingActiveCopies + 1 > maxAllowed || issues.tooManyCopies;
+    const warnings: string[] = [];
+    if (issues.banned) warnings.push(`bandita in ${targetDeck.format}`);
+    else if (issues.notLegal) warnings.push(`non legale in ${targetDeck.format}`);
+    if (issues.colorViolation) warnings.push('fuori identità di colore del Comandante');
+    return {
+      deck: targetDeck,
+      existingActiveCopies,
+      maxAllowed,
+      blockedByCopies,
+      warnings,
+    };
+  }, [
+    active,
+    quickDeckId,
+    decks,
+    activeScryfallId,
+    activeSet,
+    activeSetName,
+    activeCollector,
+    activeRarity,
+    activeImage,
+    activeImageBack,
+    priceEur,
+    foil,
+    activeLegalities,
+  ]);
 
   if (!active) return null;
 
@@ -374,6 +446,16 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   const handleQuickAddToDeck = async () => {
     if (!quickDeckId || busy) return;
+    if (quickDeckCheck?.blockedByCopies) {
+      const { deck: targetDeck, existingActiveCopies, maxAllowed } = quickDeckCheck;
+      const limitLabel =
+        maxAllowed === 1 ? '1 copia (singleton/limitata)' : `${maxAllowed} copie`;
+      addToast(
+        `Impossibile aggiungere "${active.name}" a "${targetDeck.name}": limite ${targetDeck.format} raggiunto (${existingActiveCopies}/${limitLabel}).`,
+        'warning'
+      );
+      return;
+    }
     setBusy(true);
     try {
       await addCardToDeck(
@@ -401,8 +483,15 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
         },
         'mainboard'
       );
-      const dName = decks.find((d) => d.id === quickDeckId)?.name || 'mazzo';
-      addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
+      const dName = quickDeckCheck?.deck.name || decks.find((d) => d.id === quickDeckId)?.name || 'mazzo';
+      if (quickDeckCheck && quickDeckCheck.warnings.length > 0) {
+        addToast(
+          `"${active.name}" aggiunta a "${dName}", attenzione: ${quickDeckCheck.warnings.join(' · ')}.`,
+          'warning'
+        );
+      } else {
+        addToast(`"${active.name}" aggiunta a "${dName}"!`, 'success');
+      }
     } catch (err) {
       addToast((err as Error).message || 'Errore aggiunta carta al mazzo.', 'error');
     } finally {
@@ -721,26 +810,44 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   </div>
                 )}
                 {decks.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={quickDeckId}
-                      onChange={(e) => setQuickDeckId(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
-                    >
-                      {decks.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleQuickAddToDeck}
-                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
-                    >
-                      + Mazzo
-                    </button>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <select
+                        aria-label="Seleziona mazzo di destinazione"
+                        value={quickDeckId}
+                        onChange={(e) => setQuickDeckId(e.target.value)}
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                      >
+                        {decks.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} ({d.format})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handleQuickAddToDeck}
+                        className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 ${
+                          quickDeckCheck?.blockedByCopies
+                            ? 'bg-slate-700 hover:bg-slate-600 text-slate-300'
+                            : 'bg-indigo-600 hover:bg-indigo-500'
+                        }`}
+                      >
+                        + Mazzo
+                      </button>
+                    </div>
+                    {quickDeckCheck?.blockedByCopies && (
+                      <div className="text-[11px] text-rose-300 font-medium">
+                        Limite copie {quickDeckCheck.deck.format} già raggiunto ({quickDeckCheck.existingActiveCopies}/
+                        {quickDeckCheck.maxAllowed === 1 ? '1 singleton' : quickDeckCheck.maxAllowed}).
+                      </div>
+                    )}
+                    {!quickDeckCheck?.blockedByCopies && quickDeckCheck && quickDeckCheck.warnings.length > 0 && (
+                      <div className="text-[11px] text-amber-300 font-medium">
+                        Avviso legalità: {quickDeckCheck.warnings.join(' · ')}.
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

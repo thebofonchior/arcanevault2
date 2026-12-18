@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react';
 import {
   Star,
   Plus,
@@ -46,9 +46,17 @@ export const WishlistPage: React.FC = () => {
   const addToast = useVaultStore((s) => s.addToast);
 
   const [activeList, setActiveList] = useState<string>('ALL');
+  const [visibleCount, setVisibleCount] = useState(60);
   const [movingIds, setMovingIds] = useState<Set<string>>(() => new Set());
   const [savingWl, setSavingWl] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const wlNameId = useId();
+  const wlDescId = useId();
+  const wlColorLabelId = useId();
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [activeList]);
 
   useEffect(() => {
     if (metaHydrated && activeList !== 'ALL' && !wishlists.some((w) => w.id === activeList)) {
@@ -89,6 +97,24 @@ export const WishlistPage: React.FC = () => {
     () => wishlist.filter((w) => activeList === 'ALL' || w.wishlistId === activeList),
     [wishlist, activeList]
   );
+
+  const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+
+  const wishlistStatsById = useMemo(() => {
+    const map = new Map<string, { copies: number; cost: number; previews: typeof wishlist }>();
+    for (const w of wishlist) {
+      let bucket = map.get(w.wishlistId);
+      if (!bucket) {
+        bucket = { copies: 0, cost: 0, previews: [] };
+        map.set(w.wishlistId, bucket);
+      }
+      const q = w.qty || 1;
+      bucket.copies += q;
+      bucket.cost += (w.priceEur || 0) * q;
+      if (bucket.previews.length < 3) bucket.previews.push(w);
+    }
+    return map;
+  }, [wishlist]);
 
   const totalCopies = useMemo(() => filtered.reduce((s, w) => s + (w.qty || 1), 0), [filtered]);
   const totalCost = useMemo(
@@ -179,10 +205,10 @@ export const WishlistPage: React.FC = () => {
         {activeList === 'ALL' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {wishlists.map((wl) => {
-              const items = wishlist.filter((w) => w.wishlistId === wl.id);
-              const copies = items.reduce((s, w) => s + (w.qty || 1), 0);
-              const cost = items.reduce((s, w) => s + (w.priceEur || 0) * (w.qty || 1), 0);
-              const previews = items.slice(0, 3);
+              const st = wishlistStatsById.get(wl.id);
+              const copies = st?.copies || 0;
+              const cost = st?.cost || 0;
+              const previews = st?.previews || [];
               return (
                 <article
                   key={wl.id}
@@ -300,13 +326,15 @@ export const WishlistPage: React.FC = () => {
           Nessuna carta in questa wishlist. Clicca <strong>+ Aggiungi Carta</strong> per iniziare!
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filtered.map((item) => {
+          {visibleItems.map((item) => {
             const dealAlert = Boolean(item.priceEur > 0 && item.targetPriceEur && item.targetPriceEur > 0 && item.priceEur <= item.targetPriceEur);
             const delta = computePriceDelta(item.priceEur, item.initialPrice, 1);
             return (
               <article
                 key={item.id}
+                style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 180px' }}
                 className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 hover:border-amber-500/50 transition ${
                   dealAlert ? 'border-emerald-500/60' : ''
                 }`}
@@ -392,6 +420,7 @@ export const WishlistPage: React.FC = () => {
                     <button
                       type="button"
                       disabled={movingIds.has(item.id)}
+                      aria-label={`Sposta ${item.printedName || item.name} in Collezione`}
                       title="Acquistata! Sposta in Collezione"
                       onClick={async () => {
                         if (movingIds.has(item.id)) return;
@@ -447,6 +476,27 @@ export const WishlistPage: React.FC = () => {
             );
           })}
         </div>
+        {filtered.length > visibleCount && (
+          <div className="flex flex-wrap justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((n) => n + 60)}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+            >
+              Mostra altri ({filtered.length - visibleCount} rimanenti)
+            </button>
+            {filtered.length <= 500 && (
+              <button
+                type="button"
+                onClick={() => setVisibleCount(filtered.length)}
+                className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-xs font-semibold text-amber-200 cursor-pointer"
+              >
+                Mostra tutte ({filtered.length})
+              </button>
+            )}
+          </div>
+        )}
+        </>
       )}
 
       {/* Create / Edit Wishlist Modal */}
@@ -474,8 +524,9 @@ export const WishlistPage: React.FC = () => {
               </button>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Nome *</label>
+              <label htmlFor={wlNameId} className="block text-slate-400 mb-1">Nome *</label>
               <input
+                id={wlNameId}
                 type="text"
                 required
                 maxLength={80}
@@ -488,8 +539,9 @@ export const WishlistPage: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Descrizione</label>
+              <label htmlFor={wlDescId} className="block text-slate-400 mb-1">Descrizione</label>
               <input
+                id={wlDescId}
                 type="text"
                 maxLength={300}
                 disabled={savingWl}
@@ -499,12 +551,13 @@ export const WishlistPage: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1.5">Colore</label>
-              <div className="flex flex-wrap gap-1.5">
+              <span id={wlColorLabelId} className="block text-slate-400 mb-1.5">Colore</span>
+              <div role="group" aria-labelledby={wlColorLabelId} className="flex flex-wrap gap-1.5">
                 {ACCENT_COLORS.map((c) => (
                   <button
                     key={c.id}
                     type="button"
+                    aria-pressed={wlColor === c.hex}
                     disabled={savingWl}
                     onClick={() => setWlColor(c.hex)}
                     className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg border flex items-center gap-1 cursor-pointer disabled:opacity-50 ${

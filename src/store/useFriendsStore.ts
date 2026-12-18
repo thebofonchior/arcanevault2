@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { waitForFirestoreReady } from '../lib/firebase';
 import {
   acceptFriendRequest,
   blockFriendshipUser,
@@ -75,6 +76,8 @@ interface FriendsStoreState {
 }
 
 let friendsMutationChain: Promise<void> = Promise.resolve();
+let friendsSessionId = 0;
+let pendingFriendsAttachUid: string | null = null;
 const inFlightBundleLoads = new Map<string, Promise<FriendBundleData | null>>();
 
 function enqueueFriendsMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -100,8 +103,10 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
   startListening: (uid) => {
     const cur = get();
-    if (cur.listeningUid === uid && cur._unsub) return;
+    if (cur.listeningUid === uid && (cur._unsub || pendingFriendsAttachUid === uid)) return;
     cur._unsub?.();
+    const sessionId = ++friendsSessionId;
+    pendingFriendsAttachUid = uid;
     inFlightBundleLoads.clear();
 
     // Set listeningUid and reset stale state BEFORE attaching onSnapshot so synchronous callbacks are never dropped
@@ -118,64 +123,75 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       _unsub: null,
     });
 
-    const unsubFriendships = subscribeFriendships(
-      uid,
-      (friendships) => {
-        if (get().listeningUid !== uid) return;
-        const acceptedOtherUids = new Set(
-          friendships
-            .filter((f) => f.status === 'accepted')
-            .map((f) => getOtherFriendUid(f, uid))
-        );
-        set((st) => {
-          let pruned = false;
-          const nextBundles: Record<string, FriendBundleData> = {};
-          for (const [k, v] of Object.entries(st.friendBundles)) {
-            if (acceptedOtherUids.has(k)) {
-              nextBundles[k] = v;
-            } else {
-              pruned = true;
+    // Wait for any in-flight Firestore terminate / IndexedDB cache scrub before attaching listeners
+    void waitForFirestoreReady().finally(() => {
+      if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
+        if (pendingFriendsAttachUid === uid) pendingFriendsAttachUid = null;
+        return;
+      }
+      pendingFriendsAttachUid = null;
+
+      const unsubFriendships = subscribeFriendships(
+        uid,
+        (friendships) => {
+          if (friendsSessionId !== sessionId || get().listeningUid !== uid) return;
+          const acceptedOtherUids = new Set(
+            friendships
+              .filter((f) => f.status === 'accepted')
+              .map((f) => getOtherFriendUid(f, uid))
+          );
+          set((st) => {
+            let pruned = false;
+            const nextBundles: Record<string, FriendBundleData> = {};
+            for (const [k, v] of Object.entries(st.friendBundles)) {
+              if (acceptedOtherUids.has(k)) {
+                nextBundles[k] = v;
+              } else {
+                pruned = true;
+              }
             }
-          }
-          return {
-            friendships,
-            friendshipsLoaded: true,
-            error: null,
-            ...(pruned ? { friendBundles: nextBundles } : {}),
-          };
-        });
-      },
-      (err) => {
-        if (get().listeningUid !== uid) return;
-        set({ friendshipsLoaded: true, error: err.message || 'Errore sincronizzazione amici.' });
-      }
-    );
+            return {
+              friendships,
+              friendshipsLoaded: true,
+              error: null,
+              ...(pruned ? { friendBundles: nextBundles } : {}),
+            };
+          });
+        },
+        (err) => {
+          if (friendsSessionId !== sessionId || get().listeningUid !== uid) return;
+          set({ friendshipsLoaded: true, error: err.message || 'Errore sincronizzazione amici.' });
+        }
+      );
 
-    const unsubProfile = subscribeMyFriendProfile(
-      uid,
-      (myProfile) => {
-        if (get().listeningUid !== uid) return;
-        set({ myProfile, profileLoaded: true, profileError: null });
-      },
-      (err) => {
-        if (get().listeningUid !== uid) return;
-        // Record profileError without pretending profile is missing (prevents accidental overwrite/regeneration)
-        set({
-          profileLoaded: true,
-          profileError: err.message || 'Errore lettura profilo amici.',
-        });
-      }
-    );
+      const unsubProfile = subscribeMyFriendProfile(
+        uid,
+        (myProfile) => {
+          if (friendsSessionId !== sessionId || get().listeningUid !== uid) return;
+          set({ myProfile, profileLoaded: true, profileError: null });
+        },
+        (err) => {
+          if (friendsSessionId !== sessionId || get().listeningUid !== uid) return;
+          // Record profileError without pretending profile is missing (prevents accidental overwrite/regeneration)
+          set({
+            profileLoaded: true,
+            profileError: err.message || 'Errore lettura profilo amici.',
+          });
+        }
+      );
 
-    set({
-      _unsub: () => {
-        unsubFriendships();
-        unsubProfile();
-      },
+      set({
+        _unsub: () => {
+          unsubFriendships();
+          unsubProfile();
+        },
+      });
     });
   },
 
   stopListening: () => {
+    friendsSessionId++;
+    pendingFriendsAttachUid = null;
     const prev = get()._unsub;
     if (prev) prev();
     inFlightBundleLoads.clear();
@@ -194,24 +210,26 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   ensureProfile: async (uid, displayName) => {
+    const sessionId = friendsSessionId;
     const profile = await ensureUserFriendProfile(uid, displayName);
-    if (get().listeningUid === uid) {
+    if (friendsSessionId === sessionId && get().listeningUid === uid) {
       set({ myProfile: profile, profileLoaded: true, profileError: null });
     }
     return profile;
   },
 
   regenerateCode: async (uid) => {
+    const sessionId = friendsSessionId;
     return enqueueFriendsMutation(async () => {
+      if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
+        throw new Error('Sessione amici cambiata.');
+      }
       const current = get().myProfile;
       if (!current) {
         throw new Error('Profilo amici non inizializzato.');
       }
-      if (get().listeningUid !== uid) {
-        throw new Error('Sessione amici cambiata.');
-      }
       const updated = await regenerateUserFriendCode(uid, current);
-      if (get().listeningUid === uid) {
+      if (friendsSessionId === sessionId && get().listeningUid === uid) {
         set({ myProfile: updated });
       }
       return updated;
@@ -223,9 +241,10 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   sendRequest: async (params) => {
+    const sessionId = friendsSessionId;
     const startUid = get().listeningUid;
     const created = await sendFriendRequestToTarget(params);
-    if (get().listeningUid === startUid && startUid === params.myUid) {
+    if (friendsSessionId === sessionId && get().listeningUid === startUid && startUid === params.myUid) {
       set((s) => {
         const exists = s.friendships.some((f) => f.pairId === created.pairId);
         return {
@@ -239,9 +258,10 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   acceptRequest: async (friendship, myUid, myDisplayName) => {
+    const sessionId = friendsSessionId;
     const startUid = get().listeningUid;
     await acceptFriendRequest(friendship, myUid, myDisplayName);
-    if (get().listeningUid !== startUid || startUid !== myUid) return;
+    if (friendsSessionId !== sessionId || get().listeningUid !== startUid || startUid !== myUid) return;
     set((s) => ({
       friendships: s.friendships.map((f) =>
         f.pairId === friendship.pairId
@@ -252,10 +272,11 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   declineOrRemove: async (pairId) => {
+    const sessionId = friendsSessionId;
     const startUid = get().listeningUid;
     const target = get().friendships.find((f) => f.pairId === pairId);
     await deleteFriendshipDoc(pairId);
-    if (get().listeningUid !== startUid) return;
+    if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return;
     set((s) => {
       const nextBundles = { ...s.friendBundles };
       if (target && s.listeningUid) {
@@ -269,9 +290,10 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   blockUser: async (friendship, myUid) => {
+    const sessionId = friendsSessionId;
     const startUid = get().listeningUid;
     await blockFriendshipUser(friendship, myUid);
-    if (get().listeningUid !== startUid || startUid !== myUid) return;
+    if (friendsSessionId !== sessionId || get().listeningUid !== startUid || startUid !== myUid) return;
     const otherUid = getOtherFriendUid(friendship, myUid);
     set((s) => {
       const nextBundles = { ...s.friendBundles };
@@ -288,9 +310,16 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   updatePrivacy: async ({ uid, displayName, patch, collection, wishlist, decks, albums }) => {
+    const sessionId = friendsSessionId;
     // Serialize ALL profile & share writers so an in-flight syncShares can NEVER revert a privacy opt-out
     return enqueueFriendsMutation(async () => {
+      if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
+        throw new Error('Sessione amici cambiata.');
+      }
       const base = get().myProfile || (await ensureUserFriendProfile(uid, displayName));
+      if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
+        throw new Error('Sessione amici cambiata.');
+      }
       const updated = await updateFriendPrivacySettings({
         uid,
         currentProfile: base,
@@ -300,7 +329,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
         decks,
         albums,
       });
-      if (get().listeningUid === uid) {
+      if (friendsSessionId === sessionId && get().listeningUid === uid) {
         set({ myProfile: updated, profileLoaded: true, profileError: null });
       }
       return updated;
@@ -308,10 +337,11 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   },
 
   syncShares: async ({ uid, collection, wishlist, decks, albums, targets }) => {
+    const sessionId = friendsSessionId;
     // Serialize share syncs on the same queue as updatePrivacy/regenerateCode and re-read latest profile inside the lock
     return enqueueFriendsMutation(async () => {
       const profile = get().myProfile;
-      if (!profile || get().listeningUid !== uid) return;
+      if (!profile || friendsSessionId !== sessionId || get().listeningUid !== uid) return;
       const updated = await syncFriendShareSnapshots({
         uid,
         profile,
@@ -321,7 +351,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
         albums,
         targets,
       });
-      if (get().listeningUid === uid) {
+      if (friendsSessionId === sessionId && get().listeningUid === uid) {
         set((st) => ({
           myProfile: st.myProfile
             ? {
@@ -340,6 +370,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
   loadFriendBundle: async (friendUid, force = false) => {
     if (!friendUid) return null;
     const s = get();
+    const sessionId = friendsSessionId;
     const startUid = s.listeningUid;
     const existing = s.friendBundles[friendUid];
     if (!force && existing && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
@@ -349,7 +380,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     if (existingPromise) {
       if (!force) return existingPromise;
       await existingPromise.catch(() => null);
-      if (get().listeningUid !== startUid) return null;
+      if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return null;
     }
 
     set((st) => ({
@@ -359,14 +390,14 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     reqPromise = (async () => {
       try {
         const bundle = await fetchFriendBundle(friendUid, force);
-        if (get().listeningUid !== startUid) return null;
+        if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return null;
         set((st) => ({
           friendBundles: { ...st.friendBundles, [friendUid]: bundle },
           loadingBundles: { ...st.loadingBundles, [friendUid]: false },
         }));
         return bundle;
       } catch {
-        if (get().listeningUid === startUid) {
+        if (friendsSessionId === sessionId && get().listeningUid === startUid) {
           set((st) => ({
             loadingBundles: { ...st.loadingBundles, [friendUid]: false },
           }));

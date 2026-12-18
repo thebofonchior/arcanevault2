@@ -53,10 +53,10 @@ export const StackedBarChart: React.FC<{
             return (
               <div
                 key={`${d.label}-${idx}`}
-                role="button"
+                role={isMobileOrTablet ? 'button' : undefined}
                 tabIndex={0}
                 aria-label={`${d.label}: ${total}${valueSuffix}`}
-                className="flex-1 h-full flex flex-col items-center justify-end group relative mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 rounded"
+                className="flex-1 h-full flex flex-col items-center justify-end group relative mobile-tablet:cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 focus-visible:outline-offset-2 rounded"
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
                 onFocus={() => setHoverIdx(idx)}
@@ -167,10 +167,10 @@ export const MultiStackedBarChart: React.FC<{
             return (
               <div
                 key={`${d.label}-${idx}`}
-                role="button"
+                role={isMobileOrTablet ? 'button' : undefined}
                 tabIndex={0}
                 aria-label={`CMC ${d.label}: ${total}`}
-                className="flex-1 h-full flex flex-col items-center justify-end relative mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 rounded"
+                className="flex-1 h-full flex flex-col items-center justify-end relative mobile-tablet:cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 focus-visible:outline-offset-2 rounded"
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
                 onFocus={() => setHoverIdx(idx)}
@@ -268,13 +268,34 @@ export const ScatterPlotChart: React.FC<{
   for (let v = 0; v <= maxX; v += xTickStep) xTicks.push(v);
   if (xTicks[xTicks.length - 1] < maxX) xTicks.push(maxX);
 
+  const activePointSummary =
+    safeHoverIdx !== null && safePoints[safeHoverIdx]
+      ? ` — ${safePoints[safeHoverIdx].label}: ${xLabel} ${safePoints[safeHoverIdx].x}, ${yLabel} ${safePoints[safeHoverIdx].y.toFixed(1)}`
+      : '';
+
   return (
     <div className="relative w-full select-none">
       <svg
-        role="graphics-document"
-        aria-label={`Grafico a dispersione ${xLabel} vs ${yLabel}`}
+        role="img"
+        tabIndex={0}
+        aria-label={`Grafico a dispersione ${xLabel} vs ${yLabel} (${safePoints.length} punti)${activePointSummary}`}
         viewBox={`0 0 ${w} ${h}`}
-        className="w-full h-auto overflow-visible"
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={(e) => {
+          if (!safePoints.length) return;
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            setHoverIdx((cur) => (cur === null ? 0 : (cur + 1) % safePoints.length));
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            setHoverIdx((cur) =>
+              cur === null ? safePoints.length - 1 : (cur - 1 + safePoints.length) % safePoints.length
+            );
+          } else if (e.key === 'Escape') {
+            setHoverIdx(null);
+          }
+        }}
+        className="w-full h-auto overflow-visible rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 focus-visible:outline-offset-2"
       >
         {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
           const y = h - padB - frac * (h - padT - padB);
@@ -304,20 +325,9 @@ export const ScatterPlotChart: React.FC<{
           return (
             <g
               key={`${pt.label}-${i}`}
-              role="button"
-              tabIndex={0}
-              aria-label={`${pt.label}, ${xLabel} ${pt.x}, ${yLabel} ${pt.y.toFixed(1)}`}
-              className="cursor-pointer focus:outline-none"
+              className="cursor-pointer"
               onMouseEnter={() => setHoverIdx(i)}
               onMouseLeave={() => setHoverIdx(null)}
-              onFocus={() => setHoverIdx(i)}
-              onBlur={() => setHoverIdx(null)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setHoverIdx((cur) => (cur === i ? null : i));
-                }
-              }}
               onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === i ? null : i))}
             >
               {isMobileOrTablet && <circle cx={x} cy={y} r={14} fill="transparent" />}
@@ -485,10 +495,10 @@ export const DonutChart: React.FC<{
           return (
             <div
               key={`${d.label}-${idx}`}
-              role="button"
+              role={isMobileOrTablet ? 'button' : undefined}
               tabIndex={0}
               aria-label={`${d.label}: ${d.value} (${pct}%)`}
-              className={`flex items-center justify-between gap-2 px-2 py-1 mobile-tablet:py-1.5 rounded transition mobile-tablet:cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 ${
+              className={`flex items-center justify-between gap-2 px-2 py-1 mobile-tablet:py-1.5 rounded transition mobile-tablet:cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 focus-visible:outline-offset-2 ${
                 safeHoverIdx === idx ? 'bg-white/5' : ''
               }`}
               onMouseEnter={() => setHoverIdx(idx)}
@@ -600,13 +610,34 @@ export const AreaLineChart: React.FC<{
     return parts.length === 3 ? `${parts[2]}/${parts[1]}` : iso;
   };
 
+  const activeLineSummary =
+    safeHoverIdx !== null && coords[safeHoverIdx]
+      ? ` — ${coords[safeHoverIdx].label}: ${valueFormatter(coords[safeHoverIdx].value)}`
+      : '';
+
   return (
     <div className="relative w-full">
       <svg
-        role="graphics-document"
-        aria-label="Grafico andamento storico"
+        role="img"
+        tabIndex={0}
+        aria-label={`Grafico andamento storico (${coords.length} punti)${activeLineSummary}`}
         viewBox={`0 0 ${w} ${h}`}
-        className="w-full h-auto overflow-visible"
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={(e) => {
+          if (!coords.length) return;
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            setHoverIdx((cur) => (cur === null ? 0 : (cur + 1) % coords.length));
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            setHoverIdx((cur) =>
+              cur === null ? coords.length - 1 : (cur - 1 + coords.length) % coords.length
+            );
+          } else if (e.key === 'Escape') {
+            setHoverIdx(null);
+          }
+        }}
+        className="w-full h-auto overflow-visible rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 focus-visible:outline-offset-2"
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -651,20 +682,9 @@ export const AreaLineChart: React.FC<{
         {coords.map((pt, i) => (
           <g
             key={`${pt.label}-${i}`}
-            role="button"
-            tabIndex={0}
-            aria-label={`${pt.label}: ${valueFormatter(pt.value)}`}
-            className="cursor-pointer focus:outline-none"
+            className="cursor-pointer"
             onMouseEnter={() => setHoverIdx(i)}
             onMouseLeave={() => setHoverIdx(null)}
-            onFocus={() => setHoverIdx(i)}
-            onBlur={() => setHoverIdx(null)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                setHoverIdx((cur) => (cur === i ? null : i));
-              }
-            }}
             onClick={() => isMobileOrTablet && setHoverIdx((cur) => (cur === i ? null : i))}
           >
             {isMobileOrTablet && <circle cx={pt.x} cy={pt.y} r={15} fill="transparent" />}

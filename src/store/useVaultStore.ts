@@ -11,6 +11,7 @@ import {
   reconnectFirestoreNetwork,
   terminateFirestoreForCrossTabCleanup,
   updateAuthDisplayName,
+  waitForFirestoreReady,
 } from '../lib/firebase';
 import type {
   Album,
@@ -481,11 +482,24 @@ function flushPendingDemoState(onQuotaExceeded?: () => void) {
   }
 }
 
+function resetDemoPersistenceOnExit() {
+  flushPendingDemoState();
+  pendingDemoPayload = null;
+  demoQuotaWarned = false;
+}
+
 function persistDemoState(state: DemoSeedPayload, onQuotaExceeded?: () => void) {
   pendingDemoPayload = state;
   if (!demoPagehideHookAttached && typeof window !== 'undefined') {
     demoPagehideHookAttached = true;
     window.addEventListener('pagehide', () => flushPendingDemoState());
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          flushPendingDemoState();
+        }
+      });
+    }
   }
   if (demoPersistTimer !== null) {
     clearTimeout(demoPersistTimer);
@@ -494,6 +508,138 @@ function persistDemoState(state: DemoSeedPayload, onQuotaExceeded?: () => void) 
     demoPersistTimer = null;
     flushPendingDemoState(onQuotaExceeded);
   }, 400);
+}
+
+function shallowStringArrayEqual(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function shallowStringRecordEqual(
+  a?: Readonly<Record<string, string>>,
+  b?: Readonly<Record<string, string>>
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function shallowEqualFlatObject(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(recB, k) || recA[k] !== recB[k]) return false;
+  }
+  return true;
+}
+
+function stabilizeFlatArray<T extends object>(prev: T[], next: T[]): T[] {
+  if (prev === next) return prev;
+  if (prev.length !== next.length) return next;
+  for (let i = 0; i < prev.length; i++) {
+    if (!shallowEqualFlatObject(prev[i], next[i])) return next;
+  }
+  return prev;
+}
+
+function stabilizeMatchHistory(
+  prev: MatchHistoryEntry[] | undefined,
+  next: MatchHistoryEntry[] | undefined
+): MatchHistoryEntry[] | undefined {
+  if (prev === next) return prev;
+  if (!prev || !next || prev.length !== next.length) return next;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.date !== b.date ||
+      a.format !== b.format ||
+      a.winnerName !== b.winnerName ||
+      a.winnerDeckId !== b.winnerDeckId ||
+      a.winnerDeckName !== b.winnerDeckName ||
+      a.turns !== b.turns ||
+      a.durationSeconds !== b.durationSeconds ||
+      a.notes !== b.notes ||
+      a.players.length !== b.players.length
+    ) {
+      return next;
+    }
+    for (let j = 0; j < a.players.length; j++) {
+      if (!shallowEqualFlatObject(a.players[j], b.players[j])) return next;
+    }
+  }
+  return prev;
+}
+
+/**
+ * Preserves stable references for unchanged nested objects/arrays inside `UserProfileMeta` so a
+ * `valueHistory` or `updatedAt` snapshot tick does NOT trigger re-renders across subscribers of
+ * `s.meta.priceSettings`, `s.meta.albums`, `s.meta.wishlists`, `s.meta.deckFolders`, or `s.meta.matchHistory`.
+ */
+function stabilizeProfileMetaRefs(prev: UserProfileMeta, next: UserProfileMeta): UserProfileMeta {
+  const priceSettings = shallowEqualFlatObject(prev.priceSettings, next.priceSettings)
+    ? prev.priceSettings
+    : next.priceSettings;
+  const albums = stabilizeFlatArray(prev.albums, next.albums);
+  const wishlists = stabilizeFlatArray(prev.wishlists, next.wishlists);
+  const deckFolders = stabilizeFlatArray(prev.deckFolders, next.deckFolders);
+  const valueHistory = stabilizeFlatArray(prev.valueHistory, next.valueHistory);
+  const matchHistory = stabilizeMatchHistory(prev.matchHistory, next.matchHistory);
+
+  if (
+    prev.displayName === next.displayName &&
+    prev.nicknameConfirmed === next.nicknameConfirmed &&
+    prev.email === next.email &&
+    prev.albums === albums &&
+    prev.wishlists === wishlists &&
+    prev.deckFolders === deckFolders &&
+    prev.valueHistory === valueHistory &&
+    prev.matchHistory === matchHistory &&
+    prev.priceSettings === priceSettings &&
+    prev.telemetryConsent === next.telemetryConsent &&
+    prev.telemetryConsentUpdatedAt === next.telemetryConsentUpdatedAt &&
+    prev.migratedFromV1 === next.migratedFromV1 &&
+    prev.updatedAt === next.updatedAt
+  ) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    albums,
+    wishlists,
+    deckFolders,
+    valueHistory,
+    matchHistory,
+    priceSettings,
+  };
+}
+
+function mergeDistinctNotes(existingNotes?: string, incomingNotes?: string): string | undefined {
+  const a = existingNotes?.trim() || '';
+  const b = incomingNotes?.trim() || '';
+  if (!a) return b ? b.slice(0, 2000) : existingNotes;
+  if (!b || a === b) return existingNotes;
+  return `${a} | ${b}`.slice(0, 2000);
 }
 
 /** 7-field deduplication key matching v1 exactly */
@@ -694,11 +840,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
   const inFlightMoveIds = new Set<string>();
   const deckSaveLogTimestamps = new Map<string, number>();
   const deckSaveRevisions = new Map<string, number>();
+  const entityMutationRevisions = new Map<string, number>();
+  const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let activeVaultSessionId = 0;
   let activeCriticalOpsCount = 0;
   let listenersPausedForRestore = false;
+  let listenerAttachPendingUid: string | null = null;
+  let restoreRunning = false;
   let localMutationEpoch = 0;
   let snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  let snapshotSessionAtSchedule = -1;
+  let snapshotVisibilityHookAttached = false;
   let streamSyncState: Record<'meta' | 'cards' | 'wishlist' | 'decks', VaultStreamSyncInfo> = {
     meta: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
     cards: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
@@ -708,6 +860,41 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   const bumpMutationEpoch = () => {
     localMutationEpoch++;
+  };
+
+  const bumpEntityRevisions = (keys: Iterable<string>): Map<string, number> => {
+    const revs = new Map<string, number>();
+    for (const k of keys) {
+      const next = (entityMutationRevisions.get(k) || 0) + 1;
+      entityMutationRevisions.set(k, next);
+      revs.set(k, next);
+    }
+    return revs;
+  };
+
+  const filterUnchangedRevisionIds = (prefix: string, revs: Map<string, number>): Set<string> => {
+    const safeIds = new Set<string>();
+    for (const [key, rev] of revs) {
+      if (entityMutationRevisions.get(key) === rev) {
+        safeIds.add(key.slice(prefix.length));
+      }
+    }
+    return safeIds;
+  };
+
+  const clearToastTimer = (id: string) => {
+    const timer = toastTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+  };
+
+  const clearAllToastTimers = () => {
+    for (const timer of toastTimers.values()) {
+      clearTimeout(timer);
+    }
+    toastTimers.clear();
   };
 
   const cancelPendingSnapshotTimer = () => {
@@ -760,7 +947,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         // Only mark metaHydrated when doc exists or server confirmed non-existence (never from empty offline cache)
         const confirmedMeta = info === undefined || info.exists !== false || !info.fromCache;
         set((st) => ({
-          meta,
+          meta: stabilizeProfileMetaRefs(st.meta, meta),
           metaHydrated: confirmedMeta ? true : st.metaHydrated,
           ...syncPatch,
         }));
@@ -809,11 +996,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   const cleanupClientSessionCaches = () => {
     cancelPendingSnapshotTimer();
+    clearAllToastTimers();
     clearAllClientSessionStorage();
     resetTabSession();
     setTelemetryConsentRuntime(false);
     deckSaveLogTimestamps.clear();
     deckSaveRevisions.clear();
+    entityMutationRevisions.clear();
   };
 
   const trackActivity = (
@@ -880,12 +1069,28 @@ export const useVaultStore = create<VaultState>((set, get) => {
     }
   };
 
+  const flushScheduledTodaySnapshot = () => {
+    if (snapshotTimer === null) return;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
+    if (activeVaultSessionId !== snapshotSessionAtSchedule) return;
+    void bumpTodaySnapshot();
+  };
+
   const scheduleTodaySnapshot = () => {
-    const sessionAtSchedule = activeVaultSessionId;
+    snapshotSessionAtSchedule = activeVaultSessionId;
     cancelPendingSnapshotTimer();
+    if (!snapshotVisibilityHookAttached && typeof document !== 'undefined') {
+      snapshotVisibilityHookAttached = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          flushScheduledTodaySnapshot();
+        }
+      });
+    }
     snapshotTimer = setTimeout(() => {
       snapshotTimer = null;
-      if (activeVaultSessionId !== sessionAtSchedule) return;
+      if (activeVaultSessionId !== snapshotSessionAtSchedule) return;
       void bumpTodaySnapshot();
     }, 1500);
   };
@@ -915,17 +1120,30 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     addToast: (message, type = 'info') => {
       const id = generateId('toast');
-      set((s) => ({ toasts: [...s.toasts.slice(-4), { id, message, type }] }));
-      setTimeout(() => {
+      set((s) => {
+        if (s.toasts.length >= 5) {
+          for (const evicted of s.toasts.slice(0, s.toasts.length - 4)) {
+            clearToastTimer(evicted.id);
+          }
+        }
+        return { toasts: [...s.toasts.slice(-4), { id, message, type }] };
+      });
+      const timer = setTimeout(() => {
+        toastTimers.delete(id);
         set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
       }, 4200);
+      toastTimers.set(id, timer);
     },
 
-    removeToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+    removeToast: (id) => {
+      clearToastTimer(id);
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    },
 
     setAuthRedirectError: (msg) => set({ authRedirectError: msg }),
 
     detachVaultListeners: () => {
+      listenerAttachPendingUid = null;
       const prevUnsub = get()._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       if (get()._unsubscribeVault !== null) {
@@ -935,7 +1153,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     detachForCrossTabAccountDeletion: (uid) => {
       const cur = get();
-      if (uid && cur.user && cur.user.uid !== uid) return;
+      // Guard unauthenticated tabs (e.g. viewing /share/:shareId) and different-account/demo tabs from terminating db
+      if (uid && cur.user?.uid !== uid) return;
+      listenerAttachPendingUid = null;
       const prevUnsub = cur._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       activeVaultSessionId++;
@@ -961,6 +1181,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         collection: [],
         wishlist: [],
         decks: [],
+        toasts: [],
         _unsubscribeVault: null,
       });
     },
@@ -969,13 +1190,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevState = get();
       const prevUid = prevState.user?.uid ?? null;
 
-      // Same authenticated UID refreshed in place (e.g. after email verification reload or while restore pauses listeners):
+      // Same authenticated UID refreshed in place (e.g. after email verification reload or while restore/attach is pending):
       // update user + bump authRefreshNonce WITHOUT tearing down & re-reading all 4 Firestore collections!
       if (
         user &&
         prevUid === user.uid &&
         !prevState.isDemo &&
-        (prevState._unsubscribeVault !== null || listenersPausedForRestore)
+        (prevState._unsubscribeVault !== null ||
+          listenersPausedForRestore ||
+          listenerAttachPendingUid === user.uid)
       ) {
         set((st) => ({
           authReady: true,
@@ -988,6 +1211,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const prevUnsub = prevState._unsubscribeVault;
       if (prevUnsub) prevUnsub();
+      listenerAttachPendingUid = null;
       const sessionId = ++activeVaultSessionId;
       resetStreamSyncState();
 
@@ -1019,6 +1243,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           collection: [],
           wishlist: [],
           decks: [],
+          toasts: [],
           _unsubscribeVault: null,
         }));
         return;
@@ -1055,21 +1280,25 @@ export const useVaultStore = create<VaultState>((set, get) => {
               collection: [],
               wishlist: [],
               decks: [],
+              toasts: [],
             }
           : {}),
       }));
 
-      // Await any in-flight or required IndexedDB scrub BEFORE attaching listeners on the fresh Firestore handle
-      if (needsCacheScrub) {
-        void clearFirestoreLocalCacheBestEffort().finally(() => {
-          if (activeVaultSessionId !== sessionId || get().user?.uid !== user.uid || get().isDemo) {
-            return;
-          }
-          attachVaultListeners(user.uid, fallbackName, fallbackEmail, sessionId);
-        });
-      } else {
+      // ALWAYS wait for any in-flight Firestore terminate/cache-scrub lifecycle transition (even when
+      // prevUid === null after a quick sign-out -> sign-in!) BEFORE attaching listeners on the live db handle.
+      listenerAttachPendingUid = user.uid;
+      const readyPromise = needsCacheScrub
+        ? clearFirestoreLocalCacheBestEffort()
+        : waitForFirestoreReady();
+      void readyPromise.finally(() => {
+        if (activeVaultSessionId !== sessionId || get().user?.uid !== user.uid || get().isDemo) {
+          if (listenerAttachPendingUid === user.uid) listenerAttachPendingUid = null;
+          return;
+        }
+        listenerAttachPendingUid = null;
         attachVaultListeners(user.uid, fallbackName, fallbackEmail, sessionId);
-      }
+      });
     },
 
     forceCloudSync: async (options = {}) => {
@@ -1123,8 +1352,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             wishlist: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
             decks: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
           };
-          set({
-            meta: fresh.meta,
+          set((st) => ({
+            meta: stabilizeProfileMetaRefs(st.meta, fresh.meta),
             metaHydrated: true,
             collection: fresh.collection,
             wishlist: fresh.wishlist,
@@ -1134,7 +1363,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             syncHasPendingWrites: false,
             lastServerSyncAt: Date.now(),
             syncError: null,
-          });
+          }));
         } else {
           const derived = deriveVaultSyncState(streamSyncState);
           set({
@@ -1183,10 +1412,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     enterDemoMode: () => {
+      listenerAttachPendingUid = null;
       const prevUnsub = get()._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       activeVaultSessionId++;
       resetStreamSyncState();
+      entityMutationRevisions.clear();
+      deckSaveRevisions.clear();
       useFriendsStore.getState().reset();
       const demo = loadDemoState();
       set({
@@ -1213,7 +1445,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     exitDemoMode: () => {
-      flushPendingDemoState();
+      resetDemoPersistenceOnExit();
+      listenerAttachPendingUid = null;
       activeVaultSessionId++;
       resetStreamSyncState();
       cleanupClientSessionCaches();
@@ -1232,6 +1465,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         collection: [],
         wishlist: [],
         decks: [],
+        toasts: [],
         meta: DEFAULT_PROFILE_META(),
       });
     },
@@ -1274,9 +1508,6 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
 
         // Merge ONLY price/Scryfall metadata fields onto latest records so concurrent user edits are preserved
-        const sameJson = (a: unknown, b: unknown) =>
-          a === b || JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-
         const prevCollection = latest.collection;
         const prevWishlist = latest.wishlist;
         const prevDecks = latest.decks;
@@ -1339,9 +1570,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             candidate.initialPrice !== cur.initialPrice ||
             candidate.previousPriceEur !== cur.previousPriceEur ||
             (!cur.pricesSnapshot && Boolean(candidate.pricesSnapshot)) ||
-            !sameJson(candidate.colors, cur.colors) ||
-            !sameJson(candidate.colorIdentity, cur.colorIdentity) ||
-            !sameJson(candidate.legalities, cur.legalities);
+            !shallowStringArrayEqual(candidate.colors, cur.colors) ||
+            !shallowStringArrayEqual(candidate.colorIdentity, cur.colorIdentity) ||
+            !shallowStringRecordEqual(candidate.legalities, cur.legalities);
           if (!modified) return cur;
           const next = { ...candidate, updatedAt: Date.now() };
           changedCards.push(next);
@@ -1401,9 +1632,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             effectiveWishPriceChanged ||
             candidate.initialPrice !== cur.initialPrice ||
             (!cur.pricesSnapshot && Boolean(candidate.pricesSnapshot)) ||
-            !sameJson(candidate.colors, cur.colors) ||
-            !sameJson(candidate.colorIdentity, cur.colorIdentity) ||
-            !sameJson(candidate.legalities, cur.legalities);
+            !shallowStringArrayEqual(candidate.colors, cur.colors) ||
+            !shallowStringArrayEqual(candidate.colorIdentity, cur.colorIdentity) ||
+            !shallowStringRecordEqual(candidate.legalities, cur.legalities);
           if (!modified) return cur;
           changedWishlist.push(candidate);
           return candidate;
@@ -1479,10 +1710,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
             candidate.edhrecRank !== curCard.edhrecRank ||
             candidate.reserved !== curCard.reserved ||
             candidate.layout !== curCard.layout ||
-            !sameJson(candidate.colors, curCard.colors) ||
-            !sameJson(candidate.colorIdentity, curCard.colorIdentity) ||
-            !sameJson(candidate.producedMana, curCard.producedMana) ||
-            !sameJson(candidate.legalities, curCard.legalities);
+            !shallowStringArrayEqual(candidate.colors, curCard.colors) ||
+            !shallowStringArrayEqual(candidate.colorIdentity, curCard.colorIdentity) ||
+            !shallowStringArrayEqual(candidate.producedMana, curCard.producedMana) ||
+            !shallowStringRecordEqual(candidate.legalities, curCard.legalities);
           return modified ? candidate : curCard;
         };
 
@@ -1521,6 +1752,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
         });
 
         bumpMutationEpoch();
+        const cardRevs = bumpEntityRevisions(changedCards.map((c) => `card:${c.id}`));
+        const wishRevs = bumpEntityRevisions(changedWishlist.map((w) => `wish:${w.id}`));
+        const deckRevs = new Map<string, number>();
+        for (const d of changedDecks) {
+          const nextRev = (deckSaveRevisions.get(d.id) || 0) + 1;
+          deckSaveRevisions.set(d.id, nextRev);
+          deckRevs.set(d.id, nextRev);
+        }
         set({
           collection: mergedCollection,
           wishlist: mergedWishlist,
@@ -1540,10 +1779,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
             if (changedDecks.length) await upsertDecksBatch(latest.user.uid, changedDecks);
           } catch (writeErr) {
             if (activeVaultSessionId === sessionId) {
+              const cardRollbackIds = filterUnchangedRevisionIds('card:', cardRevs);
+              const wishRollbackIds = filterUnchangedRevisionIds('wish:', wishRevs);
+              const deckRollbackIds = new Set<string>();
+              for (const [id, rev] of deckRevs) {
+                if (deckSaveRevisions.get(id) === rev) deckRollbackIds.add(id);
+              }
               set((st) => ({
-                collection: rollbackByIds(st.collection, new Set(changedCards.map((c) => c.id)), prevCollection),
-                wishlist: rollbackByIds(st.wishlist, new Set(changedWishlist.map((w) => w.id)), prevWishlist),
-                decks: rollbackByIds(st.decks, new Set(changedDecks.map((d) => d.id)), prevDecks),
+                collection: cardRollbackIds.size
+                  ? rollbackByIds(st.collection, cardRollbackIds, prevCollection)
+                  : st.collection,
+                wishlist: wishRollbackIds.size
+                  ? rollbackByIds(st.wishlist, wishRollbackIds, prevWishlist)
+                  : st.wishlist,
+                decks: deckRollbackIds.size
+                  ? rollbackByIds(st.decks, deckRollbackIds, prevDecks)
+                  : st.decks,
               }));
             }
             throw writeErr;
@@ -1622,18 +1873,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
     addCard: async (raw) => {
       const s = get();
       const prevCollection = s.collection;
+      const now = Date.now();
       const safeQty = Math.max(1, Math.min(9999, Math.round(Number(raw.qty) || 1)));
-      const incoming = sanitizeCardForFirestore({
-        ...raw,
-        id: raw.id ? sanitizeFirestoreDocId(raw.id, 'card') : generateId('card'),
-        qty: safeQty,
-        setCode: (raw.setCode || '???').toUpperCase(),
-        language: raw.language || 'IT',
-        initialPrice: raw.initialPrice ?? raw.priceEur,
-        addedAt: Date.now(),
-        updatedAt: Date.now(),
+      const normalizedSetCode = (raw.setCode || '???').toUpperCase();
+      const normalizedLang = (raw.language || 'IT').toUpperCase();
+      const key = getCardDedupKey({
+        name: raw.name,
+        setCode: normalizedSetCode,
+        collectorNumber: raw.collectorNumber,
+        foil: Boolean(raw.foil),
+        condition: raw.condition || 'NM',
+        language: normalizedLang,
+        albumId: raw.albumId || 'album_main',
       });
-      const key = getCardDedupKey(incoming);
       const existing = s.collection.find((c) => getCardDedupKey(c) === key);
 
       let target: CardRecord;
@@ -1641,46 +1893,59 @@ export const useVaultStore = create<VaultState>((set, get) => {
         target = sanitizeCardForFirestore({
           ...existing,
           qty: Math.min(9999, existing.qty + safeQty),
-          priceEur: incoming.priceEur > 0 ? incoming.priceEur : existing.priceEur,
-          pricesSnapshot: incoming.pricesSnapshot || existing.pricesSnapshot,
-          scryfallId: existing.scryfallId || incoming.scryfallId,
-          oracleId: existing.oracleId || incoming.oracleId,
-          printedName: existing.printedName || incoming.printedName,
-          setName: existing.setName || incoming.setName,
-          rarity: existing.rarity || incoming.rarity,
-          typeLine: existing.typeLine || incoming.typeLine,
-          manaCost: existing.manaCost || incoming.manaCost,
-          cmc: existing.cmc !== undefined && existing.cmc > 0 ? existing.cmc : (incoming.cmc ?? existing.cmc),
-          colors: existing.colors?.length ? existing.colors : incoming.colors,
-          colorIdentity: existing.colorIdentity?.length ? existing.colorIdentity : incoming.colorIdentity,
-          oracleText: existing.oracleText || incoming.oracleText,
-          legalities: existing.legalities || incoming.legalities,
-          cardmarketUrl: existing.cardmarketUrl || incoming.cardmarketUrl,
-          edhrecUrl: existing.edhrecUrl || incoming.edhrecUrl,
-          image: incoming.image || existing.image,
-          imageBack: incoming.imageBack || existing.imageBack,
-          tags: Array.from(new Set([...(existing.tags || []), ...(incoming.tags || [])])).slice(0, 50),
-          updatedAt: Date.now(),
+          priceEur: raw.priceEur > 0 ? raw.priceEur : existing.priceEur,
+          pricesSnapshot: raw.pricesSnapshot || existing.pricesSnapshot,
+          scryfallId: existing.scryfallId || raw.scryfallId,
+          oracleId: existing.oracleId || raw.oracleId,
+          printedName: existing.printedName || raw.printedName,
+          setName: existing.setName || raw.setName,
+          rarity: existing.rarity || raw.rarity,
+          typeLine: existing.typeLine || raw.typeLine,
+          manaCost: existing.manaCost || raw.manaCost,
+          cmc: existing.cmc !== undefined && existing.cmc > 0 ? existing.cmc : (raw.cmc ?? existing.cmc),
+          colors: existing.colors?.length ? existing.colors : raw.colors,
+          colorIdentity: existing.colorIdentity?.length ? existing.colorIdentity : raw.colorIdentity,
+          oracleText: existing.oracleText || raw.oracleText,
+          legalities: existing.legalities || raw.legalities,
+          cardmarketUrl: existing.cardmarketUrl || raw.cardmarketUrl,
+          edhrecUrl: existing.edhrecUrl || raw.edhrecUrl,
+          image: raw.image || existing.image,
+          imageBack: raw.imageBack || existing.imageBack,
+          tags: Array.from(new Set([...(existing.tags || []), ...(raw.tags || [])])).slice(0, 50),
+          updatedAt: now,
         });
         set((st) => ({
           collection: st.collection.map((c) => (c.id === existing.id ? target : c)),
         }));
       } else {
-        target = incoming;
+        target = sanitizeCardForFirestore({
+          ...raw,
+          id: raw.id ? sanitizeFirestoreDocId(raw.id, 'card') : generateId('card'),
+          qty: safeQty,
+          setCode: normalizedSetCode,
+          language: normalizedLang,
+          initialPrice: raw.initialPrice ?? raw.priceEur,
+          addedAt: now,
+          updatedAt: now,
+        });
         set((st) => ({ collection: [target, ...st.collection] }));
       }
 
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions([`card:${target.id}`]);
       const sessionId = activeVaultSessionId;
       if (s.user) {
         try {
-          await upsertCard(s.user.uid, target);
+          await upsertCard(s.user.uid, target, { alreadySanitized: true });
         } catch (err) {
           console.error('[ArcaneVault Cloud Write Error: addCard]', err);
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, new Set([target.id]), prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
@@ -1700,6 +1965,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     addCardsBulk: async (cards) => {
       const s = get();
       if (!cards.length) return;
+      const now = Date.now();
       const prevCollection = s.collection;
       // Preserve ALL pre-existing cards (even if two share a dedup key) without ever dropping duplicates
       const nextCollection = [...s.collection];
@@ -1715,55 +1981,61 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       for (const incoming of cards) {
         const safeQty = Math.max(1, Math.min(9999, Math.round(Number(incoming.qty) || 1)));
-        const normalized = sanitizeCardForFirestore({
-          ...incoming,
-          qty: safeQty,
-          setCode: (incoming.setCode || '???').toUpperCase(),
-          language: incoming.language || 'IT',
-          initialPrice: incoming.initialPrice ?? incoming.priceEur,
+        const normalizedSetCode = (incoming.setCode || '???').toUpperCase();
+        const normalizedLang = (incoming.language || 'IT').toUpperCase();
+        const key = getCardDedupKey({
+          name: incoming.name,
+          setCode: normalizedSetCode,
+          collectorNumber: incoming.collectorNumber,
+          foil: Boolean(incoming.foil),
+          condition: incoming.condition || 'NM',
+          language: normalizedLang,
+          albumId: incoming.albumId || 'album_main',
         });
-        const key = getCardDedupKey(normalized);
         const existingIdx = firstIndexByKey.get(key);
         if (existingIdx !== undefined) {
           const prev = nextCollection[existingIdx];
           const merged = sanitizeCardForFirestore({
             ...prev,
             qty: Math.min(9999, prev.qty + safeQty),
-            priceEur: normalized.priceEur > 0 ? normalized.priceEur : prev.priceEur,
-            pricesSnapshot: normalized.pricesSnapshot || prev.pricesSnapshot,
-            scryfallId: prev.scryfallId || normalized.scryfallId,
-            oracleId: prev.oracleId || normalized.oracleId,
-            printedName: prev.printedName || normalized.printedName,
-            setName: prev.setName || normalized.setName,
-            rarity: prev.rarity || normalized.rarity,
-            typeLine: prev.typeLine || normalized.typeLine,
-            manaCost: prev.manaCost || normalized.manaCost,
-            cmc: prev.cmc !== undefined && prev.cmc > 0 ? prev.cmc : (normalized.cmc ?? prev.cmc),
-            colors: prev.colors?.length ? prev.colors : normalized.colors,
-            colorIdentity: prev.colorIdentity?.length ? prev.colorIdentity : normalized.colorIdentity,
-            oracleText: prev.oracleText || normalized.oracleText,
-            legalities: prev.legalities || normalized.legalities,
-            cardmarketUrl: prev.cardmarketUrl || normalized.cardmarketUrl,
-            edhrecUrl: prev.edhrecUrl || normalized.edhrecUrl,
-            image: normalized.image || prev.image,
-            imageBack: normalized.imageBack || prev.imageBack,
-            tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])).slice(0, 50),
-            notes: prev.notes || normalized.notes,
-            updatedAt: Date.now(),
+            priceEur: incoming.priceEur > 0 ? incoming.priceEur : prev.priceEur,
+            pricesSnapshot: incoming.pricesSnapshot || prev.pricesSnapshot,
+            scryfallId: prev.scryfallId || incoming.scryfallId,
+            oracleId: prev.oracleId || incoming.oracleId,
+            printedName: prev.printedName || incoming.printedName,
+            setName: prev.setName || incoming.setName,
+            rarity: prev.rarity || incoming.rarity,
+            typeLine: prev.typeLine || incoming.typeLine,
+            manaCost: prev.manaCost || incoming.manaCost,
+            cmc: prev.cmc !== undefined && prev.cmc > 0 ? prev.cmc : (incoming.cmc ?? prev.cmc),
+            colors: prev.colors?.length ? prev.colors : incoming.colors,
+            colorIdentity: prev.colorIdentity?.length ? prev.colorIdentity : incoming.colorIdentity,
+            oracleText: prev.oracleText || incoming.oracleText,
+            legalities: prev.legalities || incoming.legalities,
+            cardmarketUrl: prev.cardmarketUrl || incoming.cardmarketUrl,
+            edhrecUrl: prev.edhrecUrl || incoming.edhrecUrl,
+            image: incoming.image || prev.image,
+            imageBack: incoming.imageBack || prev.imageBack,
+            tags: Array.from(new Set([...(prev.tags || []), ...(incoming.tags || [])])).slice(0, 50),
+            notes: prev.notes || incoming.notes,
+            updatedAt: now,
           });
           nextCollection[existingIdx] = merged;
           changedById.set(merged.id, merged);
         } else {
-          const candidateId = normalized.id ? sanitizeFirestoreDocId(normalized.id, 'card') : '';
+          const candidateId = incoming.id ? sanitizeFirestoreDocId(incoming.id, 'card') : '';
           const freshId =
             candidateId && !existingIds.has(candidateId) ? candidateId : generateId('card');
           existingIds.add(freshId);
           const fresh = sanitizeCardForFirestore({
-            ...normalized,
+            ...incoming,
             id: freshId,
             qty: safeQty,
-            addedAt: normalized.addedAt || Date.now(),
-            updatedAt: Date.now(),
+            setCode: normalizedSetCode,
+            language: normalizedLang,
+            initialPrice: incoming.initialPrice ?? incoming.priceEur,
+            addedAt: incoming.addedAt || now,
+            updatedAt: now,
           });
           firstIndexByKey.set(key, nextCollection.length);
           nextCollection.push(fresh);
@@ -1773,17 +2045,23 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const affectedIds = new Set(changedById.keys());
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(affectedIds, (id) => `card:${id}`));
       const sessionId = activeVaultSessionId;
       set({ collection: nextCollection });
       if (s.user) {
         try {
-          await upsertCardsBatch(s.user.uid, Array.from(changedById.values()));
+          await upsertCardsBatch(s.user.uid, Array.from(changedById.values()), undefined, {
+            alreadySanitized: true,
+          });
         } catch (err) {
           console.error('[ArcaneVault Cloud Write Error: addCardsBulk]', err);
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, affectedIds, prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
@@ -1804,18 +2082,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevCollection = s.collection;
       const updated = sanitizeCardForFirestore({ ...card, updatedAt: Date.now() });
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions([`card:${updated.id}`]);
       const sessionId = activeVaultSessionId;
       set((st) => ({
         collection: st.collection.map((c) => (c.id === updated.id ? updated : c)),
       }));
       if (s.user) {
         try {
-          await upsertCard(s.user.uid, updated);
+          await upsertCard(s.user.uid, updated, { alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, new Set([updated.id]), prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast('Errore aggiornamento carta su Cloud.', 'error');
           throw err;
@@ -1838,6 +2120,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevCollection = s.collection;
       const idSet = new Set(cardIds);
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(idSet, (id) => `card:${id}`));
       const sessionId = activeVaultSessionId;
       set((st) => ({ collection: st.collection.filter((c) => !idSet.has(c.id)) }));
       if (s.user) {
@@ -1845,9 +2128,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
           await deleteCardsBatch(s.user.uid, cardIds);
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, idSet, prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast('Errore eliminazione carte su Cloud.', 'error');
           throw err;
@@ -1877,16 +2163,20 @@ export const useVaultStore = create<VaultState>((set, get) => {
         return u;
       });
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(changed.map((c) => `card:${c.id}`));
       const sessionId = activeVaultSessionId;
       set({ collection: next });
       if (s.user && changed.length) {
         try {
-          await upsertCardsBatch(s.user.uid, changed);
+          await upsertCardsBatch(s.user.uid, changed, undefined, { alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, idSet, prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast('Errore spostamento carte su Cloud.', 'error');
           throw err;
@@ -1991,6 +2281,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const upMap = new Map(toUpsert.map((u) => [u.id, u]));
       const affectedIds = new Set([...toDelete, ...toUpsert.map((u) => u.id)]);
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(affectedIds, (id) => `card:${id}`));
       const sessionId = activeVaultSessionId;
 
       set((st) => ({
@@ -2001,16 +2292,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       if (s.user) {
         try {
-          await commitAtomicVaultOps(s.user.uid, { opGroups });
+          await commitAtomicVaultOps(s.user.uid, { opGroups, alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
             if ((err as { partialCommit?: boolean })?.partialCommit) {
               // At least one Firestore batch already committed: reconcile with authoritative server state
               void get().forceCloudSync({ silent: true });
             } else {
-              set((st) => ({
-                collection: rollbackByIds(st.collection, affectedIds, prevCollection),
-              }));
+              const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+              if (rollbackIds.size > 0) {
+                set((st) => ({
+                  collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+                }));
+              }
             }
           }
           get().addToast('Errore unione duplicati su Cloud. Riprova.', 'error');
@@ -2054,7 +2348,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (remaining <= 0) {
           deletedIdSet.add(card.id);
         } else {
-          const updated: CardRecord = { ...card, qty: remaining, updatedAt: now };
+          const updated = sanitizeCardForFirestore({ ...card, qty: remaining, updatedAt: now });
           workingCollection.push(updated);
           changedById.set(updated.id, updated);
         }
@@ -2112,6 +2406,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const affectedIds = new Set([...changedById.keys(), ...deletedIdSet]);
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(affectedIds, (id) => `card:${id}`));
       const sessionId = activeVaultSessionId;
       set({ collection: workingCollection });
       if (s.user) {
@@ -2119,14 +2414,27 @@ export const useVaultStore = create<VaultState>((set, get) => {
           await commitAtomicVaultOps(s.user.uid, {
             upsertCards: Array.from(changedById.values()),
             deleteCardIds: Array.from(deletedIdSet),
+            alreadySanitized: true,
           });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, affectedIds, prevCollection),
-            }));
+            if ((err as { partialCommit?: boolean })?.partialCommit) {
+              // Multi-batch trade partially committed: reconcile with authoritative server state
+              void get().forceCloudSync({ silent: true });
+              get().addToast(
+                'Scambio salvato solo parzialmente su Cloud: sincronizzazione automatica in corso.',
+                'warning'
+              );
+            } else {
+              const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+              if (rollbackIds.size > 0) {
+                set((st) => ({
+                  collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+                }));
+              }
+              get().addToast('Errore registrazione scambio su Cloud. Nessuna modifica salvata.', 'error');
+            }
           }
-          get().addToast('Errore registrazione scambio su Cloud. Nessuna modifica salvata.', 'error');
           throw err;
         }
       } else {
@@ -2152,6 +2460,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const safePatch = sanitizeProfileMetaPatch(patch);
       const patchedKeys = Object.keys(safePatch) as Array<keyof UserProfileMeta>;
       bumpMutationEpoch();
+      const metaRevs = bumpEntityRevisions(patchedKeys.map((k) => `meta:${k}`));
       const sessionId = activeVaultSessionId;
       const nextMeta: UserProfileMeta = {
         ...s.meta,
@@ -2164,13 +2473,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
           await saveProfileMetaPatch(s.user.uid, safePatch);
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            // Targeted rollback of only the patched keys so concurrent unrelated meta updates aren't clobbered
+            // Targeted rollback of only the patched keys whose revision hasn't been superseded by a newer write
             set((st) => {
               const reverted = { ...st.meta };
+              let anyReverted = false;
               for (const k of patchedKeys) {
-                (reverted as Record<string, unknown>)[k] = prevMeta[k];
+                if (entityMutationRevisions.get(`meta:${k}`) === metaRevs.get(`meta:${k}`)) {
+                  (reverted as Record<string, unknown>)[k] = prevMeta[k];
+                  anyReverted = true;
+                }
               }
-              return { meta: reverted };
+              return anyReverted ? { meta: reverted } : {};
             });
           }
           get().addToast('Errore salvataggio profilo su Cloud.', 'error');
@@ -2211,10 +2524,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const s = get();
       const sessionId = activeVaultSessionId;
       const next = Boolean(enabled);
-      await s.saveMeta({
-        telemetryConsent: next,
-        telemetryConsentUpdatedAt: Date.now(),
-      });
+      // On opt-out, halt all runtime presence/activity writes BEFORE persisting meta so no in-flight write races cleanup
+      if (!next) {
+        setTelemetryConsentRuntime(false);
+      }
+      try {
+        await s.saveMeta({
+          telemetryConsent: next,
+          telemetryConsentUpdatedAt: Date.now(),
+        });
+      } catch (err) {
+        if (!next && activeVaultSessionId === sessionId) {
+          setTelemetryConsentRuntime(Boolean(get().meta.telemetryConsent));
+        }
+        throw err;
+      }
       if (activeVaultSessionId !== sessionId) return;
       setTelemetryConsentRuntime(next);
       let cleanupWarning = false;
@@ -2275,8 +2599,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       setTelemetryConsentRuntime(false);
       useFriendsStore.getState().stopListening();
+      let startedDestructiveWipe = false;
       let wipedFirestoreData = false;
       try {
+        // Flip flag BEFORE the first Firestore delete so partial failure can NEVER re-attach subscribeUserVault
+        // and resurrect a blank meta/profile document!
+        startedDestructiveWipe = true;
         // Erase own diagnostic logs on Spark plan before deleting Auth user (do NOT swallow permission/network errors)
         await deleteOwnActivityLogs(uid);
         await deleteUserSocialData(uid);
@@ -2284,39 +2612,36 @@ export const useVaultStore = create<VaultState>((set, get) => {
         wipedFirestoreData = true;
         await deleteCurrentAuthUser();
       } catch (err) {
-        // Only re-attach live vault listeners if Firestore profile/vault was NOT already wiped,
-        // otherwise setAuthUser() would resurrect a blank meta/profile document!
-        if (!wipedFirestoreData && auth.currentUser) {
+        if (!startedDestructiveWipe && auth.currentUser) {
           get().setAuthUser(auth.currentUser);
           throw err;
         }
-        if (wipedFirestoreData) {
-          // Avoid Ghost Account state: Cloud data is already erased, so scrub local memory/caches
-          // and guide the user to re-authenticate and finalize Auth credential removal.
-          cleanupClientSessionCaches();
-          await clearFirestoreLocalCacheBestEffort();
-          set({
-            metaHydrated: false,
-            syncStatus: 'idle',
-            syncFromCache: false,
-            syncHasPendingWrites: false,
-            lastServerSyncAt: null,
-            meta: DEFAULT_PROFILE_META(),
-            collection: [],
-            wishlist: [],
-            decks: [],
-            _unsubscribeVault: null,
-          });
-          const code = (err as { code?: string })?.code || '';
-          const finalMsg =
-            code === 'auth/requires-recent-login'
-              ? 'Tutti i dati Cloud del tuo Vault sono già stati eliminati, ma la sessione di autenticazione è scaduta prima di rimuovere le credenziali. Ripeti subito "Elimina account" (o riesegui il login e riprova) per completare la chiusura dell’account.'
-              : 'Tutti i dati Cloud del tuo Vault sono già stati eliminati, ma la rimozione finale delle credenziali Auth non è riuscita. Ripeti "Elimina account" per completare la cancellazione.';
-          const wrapped = new Error(finalMsg) as Error & { code?: string };
-          if (code) wrapped.code = code;
-          throw wrapped;
-        }
-        throw err;
+        // Destructive wipe already started or completed: scrub local memory/caches without resurrecting meta/profile
+        // and keep `user` so the user can immediately retry "Elimina account" to finalize deletion.
+        cleanupClientSessionCaches();
+        await clearFirestoreLocalCacheBestEffort();
+        set({
+          metaHydrated: false,
+          syncStatus: 'idle',
+          syncFromCache: false,
+          syncHasPendingWrites: false,
+          lastServerSyncAt: null,
+          meta: DEFAULT_PROFILE_META(),
+          collection: [],
+          wishlist: [],
+          decks: [],
+          toasts: [],
+          _unsubscribeVault: null,
+        });
+        const code = (err as { code?: string })?.code || '';
+        const finalMsg = wipedFirestoreData
+          ? code === 'auth/requires-recent-login'
+            ? 'Tutti i dati Cloud del tuo Vault sono già stati eliminati, ma la sessione di autenticazione è scaduta prima di rimuovere le credenziali. Ripeti subito "Elimina account" (o riesegui il login e riprova) per completare la chiusura dell’account.'
+            : 'Tutti i dati Cloud del tuo Vault sono già stati eliminati, ma la rimozione finale delle credenziali Auth non è riuscita. Ripeti "Elimina account" per completare la cancellazione.'
+          : 'Eliminazione dei dati Cloud interrotta prima del completamento. Verifica la connessione e ripeti subito "Elimina account" per completare la rimozione.';
+        const wrapped = new Error(finalMsg) as Error & { code?: string };
+        if (code) wrapped.code = code;
+        throw wrapped;
       } finally {
         activeCriticalOpsCount = Math.max(0, activeCriticalOpsCount - 1);
       }
@@ -2342,6 +2667,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         collection: [],
         wishlist: [],
         decks: [],
+        toasts: [],
         _unsubscribeVault: null,
       });
     },
@@ -2466,9 +2792,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const fallback = s.meta.wishlists.find((w) => w.id !== wishlistId) || DEFAULT_WISHLISTS[0];
       const affected = s.wishlist
         .filter((i) => i.wishlistId === wishlistId)
-        .map((i) => ({ ...i, wishlistId: fallback.id }));
+        .map((i) => sanitizeWishlistForFirestore({ ...i, wishlistId: fallback.id }));
       const affectedIds = new Set(affected.map((i) => i.id));
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(affectedIds, (id) => `wish:${id}`));
       const sessionId = activeVaultSessionId;
       set((st) => ({
         wishlist: st.wishlist.map((i) =>
@@ -2477,12 +2804,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }));
       if (s.user && affected.length) {
         try {
-          await upsertWishlistBatch(s.user.uid, affected);
+          await upsertWishlistBatch(s.user.uid, affected, undefined, { alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              wishlist: rollbackByIds(st.wishlist, affectedIds, prevWishlist),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
           }
           get().addToast('Errore spostamento carte della wishlist su Cloud.', 'error');
           throw err;
@@ -2667,15 +2997,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions([`wish:${target.id}`]);
       const sessionId = activeVaultSessionId;
       if (s.user) {
         try {
-          await upsertWishlistItem(s.user.uid, target);
+          await upsertWishlistItem(s.user.uid, target, { alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              wishlist: rollbackByIds(st.wishlist, new Set([target.id]), prevWishlist),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
           }
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
@@ -2693,12 +3027,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
     addWishlistBulk: async (items) => {
       const s = get();
       if (!items.length) return;
+      const now = Date.now();
       const prevWishlist = s.wishlist;
       const nextWishlist = [...s.wishlist];
       const existingIds = new Set(nextWishlist.map((w) => w.id));
       const firstIndexByKey = new Map<string, number>();
-      const makeKey = (w: WishlistRecord) =>
-        `${w.wishlistId}|${normalizeCardName(w.name)}|${(w.setCode || '').toUpperCase()}|${(w.collectorNumber || '').trim().toLowerCase()}|${w.foil ? 1 : 0}|${w.condition || 'NM'}|${(w.language || 'IT').toUpperCase()}`;
+      const makeKey = (w: Pick<WishlistRecord, 'wishlistId' | 'name' | 'setCode' | 'collectorNumber' | 'foil' | 'condition' | 'language'>) =>
+        `${w.wishlistId || 'wish_main'}|${normalizeCardName(w.name)}|${(w.setCode || '').toUpperCase()}|${(w.collectorNumber || '').trim().toLowerCase()}|${w.foil ? 1 : 0}|${w.condition || 'NM'}|${(w.language || 'IT').toUpperCase()}`;
       for (let i = 0; i < nextWishlist.length; i++) {
         const k = makeKey(nextWishlist[i]);
         if (!firstIndexByKey.has(k)) firstIndexByKey.set(k, i);
@@ -2706,29 +3041,28 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const changedById = new Map<string, WishlistRecord>();
       for (const inc of items) {
         const safeQty = Math.max(1, Math.min(9999, Math.round(Number(inc.qty) || 1)));
-        const normalized = sanitizeWishlistForFirestore({ ...inc, qty: safeQty });
-        const k = makeKey(normalized);
+        const k = makeKey(inc);
         const existingIdx = firstIndexByKey.get(k);
         if (existingIdx !== undefined) {
           const prev = nextWishlist[existingIdx];
           const merged = sanitizeWishlistForFirestore({
             ...prev,
             qty: Math.min(9999, (prev.qty || 1) + safeQty),
-            priceEur: normalized.priceEur > 0 ? normalized.priceEur : prev.priceEur,
-            tags: Array.from(new Set([...(prev.tags || []), ...(normalized.tags || [])])).slice(0, 50),
-            notes: prev.notes || normalized.notes,
+            priceEur: inc.priceEur > 0 ? inc.priceEur : prev.priceEur,
+            tags: Array.from(new Set([...(prev.tags || []), ...(inc.tags || [])])).slice(0, 50),
+            notes: mergeDistinctNotes(prev.notes, inc.notes),
           });
           nextWishlist[existingIdx] = merged;
           changedById.set(merged.id, merged);
         } else {
-          const candidateId = normalized.id ? sanitizeFirestoreDocId(normalized.id, 'wish') : '';
+          const candidateId = inc.id ? sanitizeFirestoreDocId(inc.id, 'wish') : '';
           const freshId = candidateId && !existingIds.has(candidateId) ? candidateId : generateId('wish');
           existingIds.add(freshId);
           const fresh = sanitizeWishlistForFirestore({
-            ...normalized,
+            ...inc,
             id: freshId,
             qty: safeQty,
-            addedAt: normalized.addedAt || Date.now(),
+            addedAt: inc.addedAt || now,
           });
           firstIndexByKey.set(k, nextWishlist.length);
           nextWishlist.push(fresh);
@@ -2737,16 +3071,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const affectedIds = new Set(changedById.keys());
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(affectedIds, (id) => `wish:${id}`));
       const sessionId = activeVaultSessionId;
       set({ wishlist: nextWishlist });
       if (s.user) {
         try {
-          await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()));
+          await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()), undefined, {
+            alreadySanitized: true,
+          });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              wishlist: rollbackByIds(st.wishlist, affectedIds, prevWishlist),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
           }
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
@@ -2761,18 +3101,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevWishlist = s.wishlist;
       const safeItem = sanitizeWishlistForFirestore(item);
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions([`wish:${safeItem.id}`]);
       const sessionId = activeVaultSessionId;
       set((st) => ({
         wishlist: st.wishlist.map((w) => (w.id === safeItem.id ? safeItem : w)),
       }));
       if (s.user) {
         try {
-          await upsertWishlistItem(s.user.uid, safeItem);
+          await upsertWishlistItem(s.user.uid, safeItem, { alreadySanitized: true });
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              wishlist: rollbackByIds(st.wishlist, new Set([safeItem.id]), prevWishlist),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
           }
           get().addToast('Errore aggiornamento wishlist su Cloud.', 'error');
           throw err;
@@ -2786,6 +3130,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const s = get();
       const prevWishlist = s.wishlist;
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions([`wish:${itemId}`]);
       const sessionId = activeVaultSessionId;
       set((st) => ({ wishlist: st.wishlist.filter((w) => w.id !== itemId) }));
       if (s.user) {
@@ -2793,9 +3138,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
           await deleteWishlistItem(s.user.uid, itemId);
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              wishlist: rollbackByIds(st.wishlist, new Set([itemId]), prevWishlist),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
           }
           get().addToast('Errore eliminazione carta dalla wishlist.', 'error');
           throw err;
@@ -2854,7 +3202,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const key = getCardDedupKey(incoming);
         const existing = s.collection.find((c) => getCardDedupKey(c) === key);
         const target: CardRecord = existing
-          ? {
+          ? sanitizeCardForFirestore({
               ...existing,
               qty: Math.min(9999, existing.qty + safeQty),
               priceEur: incoming.priceEur > 0 ? incoming.priceEur : existing.priceEur,
@@ -2862,12 +3210,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
               scryfallId: existing.scryfallId || incoming.scryfallId,
               image: incoming.image || existing.image,
               imageBack: incoming.imageBack || existing.imageBack,
-              tags: Array.from(new Set([...(existing.tags || []), ...(incoming.tags || [])])),
+              tags: Array.from(new Set([...(existing.tags || []), ...(incoming.tags || [])])).slice(0, 50),
+              notes: mergeDistinctNotes(existing.notes, incoming.notes),
               updatedAt: now,
-            }
-          : incoming;
+            })
+          : sanitizeCardForFirestore(incoming);
 
         bumpMutationEpoch();
+        const cardRevs = bumpEntityRevisions([`card:${target.id}`]);
+        const wishRevs = bumpEntityRevisions([`wish:${itemId}`]);
         const sessionId = activeVaultSessionId;
         set((st) => ({
           collection: existing
@@ -2881,12 +3232,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
             await commitAtomicVaultOps(s.user.uid, {
               upsertCards: [target],
               deleteWishlistIds: [itemId],
+              alreadySanitized: true,
             });
           } catch (err) {
             if (activeVaultSessionId === sessionId) {
+              const cardRollbackIds = filterUnchangedRevisionIds('card:', cardRevs);
+              const wishRollbackIds = filterUnchangedRevisionIds('wish:', wishRevs);
               set((st) => ({
-                collection: rollbackByIds(st.collection, new Set([target.id]), prevCollection),
-                wishlist: rollbackByIds(st.wishlist, new Set([itemId]), prevWishlist),
+                collection: cardRollbackIds.size
+                  ? rollbackByIds(st.collection, cardRollbackIds, prevCollection)
+                  : st.collection,
+                wishlist: wishRollbackIds.size
+                  ? rollbackByIds(st.wishlist, wishRollbackIds, prevWishlist)
+                  : st.wishlist,
               }));
             }
             get().addToast('Errore spostamento carta in Collezione. Riprova.', 'error');
@@ -2935,14 +3293,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
             (w.language || 'IT').toUpperCase() === lang
         );
         const target: WishlistRecord = existing
-          ? {
+          ? sanitizeWishlistForFirestore({
               ...existing,
               qty: Math.min(9999, (existing.qty || 1) + safeQty),
               priceEur: c.priceEur > 0 ? c.priceEur : existing.priceEur,
               pricesSnapshot: c.pricesSnapshot || existing.pricesSnapshot,
+              scryfallId: existing.scryfallId || c.scryfallId,
               image: c.image || existing.image,
-            }
-          : {
+              imageBack: c.imageBack || existing.imageBack,
+              tags: Array.from(new Set([...(existing.tags || []), ...(c.tags || [])])).slice(0, 50),
+              notes: mergeDistinctNotes(existing.notes, c.notes),
+            })
+          : sanitizeWishlistForFirestore({
               id: generateId('wish'),
               scryfallId: c.scryfallId,
               name: c.name,
@@ -2974,9 +3336,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
               wishlistId: wlId,
               priority: 'media',
               addedAt: now,
-            };
+            });
 
         bumpMutationEpoch();
+        const cardRevs = bumpEntityRevisions([`card:${cardId}`]);
+        const wishRevs = bumpEntityRevisions([`wish:${target.id}`]);
         const sessionId = activeVaultSessionId;
         set((st) => ({
           wishlist: existing
@@ -2990,12 +3354,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
             await commitAtomicVaultOps(s.user.uid, {
               upsertWishlist: [target],
               deleteCardIds: [cardId],
+              alreadySanitized: true,
             });
           } catch (err) {
             if (activeVaultSessionId === sessionId) {
+              const cardRollbackIds = filterUnchangedRevisionIds('card:', cardRevs);
+              const wishRollbackIds = filterUnchangedRevisionIds('wish:', wishRevs);
               set((st) => ({
-                collection: rollbackByIds(st.collection, new Set([cardId]), prevCollection),
-                wishlist: rollbackByIds(st.wishlist, new Set([target.id]), prevWishlist),
+                collection: cardRollbackIds.size
+                  ? rollbackByIds(st.collection, cardRollbackIds, prevCollection)
+                  : st.collection,
+                wishlist: wishRollbackIds.size
+                  ? rollbackByIds(st.wishlist, wishRollbackIds, prevWishlist)
+                  : st.wishlist,
               }));
             }
             get().addToast('Errore spostamento carta in Wishlist. Riprova.', 'error');
@@ -3038,7 +3409,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       set((st) => ({ decks: [deck, ...st.decks] }));
       if (s.user) {
         try {
-          await upsertDeck(s.user.uid, deck);
+          await upsertDeck(s.user.uid, deck, { alreadySanitized: true });
         } catch (err) {
           console.error('[ArcaneVault Cloud Write Error: createDeck]', err);
           if (activeVaultSessionId === sessionId) {
@@ -3075,7 +3446,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (s.user) {
         // Save private deck first so public-share constraints (e.g. >300 rows or unverified email) never block private edits
         try {
-          await upsertDeck(s.user.uid, updated);
+          await upsertDeck(s.user.uid, updated, { alreadySanitized: true });
         } catch (err) {
           console.error('[ArcaneVault Cloud Write Error: saveDeck]', err);
           if (activeVaultSessionId === sessionId && deckSaveRevisions.get(updated.id) === rev) {
@@ -3538,6 +3909,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     restoreJsonBackup: async (rawJson, onProgress) => {
+      if (restoreRunning) {
+        throw new Error('Un ripristino del backup è già in corso. Attendi il completamento.');
+      }
       onProgress?.(5, 'Validazione e normalizzazione backup...');
       const validation = validateBackupPayload(rawJson);
       if (!validation.valid) {
@@ -3567,6 +3941,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const normalized = normalizeBackupOrV1Data(rawJson, s.meta);
 
+      restoreRunning = true;
       activeCriticalOpsCount++;
       let pausedListenersForRestore = false;
       const fallbackName = s.user?.displayName || s.user?.email?.split('@')[0] || 'Collezionista';
@@ -3584,14 +3959,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
         };
 
         if (s.user) {
-          // If decks stream has not finished hydrating yet, collect existing shareIds from server before overwriting
-          if (hasDecks && !streamSyncState.decks.received) {
+          // If decks stream has not confirmed from server yet (unreceived OR cache-only), discover server shareIds
+          // before overwriting so cross-device public_decks shares are never orphaned!
+          if (hasDecks && (!streamSyncState.decks.received || streamSyncState.decks.fromCache)) {
             try {
               const serverSnap = await fetchUserVaultFromServer(s.user.uid, fallbackName, fallbackEmail);
+              ensureSameSession();
               for (const d of serverSnap.decks) {
                 if (d.shareId) oldShareIdsSet.add(d.shareId);
               }
-            } catch {
+            } catch (err) {
+              if (err instanceof Error && err.message.includes('Sessione cambiata')) throw err;
               // Best-effort share cleanup discovery
             }
           }
@@ -3622,25 +4000,40 @@ export const useVaultStore = create<VaultState>((set, get) => {
           // Safe write-before-delete order: upload ONLY sections present in backup, then prune obsolete IDs in those sections only!
           if (hasCollection && normalized.cards.length) {
             reportUpload(0, `Caricamento collezione (0/${cardsTotal})...`);
-            await upsertCardsBatch(s.user.uid, normalized.cards, (done, total) => {
-              reportUpload(done, `Caricamento collezione (${done}/${total})...`);
-            });
+            await upsertCardsBatch(
+              s.user.uid,
+              normalized.cards,
+              (done, total) => {
+                reportUpload(done, `Caricamento collezione (${done}/${total})...`);
+              },
+              { alreadySanitized: true }
+            );
             ensureSameSession();
             uploadedBase += cardsTotal;
           }
           if (hasWishlist && normalized.wishlist.length) {
             reportUpload(0, `Caricamento wishlist (0/${wishTotal})...`);
-            await upsertWishlistBatch(s.user.uid, normalized.wishlist, (done, total) => {
-              reportUpload(done, `Caricamento wishlist (${done}/${total})...`);
-            });
+            await upsertWishlistBatch(
+              s.user.uid,
+              normalized.wishlist,
+              (done, total) => {
+                reportUpload(done, `Caricamento wishlist (${done}/${total})...`);
+              },
+              { alreadySanitized: true }
+            );
             ensureSameSession();
             uploadedBase += wishTotal;
           }
           if (hasDecks && normalized.decks.length) {
             reportUpload(0, `Caricamento mazzi (0/${decksTotal})...`);
-            await upsertDecksBatch(s.user.uid, normalized.decks, (done, total) => {
-              reportUpload(done, `Caricamento mazzi (${done}/${total})...`);
-            });
+            await upsertDecksBatch(
+              s.user.uid,
+              normalized.decks,
+              (done, total) => {
+                reportUpload(done, `Caricamento mazzi (${done}/${total})...`);
+              },
+              { alreadySanitized: true }
+            );
             ensureSameSession();
             uploadedBase += decksTotal;
           }
@@ -3697,6 +4090,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const cleanDecks = stripUndefined(normalized.decks);
 
         bumpMutationEpoch();
+        for (const [k, v] of entityMutationRevisions) {
+          entityMutationRevisions.set(k, v + 1);
+        }
+        for (const [k, v] of deckSaveRevisions) {
+          deckSaveRevisions.set(k, v + 1);
+        }
         set({
           ...(hasMeta ? { meta: cleanMeta } : {}),
           ...(hasCollection ? { collection: cleanCards } : {}),
@@ -3766,6 +4165,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           decks: restoredDecks,
         };
       } finally {
+        restoreRunning = false;
         activeCriticalOpsCount = Math.max(0, activeCriticalOpsCount - 1);
         if (pausedListenersForRestore) {
           listenersPausedForRestore = false;
@@ -3787,6 +4187,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevCollection = s.collection;
       const allIds = new Set(prevCollection.map((c) => c.id));
       bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(allIds, (id) => `card:${id}`));
       const sessionId = activeVaultSessionId;
       set({ collection: [] });
       if (s.user) {
@@ -3794,9 +4195,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
           await clearUserSubcollection(s.user.uid, 'cards');
         } catch (err) {
           if (activeVaultSessionId === sessionId) {
-            set((st) => ({
-              collection: rollbackByIds(st.collection, allIds, prevCollection),
-            }));
+            const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+              }));
+            }
           }
           get().addToast('Errore svuotamento collezione su Cloud.', 'error');
           throw err;

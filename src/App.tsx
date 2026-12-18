@@ -1,15 +1,29 @@
 import React, { Component, Suspense, lazy, useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
-import { onAuthStateChanged } from 'firebase/auth';
+import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { auth, reconnectFirestoreNetwork, resolveGoogleRedirectResult } from './lib/firebase';
+import {
+  auth,
+  initAppCheckIfConfigured,
+  reconnectFirestoreNetwork,
+  resolveGoogleRedirectResult,
+} from './lib/firebase';
 import { subscribeSessionEvents } from './lib/sessionCleanup';
 import { attemptSafeChunkReload, isChunkLoadError } from './lib/chunkRecovery';
 import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
 import { useVaultStore } from './store/useVaultStore';
-import { Layout } from './components/Layout';
+import { useFriendsStore } from './store/useFriendsStore';
 
+const Layout = lazy(() => import('./components/Layout').then((m) => ({ default: m.Layout })));
 const AuthGate = lazy(() => import('./components/AuthGate').then((m) => ({ default: m.AuthGate })));
+
+let googleRedirectResultPromise: ReturnType<typeof resolveGoogleRedirectResult> | null = null;
+function getGoogleRedirectResultOnce(): ReturnType<typeof resolveGoogleRedirectResult> {
+  if (!googleRedirectResultPromise) {
+    googleRedirectResultPromise = resolveGoogleRedirectResult();
+  }
+  return googleRedirectResultPromise;
+}
 
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
 const CollectionPage = lazy(() =>
@@ -74,10 +88,10 @@ const NotFoundPage: React.FC = () => (
 );
 
 class AppErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; resetKey?: string },
   { hasError: boolean; message: string }
 > {
-  constructor(props: { children: ReactNode }) {
+  constructor(props: { children: ReactNode; resetKey?: string }) {
     super(props);
     this.state = { hasError: false, message: '' };
   }
@@ -93,6 +107,12 @@ class AppErrorBoundary extends Component<
     console.error('[ArcaneVault ErrorBoundary]', error, info.componentStack);
     if (isChunkLoadError(error)) {
       attemptSafeChunkReload();
+    }
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
     }
   }
 
@@ -176,7 +196,11 @@ const ProtectedShell: React.FC = () => {
     );
   }
 
-  return <Layout />;
+  return (
+    <Suspense fallback={<PageLoader />}>
+      <Layout />
+    </Suspense>
+  );
 };
 
 const GlobalToastStack: React.FC = () => {
@@ -249,15 +273,36 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void resolveGoogleRedirectResult().then((res) => {
+    initAppCheckIfConfigured();
+    void getGoogleRedirectResultOnce().then((res) => {
       if (!active) return;
       if (res.error) {
         setAuthRedirectError(res.error);
       }
     });
+    let lastTokenClaimKey = '';
     const unsub = onAuthStateChanged(auth, (u) => {
       if (u) setAuthRedirectError(null);
+      else lastTokenClaimKey = '';
       setAuthUser(u);
+    });
+    const unsubIdToken = onIdTokenChanged(auth, (u) => {
+      if (!u) {
+        lastTokenClaimKey = '';
+        return;
+      }
+      if (typeof u.getIdTokenResult !== 'function') return;
+      void u
+        .getIdTokenResult(false)
+        .then((res) => {
+          if (!active) return;
+          const claimKey = `${u.uid}|${Boolean(u.emailVerified)}|${res.claims?.admin === true}`;
+          if (lastTokenClaimKey && claimKey !== lastTokenClaimKey) {
+            setAuthUser(u);
+          }
+          lastTokenClaimKey = claimKey;
+        })
+        .catch(() => {});
     });
     const unsubSessionEvents = subscribeSessionEvents((evt) => {
       if (evt.type === 'account-deleting' || evt.type === 'account-deleted' || evt.type === 'signed-out') {
@@ -291,6 +336,11 @@ export const App: React.FC = () => {
       } else {
         void reconnectFirestoreNetwork(false);
       }
+      const friendsSt = useFriendsStore.getState();
+      if (st.emailVerified && (friendsSt.error || friendsSt.profileError)) {
+        friendsSt.stopListening();
+        friendsSt.startListening(st.user.uid);
+      }
     };
     const onOnline = () => triggerBackgroundSyncRecovery(false, false);
     const onVisibilityChange = () => {
@@ -320,6 +370,7 @@ export const App: React.FC = () => {
     return () => {
       active = false;
       unsub();
+      unsubIdToken();
       unsubSessionEvents();
       window.removeEventListener('vite:preloadError', onVitePreloadError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
@@ -334,34 +385,43 @@ export const App: React.FC = () => {
   return (
     <AppErrorBoundary>
       <BrowserRouter>
-        <Suspense fallback={<PageLoader />}>
-          <Routes>
-            {/* Public routes (no login required) */}
-            <Route path="/share/:shareId" element={<PublicDeckSharePage />} />
-            <Route path="/privacy" element={<LegalPage initialTab="privacy" />} />
-            <Route path="/terms" element={<LegalPage initialTab="terms" />} />
-            <Route path="/legal" element={<LegalPage initialTab="legal" />} />
-
-            {/* Authenticated / Demo App */}
-            <Route element={<ProtectedShell />}>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/collection" element={<CollectionPage />} />
-              <Route path="/decks" element={<DecksPage />} />
-              <Route path="/decks/ai-builder" element={<AiDeckBuilderPage />} />
-              <Route path="/decks/:deckId" element={<DeckDetailPage />} />
-              <Route path="/search" element={<SearchPage />} />
-              <Route path="/wishlist" element={<WishlistPage />} />
-              <Route path="/companion" element={<CompanionPage />} />
-              <Route path="/friends" element={<FriendsPage />} />
-              <Route path="/stats" element={<StatsPage />} />
-              <Route path="/import-export" element={<ImportExportPage />} />
-              <Route path="/admin" element={<AdminMonitorPage />} />
-              <Route path="*" element={<NotFoundPage />} />
-            </Route>
-          </Routes>
-        </Suspense>
+        <AppRoutes />
         <GlobalToastStack />
       </BrowserRouter>
+    </AppErrorBoundary>
+  );
+};
+
+const AppRoutes: React.FC = () => {
+  const location = useLocation();
+  return (
+    <AppErrorBoundary resetKey={location.pathname}>
+      <Suspense fallback={<PageLoader />}>
+        <Routes>
+          {/* Public routes (no login required) */}
+          <Route path="/share/:shareId" element={<PublicDeckSharePage />} />
+          <Route path="/privacy" element={<LegalPage initialTab="privacy" />} />
+          <Route path="/terms" element={<LegalPage initialTab="terms" />} />
+          <Route path="/legal" element={<LegalPage initialTab="legal" />} />
+
+          {/* Authenticated / Demo App */}
+          <Route element={<ProtectedShell />}>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/collection" element={<CollectionPage />} />
+            <Route path="/decks" element={<DecksPage />} />
+            <Route path="/decks/ai-builder" element={<AiDeckBuilderPage />} />
+            <Route path="/decks/:deckId" element={<DeckDetailPage />} />
+            <Route path="/search" element={<SearchPage />} />
+            <Route path="/wishlist" element={<WishlistPage />} />
+            <Route path="/companion" element={<CompanionPage />} />
+            <Route path="/friends" element={<FriendsPage />} />
+            <Route path="/stats" element={<StatsPage />} />
+            <Route path="/import-export" element={<ImportExportPage />} />
+            <Route path="/admin" element={<AdminMonitorPage />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
+        </Routes>
+      </Suspense>
     </AppErrorBoundary>
   );
 };

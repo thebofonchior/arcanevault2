@@ -70,18 +70,18 @@ const COMBO_BRACKET_META: Record<ComboBracketInfo['code'], ComboBracketInfo> = {
     allowedLabel: 'Bracket 1–5',
     badgeLabel: 'Bracket 1–5 · Exhibition',
     description:
-      'Permessa in tutti i Bracket (1–5): combo lenta o a 3+ carte, adatta anche a tavoli Exhibition e Precon (EDHREC / Spellbook).',
+      'Permessa in tutti i Bracket (1–5): combo lenta o a 3+ carte, adatta anche a tavoli Exhibition e Battlecruiser (EDHREC / Spellbook).',
     tone: 'sky',
   },
   C: {
     code: 'C',
-    tagName: 'Core',
+    tagName: 'Battlecruiser',
     minBracket: 2,
     allowedBrackets: [2, 3, 4, 5],
     allowedLabel: 'Bracket 2–5',
-    badgeLabel: 'Bracket 2–5 · Core',
+    badgeLabel: 'Bracket 2–5 · Battlecruiser',
     description:
-      'Permessa da Bracket 2 in su (Core / Precon, Upgraded, Optimized, cEDH): sinergia o loop gestibile a ritmo classico.',
+      'Permessa da Bracket 2 in su (Battlecruiser, Clash, High-Power, Unlimited): sinergia o loop gestibile a ritmo classico.',
     tone: 'emerald',
   },
   O: {
@@ -92,18 +92,18 @@ const COMBO_BRACKET_META: Record<ComboBracketInfo['code'], ComboBracketInfo> = {
     allowedLabel: 'Bracket 2–5',
     badgeLabel: 'Bracket 2–5 · Oddball',
     description:
-      'Permessa da Bracket 2–3 in su (Core / Upgraded+): interazione atipica o situazionale, solitamente richiede setup o un terzo pezzo.',
+      'Permessa da Bracket 2–3 in su (Battlecruiser / Clash+): interazione atipica o situazionale, solitamente richiede setup o un terzo pezzo.',
     tone: 'teal',
   },
   P: {
     code: 'P',
-    tagName: 'Powerful',
+    tagName: 'Clash',
     minBracket: 3,
     allowedBrackets: [3, 4, 5],
     allowedLabel: 'Bracket 3–5',
-    badgeLabel: 'Bracket 3–5 · Powerful',
+    badgeLabel: 'Bracket 3–5 · Clash',
     description:
-      'Permessa da Bracket 3 in su (Upgraded, Optimized, cEDH): include carte Game Changer o combo a 2 carte da late-game (evitare in B1–B2).',
+      'Permessa da Bracket 3 in su (Clash, High-Power, Unlimited): combo a 3+ carte o con Game Changer (evitare in B1–B2).',
     tone: 'amber',
   },
   S: {
@@ -114,18 +114,18 @@ const COMBO_BRACKET_META: Record<ComboBracketInfo['code'], ComboBracketInfo> = {
     allowedLabel: 'Bracket 3–5',
     badgeLabel: 'Bracket 3–5 · Spicy',
     description:
-      'Permessa da Bracket 3–4 in su (Upgraded / Optimized / cEDH): combo a 2 carte da late-game o linea incisiva (sconsigliata in B1–B2).',
+      'Permessa da Bracket 3 in su per combo a 3+ carte (Clash / High-Power / Unlimited); le combo a 2 carte sono Bracket 4–5.',
     tone: 'orange',
   },
   R: {
     code: 'R',
-    tagName: 'Ruthless',
+    tagName: 'High-Power',
     minBracket: 4,
     allowedBrackets: [4, 5],
     allowedLabel: 'Bracket 4–5',
-    badgeLabel: 'Bracket 4–5 · Ruthless',
+    badgeLabel: 'Bracket 4–5 · High-Power / Unlimited',
     description:
-      'Permessa solo in Bracket 4 e 5 (Optimized / cEDH): combo a 2 carte veloce (early-game), turni infiniti o Mass Land Denial.',
+      'Permessa solo in Bracket 4 e 5 (High-Power / Unlimited): combo a 2 carte, turni infiniti o chiusure rapide.',
     tone: 'rose',
   },
   B: {
@@ -141,6 +141,20 @@ const COMBO_BRACKET_META: Record<ComboBracketInfo['code'], ComboBracketInfo> = {
   },
 };
 
+function promoteTwoCardToBracket4(base: ComboBracketInfo): ComboBracketInfo {
+  return {
+    ...base,
+    tagName: base.code === 'P' ? 'High-Power' : 'High-Power · Spicy',
+    minBracket: 4,
+    allowedBrackets: [4, 5],
+    allowedLabel: 'Bracket 4–5',
+    badgeLabel: `Bracket 4–5 · ${base.code === 'P' ? 'High-Power' : 'Spicy (2 carte)'}`,
+    description:
+      'Combo a 2 carte: con le regole WotC del 14/12/2026 è permessa solo in Bracket 4 (High-Power) e Bracket 5 (Unlimited).',
+    tone: 'orange',
+  };
+}
+
 export function getComboBracketInfo(bracketTag?: string, cardCount = 2): ComboBracketInfo {
   const raw = String(bracketTag || '')
     .trim()
@@ -148,19 +162,40 @@ export function getComboBracketInfo(bracketTag?: string, cardCount = 2): ComboBr
     .replace(/[\s_-]+/g, '');
 
   if (raw === 'E' || raw === 'EXHIBITION' || raw === 'CASUAL' || raw === '1') return COMBO_BRACKET_META.E;
-  if (raw === 'C' || raw === 'CORE' || raw === 'PRECON' || raw === 'PRECONAPPROPRIATE' || raw === 'PA' || raw === '2') {
+  if (
+    raw === 'C' ||
+    raw === 'CORE' ||
+    raw === 'BATTLECRUISER' ||
+    raw === 'PRECON' ||
+    raw === 'PRECONAPPROPRIATE' ||
+    raw === 'PA' ||
+    raw === '2'
+  ) {
     return COMBO_BRACKET_META.C;
   }
   if (raw === 'O' || raw === 'ODDBALL') return COMBO_BRACKET_META.O;
-  if (raw === 'P' || raw === 'POWERFUL' || raw === 'UPGRADED' || raw === '3') return COMBO_BRACKET_META.P;
-  if (raw === 'S' || raw === 'SPICY') return COMBO_BRACKET_META.S;
-  if (raw === 'R' || raw === 'RUTHLESS' || raw === 'OPTIMIZED' || raw === 'CEDH' || raw === '4' || raw === '5') {
+  if (raw === 'P' || raw === 'POWERFUL' || raw === 'UPGRADED' || raw === 'CLASH' || raw === '3') {
+    return cardCount <= 2 ? promoteTwoCardToBracket4(COMBO_BRACKET_META.P) : COMBO_BRACKET_META.P;
+  }
+  if (raw === 'S' || raw === 'SPICY') {
+    return cardCount <= 2 ? promoteTwoCardToBracket4(COMBO_BRACKET_META.S) : COMBO_BRACKET_META.S;
+  }
+  if (
+    raw === 'R' ||
+    raw === 'RUTHLESS' ||
+    raw === 'OPTIMIZED' ||
+    raw === 'HIGHPOWER' ||
+    raw === 'UNLIMITED' ||
+    raw === 'CEDH' ||
+    raw === '4' ||
+    raw === '5'
+  ) {
     return COMBO_BRACKET_META.R;
   }
   if (raw === 'B' || raw === 'BANNED') return COMBO_BRACKET_META.B;
 
-  // Fallback heuristic when an upstream record has no bracketTag
-  return cardCount <= 2 ? COMBO_BRACKET_META.S : COMBO_BRACKET_META.E;
+  // Fallback heuristic when an upstream record has no bracketTag (Dec 14, 2026: 2-card combos are B4–B5)
+  return cardCount <= 2 ? promoteTwoCardToBracket4(COMBO_BRACKET_META.S) : COMBO_BRACKET_META.E;
 }
 
 const LOCAL_CURATED_COMBOS: CuratedLocalCombo[] = [
@@ -204,8 +239,8 @@ const LOCAL_CURATED_COMBOS: CuratedLocalCombo[] = [
   { id: 'loc_phyrexian_gravecrawler', cards: ['Phyrexian Altar', 'Gravecrawler', 'Blood Artist'], identity: ['B'], results: ['Drain infinito', 'Death trigger infiniti'], bracketTag: 'E', steps: 'Con un altro Zombie in campo, sacrifica Gravecrawler a Phyrexian Altar per {B} e rilancialo dal cimitero all’infinito drenando con Blood Artist.' },
   { id: 'loc_karmic_reveillark', cards: ['Karmic Guide', 'Reveillark', 'Viscera Seer'], identity: ['W', 'B'], results: ['ETB infiniti', 'Scry infinito'], bracketTag: 'E', steps: 'Sacrifica Karmic Guide e poi Reveillark: Reveillark riporta Karmic Guide, che riporta Reveillark in loop infinito.' },
   { id: 'loc_heliod_triskelion', cards: ['Heliod, Sun-Crowned', 'Triskelion'], identity: ['W'], results: ['Danni infiniti', 'Punti vita infiniti'], manaNeeded: '{1}{W}', bracketTag: 'S', steps: 'Dai Legame Vitale a Triskelion con Heliod: ogni segnalino rimosso per fare 1 danno fa guadagnare 1 vita e rimette un segnalino +1/+1.' },
-  { id: 'loc_chatterfang_pitiless', cards: ['Chatterfang, Squirrel General', 'Pitiless Plunderer'], identity: ['B', 'G'], results: ['Tesori infiniti', 'Pedine Scoiattolo infinite', 'Rimozione infinita'], manaNeeded: '{B}', bracketTag: 'S', steps: 'Sacrifica uno Scoiattolo con Chatterfang: Pitiless Plunderer crea un Tesoro e Chatterfang crea un nuovo Scoiattolo.' },
-  { id: 'loc_ghave_ashnod', cards: ['Ghave, Guru of Spores', "Ashnod's Altar", 'Hardened Scales'], identity: ['W', 'B', 'G'], results: ['Trigger ETB/morte infiniti', 'Sacrifici infiniti'], bracketTag: 'E', steps: 'Crea un Saproling con Ghave, sacrificalo ad Ashnod’s Altar per {2} e paga {1} + {1} per riattivare in loop neutro ETB/morte (con un pay-off come Blood Artist vince sul colpo).' },
+  { id: 'loc_chatterfang_pitiless', cards: ['Chatterfang, Squirrel General', 'Pitiless Plunderer'], identity: ['B', 'G'], results: ['Trigger di morte/sacrificio infiniti', 'Rimozione -1/-1 infinita'], manaNeeded: '{B}', bracketTag: 'S', steps: 'Con 1 altro Scoiattolo in campo e {B}: attiva Chatterfang sacrificando 1 Scoiattolo (+1/-1 a una creatura). Pitiless Plunderer crea 1 Tesoro e Chatterfang crea 1 nuovo Scoiattolo; usa il Tesoro per {B} e ripeti in loop infinito.' },
+  { id: 'loc_ghave_ashnod', cards: ['Ghave, Guru of Spores', "Ashnod's Altar", "Cathars' Crusade"], identity: ['W', 'B', 'G'], results: ['Mana incolore infinito', 'Pedine Saproling infinite', 'Segnalini +1/+1 infiniti', 'Trigger ETB/morte infiniti'], bracketTag: 'E', steps: "Rimuovi un segnalino da Ghave ({1}) per creare un Saproling; Cathars' Crusade rimette un segnalino +1/+1 su Ghave e tutte le tue creature. Sacrifica il Saproling ad Ashnod's Altar per {2} (+1 mana netto) e ripeti all'infinito." },
   { id: 'loc_bolas_top_aetherflux', cards: ["Bolas's Citadel", "Sensei's Divining Top", 'Aetherflux Reservoir'], identity: ['B'], results: ['Pesca infinita', 'Punti vita infiniti', 'Danni infiniti'], bracketTag: 'P', steps: "Attiva Top per pescare e metterlo in cima al mazzo, rilancialo dalla cima con Bolas's Citadel pagando 1 vita mentre Aetherflux guadagna vita esponenziale." },
   { id: 'loc_curio_cloudstone', cards: ['Worldgorger Dragon', 'Animate Dead'], identity: ['B', 'R'], results: ['Mana infinito', 'ETB infiniti'], bracketTag: 'R', steps: 'Rianima Worldgorger Dragon con Animate Dead: esilia tutti gli altri permanenti incluso Animate Dead, il Drago muore e tutto rientra stappato in loop.' },
   { id: 'loc_god_helm', cards: ['Godo, Bandit Warlord', 'Helm of the Host'], identity: ['R'], results: ['Fasi di combattimento infinite'], manaNeeded: '{5}', bracketTag: 'R', steps: 'Equipaggia Helm of the Host su Godo: ogni combattimento crea una copia di Godo che genera una nuova fase di combattimento.' },
@@ -242,16 +277,19 @@ function persistBracketCombosForDeck(deckId: string, sig: string, included: Dete
     if (typeof localStorage === 'undefined') return;
     const now = Date.now();
     const map = readPersistedBracketCombos();
+    const bracketPriority = (c: DetectedDeckCombo): number => {
+      const req = c.requiresCount ?? 0;
+      const code = c.bracketInfo?.code || String(c.bracketTag || '').trim().toUpperCase();
+      if (code === 'B') return 0;
+      if (c.cards.length === 2 && req === 0) return 1;
+      if (code === 'R' && c.cards.length <= 3 && req <= 1) return 2;
+      if ((code === 'P' || code === 'S') && c.cards.length <= 3 && req <= 1) return 3;
+      if (code === 'C' || code === 'O' || code === 'P' || code === 'S') return 4;
+      return 99;
+    };
     const compact: LiveBracketComboInput[] = included
-      .filter((c) => {
-        const req = c.requiresCount ?? 0;
-        const code = c.bracketInfo?.code || String(c.bracketTag || '').trim().toUpperCase();
-        if (c.cards.length === 2 && req === 0) return true;
-        if (code === 'B') return true;
-        if (code === 'R' && c.cards.length <= 3 && req <= 1) return true;
-        if (c.cards.length <= 3 && (code === 'C' || code === 'O' || code === 'P' || code === 'S')) return true;
-        return false;
-      })
+      .filter((c) => bracketPriority(c) < 99)
+      .sort((a, b) => bracketPriority(a) - bracketPriority(b) || a.cards.length - b.cards.length)
       .slice(0, 40)
       .map((c) => ({
         cards: c.cards.map((cc) => ({ name: cc.name })),
@@ -592,9 +630,16 @@ export async function findDeckCombosSpellbook(
         const rawIncluded = Array.isArray(payload.included) ? payload.included : [];
         const rawAlmost = Array.isArray(payload.almostIncluded) ? payload.almostIncluded : [];
 
+        const deckCi = new Set(getDeckColorIdentity(deck));
+        const hasExplicitCommander = Boolean(deck.commander || deck.partnerCommander);
+        const fitsDeckIdentity = (comboIdentity: string[]) =>
+          hasExplicitCommander
+            ? comboIdentity.every((col) => deckCi.has(col))
+            : deckCi.size === 0 || comboIdentity.every((col) => deckCi.has(col));
+
         const included = rawIncluded
           .map((v: unknown) => mapSpellbookVariant(v, deckNames))
-          .filter((x: DetectedDeckCombo | null): x is DetectedDeckCombo => Boolean(x))
+          .filter((x: DetectedDeckCombo | null): x is DetectedDeckCombo => x !== null && x.missingCards.length === 0)
           .sort(
             (a: DetectedDeckCombo, b: DetectedDeckCombo) =>
               a.cards.length - b.cards.length || (b.popularity || 0) - (a.popularity || 0)
@@ -602,7 +647,13 @@ export async function findDeckCombosSpellbook(
 
         const almostIncluded = rawAlmost
           .map((v: unknown) => mapSpellbookVariant(v, deckNames))
-          .filter((x: DetectedDeckCombo | null): x is DetectedDeckCombo => x !== null && x.missingCards.length === 1)
+          .filter(
+            (x: DetectedDeckCombo | null): x is DetectedDeckCombo =>
+              x !== null &&
+              x.missingCards.length === 1 &&
+              x.bracketInfo.code !== 'B' &&
+              fitsDeckIdentity(x.identity)
+          )
           .sort(
             (a: DetectedDeckCombo, b: DetectedDeckCombo) =>
               a.cards.length - b.cards.length || (b.popularity || 0) - (a.popularity || 0)

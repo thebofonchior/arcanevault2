@@ -32,7 +32,9 @@ export const ActivityPresenceTracker: React.FC = () => {
   const decksCount = useVaultStore((s) => s.decks.length);
   const wishlistCount = useVaultStore((s) => s.wishlist.length);
 
-  const trackingActive = Boolean(userUid && !isDemo && metaHydrated && telemetryConsent);
+  const trackingActive = Boolean(
+    userUid && emailVerified && !isDemo && metaHydrated && telemetryConsent
+  );
 
   const lastInteractionRef = useRef<number>(Date.now());
   const sessionLoggedUidRef = useRef<string | null>(null);
@@ -67,7 +69,7 @@ export const ActivityPresenceTracker: React.FC = () => {
 
   const pushPresence = (forcedStatus?: PresenceStatus) => {
     const st = latestStateRef.current;
-    if (!st.user || st.isDemo || !st.trackingActive) return;
+    if (!st.user || !st.emailVerified || st.isDemo || !st.trackingActive) return;
 
     const now = Date.now();
     const isHidden =
@@ -169,7 +171,9 @@ export const ActivityPresenceTracker: React.FC = () => {
     };
 
     const onPageHide = () => {
-      void markUserOffline(uid);
+      if (latestStateRef.current.emailVerified) {
+        void markUserOffline(uid);
+      }
     };
 
     window.addEventListener('pointerdown', onInteract, { passive: true });

@@ -5,6 +5,10 @@ export const onAuthStateChanged = (_auth, cb) => {
   if (typeof cb === 'function') cb(null);
   return () => {};
 };
+export const onIdTokenChanged = (_auth, cb) => {
+  if (typeof cb === 'function') cb(null);
+  return () => {};
+};
 export class GoogleAuthProvider {
   setCustomParameters() {}
 }

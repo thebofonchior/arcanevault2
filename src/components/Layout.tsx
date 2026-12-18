@@ -37,18 +37,29 @@ import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgErro
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { FriendsSyncTracker } from './FriendsSyncTracker';
-import { CardAddModal } from './CardAddModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
 import { LegalFooter } from './LegalFooter';
-import { NicknameModal } from './NicknameModal';
 import { attemptSafeChunkReload, isChunkLoadError } from '../lib/chunkRecovery';
 import { broadcastSessionEvent } from '../lib/sessionCleanup';
 
+const CardAddModal = lazy(() =>
+  import('./CardAddModal').then((m) => ({ default: m.CardAddModal }))
+);
+const NicknameModal = lazy(() =>
+  import('./NicknameModal').then((m) => ({ default: m.NicknameModal }))
+);
 const CardmarketDealsModal = lazy(() =>
   import('./CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
 );
 const PrivacyAccountModal = lazy(() =>
   import('./PrivacyAccountModal').then((m) => ({ default: m.PrivacyAccountModal }))
+);
+
+const PageLoader: React.FC = () => (
+  <div className="min-h-[45vh] flex items-center justify-center gap-2 text-xs text-slate-400">
+    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+    Caricamento sezione...
+  </div>
 );
 
 class RouteErrorBoundary extends React.Component<
@@ -147,7 +158,8 @@ export const Layout: React.FC = () => {
   const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
   const isDemo = useVaultStore((s) => s.isDemo);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
-  const meta = useVaultStore((s) => s.meta);
+  const metaDisplayName = useVaultStore((s) => s.meta.displayName);
+  const nicknameConfirmed = useVaultStore((s) => s.meta.nicknameConfirmed);
   const wishlist = useVaultStore((s) => s.wishlist);
   const syncStatus = useVaultStore((s) => s.syncStatus);
   const syncFromCache = useVaultStore((s) => s.syncFromCache);
@@ -230,7 +242,7 @@ export const Layout: React.FC = () => {
     scroller.scrollTo({ left: 0, behavior: 'auto' });
   };
 
-  const needsFirstNickname = !isDemo && Boolean(user) && metaHydrated && !meta.nicknameConfirmed;
+  const needsFirstNickname = !isDemo && Boolean(user) && metaHydrated && !nicknameConfirmed;
   // Debounce full-width pending banner by 2.5s so fast optimistic writes (~150ms) never cause CLS page jump
   const [showPendingBanner, setShowPendingBanner] = useState(false);
   useEffect(() => {
@@ -383,13 +395,13 @@ export const Layout: React.FC = () => {
         exitDemoMode();
       } else {
         const uid = user?.uid;
-        if (user && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        if (user && emailVerified && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           // Bound telemetry writes so persistentLocalCache NEVER hangs logout while offline or on a stalled network
           const telemetryWork = (async () => {
             await logUserActivity({
               uid: user.uid,
               email: user.email || '',
-              displayName: meta.displayName || user.displayName || user.email?.split('@')[0] || 'Collezionista',
+              displayName: metaDisplayName || user.displayName || user.email?.split('@')[0] || 'Collezionista',
               category: 'auth',
               action: 'logout',
               summary: 'Disconnessione effettuata',
@@ -450,7 +462,7 @@ export const Layout: React.FC = () => {
                   className="group hidden sm:inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-indigo-300 transition cursor-pointer max-w-full"
                 >
                   <span className="truncate max-w-[140px]">
-                    {meta.displayName || user?.email}
+                    {metaDisplayName || user?.email}
                   </span>
                   <Pencil className="w-2.5 h-2.5 shrink-0 opacity-40 group-hover:opacity-100 transition" />
                 </button>
@@ -843,7 +855,7 @@ export const Layout: React.FC = () => {
                 className="w-full px-3 py-2.5 min-h-[46px] rounded-xl text-xs font-medium text-slate-300 bg-slate-900/90 border border-slate-800 hover:border-indigo-500/40 flex items-center justify-between gap-2 cursor-pointer text-left"
               >
                 <span className="truncate">
-                  Profilo: <strong className="text-white">{meta.displayName || user.email}</strong>
+                  Profilo: <strong className="text-white">{metaDisplayName || user.email}</strong>
                 </span>
                 <span className="inline-flex items-center gap-1 text-indigo-300 text-[11px] shrink-0">
                   <Pencil className="w-3.5 h-3.5" /> Modifica
@@ -1058,7 +1070,9 @@ export const Layout: React.FC = () => {
         <FriendsSyncTracker />
 
         <RouteErrorBoundary routeKey={location.pathname}>
-          <Outlet />
+          <Suspense fallback={<PageLoader />}>
+            <Outlet />
+          </Suspense>
         </RouteErrorBoundary>
       </main>
 
@@ -1125,11 +1139,13 @@ export const Layout: React.FC = () => {
 
       {/* Global Add Modal (context-aware, mounted only while open) */}
       {addOpen && (
-        <CardAddModal
-          open={addOpen}
-          onClose={() => setAddOpen(false)}
-          defaultTarget={defaultAddTarget}
-        />
+        <Suspense fallback={null}>
+          <CardAddModal
+            open={addOpen}
+            onClose={() => setAddOpen(false)}
+            defaultTarget={defaultAddTarget}
+          />
+        </Suspense>
       )}
 
       {dealsModalOpen && (
@@ -1139,13 +1155,15 @@ export const Layout: React.FC = () => {
       )}
 
       {(needsFirstNickname || editNicknameOpen) && (
-        <NicknameModal
-          open={needsFirstNickname || editNicknameOpen}
-          initialName={meta.displayName || user?.displayName || user?.email?.split('@')[0] || ''}
-          isFirstLogin={needsFirstNickname}
-          onSave={setNickname}
-          onClose={() => setEditNicknameOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <NicknameModal
+            open={needsFirstNickname || editNicknameOpen}
+            initialName={metaDisplayName || user?.displayName || user?.email?.split('@')[0] || ''}
+            isFirstLogin={needsFirstNickname}
+            onSave={setNickname}
+            onClose={() => setEditNicknameOpen(false)}
+          />
+        </Suspense>
       )}
 
       {privacyModalOpen && (

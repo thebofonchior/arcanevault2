@@ -30,7 +30,11 @@ import {
   normalizeCardName,
   sanitizeExternalUrl,
 } from '../lib/mtgUtils';
-import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
+import {
+  COMMANDER_BRACKET_META,
+  getCardLegalityIssues,
+  getMaxAllowedCopiesForCard,
+} from '../lib/analytics';
 import {
   findResolvedCard,
   resolveScryfallEntriesBatch,
@@ -46,11 +50,11 @@ interface DeckCombosTabProps {
 }
 
 const BRACKET_NAMES: Record<1 | 2 | 3 | 4 | 5, string> = {
-  1: 'Bracket 1 — Exhibition',
-  2: 'Bracket 2 — Core / Precon',
-  3: 'Bracket 3 — Upgraded',
-  4: 'Bracket 4 — Optimized',
-  5: 'Bracket 5 — cEDH',
+  1: COMMANDER_BRACKET_META[1].title,
+  2: COMMANDER_BRACKET_META[2].title,
+  3: COMMANDER_BRACKET_META[3].title,
+  4: COMMANDER_BRACKET_META[4].title,
+  5: COMMANDER_BRACKET_META[5].title,
 };
 
 const BRACKET_TONE_CLASSES: Record<
@@ -232,29 +236,57 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
       const lookup = await resolveScryfallEntriesBatch([{ name: cardName }]);
       const sc = findResolvedCard({ name: cardName }, lookup);
       if (dest === 'deck') {
+        const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+        const activeZoneCards = [
+          ...(liveDeck.commander ? [liveDeck.commander] : []),
+          ...(liveDeck.partnerCommander ? [liveDeck.partnerCommander] : []),
+          ...liveDeck.mainboard,
+          ...liveDeck.sideboard,
+        ];
+        const countExistingAcrossActiveZones = (name: string, layout?: string): number => {
+          const targetNorm = normalizeCardName(name);
+          const targetFront = getFrontFaceLookupKey(name, layout);
+          return activeZoneCards
+            .filter((c) => {
+              const cn = normalizeCardName(c.name);
+              const cf = getFrontFaceLookupKey(c.name, c.layout);
+              return cn === targetNorm || (Boolean(targetFront) && cf === targetFront);
+            })
+            .reduce((sum, c) => sum + Math.max(1, Math.round(Number(c.qty) || 1)), 0);
+        };
         if (sc) {
           const payload = scryfallToDeckCard(sc, 1, priceSettings);
-          const issues = getCardLegalityIssues({ ...payload, id: 'check' }, deck);
+          const issues = getCardLegalityIssues({ ...payload, id: 'check' }, liveDeck);
           if (issues.banned || issues.notLegal || issues.colorViolation) {
             const why = issues.banned
-              ? `bandita in ${deck.format}`
+              ? `bandita in ${liveDeck.format}`
               : issues.notLegal
-              ? `non legale in ${deck.format}`
+              ? `non legale in ${liveDeck.format}`
               : 'fuori identità colore del mazzo';
             addToast(`"${payload.name}" non aggiunta: ${why}.`, 'warning');
             return;
           }
-          const existingQty = deck.mainboard
-            .filter((c) => normalizeCardName(c.name) === normalizeCardName(payload.name))
-            .reduce((sum, c) => sum + (c.qty || 1), 0);
-          const maxCopies = getMaxAllowedCopiesForCard(payload, deck.format);
+          const existingQty = countExistingAcrossActiveZones(payload.name, payload.layout);
+          const maxCopies = getMaxAllowedCopiesForCard(payload, liveDeck.format);
           if (Number.isFinite(maxCopies) && existingQty >= maxCopies) {
-            addToast(`"${payload.name}" è già al limite di copie (${existingQty}/${maxCopies}) nel mazzo.`, 'warning');
+            addToast(
+              `"${payload.name}" è già al limite di copie (${existingQty}/${maxCopies}) nel mazzo.`,
+              'warning'
+            );
             return;
           }
-          await addCardToDeck(deck.id, payload, 'mainboard');
+          await addCardToDeck(liveDeck.id, payload, 'mainboard');
         } else {
-          await addCardToDeck(deck.id, { name: cardName, qty: 1 }, 'mainboard');
+          const existingQty = countExistingAcrossActiveZones(cardName);
+          const maxCopies = getMaxAllowedCopiesForCard({ name: cardName }, liveDeck.format);
+          if (Number.isFinite(maxCopies) && existingQty >= maxCopies) {
+            addToast(
+              `"${cardName}" è già al limite di copie (${existingQty}/${maxCopies}) nel mazzo.`,
+              'warning'
+            );
+            return;
+          }
+          await addCardToDeck(liveDeck.id, { name: cardName, qty: 1 }, 'mainboard');
         }
         addToast(`"${cardName}" aggiunta al mazzo! Riscansione combo...`, 'success');
       } else {
@@ -557,7 +589,7 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
                 ['b1', 'Permesse in B1'],
                 ['b2', 'Permesse in B2'],
                 ['b3', 'Permesse in B3'],
-                ['b4plus', 'Solo B4–5 (Ruthless)'],
+                ['b4plus', 'Solo B4–5 (2-Carte / High-Power+)'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -580,10 +612,10 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
               Legenda Bracket EDHREC / Spellbook
             </summary>
             <div className="mt-2 p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1 text-slate-300">
-              <div><strong className="text-sky-300">B1–5 · Exhibition:</strong> combo lente / 3+ carte, giocabili in qualsiasi Bracket.</div>
-              <div><strong className="text-emerald-300">B2–5 · Core / Oddball:</strong> sinergie e loop adatti da Bracket 2 (Precon/Core) in su.</div>
-              <div><strong className="text-amber-300">B3–5 · Powerful / Spicy:</strong> combo a 2 carte da late-game o con Game Changers (da Bracket 3 Upgraded in su).</div>
-              <div><strong className="text-rose-300">B4–5 · Ruthless:</strong> combo a 2 carte veloci (early-game), turni infiniti o Mass Land Denial (solo Optimized &amp; cEDH).</div>
+              <div><strong className="text-sky-300">B1–5 · Exhibition:</strong> sinergie lente / 3+ carte o interazioni casual, giocabili in qualsiasi Bracket.</div>
+              <div><strong className="text-emerald-300">B2–5 · Battlecruiser / Oddball:</strong> loop multi-carta adatti da Bracket 2 (Battlecruiser) in su (0 combo a 2 carte).</div>
+              <div><strong className="text-amber-300">B3–5 · Clash / Spicy:</strong> combo da 3+ carte o con Game Changers non-Fast-Mana (da Bracket 3 Clash in su; nessuna combo a 2 carte).</div>
+              <div><strong className="text-rose-300">B4–5 · High-Power / Unlimited:</strong> tutte le combo a 2 carte (regole WotC 14 Dic 2026), combo veloci (Ruthless), catene di turni extra o Mass Land Denial (solo High-Power &amp; Unlimited).</div>
               <div><strong className="text-red-300">Bannata:</strong> include almeno una carta bannata in Commander.</div>
             </div>
           </details>

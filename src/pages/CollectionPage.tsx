@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Search,
@@ -25,7 +25,8 @@ import {
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
-import type { Album, CardRecord } from '../types/mtg';
+import type { Album, CardRecord, DeckCard } from '../types/mtg';
+import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import {
   CONDITION_OPTIONS,
   RARITY_LABELS,
@@ -39,8 +40,8 @@ import {
   getPrimaryCardTypeLabel,
   handleCardImgError,
   mapScryfallLangToCardLanguage,
-  matchesSearchQuery,
   normalizeCardName,
+  normalizeSearchText,
   resolveColorHex,
   sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
@@ -62,6 +63,28 @@ import { ManaCost, ManaPip } from '../components/ManaSymbol';
 
 type ViewMode = 'grid' | 'table' | 'binder';
 const RARITY_RANK: Record<string, number> = { mythic: 4, rare: 3, uncommon: 2, common: 1 };
+const COLOR_FILTER_LABELS: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C' | 'M', string> = {
+  W: 'Bianco',
+  U: 'Blu',
+  B: 'Nero',
+  R: 'Rosso',
+  G: 'Verde',
+  C: 'Incolore',
+  M: 'Multicolore',
+};
+
+function getDeckCardMatchKey(card: { name: string; layout?: string }): string {
+  const full = normalizeCardName(card.name);
+  if (
+    full.includes('//') &&
+    card.layout !== 'split' &&
+    card.layout !== 'room' &&
+    card.layout !== 'aftermath'
+  ) {
+    return full.split('//')[0].trim() || full;
+  }
+  return full;
+}
 
 export const CollectionPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -127,14 +150,27 @@ export const CollectionPage: React.FC = () => {
 
   // Binder
   const [binderPage, setBinderPage] = useState(0);
+  const [binderPageInput, setBinderPageInput] = useState('1');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const { isPhone, isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
-  // Inline Scryfall Catalog
+  // Inline Scryfall Catalog (explicit user-triggered search only)
+  const [catalogQuery, setCatalogQuery] = useState('');
   const [catalogResults, setCatalogResults] = useState<ScryfallCard[]>([]);
   const [loadingUnowned, setLoadingUnowned] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [unownedTargetAlbum, setUnownedTargetAlbum] = useState(albums[0]?.id || 'album_main');
+  const mountedRef = useRef(true);
+  const catalogAbortRef = useRef<AbortController | null>(null);
+  const catalogReqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      catalogAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const a = searchParams.get('album');
@@ -260,54 +296,78 @@ export const CollectionPage: React.FC = () => {
     }
   }, [tagFilter, tagOptions]);
 
-  // Inline Scryfall catalog search when search >= 2 chars (with AbortController, exact-match boost & fallbacks)
+  // Clear explicit Scryfall catalog state when local query is cleared or < 2 chars
   useEffect(() => {
     if (search.trim().length < 2) {
+      catalogAbortRef.current?.abort();
+      catalogReqIdRef.current++;
+      setCatalogQuery('');
       setCatalogResults([]);
       setCatalogError(null);
       setLoadingUnowned(false);
-      return;
     }
-    let alive = true;
+  }, [search]);
+
+  const handleSearchScryfallCatalog = async () => {
+    const q = search.trim();
+    if (q.length < 2) return;
+    catalogAbortRef.current?.abort();
     const controller = new AbortController();
+    catalogAbortRef.current = controller;
+    const reqId = ++catalogReqIdRef.current;
+    setCatalogQuery(q);
     setLoadingUnowned(true);
     setCatalogError(null);
-    const timer = setTimeout(async () => {
-      try {
-        const list = await searchCardsByName(search, {
-          extraFilter: 'game:paper',
-          limit: 15,
-          includeMultilingual: true,
-          signal: controller.signal,
-        });
-        if (alive) {
-          setCatalogResults(list);
-        }
-      } catch (err) {
-        if (!alive || isAbortError(err)) return;
-        setCatalogResults([]);
-        setCatalogError((err as Error).message || 'Errore nella ricerca su Scryfall');
-      } finally {
-        if (alive) setLoadingUnowned(false);
+    try {
+      const list = await searchCardsByName(q, {
+        extraFilter: 'game:paper',
+        limit: 15,
+        includeMultilingual: true,
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || reqId !== catalogReqIdRef.current) return;
+      setCatalogResults(list);
+    } catch (err) {
+      if (!mountedRef.current || reqId !== catalogReqIdRef.current || isAbortError(err)) return;
+      setCatalogResults([]);
+      setCatalogError((err as Error).message || 'Errore nella ricerca su Scryfall');
+    } finally {
+      if (mountedRef.current && reqId === catalogReqIdRef.current) {
+        setLoadingUnowned(false);
       }
-    }, 350);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [search]);
+    }
+  };
 
   const unownedResults = useMemo(() => catalogResults.slice(0, 15), [catalogResults]);
 
   const filtered = useMemo(() => {
-    const q = deferredSearch.trim();
+    const normQ = normalizeSearchText(deferredSearch);
+    const qTokens = normQ ? normQ.split(' ').filter(Boolean) : [];
+    const hasMultiTokens = qTokens.length > 1;
     return collection
       .filter((c) => {
         if (activeAlbum !== 'ALL' && c.albumId !== activeAlbum) return false;
-        if (q) {
-          const hay = `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.typeLine || ''} ${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`;
-          if (!matchesSearchQuery(hay, q)) return false;
+        if (normQ) {
+          // Fast path: check name/printedName/setCode/setName/typeLine before scanning oracleText/notes/tags
+          const primaryNorm = normalizeSearchText(
+            `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.typeLine || ''}`
+          );
+          const matchedPrimary =
+            primaryNorm.includes(normQ) ||
+            (hasMultiTokens && qTokens.every((t) => primaryNorm.includes(t)));
+          if (!matchedPrimary) {
+            if (!c.oracleText && !c.notes && !(c.tags && c.tags.length)) return false;
+            const secondaryNorm = normalizeSearchText(
+              `${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`
+            );
+            const matchedSecondary = hasMultiTokens
+              ? (() => {
+                  const fullNorm = `${primaryNorm} ${secondaryNorm}`;
+                  return fullNorm.includes(normQ) || qTokens.every((t) => fullNorm.includes(t));
+                })()
+              : secondaryNorm.includes(normQ);
+            if (!matchedSecondary) return false;
+          }
         }
         if (colorFilter.length) {
           const cat = getCardColorCategory(c);
@@ -390,10 +450,14 @@ export const CollectionPage: React.FC = () => {
   const binderPageValue = binderCards.reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
 
   useEffect(() => {
+    setBinderPageInput(String(safeBinderPage + 1));
+  }, [safeBinderPage]);
+
+  useEffect(() => {
     setBinderPage(0);
     setPageSize(60);
   }, [
-    search,
+    deferredSearch,
     activeAlbum,
     colorFilter,
     setFilter,
@@ -468,7 +532,13 @@ export const CollectionPage: React.FC = () => {
   };
 
   const resetFilters = () => {
+    catalogAbortRef.current?.abort();
+    catalogReqIdRef.current++;
     setSearch('');
+    setCatalogQuery('');
+    setCatalogResults([]);
+    setCatalogError(null);
+    setLoadingUnowned(false);
     setColorFilter([]);
     setSetFilter('ALL');
     setPriceRange('ALL');
@@ -485,67 +555,131 @@ export const CollectionPage: React.FC = () => {
     if (bulkBusy) return;
     const targetId = bulkDeckId || decks[0]?.id;
     if (!targetId || !selectedIds.size) return;
-    const targetDeck = decks.find((d) => d.id === targetId);
+    const targetDeck = useVaultStore.getState().decks.find((d) => d.id === targetId);
     if (!targetDeck) return;
     const chosen = collection.filter((c) => selectedIds.has(c.id));
     if (!chosen.length) return;
+
     const nextMain = [...targetDeck.mainboard];
-    const cmdNorms = new Set<string>();
-    for (const cmd of [targetDeck.commander, targetDeck.partnerCommander]) {
-      if (!cmd) continue;
-      const cn = normalizeCardName(cmd.name);
-      cmdNorms.add(cn);
-      if (cn.includes('//')) cmdNorms.add(cn.split('//')[0].trim());
-    }
+    const cmdKeys = new Set<string>();
+    const activeCopyCounts = new Map<string, number>();
+
+    const addZoneCopies = (card: DeckCard, isCmd: boolean) => {
+      const k = getDeckCardMatchKey(card);
+      const q = Math.max(1, card.qty || 1);
+      activeCopyCounts.set(k, (activeCopyCounts.get(k) || 0) + q);
+      if (isCmd) cmdKeys.add(k);
+    };
+
+    if (targetDeck.commander) addZoneCopies(targetDeck.commander, true);
+    if (targetDeck.partnerCommander) addZoneCopies(targetDeck.partnerCommander, true);
+    for (const c of targetDeck.mainboard) addZoneCopies(c, false);
+    for (const c of targetDeck.sideboard || []) addZoneCopies(c, false);
+
     let addedCount = 0;
+    let skippedCommander = 0;
+    let skippedCopyLimit = 0;
+    let bannedCount = 0;
+    let notLegalCount = 0;
+    let colorViolationCount = 0;
+
     for (const c of chosen) {
-      const norm = normalizeCardName(c.name);
-      const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-      if (cmdNorms.has(norm) || cmdNorms.has(front)) continue;
-      const idx = nextMain.findIndex((x) => {
-        const xn = normalizeCardName(x.name);
-        const xf = xn.includes('//') ? xn.split('//')[0].trim() : xn;
-        return xn === norm || xf === front;
-      });
+      const candidate: DeckCard = {
+        id: generateId('dc'),
+        scryfallId: c.scryfallId,
+        name: c.name,
+        printedName: c.printedName,
+        setCode: c.setCode,
+        setName: c.setName,
+        collectorNumber: c.collectorNumber,
+        rarity: c.rarity,
+        typeLine: c.typeLine,
+        manaCost: c.manaCost,
+        cmc: c.cmc,
+        colors: c.colors,
+        colorIdentity: c.colorIdentity,
+        oracleText: c.oracleText,
+        layout: c.layout,
+        image: c.image,
+        imageBack: c.imageBack,
+        priceEur: c.priceEur,
+        qty: 1,
+        foil: c.foil,
+        legalities: c.legalities,
+        cardmarketUrl: c.cardmarketUrl,
+        edhrecUrl: c.edhrecUrl,
+      };
+      const key = getDeckCardMatchKey(candidate);
+      if (cmdKeys.has(key)) {
+        skippedCommander++;
+        continue;
+      }
+      const currentCopies = activeCopyCounts.get(key) || 0;
+      const maxAllowed = getMaxAllowedCopiesForCard(candidate, targetDeck.format);
+      if (currentCopies + 1 > maxAllowed) {
+        skippedCopyLimit++;
+        continue;
+      }
+
+      const issues = getCardLegalityIssues(
+        { ...candidate, qty: currentCopies + 1 },
+        targetDeck,
+        { isCommanderSlot: false }
+      );
+      if (issues.banned) bannedCount++;
+      else if (issues.notLegal) notLegalCount++;
+      if (issues.colorViolation) colorViolationCount++;
+
+      const idx = nextMain.findIndex((x) => getDeckCardMatchKey(x) === key);
       if (idx >= 0) {
         nextMain[idx] = { ...nextMain[idx], qty: Math.min(999, (nextMain[idx].qty || 1) + 1) };
       } else {
-        nextMain.push({
-          id: generateId('dc'),
-          scryfallId: c.scryfallId,
-          name: c.name,
-          printedName: c.printedName,
-          setCode: c.setCode,
-          setName: c.setName,
-          collectorNumber: c.collectorNumber,
-          rarity: c.rarity,
-          typeLine: c.typeLine,
-          manaCost: c.manaCost,
-          cmc: c.cmc,
-          colors: c.colors,
-          colorIdentity: c.colorIdentity,
-          oracleText: c.oracleText,
-          image: c.image,
-          imageBack: c.imageBack,
-          priceEur: c.priceEur,
-          qty: 1,
-          foil: c.foil,
-          legalities: c.legalities,
-          cardmarketUrl: c.cardmarketUrl,
-          edhrecUrl: c.edhrecUrl,
-        });
+        nextMain.push(candidate);
       }
+      activeCopyCounts.set(key, currentCopies + 1);
       addedCount++;
     }
+
     if (addedCount === 0) {
-      addToast('Le carte selezionate sono già Comandanti in questo mazzo.', 'info');
+      if (skippedCopyLimit > 0) {
+        addToast(
+          `Nessuna carta aggiunta: limite copie raggiunto in "${targetDeck.name}" (${targetDeck.format}).`,
+          'warning'
+        );
+      } else {
+        addToast('Le carte selezionate sono già Comandanti in questo mazzo.', 'warning');
+      }
       return;
     }
+
     setBulkBusy(true);
     try {
       await saveDeck({ ...targetDeck, mainboard: nextMain });
       setSelectedIds(new Set());
-      addToast(`${addedCount} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
+      const warnParts: string[] = [];
+      if (skippedCopyLimit > 0) {
+        warnParts.push(`${skippedCopyLimit} saltate per limite copie (${targetDeck.format})`);
+      }
+      if (skippedCommander > 0) {
+        warnParts.push(`${skippedCommander} già Comandante`);
+      }
+      if (bannedCount > 0) {
+        warnParts.push(`${bannedCount} bandite`);
+      }
+      if (notLegalCount > 0) {
+        warnParts.push(`${notLegalCount} non legali`);
+      }
+      if (colorViolationCount > 0) {
+        warnParts.push(`${colorViolationCount} fuori identità colore`);
+      }
+      if (warnParts.length > 0) {
+        addToast(
+          `${addedCount} carte aggiunte a "${targetDeck.name}" — Attenzione: ${warnParts.join(', ')}.`,
+          'warning'
+        );
+      } else {
+        addToast(`${addedCount} carte aggiunte al mazzo "${targetDeck.name}"!`, 'success');
+      }
     } catch {
       // Error toast already emitted by useVaultStore.saveDeck
     } finally {
@@ -795,9 +929,10 @@ export const CollectionPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           {/* Clearable Search */}
           <div className="relative flex-1 min-w-[220px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <input
               type="text"
+              aria-label="Cerca carte nella collezione"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
@@ -822,14 +957,36 @@ export const CollectionPage: React.FC = () => {
             )}
           </div>
 
+          {search.trim().length >= 2 && (
+            <button
+              type="button"
+              disabled={loadingUnowned}
+              onClick={() => void handleSearchScryfallCatalog()}
+              className="px-3 py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              {loadingUnowned ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              Cerca su Scryfall
+            </button>
+          )}
+
           {/* 7 SVG Mana Symbol Color Buttons (W U B R G C M) */}
-          <div className="flex items-center gap-1 av-scroll-tabs max-w-full">
+          <div
+            role="group"
+            aria-label="Filtra per colore"
+            className="flex flex-wrap items-center gap-1 av-scroll-tabs max-w-full overflow-x-auto"
+          >
             {(['W', 'U', 'B', 'R', 'G', 'C', 'M'] as const).map((col) => {
               const on = colorFilter.includes(col);
               return (
                 <button
                   key={col}
                   type="button"
+                  aria-label={`Filtra per colore ${COLOR_FILTER_LABELS[col]}`}
+                  aria-pressed={on}
                   onClick={() => {
                     setColorFilter((prev) =>
                       prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
@@ -877,6 +1034,7 @@ export const CollectionPage: React.FC = () => {
         {(!isPhone || mobileFiltersOpen) && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
           <select
+            aria-label="Filtra per edizione"
             value={setFilter}
             onChange={(e) => {
               setSetFilter(e.target.value);
@@ -893,6 +1051,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Filtra per fascia di prezzo"
             value={priceRange}
             onChange={(e) => {
               setPriceRange(e.target.value);
@@ -909,6 +1068,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Filtra per tag"
             value={tagFilter}
             onChange={(e) => {
               setTagFilter(e.target.value);
@@ -925,6 +1085,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Filtra per tipo di carta"
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value)}
             className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
@@ -942,6 +1103,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Filtra per rarità"
             value={rarityFilter}
             onChange={(e) => setRarityFilter(e.target.value)}
             className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
@@ -956,6 +1118,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Filtra per condizione"
             value={condFilter}
             onChange={(e) => setCondFilter(e.target.value)}
             className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
@@ -969,6 +1132,7 @@ export const CollectionPage: React.FC = () => {
           </select>
 
           <select
+            aria-label="Ordina collezione"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
             className="w-full min-w-0 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
@@ -990,6 +1154,7 @@ export const CollectionPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              aria-pressed={foilOnly}
               onClick={() => setFoilOnly((v) => !v)}
               className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-lg text-xs border cursor-pointer ${
                 foilOnly
@@ -1001,6 +1166,7 @@ export const CollectionPage: React.FC = () => {
             </button>
             <button
               type="button"
+              aria-pressed={selectMode}
               onClick={() => {
                 setSelectMode((v) => !v);
                 setSelectedIds(new Set());
@@ -1015,9 +1181,14 @@ export const CollectionPage: React.FC = () => {
             </button>
           </div>
 
-          <div className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800 phone:w-full phone:grid phone:grid-cols-3">
+          <div
+            role="group"
+            aria-label="Modalità di visualizzazione"
+            className="inline-flex rounded-xl bg-slate-900 p-1 border border-slate-800 phone:w-full phone:grid phone:grid-cols-3"
+          >
             <button
               type="button"
+              aria-pressed={viewMode === 'grid'}
               onClick={() => handleChangeViewMode('grid')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
@@ -1027,6 +1198,7 @@ export const CollectionPage: React.FC = () => {
             </button>
             <button
               type="button"
+              aria-pressed={viewMode === 'table'}
               onClick={() => handleChangeViewMode('table')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'table' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
@@ -1036,6 +1208,7 @@ export const CollectionPage: React.FC = () => {
             </button>
             <button
               type="button"
+              aria-pressed={viewMode === 'binder'}
               onClick={() => handleChangeViewMode('binder')}
               className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg text-xs font-medium flex items-center justify-center gap-1 cursor-pointer ${
                 viewMode === 'binder' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
@@ -1070,6 +1243,7 @@ export const CollectionPage: React.FC = () => {
             {selectedIds.size > 0 && (
               <div className="flex flex-wrap items-center gap-2 max-w-full">
                 <select
+                  aria-label="Sposta carte selezionate in un album"
                   value=""
                   disabled={bulkBusy}
                   onChange={async (e) => {
@@ -1102,6 +1276,7 @@ export const CollectionPage: React.FC = () => {
                 {decks.length > 0 && (
                   <div className="inline-flex flex-wrap items-center gap-1 max-w-full">
                     <select
+                      aria-label="Mazzo di destinazione per aggiunta massiva"
                       disabled={bulkBusy}
                       value={bulkDeckId || decks[0].id}
                       onChange={(e) => setBulkDeckId(e.target.value)}
@@ -1159,9 +1334,28 @@ export const CollectionPage: React.FC = () => {
 
       {/* CONTENT VIEWS */}
       {filtered.length === 0 ? (
-        <div className="vault-panel rounded-2xl p-10 text-center space-y-2">
+        <div className="vault-panel rounded-2xl p-10 text-center space-y-3">
           <p className="text-slate-300 font-medium">Nessuna carta in collezione corrisponde ai filtri.</p>
-          <p className="text-xs text-slate-500">Prova a premere Reset oppure aggiungi nuove carte dal catalogo qui sotto.</p>
+          <p className="text-xs text-slate-500">
+            Prova a premere Reset oppure cerca la carta sul catalogo Scryfall per aggiungerla al tuo Vault.
+          </p>
+          {search.trim().length >= 2 && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingUnowned}
+                onClick={() => void handleSearchScryfallCatalog()}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {loadingUnowned ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                Cerca &ldquo;{search.trim()}&rdquo; su Scryfall
+              </button>
+            </div>
+          )}
         </div>
       ) : viewMode === 'grid' ? (
         <>
@@ -1172,6 +1366,7 @@ export const CollectionPage: React.FC = () => {
               return (
                 <article
                   key={c.id}
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 280px' }}
                   className={`relative group rounded-2xl bg-slate-900/85 border transition p-2 flex flex-col gap-1.5 focus-within:ring-2 focus-within:ring-indigo-400 ${
                     isSel
                       ? 'border-indigo-400 ring-2 ring-indigo-500/40'
@@ -1339,6 +1534,7 @@ export const CollectionPage: React.FC = () => {
                   <tr
                     key={c.id}
                     tabIndex={0}
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 52px' }}
                     onKeyDown={(e) => {
                       if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault();
@@ -1378,6 +1574,7 @@ export const CollectionPage: React.FC = () => {
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
+                          aria-label={`Riduci quantità di ${c.printedName || c.name}`}
                           disabled={c.qty <= 1 || busyQtyCardIds.has(c.id)}
                           onClick={async () => {
                             if (c.qty <= 1 || busyQtyCardIds.has(c.id)) return;
@@ -1407,6 +1604,7 @@ export const CollectionPage: React.FC = () => {
                         <span className="w-5 text-center font-bold">{c.qty}</span>
                         <button
                           type="button"
+                          aria-label={`Aumenta quantità di ${c.printedName || c.name}`}
                           disabled={c.qty >= 9999 || busyQtyCardIds.has(c.id)}
                           onClick={async () => {
                             if (busyQtyCardIds.has(c.id)) return;
@@ -1450,6 +1648,7 @@ export const CollectionPage: React.FC = () => {
                         href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
                         target="_blank"
                         rel="noopener noreferrer"
+                        aria-label={`Cerca ${c.name} su Cardmarket`}
                         className="text-blue-300 hover:underline inline-flex items-center gap-0.5 mobile-tablet:px-2 mobile-tablet:py-1.5"
                       >
                         CM <ExternalLink className="w-3 h-3" />
@@ -1505,9 +1704,10 @@ export const CollectionPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                aria-label="Pagina precedente"
                 disabled={safeBinderPage === 0}
                 onClick={() => setBinderPage(Math.max(0, safeBinderPage - 1))}
                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1 cursor-pointer"
@@ -1515,20 +1715,49 @@ export const CollectionPage: React.FC = () => {
                 <ChevronLeft className="w-4 h-4" /> Prec.
               </button>
 
-              <select
-                value={safeBinderPage}
-                onChange={(e) => setBinderPage(Number(e.target.value))}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
-              >
-                {Array.from({ length: binderTotalPages }).map((_, idx) => (
-                  <option key={idx} value={idx}>
-                    Pagina {idx + 1} / {binderTotalPages}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-1.5 text-xs text-slate-300">
+                <span className="text-slate-400">Pagina</span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={binderTotalPages}
+                  aria-label="Numero pagina raccoglitore"
+                  value={binderPageInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setBinderPageInput(raw);
+                    const parsed = Number.parseInt(raw, 10);
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= binderTotalPages) {
+                      setBinderPage(parsed - 1);
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Number.parseInt(binderPageInput, 10);
+                    const clamped = Number.isFinite(parsed)
+                      ? Math.max(1, Math.min(binderTotalPages, parsed))
+                      : safeBinderPage + 1;
+                    setBinderPage(clamped - 1);
+                    setBinderPageInput(String(clamped));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const parsed = Number.parseInt(binderPageInput, 10);
+                      const clamped = Number.isFinite(parsed)
+                        ? Math.max(1, Math.min(binderTotalPages, parsed))
+                        : safeBinderPage + 1;
+                      setBinderPage(clamped - 1);
+                      setBinderPageInput(String(clamped));
+                    }
+                  }}
+                  className="w-16 px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white text-center font-mono"
+                />
+                <span className="text-slate-400">/ {binderTotalPages}</span>
+              </div>
 
               <button
                 type="button"
+                aria-label="Pagina successiva"
                 disabled={safeBinderPage >= binderTotalPages - 1}
                 onClick={() => setBinderPage(Math.min(binderTotalPages - 1, safeBinderPage + 1))}
                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1 cursor-pointer"
@@ -1676,8 +1905,8 @@ export const CollectionPage: React.FC = () => {
         </div>
       )}
 
-      {/* 🌐 Inline Scryfall Catalog (when searching >= 2 chars) */}
-      {search.trim().length >= 2 && (
+      {/* 🌐 Inline Scryfall Catalog (only shown when explicitly triggered by user) */}
+      {(catalogQuery !== '' || loadingUnowned || Boolean(catalogError)) && (
         <section className="vault-panel rounded-2xl p-5 space-y-3 border-indigo-500/25">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1686,12 +1915,23 @@ export const CollectionPage: React.FC = () => {
                 {loadingUnowned && <Loader2 className="w-4 h-4 animate-spin text-indigo-300" />}
               </h2>
               <p className="text-[11px] text-slate-400">
-                Risultati live Scryfall per &quot;{search}&quot; — clicca una carta per configurare edizione/foil o aggiungila subito.
+                Risultati live Scryfall per &quot;{catalogQuery}&quot; — clicca una carta per configurare edizione/foil o aggiungila subito.
               </p>
             </div>
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {search.trim().length >= 2 && search.trim() !== catalogQuery && (
+                <button
+                  type="button"
+                  disabled={loadingUnowned}
+                  onClick={() => void handleSearchScryfallCatalog()}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Aggiorna per &ldquo;{search.trim()}&rdquo;
+                </button>
+              )}
               <span className="text-slate-400">Aggiungi in:</span>
               <select
+                aria-label="Album di destinazione per carte da Scryfall"
                 value={unownedTargetAlbum}
                 onChange={(e) => setUnownedTargetAlbum(e.target.value)}
                 className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
@@ -1727,6 +1967,7 @@ export const CollectionPage: React.FC = () => {
                       alt={sc.name}
                       onError={(e) => handleCardImgError(e, sc.name, sc.id)}
                       loading="lazy"
+                      decoding="async"
                       className="w-full aspect-[5/7] object-cover"
                     />
                     {ownedQty > 0 && (
@@ -1774,7 +2015,7 @@ export const CollectionPage: React.FC = () => {
               <p className={`text-xs ${catalogError ? 'text-rose-300' : 'text-slate-500'}`}>
                 {catalogError
                   ? `Ricerca Scryfall temporaneamente non disponibile: ${catalogError}`
-                  : `Nessuna carta trovata su Scryfall per "${search}".`}
+                  : `Nessuna carta trovata su Scryfall per "${catalogQuery}".`}
               </p>
             )
           )}

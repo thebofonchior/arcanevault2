@@ -64,8 +64,10 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
     assert.equal(isAdminEmail('other@gmail.com'), false);
     assert.equal(isAdminEmail(null), false);
 
-    assert.equal(isAdminClaims({ admin: true }), true);
-    assert.equal(isAdminClaims({ admin: false }), false);
+    assert.equal(isAdminClaims({ admin: true, email_verified: true }), true);
+    assert.equal(isAdminClaims({ admin: true }), false);
+    assert.equal(isAdminClaims({ admin: true, email_verified: false }), false);
+    assert.equal(isAdminClaims({ admin: false, email_verified: true }), false);
     assert.equal(isAdminClaims(null), false);
 
     assert.equal(isAdminUser({ email: 'admin@example.com', emailVerified: true, adminClaim: true }), true);
@@ -76,7 +78,7 @@ describe('10. Real-Time Admin Monitoring & Activity Tracker', () => {
     const mockAdminUser = {
       email: 'admin@example.com',
       emailVerified: true,
-      getIdTokenResult: async () => ({ claims: { admin: true } }),
+      getIdTokenResult: async () => ({ claims: { admin: true, email_verified: true } }),
     } as never;
     const mockRegularUser = {
       email: 'user@example.com',

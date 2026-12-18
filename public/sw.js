@@ -2,8 +2,10 @@
 // Never caches /api/*, /__/auth/*, Firestore, Auth, or cross-origin dynamic endpoints.
 const CACHE_NAME = 'arcane-vault-shell-__SW_BUILD_HASH__';
 const PRECACHE_ENTRY_ASSETS = /* __SW_PRECACHE_ASSETS__ */ [];
-const APP_SHELL_URLS = [
-  '/',
+const CRITICAL_SHELL_URLS = Array.from(
+  new Set(['/', ...(Array.isArray(PRECACHE_ENTRY_ASSETS) ? PRECACHE_ENTRY_ASSETS : [])])
+);
+const OPTIONAL_ASSET_URLS = [
   '/manifest.webmanifest',
   '/icon.svg',
   '/icon-192.png',
@@ -11,7 +13,6 @@ const APP_SHELL_URLS = [
   '/apple-touch-icon.png',
   '/icon-maskable-512.png',
   '/icon-maskable.svg',
-  ...(Array.isArray(PRECACHE_ENTRY_ASSETS) ? PRECACHE_ENTRY_ASSETS : []),
 ];
 
 const CACHEABLE_ASSET_MIME_RE =
@@ -29,11 +30,24 @@ function isSafeCacheableResponse(response, allowHtml) {
   return CACHEABLE_ASSET_MIME_RE.test(ct);
 }
 
+async function precacheUrl(cache, url) {
+  const res = await fetch(new Request(url, { cache: 'reload' }));
+  if (!isSafeCacheableResponse(res, url === '/')) {
+    throw new Error(`Unsafe or non-cacheable response for ${url} (status=${res ? res.status : 'none'})`);
+  }
+  await cache.put(url, res);
+}
+
 self.addEventListener('install', (event) => {
   // Do NOT call self.skipWaiting() unconditionally here: active tabs must keep their
   // current SW & hashed asset cache until reload or explicit SKIP_WAITING, avoiding lazy ChunkLoadErrors.
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(Array.from(new Set(APP_SHELL_URLS))))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // Critical app shell ('/' + hashed Vite entry bundles) must pass strict status/MIME/redirect checks
+      await Promise.all(CRITICAL_SHELL_URLS.map((u) => precacheUrl(cache, u)));
+      // Non-critical icons & manifest are best-effort so a transient icon blip never stalls SW updates
+      await Promise.allSettled(OPTIONAL_ASSET_URLS.map((u) => precacheUrl(cache, u)));
+    })
   );
 });
 
@@ -76,7 +90,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/__/') ||
     url.pathname === '/sitemap.xml' ||
     url.pathname === '/sitemap_index.xml' ||
-    /^\/sitemap-[a-z0-9_-]+\.xml$/i.test(url.pathname) ||
+    /^\/sitemap-[^/]+\.xml$/i.test(url.pathname) ||
     url.pathname === '/sw.js'
   ) {
     return;

@@ -335,7 +335,7 @@ describe('19. Deep Audit Bug Fixes & Official Publication Compliance', () => {
         commander: makeCard({ name: 'Ghave, Guru of Spores', colorIdentity: ['W', 'B', 'G'], isCommander: true }),
         mainboard: [
           makeCard({ name: "Ashnod's Altar" }),
-          makeCard({ name: 'Hardened Scales' }),
+          makeCard({ name: "Cathars' Crusade" }),
         ],
       });
       const res = await findDeckCombosSpellbook(ghaveDeck, true);

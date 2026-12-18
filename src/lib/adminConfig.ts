@@ -12,7 +12,7 @@ export function isAdminEmail(_email?: string | null): boolean {
 
 export function isAdminClaims(claims?: Record<string, unknown> | null): boolean {
   if (!claims || typeof claims !== 'object') return false;
-  return claims.admin === true && claims.email_verified !== false;
+  return claims.admin === true && claims.email_verified === true;
 }
 
 /**

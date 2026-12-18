@@ -139,6 +139,9 @@ function getDeduplicatedVault(collection: CardRecord[]): Map<string, { card: Car
       prev.card = {
         ...prev.card,
         oracleText: prev.card.oracleText || c.oracleText,
+        power: prev.card.power ?? c.power,
+        toughness: prev.card.toughness ?? c.toughness,
+        layout: prev.card.layout || c.layout,
         image: prev.card.image || c.image,
         imageBack: prev.card.imageBack || c.imageBack,
         typeLine: prev.card.typeLine || c.typeLine,
@@ -258,6 +261,8 @@ function isCardLegalAndOnColor(
   if (rule.scryfallKey && card.legalities) {
     const st = card.legalities[rule.scryfallKey];
     if (st === 'banned' || st === 'not_legal') return false;
+    // Pauper Commander: `restricted` on Scryfall means legal ONLY as Commander (Uncommon), NOT legal in the 99
+    if (deck.format === 'Pauper Commander' && st === 'restricted') return false;
   }
 
   if (enforceColorIdentity) {
@@ -407,6 +412,7 @@ export function findVaultSuggestionsForNeed(
       reason = `${reason} · ${synMatch.matchedLabels[0]}`;
     }
 
+    const extCard = card as CardRecord & Partial<Pick<DeckCard, 'producedMana' | 'reserved' | 'edhrecRank'>>;
     const deckCardPayload: Omit<DeckCard, 'id'> = {
       scryfallId: card.scryfallId,
       name: card.name,
@@ -421,6 +427,12 @@ export function findVaultSuggestionsForNeed(
       colors: card.colors,
       colorIdentity: card.colorIdentity,
       oracleText: card.oracleText,
+      power: card.power,
+      toughness: card.toughness,
+      layout: card.layout,
+      producedMana: extCard.producedMana,
+      reserved: extCard.reserved,
+      edhrecRank: extCard.edhrecRank,
       image: card.image,
       imageBack: card.imageBack,
       priceEur: card.priceEur,
@@ -688,6 +700,9 @@ export async function fetchScryfallSuggestionPageForNeed(
       const inDeck = Math.max(existingCounts.get(norm) || 0, existingCounts.get(frontNorm) || 0);
       const basic = isBasicLandName(sc.name);
       const payload = scryfallToDeckCard(sc, 1, priceSettings);
+      if (deck.format === 'Pauper Commander' && sc.legalities?.paupercommander === 'restricted') {
+        continue;
+      }
       const maxAllowed = getMaxAllowedCopiesForCard(payload, deck.format);
       if (!basic && inDeck >= maxAllowed) continue;
       const ownedQty = Math.max(ownedMap.get(norm) || 0, ownedMap.get(frontNorm) || 0);
@@ -725,8 +740,10 @@ export async function fetchScryfallSuggestionPageForNeed(
 
   let out = filterRawCardsToSuggestions(rawCards);
 
-  // If the resolved stage returned cards that were ALL already in deck or excluded, try ONLY broader stages not yet attempted
+  // If the resolved stage returned cards that were ALL already in deck or excluded, try ONLY broader stages not yet attempted.
+  // Never overwrite the shared stage-0 cache entry when stage 0 actually returned rawCards (empty only due to deck-specific exclusions!).
   if (out.length === 0 && !options?.signal?.aborted) {
+    const canOverwriteSharedCache = rawCards.length === 0;
     try {
       if (resolvedStage < 1 && effectiveFallback !== effectivePrimary) {
         const fbRes = await searchScryfall(effectiveFallback, {
@@ -739,7 +756,9 @@ export async function fetchScryfallSuggestionPageForNeed(
         if (fbOut.length > 0) {
           out = fbOut;
           hasMore = Boolean(fbRes.has_more);
-          scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes.data || [], hasMore, queryStage: 1 });
+          if (canOverwriteSharedCache) {
+            scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes.data || [], hasMore, queryStage: 1 });
+          }
         }
       }
       if (out.length === 0 && resolvedStage < 2 && effectiveFallback !== fallback && !options?.signal?.aborted) {
@@ -753,7 +772,9 @@ export async function fetchScryfallSuggestionPageForNeed(
         if (fbOut2.length > 0) {
           out = fbOut2;
           hasMore = Boolean(fbRes2.has_more);
-          scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes2.data || [], hasMore, queryStage: 2 });
+          if (canOverwriteSharedCache) {
+            scryfallSuggestionCache.set(cacheKey, { ts: now, data: fbRes2.data || [], hasMore, queryStage: 2 });
+          }
         }
       }
     } catch (err) {
@@ -1018,13 +1039,15 @@ export function getDeckSlotStatus(deck: DeckRecord): DeckSlotStatus {
   const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const targetCount = rule.exactMain ?? rule.minMain;
   const cmdCount = (deck.commander ? 1 : 0) + (deck.partnerCommander ? 1 : 0);
-  const missingCommander = Boolean(rule.requiresCommander && cmdCount === 0);
+  // Oathbreaker always requires 2 Command Zone slots (Planeswalker + Signature Spell -> 58 mainboard cards)
+  const requiredCmdSlots = deck.format === 'Oathbreaker' ? 2 : rule.requiresCommander ? 1 : 0;
+  const reservedCommanderSlots = Math.max(0, requiredCmdSlots - cmdCount);
+  const missingCommander = reservedCommanderSlots > 0;
   const mainCount = (deck.mainboard || []).reduce(
     (sum, c) => sum + Math.max(1, Math.round(Number(c.qty) || 1)),
     0
   );
   const currentCount = cmdCount + mainCount;
-  const reservedCommanderSlots = missingCommander ? 1 : 0;
   const freeSlots = Math.max(0, targetCount - currentCount - reservedCommanderSlots);
   const overLimitCount = Math.max(0, currentCount - targetCount);
   return {
@@ -1035,7 +1058,7 @@ export function getDeckSlotStatus(deck: DeckRecord): DeckSlotStatus {
     overLimitCount,
     missingCommander,
     canOfferSwap:
-      (currentCount >= targetCount || (missingCommander && mainCount >= targetCount - 1)) &&
+      (currentCount >= targetCount || (missingCommander && mainCount >= targetCount - requiredCmdSlots)) &&
       (deck.mainboard?.length ?? 0) > 0,
   };
 }

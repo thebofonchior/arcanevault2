@@ -85,6 +85,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!open || gcSet) return;
     let alive = true;
     fetchOfficialGameChangers()
       .then((s) => {
@@ -94,7 +95,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [open, gcSet]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -234,9 +235,9 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-start justify-between gap-3 shrink-0 bg-slate-950/70">
           <div className="min-w-0 space-y-1">
-            <h1 id={titleId} className="font-display text-lg sm:text-xl font-bold text-white truncate">
+            <h2 id={titleId} className="font-display text-lg sm:text-xl font-bold text-white truncate">
               {loading ? 'Caricamento mazzo...' : deck?.name || 'Mazzo non disponibile'}
-            </h1>
+            </h2>
             {deckShare && deck && (
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                 <span>
@@ -385,9 +386,9 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
               {/* Commanders */}
               {commanders.length > 0 && (
                 <div className="space-y-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
                     <Crown className="w-3.5 h-3.5" aria-hidden="true" /> Comandante
-                  </h2>
+                  </h3>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {commanders.map((cmd) => (
                       <button

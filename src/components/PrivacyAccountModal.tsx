@@ -32,9 +32,10 @@ interface PrivacyAccountModalProps {
 
 export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, onClose }) => {
   const user = useVaultStore((s) => s.user);
+  const emailVerified = useVaultStore((s) => s.emailVerified);
   useVaultStore((s) => s.authRefreshNonce);
   const isDemo = useVaultStore((s) => s.isDemo);
-  const meta = useVaultStore((s) => s.meta);
+  const telemetryConsent = useVaultStore((s) => Boolean(s.meta.telemetryConsent));
   const collectionCount = useVaultStore((s) => s.collection.length);
   const decksCount = useVaultStore((s) => s.decks.length);
   const syncStatus = useVaultStore((s) => s.syncStatus);
@@ -61,7 +62,11 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!deleting) onClose();
+    },
+  });
 
   useEffect(() => {
     return () => {
@@ -77,18 +82,12 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
       setDeleteConfirmText('');
       setDeletePassword('');
       setErrorMsg(null);
-      return;
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deleting) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, deleting, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
-  const telemetryEnabled = Boolean(meta.telemetryConsent);
+  const telemetryEnabled = telemetryConsent;
   const authProviders = getCurrentUserAuthProviders();
   const hasPasswordProvider = authProviders.includes('password');
   const authProviderLabel = authProviders.length
@@ -251,7 +250,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
               <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-bold">
                 Modalità Demo Locale
               </span>
-            ) : user?.emailVerified ? (
+            ) : emailVerified ? (
               <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold inline-flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3" /> Email Verificata
               </span>
@@ -358,7 +357,7 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   </span>
                 </div>
               </div>
-              {!user?.emailVerified && (
+              {!emailVerified && (
                 <div className="space-y-2 pt-1">
                   <p className="text-[11px] text-amber-200/90 leading-relaxed">
                     Verifica il tuo indirizzo email per sbloccare gli strumenti AI (Deck Coach e AI Deck Builder) e la condivisione pubblica dei mazzi.
@@ -397,7 +396,11 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
                   Diagnostica e Presenza Live (Opzionale)
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Disattivata per impostazione predefinita. Se abilitata, aiuta il monitoraggio tecnico registrando stato sessione e azioni generiche (mai query di ricerca né titoli dei tuoi mazzi privati; i log scadono dopo 14 giorni). Puoi revocarla in qualsiasi momento.
+                  Disattivata per impostazione predefinita. Se abilitata, registra nei documenti tecnici{' '}
+                  <code className="text-slate-300">user_presence</code> e{' '}
+                  <code className="text-slate-300">activity_logs</code> (per il monitoraggio amministrativo) il tuo indirizzo{' '}
+                  <code className="text-slate-300">email</code>, l’eventuale avatar Google (
+                  <code className="text-slate-300">photoUrl</code> se presente), i conteggi di collezione, mazzi e wishlist, lo stato di sessione e azioni generiche (mai query di ricerca né titoli dei tuoi mazzi privati; i log scadono dopo 14 giorni). Puoi revocarla in qualsiasi momento.
                 </p>
               </div>
               <button

@@ -692,27 +692,33 @@ export function computeDeckBalanceReport(
     penalty += criticalCopies >= 10 ? 6 : 3;
   }
 
-  // 6. Bracket coherence (Commander only)
+  // 6. Bracket coherence (Commander only — Dec 14, 2026 rules: no numeric tutor cap, MLD = B5, all 2-card combos = B4+)
   if (deck.format === 'Commander' && bracketReport) {
     const hasHardB4Reason =
+      bracketReport.hasBannedCards ||
+      bracketReport.mldCards.length > 0 ||
       bracketReport.twoCardCombos.some(
-        (c) => c.tier === 'banned' || c.tier === 'early' || c.tier === 'cedh'
+        (c) => c.tier === 'banned' || c.tier === 'early' || c.tier === 'cedh' || c.tier === 'late'
       ) ||
       bracketReport.reasons.some((r) => r.toLowerCase().includes('bannat')) ||
       bracketReport.extraTurnCards.length >= 2 ||
-      bracketReport.tutors.length >= 5;
+      bracketReport.permanentFastManaGc.length >= 2;
     if (
       bracketReport.bracket === 4 &&
       !hasHardB4Reason &&
       bracketReport.downgradeTips.length > 0 &&
       bracketReport.gameChangers.length <= 4 &&
-      bracketReport.mldCards.length <= 1
+      bracketReport.permanentFastManaGc.length <= 1
     ) {
+      const borderlineTitle =
+        bracketReport.permanentFastManaGc.length === 1 && bracketReport.gameChangers.length <= 3
+          ? `Bracket 4 "di confine" (1 Permanent Fast Mana GC: ${bracketReport.permanentFastManaGc[0]})`
+          : `Bracket 4 "di confine" (${bracketReport.gameChangers.length} Game Changer)`;
       issues.push({
         id: 'bracket_borderline',
         severity: 'info',
         domain: 'bracket',
-        title: `Bracket 4 "di confine" (${bracketReport.gameChangers.length} Game Changer)`,
+        title: borderlineTitle,
         detail: bracketReport.downgradeTips[0],
       });
     }
@@ -744,13 +750,16 @@ export function computeDeckBalanceReport(
   const sevRank: Record<BalanceIssueSeverity, number> = { error: 0, warn: 1, info: 2, ok: 3 };
   issues.sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
 
-  // Compute cut candidates from mainboard non-lands (reuse cached roles from pass 1)
+  // Compute cut candidates from mainboard non-lands (reuse cached roles from pass 1; deduplicate multiple printings of the same card)
   const cutCandidates: CutCandidate[] = [];
+  const seenCutNorms = new Set<string>();
   const highCmcCutThreshold = archetype === 'ramp' ? 8 : 6;
 
   for (const c of main) {
+    const norm = normalizeCardName(c.name);
+    if (seenCutNorms.has(norm)) continue;
     const roles = rolesByCard.get(c) || inferCardStrategicRoles(c);
-    const row = rowByNorm.get(normalizeCardName(c.name));
+    const row = rowByNorm.get(norm);
     if (row ? row.isLand : isLandCard(c.typeLine) || roles.includes('land')) continue;
     const isUtility = roles.some((r) =>
       ['ramp', 'draw', 'removal', 'wipe', 'counter', 'protection', 'tutor'].includes(r)
@@ -779,6 +788,7 @@ export function computeDeckBalanceReport(
     }
 
     if (cutScore >= 24 && reasons.length > 0) {
+      seenCutNorms.add(norm);
       cutCandidates.push({
         card: c,
         reasons,

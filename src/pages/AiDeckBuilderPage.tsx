@@ -219,7 +219,7 @@ type WizardStep = 1 | 2 | 3 | 4;
 
 export const AiDeckBuilderPage: React.FC = () => {
   const navigate = useNavigate();
-  const { isCompactViewport, isMobileOrTablet, isTouchDevice } = useDeviceMode();
+  const { isCompactViewport, isTouchDevice } = useDeviceMode();
   const [touchPreviewCard, setTouchPreviewCard] = useState<DeckCard | null>(null);
   const [touchPreviewFlipped, setTouchPreviewFlipped] = useState(false);
   const touchPreviewRef = useRef<HTMLDivElement | null>(null);
@@ -391,7 +391,7 @@ export const AiDeckBuilderPage: React.FC = () => {
       clearTimeout(t);
       controller.abort();
     };
-  }, [cmdQuery, format]);
+  }, [cmdQuery, format, pickingPartner]);
 
   // Debounced Must-Include search
   useEffect(() => {
@@ -718,7 +718,7 @@ export const AiDeckBuilderPage: React.FC = () => {
     setGenError(null);
     setLastRefineSummary(null);
     setStep(3);
-    setGenStageText('Gemini 4 sta ragionando su sinergie, curva, manabase e legalità...');
+    setGenStageText('AI Deck Builder sta ragionando su sinergie, curva, manabase e legalità...');
 
     try {
       const res = await generateVerifiedAiDeck({
@@ -862,7 +862,7 @@ export const AiDeckBuilderPage: React.FC = () => {
           : `Mazzo "${created.name}" creato nel tuo Vault!`,
         wishlistWarn ? 'warning' : 'success'
       );
-      navigate(`/decks/${created.id}`);
+      navigate(`/decks/${encodeURIComponent(created.id)}`);
     } catch (err) {
       addToast((err as Error).message || 'Errore salvataggio mazzo.', 'error');
     } finally {
@@ -1015,6 +1015,14 @@ export const AiDeckBuilderPage: React.FC = () => {
                       key={f}
                       type="button"
                       onClick={() => {
+                        if (f !== format) {
+                          ideasAbortRef.current?.abort();
+                          ideasReqIdRef.current++;
+                          setIdeas([]);
+                          setIdeasError(null);
+                          setIdeasLoading(false);
+                          setCmdResults([]);
+                        }
                         setFormat(f);
                         setPickingPartner(false);
                         if (!FORMATS_WITH_PARTNER_SLOT.has(f)) {
@@ -1168,7 +1176,10 @@ export const AiDeckBuilderPage: React.FC = () => {
                     {FORMATS_WITH_PARTNER_SLOT.has(format) && commander && !partnerCommander && (
                       <button
                         type="button"
-                        onClick={() => setPickingPartner((v) => !v)}
+                        onClick={() => {
+                          setPickingPartner((v) => !v);
+                          setCmdResults([]);
+                        }}
                         className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold cursor-pointer ${
                           pickingPartner
                             ? 'bg-amber-500/25 border-amber-400 text-amber-100'
@@ -1215,7 +1226,7 @@ export const AiDeckBuilderPage: React.FC = () => {
                           className="w-full p-2 mobile-tablet:py-2.5 flex items-center gap-2.5 hover:bg-white/5 text-left cursor-pointer"
                         >
                           <img
-                            src={extractScryfallImage(sc, 'small') || getFallbackCardSvg(sc.name)}
+                            src={extractScryfallImage(sc, 'thumb') || getFallbackCardSvg(sc.name)}
                             alt={sc.name}
                             loading="lazy"
                             decoding="async"
@@ -1595,7 +1606,7 @@ export const AiDeckBuilderPage: React.FC = () => {
               <div className="space-y-2">
                 {[
                   { label: '👑 Comandante', card: commander },
-                  { label: '🤝 Partner', card: partnerCommander },
+                  { label: format === 'Oathbreaker' ? '✨ Signature Spell' : '🤝 Partner', card: partnerCommander },
                 ]
                   .filter((x) => Boolean(x.card))
                   .map(({ label, card }) => (
@@ -2053,28 +2064,33 @@ export const AiDeckBuilderPage: React.FC = () => {
             <section className="flex flex-wrap gap-3">
               {[
                 { label: '👑 Comandante', card: draftDeck.commander },
-                { label: '🤝 Partner', card: draftDeck.partnerCommander },
+                {
+                  label: draftDeck.format === 'Oathbreaker' ? '✨ Signature Spell' : '🤝 Partner',
+                  card: draftDeck.partnerCommander,
+                },
               ]
                 .filter((x) => Boolean(x.card))
                 .map(({ label, card }) => {
                   const owned = ownedByName.get(normalizeCardName(card!.name)) || 0;
                   return (
-                    <div
+                    <button
                       key={card!.id}
+                      type="button"
+                      aria-label={`Anteprima ${card!.name}`}
                       onMouseEnter={() => {
                         draftHoverBus.set(card!);
                       }}
+                      onFocus={() => {
+                        draftHoverBus.set(card!);
+                      }}
                       onClick={() => {
+                        draftHoverBus.set(card!);
                         if (isCompactViewport) {
                           setTouchPreviewCard(card!);
                           setTouchPreviewFlipped(false);
-                        } else if (isTouchDevice) {
-                          draftHoverBus.set(card!);
                         }
                       }}
-                      className={`vault-panel rounded-2xl p-3 border-amber-500/35 flex items-center gap-3 flex-1 min-w-[240px] phone:min-w-0 ${
-                        isMobileOrTablet ? 'cursor-pointer' : ''
-                      }`}
+                      className="vault-panel rounded-2xl p-3 border-amber-500/35 flex items-center gap-3 flex-1 min-w-[240px] phone:min-w-0 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                     >
                       <img
                         src={getCardImageUrl(card!)}
@@ -2101,7 +2117,7 @@ export const AiDeckBuilderPage: React.FC = () => {
                           </span>
                         </div>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
             </section>
@@ -2128,60 +2144,65 @@ export const AiDeckBuilderPage: React.FC = () => {
                           onMouseEnter={() => {
                             draftHoverBus.set(c);
                           }}
-                          onClick={() => {
-                            if (isCompactViewport) {
-                              setTouchPreviewCard(c);
-                              setTouchPreviewFlipped(false);
-                            } else if (isTouchDevice) {
-                              draftHoverBus.set(c);
-                            }
-                          }}
-                          className={`py-1.5 mobile-tablet:py-2.5 px-1 flex items-center justify-between gap-2 text-xs hover:bg-white/5 rounded-lg ${
-                            isMobileOrTablet ? 'cursor-pointer' : ''
-                          }`}
+                          className="py-1.5 mobile-tablet:py-2.5 px-1 flex items-center justify-between gap-2 text-xs hover:bg-white/5 rounded-lg"
                         >
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                            <span className="font-mono text-slate-400 w-5 shrink-0">{c.qty}x</span>
-                            <span
-                              className={`text-[10px] font-bold shrink-0 ${
-                                ownedOk ? 'text-emerald-400' : 'text-amber-400'
-                              }`}
-                              title={ownedOk ? `In Vault (${owned}x)` : 'Non posseduta'}
-                            >
-                              {ownedOk ? '✓' : '🛒'}
-                            </span>
-                            <span className="text-slate-100 truncate" title={c.name}>
-                              {c.name}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <ManaCost cost={c.manaCost} size="xs" />
-                            <span className="text-[10px] font-mono text-emerald-300 min-w-[3.25rem] whitespace-nowrap text-right">
-                              {formatEur(c.priceEur)}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={refining || saving}
-                              title="Rimuovi carta dalla bozza"
-                              aria-label={`Rimuovi ${c.name} dalla bozza`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setDraftDeck((prev) =>
-                                  prev
-                                    ? {
-                                        ...prev,
-                                        mainboard: prev.mainboard
-                                          .map((x) => (x.id === c.id ? { ...x, qty: x.qty - 1 } : x))
-                                          .filter((x) => x.qty > 0),
-                                      }
-                                    : prev
-                                );
-                              }}
-                              className="p-0.5 mobile-tablet:p-2 text-slate-500 hover:text-rose-300 cursor-pointer"
-                            >
-                              <Trash2 className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" />
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Anteprima ${c.name} (${c.qty}x)`}
+                            onFocus={() => {
+                              draftHoverBus.set(c);
+                            }}
+                            onClick={() => {
+                              draftHoverBus.set(c);
+                              if (isCompactViewport) {
+                                setTouchPreviewCard(c);
+                                setTouchPreviewFlipped(false);
+                              }
+                            }}
+                            className="flex items-center justify-between gap-2 min-w-0 flex-1 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <span className="font-mono text-slate-400 w-5 shrink-0">{c.qty}x</span>
+                              <span
+                                className={`text-[10px] font-bold shrink-0 ${
+                                  ownedOk ? 'text-emerald-400' : 'text-amber-400'
+                                }`}
+                                title={ownedOk ? `In Vault (${owned}x)` : 'Non posseduta'}
+                              >
+                                {ownedOk ? '✓' : '🛒'}
+                              </span>
+                              <span className="text-slate-100 truncate" title={c.name}>
+                                {c.name}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <ManaCost cost={c.manaCost} size="xs" />
+                              <span className="text-[10px] font-mono text-emerald-300 min-w-[3.25rem] whitespace-nowrap text-right">
+                                {formatEur(c.priceEur)}
+                              </span>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={refining || saving}
+                            title="Rimuovi carta dalla bozza"
+                            aria-label={`Rimuovi ${c.name} dalla bozza`}
+                            onClick={() => {
+                              setDraftDeck((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      mainboard: prev.mainboard
+                                        .map((x) => (x.id === c.id ? { ...x, qty: x.qty - 1 } : x))
+                                        .filter((x) => x.qty > 0),
+                                    }
+                                  : prev
+                              );
+                            }}
+                            className="p-0.5 mobile-tablet:p-2 text-slate-500 hover:text-rose-300 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" aria-hidden="true" />
+                          </button>
                         </div>
                       );
                     })}

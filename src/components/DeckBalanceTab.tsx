@@ -38,6 +38,7 @@ import type {
   PriceSettings,
 } from '../types/mtg';
 import {
+  COMMANDER_BRACKET_META,
   FORMAT_RULES,
   getMaxAllowedCopiesForCard,
   type CommanderBracketReport,
@@ -76,7 +77,7 @@ import {
   type AiReviewGoal,
   type VerifiedAiSwap,
 } from '../lib/aiDeckCoach';
-import { extractDeckSynergyProfile } from '../lib/deckSynergy';
+import { extractDeckSynergyProfile, type DeckSynergyProfile } from '../lib/deckSynergy';
 import type { DeckComboScanResult } from '../lib/spellbookCombos';
 import {
   EXTENDED_ROLE_LABELS,
@@ -96,7 +97,15 @@ import { SmartSuggestionModal, type SuggestionModalTab } from './SmartSuggestion
 
 const SMART_SUGGESTIONS_BATCH_SIZE = 6;
 
+const EMPTY_SYNERGY_PROFILE: DeckSynergyProfile = {
+  primaryTribes: [],
+  themes: [],
+  keywords: [],
+  summaryIt: '',
+};
+
 interface DeckBalanceTabProps {
+  isActive?: boolean;
   deck: DeckRecord;
   collection: CardRecord[];
   playabilityReport: DeckPlayabilityReport;
@@ -124,6 +133,7 @@ const NEED_PILLS: Array<{ role: BalanceCategoryKey; label: string; icon: string 
 ];
 
 const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
+  isActive = true,
   deck,
   collection,
   playabilityReport,
@@ -140,7 +150,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   onNotify,
 }) => {
   const finderRef = useRef<HTMLDivElement | null>(null);
-  const deckSynergyProfile = useMemo(() => extractDeckSynergyProfile(deck), [deck]);
+  const deckSynergyProfile = useMemo(
+    () => (isActive ? extractDeckSynergyProfile(deck) : EMPTY_SYNERGY_PROFILE),
+    [isActive, deck]
+  );
   const hasDetectedSynergy =
     deckSynergyProfile.primaryTribes.length > 0 || deckSynergyProfile.themes.length > 0;
 
@@ -181,6 +194,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   const scryfallReqIdRef = useRef(0);
   const scryfallMoreAbortRef = useRef<AbortController | null>(null);
   const scryfallPoolRef = useRef<SmartCardSuggestion[]>([]);
+  const lastScryfallFetchKeyRef = useRef('');
 
   useEffect(() => {
     scryfallPoolRef.current = scryfallPool;
@@ -189,6 +203,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   useEffect(() => {
     scryfallMoreAbortRef.current?.abort();
     scryfallReqIdRef.current++;
+    lastScryfallFetchKeyRef.current = '';
     setActiveNeed(defaultNeed);
     setExpandedRole(null);
     setScryfallPool([]);
@@ -215,12 +230,14 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
 
   const vaultPool = useMemo(
     () =>
-      findVaultSuggestionsForNeed(deck, collection, activeNeed, {
-        limit: Number.MAX_SAFE_INTEGER,
-        prioritizeSynergy: synergyMode,
-        synergyProfile: deckSynergyProfile,
-      }),
-    [deck, collection, activeNeed, synergyMode, deckSynergyProfile]
+      isActive
+        ? findVaultSuggestionsForNeed(deck, collection, activeNeed, {
+            limit: Number.MAX_SAFE_INTEGER,
+            prioritizeSynergy: synergyMode,
+            synergyProfile: deckSynergyProfile,
+          })
+        : [],
+    [isActive, deck, collection, activeNeed, synergyMode, deckSynergyProfile]
   );
 
   const liveDeckCounts = useMemo(() => {
@@ -264,10 +281,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   // Memoize base swap target groups once per (deck, balanceReport, activeNeed.role) instead of recomputing inside .map()
   const baseSwapTargetGroups = useMemo(
     () =>
-      slotStatus.canOfferSwap
+      isActive && slotStatus.canOfferSwap
         ? buildSwapTargetGroups(deck, balanceReport, activeNeed.role, '')
         : null,
-    [slotStatus.canOfferSwap, deck, balanceReport, activeNeed.role]
+    [isActive, slotStatus.canOfferSwap, deck, balanceReport, activeNeed.role]
   );
   const pickDefaultSwapTarget = (incomingCardName: string): SuggestedSwapTarget | null => {
     if (!baseSwapTargetGroups) return null;
@@ -289,7 +306,9 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   };
   const deckColorSig = balanceReport.deckColors.join(',');
   useEffect(() => {
-    if (suggestionSource !== 'scryfall') return;
+    if (!isActive || suggestionSource !== 'scryfall') return;
+    const fetchKey = `${deck.id}|${deck.format}|${deckColorSig}|${activeNeed.role}|${activeNeed.color || ''}|${budgetMaxEur ?? ''}|${synergyMode ? '1' : '0'}|${hasDetectedSynergy ? '1' : '0'}|${deckSynergyProfile.summaryIt}`;
+    if (lastScryfallFetchKeyRef.current === fetchKey) return;
     let alive = true;
     const reqId = ++scryfallReqIdRef.current;
     const controller = new AbortController();
@@ -309,6 +328,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     })
       .then((res) => {
         if (alive && reqId === scryfallReqIdRef.current) {
+          lastScryfallFetchKeyRef.current = fetchKey;
           setScryfallPool(res.suggestions);
           setScryfallPage(res.page);
           setScryfallHasMore(res.hasMore);
@@ -316,6 +336,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       })
       .catch((err) => {
         if (!alive || reqId !== scryfallReqIdRef.current || isAbortError(err)) return;
+        lastScryfallFetchKeyRef.current = '';
         setScryfallPool([]);
         setScryfallHasMore(false);
         setScryfallError((err as Error).message || 'Errore ricerca Scryfall');
@@ -329,7 +350,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     };
     // Avoid refetching Scryfall on every unrelated card edit/collection mutation
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [suggestionSource, deck.id, deck.format, deckColorSig, activeNeed.role, activeNeed.color, budgetMaxEur, synergyMode, hasDetectedSynergy, deckSynergyProfile.summaryIt]);
+  }, [isActive, suggestionSource, deck.id, deck.format, deckColorSig, activeNeed.role, activeNeed.color, budgetMaxEur, synergyMode, hasDetectedSynergy, deckSynergyProfile.summaryIt]);
 
   const filterScryfallLive = (pool: SmartCardSuggestion[]): SmartCardSuggestion[] => {
     const seenKeys = new Set<string>();
@@ -670,6 +691,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!isActive || aiStatus !== null) return;
     let alive = true;
     checkAiBackendStatus()
       .then((st) => {
@@ -681,7 +703,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [isActive, aiStatus]);
 
   useEffect(() => {
     aiAbortRef.current?.abort();
@@ -750,7 +772,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       message:
         aiMode === 'deep'
           ? 'Avvio analisi profonda (Diagnosi + Ricerca Scryfall live)...'
-          : 'Analisi Gemini 4 in corso...',
+          : 'Analisi AI Coach in corso...',
     });
     try {
       const res = await runAiDeckReview(
@@ -775,18 +797,26 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       setRerollMenuSwapId(null);
       setDismissedAddHistory([]);
       setFollowupHistory([]);
-      // Auto-select all clean, verified, legal, in-budget swaps for live Before/After preview
+      // Auto-select all clean, verified, legal, in-budget swaps whose cut card is present in live mainboard
+      const liveDeckNow = useVaultStore.getState().decks.find((d) => d.id === reqDeckId) || deck;
+      const liveMainKeys = new Set<string>();
+      for (const c of liveDeckNow.mainboard) {
+        for (const k of getCardNameKeys(c.name)) liveMainKeys.add(k);
+      }
       setSelectedSwapIds(
         new Set(
           res.swaps
-            .filter(
-              (s) =>
-                s.verifiedOnScryfall &&
-                s.legalityOk &&
-                !s.alreadyInDeck &&
-                !s.lockedWarning &&
-                !s.comboWarning
-            )
+            .filter((s) => {
+              if (!s.verifiedOnScryfall || !s.legalityOk || s.alreadyInDeck || s.lockedWarning || s.comboWarning) {
+                return false;
+              }
+              if (s.cutName) {
+                const cutNorm = normalizeCardName(s.cutName);
+                const cutFront = cutNorm.includes('//') ? cutNorm.split('//')[0].trim() : cutNorm;
+                if (!liveMainKeys.has(cutNorm) && !liveMainKeys.has(cutFront)) return false;
+              }
+              return true;
+            })
             .map((s) => s.id)
         )
       );
@@ -882,7 +912,8 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
           newSwap.legalityOk &&
           !newSwap.alreadyInDeck &&
           !newSwap.lockedWarning &&
-          !newSwap.comboWarning
+          !newSwap.comboWarning &&
+          (!newSwap.cutName || doesCutExistLive(newSwap.cutName))
         ) {
           next.add(newSwap.id);
         }
@@ -1020,6 +1051,13 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
     return inDeck >= maxAllowed;
   };
 
+  const doesCutExistLive = (cutName?: string): boolean => {
+    if (!cutName) return false;
+    const norm = normalizeCardName(cutName);
+    const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+    return liveMainboardNames.has(norm) || liveMainboardNames.has(front);
+  };
+
   const selectedPendingSwaps = useMemo(() => {
     if (!aiResult) return [];
     return aiResult.swaps.filter(
@@ -1028,13 +1066,14 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         !appliedSwapIds.has(sw.id) &&
         sw.verifiedOnScryfall &&
         sw.legalityOk &&
-        !isSwapAlreadyMaxedLive(sw)
+        !isSwapAlreadyMaxedLive(sw) &&
+        (!sw.cutName || doesCutExistLive(sw.cutName))
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aiResult, selectedSwapIds, appliedSwapIds, liveDeckCounts, deck.format]);
+  }, [aiResult, selectedSwapIds, appliedSwapIds, liveDeckCounts, liveMainboardNames, deck.format]);
 
   const swapSimulation = useMemo(() => {
-    if (!aiResult || selectedPendingSwaps.length === 0) return null;
+    if (!isActive || !aiResult || selectedPendingSwaps.length === 0) return null;
     return simulateSwapsImpact(deck, selectedPendingSwaps, {
       archetype,
       playabilityBefore: playabilityReport,
@@ -1043,7 +1082,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       gcSet,
       comboScan,
     });
-  }, [aiResult, selectedPendingSwaps, deck, archetype, playabilityReport, balanceReport, bracketReport, gcSet, comboScan]);
+  }, [isActive, aiResult, selectedPendingSwaps, deck, archetype, playabilityReport, balanceReport, bracketReport, gcSet, comboScan]);
 
   const handleApplySelectedSwapsBatch = async () => {
     if (mutatingDeck || selectedPendingSwaps.length === 0) return;
@@ -1053,6 +1092,8 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       let nextMain = liveDeck.mainboard.map((c) => ({ ...c }));
       const nextMaybe = liveDeck.maybeboard.map((c) => ({ ...c }));
       const newlyApplied: string[] = [];
+      let skippedMissingCut = 0;
+      let skippedCopyLimit = 0;
 
       const fixedZoneCounts = new Map<string, number>();
       for (const c of [
@@ -1082,7 +1123,10 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
             })
             .reduce((s, c) => s + (c.qty || 1), 0);
           const fixedQty = Math.max(fixedZoneCounts.get(addNorm) || 0, fixedZoneCounts.get(addFront) || 0);
-          if (curMainQty + fixedQty >= maxAllowed) continue;
+          if (curMainQty + fixedQty >= maxAllowed) {
+            skippedCopyLimit++;
+            continue;
+          }
         }
 
         if (sw.cutName) {
@@ -1095,6 +1139,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
           });
           if (cutIdx < 0) {
             // Skip swap if target cut card was already depleted by a prior swap or missing from mainboard
+            skippedMissingCut++;
             continue;
           }
           const target = nextMain[cutIdx];
@@ -1128,20 +1173,37 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
       if (newlyApplied.length > 0) {
         await onSaveDeck({ ...liveDeck, mainboard: nextMain, maybeboard: nextMaybe });
         setAppliedSwapIds((prev) => new Set([...prev, ...newlyApplied]));
-        onNotify(`${newlyApplied.length} swap applicati atomicamente al mazzo!`, 'success');
+        if (skippedMissingCut > 0) {
+          onNotify(
+            `Applicati ${newlyApplied.length} swap (${skippedMissingCut} saltati perché la carta da togliere non è più nel Mainboard).`,
+            'warning'
+          );
+        } else if (skippedCopyLimit > 0) {
+          onNotify(
+            `Applicati ${newlyApplied.length} swap (${skippedCopyLimit} saltati per limite copie raggiunto).`,
+            'warning'
+          );
+        } else {
+          onNotify(`${newlyApplied.length} swap applicati atomicamente al mazzo!`, 'success');
+        }
+      } else if (skippedMissingCut > 0) {
+        onNotify(
+          'Nessuno swap applicato: le carte da tagliare non sono più nel Mainboard.',
+          'warning'
+        );
+      } else if (skippedCopyLimit > 0) {
+        onNotify(
+          'Nessuno swap applicato: le carte da aggiungere sono già al limite di copie.',
+          'warning'
+        );
+      } else {
+        onNotify('Nessuno swap applicabile al momento.', 'info');
       }
     } catch (err) {
       onNotify((err as Error).message || 'Errore durante l’applicazione del pacchetto di swap.', 'error');
     } finally {
       setMutatingDeck(false);
     }
-  };
-
-  const doesCutExistLive = (cutName?: string): boolean => {
-    if (!cutName) return false;
-    const norm = normalizeCardName(cutName);
-    const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-    return liveMainboardNames.has(norm) || liveMainboardNames.has(front);
   };
 
   const handleApplySwap = async (swap: VerifiedAiSwap) => {
@@ -1708,6 +1770,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
 
               {suggestionSource === 'scryfall' && (
                 <select
+                  aria-label="Filtra budget suggerimenti Scryfall"
                   value={budgetMaxEur ?? ''}
                   onChange={(e) => setBudgetMaxEur(e.target.value ? Number(e.target.value) : null)}
                   className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 text-xs"
@@ -2272,7 +2335,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
               type="button"
               disabled={aiLoading}
               onClick={() => setAiMode('fast')}
-              title="1 chiamata Gemini 4 + verifica Scryfall (massimo risparmio quota)"
+              title="1 chiamata AI Coach + verifica Scryfall (massimo risparmio quota)"
               className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
                 aiMode === 'fast'
                   ? 'bg-indigo-600 text-white shadow'
@@ -2285,7 +2348,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
               type="button"
               disabled={aiLoading}
               onClick={() => setAiMode('deep')}
-              title="2 chiamate Gemini 4 (Thinking High) + ricerca carte live su Scryfall + auto-riparazione + streaming"
+              title="2 chiamate AI Coach (Thinking High) + ricerca carte live su Scryfall + auto-riparazione + streaming"
               className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
                 aiMode === 'deep'
                   ? 'bg-fuchsia-600 text-white shadow'
@@ -2300,6 +2363,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
         {/* AI Controls */}
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <select
+            aria-label="Obiettivo analisi AI Coach"
             value={aiGoal}
             onChange={(e) => setAiGoal(e.target.value as AiReviewGoal)}
             className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white max-w-full min-w-0 phone:w-full"
@@ -2318,20 +2382,22 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
 
           {aiGoal === 'bracket' && deck.format === 'Commander' && (
             <select
+              aria-label="Commander Bracket target"
               value={aiTargetBracket}
               onChange={(e) => setAiTargetBracket(Number(e.target.value) as 1 | 2 | 3 | 4 | 5)}
               className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-amber-200 max-w-full min-w-0 phone:w-full"
             >
-              <option value={1}>Target Bracket 1 (Exhibition)</option>
-              <option value={2}>Target Bracket 2 (Core / Precon)</option>
-              <option value={3}>Target Bracket 3 (Upgraded)</option>
-              <option value={4}>Target Bracket 4 (Optimized)</option>
-              <option value={5}>Target Bracket 5 (cEDH)</option>
+              {([1, 2, 3, 4, 5] as const).map((b) => (
+                <option key={b} value={b}>
+                  Target Bracket {b} ({COMMANDER_BRACKET_META[b].name})
+                </option>
+              ))}
             </select>
           )}
 
           {aiGoal !== 'vault_only' && (
             <select
+              aria-label="Budget massimo singola carta AI Coach"
               value={aiBudgetEur ?? ''}
               onChange={(e) => setAiBudgetEur(e.target.value ? Number(e.target.value) : null)}
               className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 max-w-full min-w-0 phone:w-full"
@@ -2675,7 +2741,9 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                           className={
                             swapSimulation.bracketAfter > swapSimulation.bracketBefore
                               ? 'text-amber-300'
-                              : 'text-emerald-300'
+                              : swapSimulation.bracketAfter < swapSimulation.bracketBefore
+                              ? 'text-emerald-300'
+                              : 'text-slate-200'
                           }
                         >
                           B{swapSimulation.bracketAfter}
@@ -2739,7 +2807,8 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                   const applied = appliedSwapIds.has(sw.id);
                   const liveAlreadyInDeck = isSwapAlreadyMaxedLive(sw);
                   const liveCutExists = doesCutExistLive(sw.cutName);
-                  const isSelected = selectedSwapIds.has(sw.id);
+                  const missingCutLive = Boolean(sw.cutName && !liveCutExists);
+                  const isSelected = selectedSwapIds.has(sw.id) && !missingCutLive;
                   const isRerolling = rerollingSwapId === sw.id;
                   const canSelect = !applied && Boolean(sw.addCard) && sw.legalityOk && !liveAlreadyInDeck;
                   const prioBadge =
@@ -2765,10 +2834,18 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                           {canSelect && (
                             <input
                               type="checkbox"
+                              disabled={missingCutLive}
                               checked={isSelected}
-                              onChange={() => toggleSwapSelected(sw.id)}
+                              onChange={() => {
+                                if (!missingCutLive) toggleSwapSelected(sw.id);
+                              }}
+                              title={
+                                missingCutLive
+                                  ? 'Non selezionabile nel pacchetto: la carta da tagliare non è più nel Mainboard'
+                                  : undefined
+                              }
                               aria-label={`Seleziona swap ${sw.addName}`}
-                              className="accent-emerald-500 cursor-pointer"
+                              className="accent-emerald-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                             />
                           )}
                           <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase ${prioBadge}`}>
@@ -2799,6 +2876,8 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                           <img
                             src={getCardImageUrl(sw.addCard)}
                             alt={sw.addName}
+                            loading="lazy"
+                            decoding="async"
                             onError={(e) =>
                               handleCardImgError(e, sw.addName, sw.addCard?.scryfallId)
                             }
@@ -2886,10 +2965,11 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                             <span>Perché vuoi cambiare questo swap?</span>
                             <button
                               type="button"
+                              aria-label="Chiudi menu rigenera"
                               onClick={() => setRerollMenuSwapId(null)}
                               className="text-slate-400 hover:text-white cursor-pointer"
                             >
-                              <X className="w-3 h-3" />
+                              <X className="w-3 h-3" aria-hidden="true" />
                             </button>
                           </div>
                           <div className="flex flex-wrap gap-1">
@@ -2898,7 +2978,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                               onClick={() =>
                                 handleRerollSwap(sw, 'Troppo costosa: proponi un’alternativa più economica', true)
                               }
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
+                              className="px-2 py-1 mobile-tablet:py-1.5 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
                             >
                               💰 Troppo cara
                             </button>
@@ -2922,7 +3002,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                               onClick={() =>
                                 handleRerollSwap(sw, 'Voglio una carta ancora più sinergica con il Comandante', true)
                               }
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
+                              className="px-2 py-1 mobile-tablet:py-1.5 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
                             >
                               ⚡ Più sinergia
                             </button>
@@ -2931,7 +3011,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                               onClick={() =>
                                 handleRerollSwap(sw, 'Proponi una carta diversa', false)
                               }
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
+                              className="px-2 py-1 mobile-tablet:py-1.5 rounded bg-slate-800 hover:bg-indigo-600/35 text-slate-200 cursor-pointer"
                             >
                               🔄 Altra proposta
                             </button>
@@ -3054,6 +3134,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
               >
                 <input
                   type="text"
+                  aria-label="Domanda di approfondimento per AI Coach"
                   maxLength={500}
                   value={followupInput}
                   onChange={(e) => setFollowupInput(e.target.value)}

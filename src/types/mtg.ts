@@ -46,6 +46,7 @@ export interface CardRecord {
   power?: string;
   toughness?: string;
   loyalty?: string;
+  layout?: string;
   image?: string;
   imageBack?: string;
   foil: boolean;

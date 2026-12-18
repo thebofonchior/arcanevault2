@@ -164,12 +164,13 @@ export const HomePage: React.FC = () => {
     return 0;
   };
 
-  const stats = useMemo(() => {
+  const collectionKpi = useMemo(() => {
     let totalValue = 0;
     let initialValue = 0;
     let totalCopies = 0;
     let foilCount = 0;
     const uniqueNames = new Set<string>();
+    const topCards: typeof collection = [];
     for (const c of collection) {
       const q = c.qty || 1;
       totalCopies += q;
@@ -182,26 +183,38 @@ export const HomePage: React.FC = () => {
           ? c.initialPrice
           : p;
       initialValue += base * q;
+      // Single-pass top-4 extraction (O(N) without copying/sorting entire collection)
+      if (topCards.length < 4) {
+        topCards.push(c);
+        topCards.sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0));
+      } else if (p > (topCards[3].priceEur || 0)) {
+        topCards[3] = c;
+        topCards.sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0));
+      }
     }
     const delta = totalValue - initialValue;
     const deltaPct = initialValue > 0 ? (delta / initialValue) * 100 : 0;
-    const wishlistCopies = wishlist.reduce((s, w) => s + (w.qty || 1), 0);
-    const wishlistValue = wishlist.reduce((s, w) => s + (w.priceEur || 0) * (w.qty || 1), 0);
-    const topCards = [...collection]
-      .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0))
-      .slice(0, 4);
     return {
       totalCopies,
       uniqueCount: uniqueNames.size,
       totalValue,
       delta,
       deltaPct,
-      wishlistCopies,
-      wishlistValue,
       foilCount,
       topCards,
     };
-  }, [collection, wishlist]);
+  }, [collection]);
+
+  const wishlistKpi = useMemo(() => {
+    let wishlistCopies = 0;
+    let wishlistValue = 0;
+    for (const w of wishlist) {
+      const q = w.qty || 1;
+      wishlistCopies += q;
+      wishlistValue += (w.priceEur || 0) * q;
+    }
+    return { wishlistCopies, wishlistValue };
+  }, [wishlist]);
 
   const todayFormatted = useMemo(
     () =>
@@ -214,7 +227,11 @@ export const HomePage: React.FC = () => {
     []
   );
 
-  const dailyOwnedQty = getOwnedQty(dailyCard.name);
+  const dailyOwnedQty = useMemo(
+    () => getOwnedQty(dailyCard.name),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dailyCard.name, ownedQtyByName]
+  );
 
   const comboStats = useMemo(() => {
     if (!activeCombo) return { ownedCount: 0, totalCount: 0, missing: [], totalEur: 0 };
@@ -242,11 +259,29 @@ export const HomePage: React.FC = () => {
     return map;
   }, [collection]);
 
-  const recentDecks = useMemo(
+  const recentDeckSummaries = useMemo(
     () =>
       [...decks]
         .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
-        .slice(0, 6),
+        .slice(0, 6)
+        .map((d) => {
+          let total = (d.commander ? 1 : 0) + (d.partnerCommander ? 1 : 0);
+          let val = (d.commander?.priceEur || 0) + (d.partnerCommander?.priceEur || 0);
+          for (const c of d.mainboard) {
+            const q = c.qty || 1;
+            total += q;
+            val += (c.priceEur || 0) * q;
+          }
+          for (const c of d.sideboard) {
+            val += (c.priceEur || 0) * (c.qty || 1);
+          }
+          return {
+            deck: d,
+            total,
+            val,
+            colorIdentity: getDeckColorIdentity(d),
+          };
+        }),
     [decks]
   );
 
@@ -441,23 +476,23 @@ export const HomePage: React.FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 phone:grid-cols-2 gap-3">
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
                 <div className="text-[11px] text-slate-400">Valore Collezione</div>
-                <div className="text-lg font-bold text-emerald-300 mt-1">{formatEur(stats.totalValue)}</div>
+                <div className="text-lg font-bold text-emerald-300 mt-1">{formatEur(collectionKpi.totalValue)}</div>
                 <div
                   className={`text-[10px] font-semibold ${
-                    stats.delta > 0.01 ? 'text-emerald-400' : stats.delta < -0.01 ? 'text-rose-400' : 'text-slate-500'
+                    collectionKpi.delta > 0.01 ? 'text-emerald-400' : collectionKpi.delta < -0.01 ? 'text-rose-400' : 'text-slate-500'
                   }`}
                 >
-                  {Math.abs(stats.delta) >= 0.01
-                    ? `${stats.delta > 0 ? '+' : ''}${formatEur(stats.delta)} (${stats.deltaPct >= 0 ? '+' : ''}${stats.deltaPct.toFixed(1)}%)`
-                    : `${stats.foilCount} carte foil`}
+                  {Math.abs(collectionKpi.delta) >= 0.01
+                    ? `${collectionKpi.delta > 0 ? '+' : ''}${formatEur(collectionKpi.delta)} (${collectionKpi.deltaPct >= 0 ? '+' : ''}${collectionKpi.deltaPct.toFixed(1)}%)`
+                    : `${collectionKpi.foilCount} carte foil`}
                 </div>
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
                 <div className="text-[11px] text-slate-400">Carte Totali</div>
-                <div className="text-lg font-bold text-white mt-1">{stats.totalCopies}</div>
+                <div className="text-lg font-bold text-white mt-1">{collectionKpi.totalCopies}</div>
                 <div className="text-[10px] text-slate-500">
-                  {stats.uniqueCount} uniche • {stats.foilCount} foil
+                  {collectionKpi.uniqueCount} uniche • {collectionKpi.foilCount} foil
                 </div>
               </div>
 
@@ -473,8 +508,8 @@ export const HomePage: React.FC = () => {
 
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
                 <div className="text-[11px] text-slate-400">Wishlist</div>
-                <div className="text-lg font-bold text-amber-300 mt-1">{formatEur(stats.wishlistValue)}</div>
-                <div className="text-[10px] text-slate-500">{stats.wishlistCopies} carte desiderate</div>
+                <div className="text-lg font-bold text-amber-300 mt-1">{formatEur(wishlistKpi.wishlistValue)}</div>
+                <div className="text-[10px] text-slate-500">{wishlistKpi.wishlistCopies} carte desiderate</div>
               </div>
             </div>
           </section>
@@ -487,9 +522,9 @@ export const HomePage: React.FC = () => {
                 Vedi tutte →
               </Link>
             </div>
-            {stats.topCards.length > 0 ? (
+            {collectionKpi.topCards.length > 0 ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                {stats.topCards.map((c) => {
+                {collectionKpi.topCards.map((c) => {
                   const delta = computePriceDelta(c.priceEur, c.initialPrice, 1);
                   return (
                     <button
@@ -504,6 +539,7 @@ export const HomePage: React.FC = () => {
                           alt={c.name}
                           onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                           loading="lazy"
+                          decoding="async"
                           className="w-full aspect-[5/7] object-cover group-hover:scale-[1.03] transition"
                         />
                         <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white">
@@ -583,17 +619,7 @@ export const HomePage: React.FC = () => {
                 </Link>
               </div>
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1 av-untrap-scroll">
-                {recentDecks.map((d) => {
-                  const total =
-                    (d.commander ? 1 : 0) +
-                    (d.partnerCommander ? 1 : 0) +
-                    d.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
-                  const val =
-                    (d.commander?.priceEur || 0) +
-                    (d.partnerCommander?.priceEur || 0) +
-                    [...d.mainboard, ...d.sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0);
-                  const ci = getDeckColorIdentity(d);
-                  return (
+                {recentDeckSummaries.map(({ deck: d, total, val, colorIdentity: ci }) => (
                     <Link
                       key={d.id}
                       to={`/decks/${encodeURIComponent(d.id)}`}
@@ -610,8 +636,7 @@ export const HomePage: React.FC = () => {
                       </div>
                       <span className="text-xs font-bold text-emerald-300 shrink-0">{formatEur(val)}</span>
                     </Link>
-                  );
-                })}
+                ))}
                 {decks.length === 0 && (
                   <p className="text-xs text-slate-500 py-3 text-center">Nessun mazzo creato.</p>
                 )}
@@ -662,6 +687,7 @@ export const HomePage: React.FC = () => {
                   className="relative w-full max-w-[165px] group cursor-pointer"
                 >
                   <img
+                    key={`${dailyCard.id}-${dailyCard.name}-${dailyCardFlipped}`}
                     src={
                       dailyCardFlipped && sanitizeScryfallImageUrl(dailyCard.imageBack)
                         ? sanitizeScryfallImageUrl(dailyCard.imageBack)
@@ -669,6 +695,7 @@ export const HomePage: React.FC = () => {
                     }
                     alt={dailyCard.name}
                     referrerPolicy="no-referrer"
+                    decoding="async"
                     onError={(e) => handleCardImgError(e, dailyCard.name, dailyCard.id)}
                     className="w-full aspect-[5/7] object-cover rounded-xl shadow-2xl border border-slate-700/80 group-hover:scale-[1.02] transition"
                   />
@@ -681,6 +708,7 @@ export const HomePage: React.FC = () => {
                 {sanitizeScryfallImageUrl(dailyCard.imageBack) && (
                   <button
                     type="button"
+                    aria-pressed={dailyCardFlipped}
                     onClick={() => setDailyCardFlipped((f) => !f)}
                     className="px-2 py-1 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
                   >
@@ -836,9 +864,12 @@ export const HomePage: React.FC = () => {
                     >
                       <div className="relative w-full">
                         <img
+                          key={`${activeCombo.id || comboOffset}-${cc.name}-${cc.image || ''}`}
                           src={sanitizeExternalUrl(cc.image) || getFallbackCardSvg(cc.name)}
                           alt={cc.name}
                           referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
                           onError={(e) => handleCardImgError(e, cc.name, cc.scryfallId)}
                           className={`w-full aspect-[5/7] object-cover rounded-lg shadow ${
                             hydratingCombo && !cc.image ? 'opacity-60 animate-pulse' : ''

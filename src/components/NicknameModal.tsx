@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Sparkles, User, X, Check } from 'lucide-react';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
@@ -22,8 +22,15 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const inputId = useId();
+  const errorId = useId();
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!isFirstLogin && !saving) onClose?.();
+    },
+  });
 
   useEffect(() => {
     if (open) {
@@ -33,15 +40,6 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
     // Intentionally reset draft only when modal opens (not when background snapshots update initialName)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  useEffect(() => {
-    if (!open || isFirstLogin || !onClose) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, isFirstLogin, saving, onClose]);
 
   if (!open) return null;
 
@@ -77,7 +75,7 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="nickname-modal-title"
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (e.target === e.currentTarget && isMobileOrTablet && !isFirstLogin && !saving) onClose?.();
       }}
@@ -90,7 +88,7 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
               <Sparkles className="w-5 h-5 text-indigo-300" />
             </div>
             <div>
-              <h2 id="nickname-modal-title" className="font-display text-lg font-bold text-white">
+              <h2 id={titleId} className="font-display text-lg font-bold text-white">
                 {isFirstLogin ? 'Benvenuto su Arcane Vault 2.0!' : 'Modifica Nickname'}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
@@ -116,16 +114,19 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label htmlFor={inputId} className="block text-xs font-medium text-slate-300 mb-1.5">
               Il tuo Nickname
             </label>
             <div className="relative">
-              <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
               <input
+                id={inputId}
                 type="text"
                 autoFocus={!isTouchDevice}
                 maxLength={30}
                 value={value}
+                aria-invalid={Boolean(error)}
+                aria-describedby={error ? errorId : undefined}
                 onChange={(e) => {
                   setValue(e.target.value);
                   if (error) setError(null);
@@ -136,7 +137,7 @@ export const NicknameModal: React.FC<NicknameModalProps> = ({
             </div>
             <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px]">
               {error ? (
-                <span className="text-rose-300">{error}</span>
+                <span id={errorId} role="alert" className="text-rose-300">{error}</span>
               ) : (
                 <span className="text-slate-500">Potrai cambiarlo quando vuoi cliccando sul nome in alto.</span>
               )}

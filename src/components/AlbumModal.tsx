@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
 import type { Album, CardRecord } from '../types/mtg';
 import { useVaultStore } from '../store/useVaultStore';
@@ -33,12 +33,47 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState('');
   const createdAlbumIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const fileReaderRef = useRef<FileReader | null>(null);
   const panelRef = useRef<HTMLFormElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  const titleId = useId();
+  const nameId = useId();
+  const descId = useId();
+  const importFileId = useId();
+  const importTextId = useId();
+
+  const abortActiveFileReader = () => {
+    const reader = fileReaderRef.current;
+    fileReaderRef.current = null;
+    if (reader && reader.readyState === FileReader.LOADING) {
+      try {
+        reader.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+  };
+
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!saving) onClose();
+    },
+  });
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortActiveFileReader();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      abortActiveFileReader();
+      return;
+    }
     createdAlbumIdRef.current = null;
     setName(editAlbum?.name || '');
     setDescription(editAlbum?.description || '');
@@ -48,15 +83,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     setImportFileName('');
     setProgress('');
   }, [open, editAlbum?.id]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, saving, onClose]);
 
   const usdToEurRate = priceSettings?.usdToEurRate;
   const deferredImportText = useDeferredValue(importText);
@@ -111,10 +137,12 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           ? parseImportContentAuto(importText, importFileName, { usdToEurRate })
           : null;
       if (liveImport && liveImport.entries.length > 0) {
-        setProgress(`Risoluzione Scryfall (${liveImport.entries.length} carte)...`);
-        const lookup = await resolveScryfallEntriesBatch(liveImport.entries, (done, total) =>
-          setProgress(`Scryfall ${done}/${total}...`)
-        );
+        if (mountedRef.current) {
+          setProgress(`Risoluzione Scryfall (${liveImport.entries.length} carte)...`);
+        }
+        const lookup = await resolveScryfallEntriesBatch(liveImport.entries, (done, total) => {
+          if (mountedRef.current) setProgress(`Scryfall ${done}/${total}...`);
+        });
         const records: CardRecord[] = liveImport.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
           if (sc) {
@@ -149,7 +177,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             addedAt: Date.now(),
           };
         });
-        setProgress('Salvataggio carte...');
+        if (mountedRef.current) setProgress('Salvataggio carte...');
         await addCardsBulk(records);
         addToast(
           `Album "${name.trim()}" salvato con ${records.length} carte importate!`,
@@ -160,12 +188,14 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
       }
 
       onSaved?.(targetId);
-      onClose();
+      if (mountedRef.current) onClose();
     } catch (err) {
       addToast((err as Error).message || 'Errore durante il salvataggio dell\'album.', 'error');
     } finally {
-      setSaving(false);
-      setProgress('');
+      if (mountedRef.current) {
+        setSaving(false);
+        setProgress('');
+      }
     }
   };
 
@@ -173,7 +203,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={editAlbum ? 'Modifica Album' : 'Nuovo Album'}
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (e.target === e.currentTarget && isMobileOrTablet && !saving) onClose();
       }}
@@ -181,7 +211,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     >
       <form ref={panelRef} onSubmit={handleSubmit} className="vault-panel max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 space-y-4 av-modal-panel">
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
-          <h3 className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
+          <h3 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2 min-w-0">
             <BookOpen className="w-5 h-5 text-indigo-400 shrink-0" />
             {editAlbum ? 'Modifica Album' : 'Nuovo Album'}
           </h3>
@@ -198,8 +228,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
 
         <div className="space-y-3 text-xs">
           <div>
-            <label className="block text-slate-400 mb-1">Nome Album *</label>
+            <label htmlFor={nameId} className="block text-slate-400 mb-1">Nome Album *</label>
             <input
+              id={nameId}
               type="text"
               required
               maxLength={80}
@@ -213,8 +244,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1">Descrizione (opzionale)</label>
+            <label htmlFor={descId} className="block text-slate-400 mb-1">Descrizione (opzionale)</label>
             <input
+              id={descId}
               type="text"
               maxLength={300}
               disabled={saving}
@@ -225,8 +257,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
             />
           </div>
 
-          <div>
-            <label className="block text-slate-400 mb-1.5">Colore Copertina</label>
+          <div role="group" aria-label="Colore Copertina">
+            <span className="block text-slate-400 mb-1.5">Colore Copertina</span>
             <div className="flex flex-wrap gap-2">
               {ACCENT_COLORS.map((c) => (
                 <button
@@ -263,7 +295,11 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
 
             {importMode === 'text' && (
               <div className="space-y-2">
+                <label htmlFor={importFileId} className="sr-only">
+                  Seleziona file CSV o TXT da importare
+                </label>
                 <input
+                  id={importFileId}
                   type="file"
                   accept=".csv,.txt,text/csv,text/plain"
                   disabled={saving}
@@ -277,14 +313,31 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
                     }
                     setImportFileName(file.name);
                     if (!name) setName(file.name.replace(/\.(csv|txt)$/i, ''));
+                    abortActiveFileReader();
                     const r = new FileReader();
-                    r.onload = () => setImportText(String(r.result || ''));
-                    r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
+                    fileReaderRef.current = r;
+                    r.onload = () => {
+                      if (!mountedRef.current || fileReaderRef.current !== r) return;
+                      fileReaderRef.current = null;
+                      setImportText(String(r.result || ''));
+                    };
+                    r.onerror = () => {
+                      if (!mountedRef.current || fileReaderRef.current !== r) return;
+                      fileReaderRef.current = null;
+                      addToast('Errore lettura file selezionato.', 'error');
+                    };
+                    r.onabort = () => {
+                      if (fileReaderRef.current === r) fileReaderRef.current = null;
+                    };
                     r.readAsText(file);
                   }}
                   className="block w-full text-xs text-slate-300 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200 disabled:opacity-50"
                 />
+                <label htmlFor={importTextId} className="sr-only">
+                  Incolla contenuto CSV o lista TXT
+                </label>
                 <textarea
+                  id={importTextId}
                   rows={5}
                   disabled={saving}
                   value={importText}

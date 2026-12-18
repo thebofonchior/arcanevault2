@@ -92,15 +92,24 @@ export function parseCsvMatrix(
     }
   }
   // Malformed CSV unclosed-quote recovery: if an unclosed quote swallowed multiple rows, re-parse from that quote as literal text
+  // without splitting quoted commas inside subsequent valid quoted cells on the same line!
   if (inQuotes && quoteStartIdx >= 0 && /\r|\n/.test(cur)) {
     const tail = clean.slice(quoteStartIdx + 1);
     const tailLines = tail.split(/\r\n|\r|\n/);
     if (tailLines.length > 1) {
-      // First segment completes the malformed cell/row as literal text
-      const firstSeg = `"${tailLines[0]}`;
-      const firstCells = firstSeg.split(delimiter);
-      for (let c = 0; c < firstCells.length; c++) {
-        row.push(firstCells[c].trim());
+      const firstLine = tailLines[0];
+      const firstDelimIdx = firstLine.indexOf(delimiter);
+      if (firstDelimIdx < 0) {
+        row.push(`"${firstLine}`.trim());
+      } else {
+        row.push(`"${firstLine.slice(0, firstDelimIdx)}`.trim());
+        const restOfFirstLine = firstLine.slice(firstDelimIdx + 1);
+        if (restOfFirstLine === '') {
+          row.push('');
+        } else {
+          const parsedRest = parseCsvMatrix(restOfFirstLine, delimiter).rows[0] || [];
+          for (const cell of parsedRest) row.push(cell);
+        }
       }
       if (row.some((cell) => cell !== '')) rows.push(row);
       // Parse remaining lines normally preserving the original file delimiter
@@ -137,14 +146,43 @@ function normalizeCondition(raw?: string): CardCondition {
     .replace(/[+-]+$/g, '')
     .trim();
   if (!up) return 'NM';
-  if (up === 'NM' || up === 'M' || up === 'MT' || up.includes('NEAR MINT') || up === 'MINT') return 'NM';
+  if (
+    up === 'NM' ||
+    up === 'M' ||
+    up === 'MT' ||
+    up.includes('NEAR MINT') ||
+    up === 'MINT' ||
+    up.includes('PERFETT') ||
+    up.includes('COME NUOV')
+  ) {
+    return 'NM';
+  }
   if (up === 'EX' || up.includes('EXCELLENT')) return 'EX';
-  if (up === 'LP' || up === 'SP' || up.includes('SLIGHTLY') || up.includes('LIGHT')) return 'LP';
-  if (up === 'MP' || up.includes('MODERATE')) return 'MP';
+  if (
+    up === 'LP' ||
+    up === 'SP' ||
+    up.includes('SLIGHTLY') ||
+    up.includes('LIGHT') ||
+    up.includes('OTTIM') ||
+    up.includes('ECCELLENT') ||
+    up.includes('LEGGERMENTE GIOCAT')
+  ) {
+    return 'LP';
+  }
+  if (up === 'MP' || up.includes('MODERATE') || up.includes('BUON') || up.includes('DISCRET')) return 'MP';
   if (up === 'GD' || up.includes('GOOD')) return 'GD';
-  if (up === 'HP' || up.includes('HEAV')) return 'HP';
+  if (up === 'HP' || up.includes('HEAV') || up.includes('GIOCAT')) return 'HP';
   if (up === 'PL' || up.includes('PLAYED')) return 'PL';
-  if (up === 'DMG' || up === 'D' || up.includes('DAMAG')) return 'DMG';
+  if (
+    up === 'DMG' ||
+    up === 'D' ||
+    up.includes('DAMAG') ||
+    up.includes('DANNEGGIAT') ||
+    up.includes('SCARS') ||
+    up.includes('ROVINAT')
+  ) {
+    return 'DMG';
+  }
   if (up === 'PO' || up.includes('POOR')) return 'PO';
   return 'NM';
 }
@@ -229,7 +267,7 @@ const HEADER_ALIASES = {
   scryfallId: ['scryfallid', 'scryfall', 'idscryfall'],
   zone: ['board', 'section', 'zone', 'zona', 'sideboarded'],
   categories: ['category', 'categories', 'tags', 'tag', 'group', 'groups'],
-  album: ['album', 'binder', 'folder', 'foldername'],
+  album: ['album', 'binder', 'bindername', 'folder', 'foldername'],
   notes: ['notes', 'note', 'comment', 'comments'],
 };
 
@@ -266,6 +304,7 @@ export function parseCsvImport(
   };
 
   const nameIdx = findExact(HEADER_ALIASES.name);
+  const simpleNameIdx = headersNorm.indexOf('simplename');
   if (nameIdx < 0) return { entries: [], recognizedCols: [] };
 
   const qtyIdx = findExact(HEADER_ALIASES.qty);
@@ -301,7 +340,11 @@ export function parseCsvImport(
   for (let i = 1; i < rows.length; i++) {
     const cols = rows[i];
     // parseCsvMatrix already strips RFC-4180 quotes: preserve legitimate quotes/apostrophes in card names!
-    const name = unescapeFormulaPrefix((cols[nameIdx] || '').trim()).trim();
+    // When both `Simple Name` and `Name` columns exist (e.g. Cardmarket/Deckbox), prefer non-empty `Simple Name`.
+    const simpleName =
+      simpleNameIdx >= 0 ? unescapeFormulaPrefix((cols[simpleNameIdx] || '').trim()).trim() : '';
+    const primaryName = unescapeFormulaPrefix((cols[nameIdx] || '').trim()).trim();
+    const name = simpleName || primaryName;
     if (!name) continue;
 
     let qty = 1;
@@ -575,16 +618,24 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     body = body.replace(/\s+\^[^^]+\^\s*$/, '').trim();
 
     // Normalize collector number prefixed with `#` right after (SET) / [SET] (e.g. "(CMM) #410") before #Tag parsing
-    body = body.replace(/(\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s+#([A-Za-z0-9★†‡φ\-]+\*?)(?=\s|$)/, '$1 $2');
+    body = body.replace(/(\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s+#([A-Za-z0-9★☆†‡φ+\-]+\*?)(?=\s|$)/, '$1 $2');
 
     // Extract inline Moxfield/Archidekt custom group tags including multi-word Moxfield tags like "#Card Draw #Board Wipe"
+    // without swallowing trailing Archidekt [Category] brackets!
     const customGroups: string[] = [];
     const firstHashIdx = body.search(/\s+#!?[^\s#]/);
     if (firstHashIdx >= 0) {
       const beforeTags = body.slice(0, firstHashIdx).trim();
       const tagTail = body.slice(firstHashIdx).trim();
+      let tagTailForTags = tagTail;
+      let trailingBracketSuffix = '';
+      const bracketInTail = tagTailForTags.match(/\s*(\[[^\]]+\])\s*$/);
+      if (bracketInTail) {
+        trailingBracketSuffix = bracketInTail[1];
+        tagTailForTags = tagTailForTags.slice(0, tagTailForTags.length - bracketInTail[0].length).trim();
+      }
       // Preserve any trailing markers (*F*, *CMDR*, [Category]) that appear after tags
-      const cleanedTagTail = tagTail
+      const cleanedTagTail = tagTailForTags
         .replace(/\*CMDR\*/gi, '')
         .replace(/\*[fFeE]\*/g, '')
         .trim();
@@ -592,10 +643,11 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
         const cleanTag = rawTag.replace(/^#!?/, '').replace(/_/g, ' ').trim();
         if (cleanTag) customGroups.push(cleanTag);
       }
-      // Keep any *CMDR* or *F* markers that were inside the tag tail so foil/commander flags still register
+      // Keep any *CMDR*, *F*, or [Category] markers that were inside the tag tail so they still register
       const preservedFlags: string[] = [];
-      if (/\*CMDR\*/i.test(tagTail)) preservedFlags.push('*CMDR*');
-      if (/\*[fFeE]\*/.test(tagTail)) preservedFlags.push('*F*');
+      if (/\*CMDR\*/i.test(tagTailForTags)) preservedFlags.push('*CMDR*');
+      if (/\*[fFeE]\*/.test(tagTailForTags)) preservedFlags.push('*F*');
+      if (trailingBracketSuffix) preservedFlags.push(trailingBracketSuffix);
       body = [beforeTags, ...preservedFlags].filter(Boolean).join(' ').trim();
     }
 
@@ -630,7 +682,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
 
     // Extract Archidekt trailing [Category,Tag] brackets:
     // 1) When a (SET) code precedes them, e.g. "1x Sol Ring (cmm) 410 [Ramp,Artifact]" or "[Commander{top}]"
-    const archBracketMatch = body.match(/^(.+?\([A-Za-z0-9]{2,6}\)(?:\s+[A-Za-z0-9★†‡φ\-]+)?)\s+\[([^\]]+)\]\s*$/);
+    const archBracketMatch = body.match(/^(.+?\([A-Za-z0-9]{2,6}\)(?:\s+[A-Za-z0-9★☆†‡φ+\-]+)?)\s+\[([^\]]+)\]\s*$/);
     if (archBracketMatch) {
       body = archBracketMatch[1].trim();
       applyArchidektCategories(archBracketMatch[2]);
@@ -661,7 +713,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     // Match: "2x Sol Ring (CMM) 410", "100 Island", or "1 Atraxa, Praetors' Voice [2XM] 190★" or Phyrexian "415φ"
     // Require matching bracket delimiters ((SET) or [SET]) and explicit `x` for 4+ digit quantities so "1996 World Champion" stays intact.
     const match = body.match(
-      /^(?:(?:(\d+)\s*[xX×]|(\d{1,3}))\s+)?(.+?)(?:\s+(?:\(([A-Za-z0-9]{2,6})\)|\[([A-Za-z0-9]{2,6})\])(?:\s+([A-Za-z0-9★†‡φ\-]+))?)?$/
+      /^(?:(?:(\d+)\s*[xX×]|(\d{1,3}))\s+)?(.+?)(?:\s+(?:\(([A-Za-z0-9]{2,6})\)|\[([A-Za-z0-9]{2,6})\])(?:\s+([A-Za-z0-9★☆†‡φ+\-]+))?)?$/
     );
     if (!match) continue;
 

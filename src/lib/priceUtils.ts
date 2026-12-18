@@ -14,7 +14,11 @@ function parseSafePositivePrice(v: unknown): number | undefined {
     return Number.isFinite(v) && v > 0 ? Math.min(MAX_SAFE_PRICE_EUR, v) : undefined;
   }
   if (typeof v !== 'string') return undefined;
-  let cleaned = v.trim().replace(/[€$£\s\u00A0]/g, '');
+  let cleaned = v
+    .trim()
+    .replace(/(?:US|CA|AU)\$/gi, '')
+    .replace(/\b(?:EUR|USD|GBP)\b/gi, '')
+    .replace(/[€$£\s\u00A0]/g, '');
   if (!cleaned) return undefined;
   // Handle both EU ("1.250,50", "1.250.000") and US ("1,250.50") thousands/decimal formats accurately
   // Never misclassify 3-decimal floats like "0.050" or "1.500" as thousands!
@@ -75,7 +79,14 @@ export function computePriceFromSnapshot(
 
   if (mode === 'cardmarket_live') {
     const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
-    return cmVal ? roundSafePrice(cmVal) : 0;
+    if (cmVal) return roundSafePrice(cmVal);
+    // Many Foil-Etched printings only expose usd_etched on Scryfall (no eur/eur_foil):
+    // allow converted usd_etched fallback when card has an etched price only.
+    const rawObj = snap && typeof snap === 'object' ? (snap as Record<string, unknown>) : undefined;
+    const rawUsdEtched =
+      parseSafePositivePrice(rawObj?.usdEtched) ?? parseSafePositivePrice(rawObj?.usd_etched);
+    if (rawUsdEtched) return roundSafePrice(rawUsdEtched * rate);
+    return 0;
   }
   if (mode === 'tcgplayer') {
     const tcgExact = foil ? clean.usdFoil : clean.usd;

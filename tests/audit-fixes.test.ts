@@ -257,12 +257,14 @@ describe('23. Security, Sanitizers, GDPR & Config Hardening', () => {
     const verifiedAdmin = {
       email: 'admin@arcanevault.app',
       emailVerified: true,
-      getIdTokenResult: async (force?: boolean) => ({ claims: { admin: true, refreshed: Boolean(force) } }),
+      getIdTokenResult: async (force?: boolean) => ({
+        claims: { admin: true, email_verified: true, refreshed: Boolean(force) },
+      }),
     } as never;
     const unverifiedAdmin = {
       email: 'admin@arcanevault.app',
       emailVerified: false,
-      getIdTokenResult: async () => ({ claims: { admin: true } }),
+      getIdTokenResult: async () => ({ claims: { admin: true, email_verified: false } }),
     } as never;
     assert.equal(await checkIsAdminUser(verifiedAdmin, true), true);
     assert.equal(await checkIsAdminUser(unverifiedAdmin, true), false);
@@ -308,14 +310,16 @@ describe('24. Cross-Device Cloud Sync, Friends System & Trade Match Engine', () 
     assert.equal(state.syncHasPendingWrites, true);
   });
 
-  it('resolves effective Trade Binder album fallback when configured album was deleted', () => {
+  it('fails closed when configured Trade Binder album was deleted (never leaks private album_main)', () => {
     const albums: Album[] = [
       { id: 'album_main', name: 'Collezione Principale', color: '#6366f1', icon: 'layers', createdAt: 1 },
       { id: 'album_trades', name: 'Trade Binder', color: '#10b981', icon: 'repeat', createdAt: 2 },
     ];
     assert.equal(resolveEffectiveTradeBinderAlbumId(albums, 'album_trades').albumId, 'album_trades');
-    assert.equal(resolveEffectiveTradeBinderAlbumId(albums, 'album_deleted_xyz').albumId, 'album_trades');
-    assert.equal(resolveEffectiveTradeBinderAlbumId([albums[0]], 'album_deleted_xyz').albumId, 'album_main');
+    assert.equal(resolveEffectiveTradeBinderAlbumId(albums, '').albumId, 'album_trades');
+    // Explicitly configured album deleted -> fails closed (empty albumId) to match buildTradeBinderPayload
+    assert.equal(resolveEffectiveTradeBinderAlbumId(albums, 'album_deleted_xyz').albumId, '');
+    assert.equal(resolveEffectiveTradeBinderAlbumId([albums[0]], 'album_deleted_xyz').albumId, '');
   });
 
   it('filters oversized >300-card decks and picks top 100 most recently updated in selectEligibleFriendSharedDecks', () => {

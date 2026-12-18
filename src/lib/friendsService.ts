@@ -328,12 +328,14 @@ export async function regenerateUserFriendCode(
     // Proceed with currentProfile if transient read fails
   }
 
-  const oldCode = baseProfile.friendCode;
-  const safeName = clampDisplayName(baseProfile.displayName);
+  let safeName = clampDisplayName(baseProfile.displayName);
 
   // Verify whether old code doc exists before deleting (matches hardened `resource != null` rule)
   let oldCodeExists = false;
-  const normalizedOldCode = oldCode && isValidFriendCode(oldCode) ? normalizeFriendCode(oldCode) : '';
+  let normalizedOldCode =
+    baseProfile.friendCode && isValidFriendCode(baseProfile.friendCode)
+      ? normalizeFriendCode(baseProfile.friendCode)
+      : '';
   if (normalizedOldCode) {
     const oldSnap = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
     oldCodeExists = oldSnap.exists();
@@ -372,7 +374,21 @@ export async function regenerateUserFriendCode(
       return updatedProfile;
     } catch (err) {
       lastErr = err;
-      // Re-verify oldCodeExists before retrying in case another device rotated/deleted it mid-flight
+      // Re-fetch authoritative server profile in case another device rotated friendCode mid-flight
+      try {
+        const freshProf = await getDocPreferServer(doc(db, 'friend_profiles', uid));
+        if (freshProf.exists()) {
+          baseProfile = parseFriendProfileDoc(uid, freshProf.data() as Record<string, unknown>);
+          safeName = clampDisplayName(baseProfile.displayName);
+          normalizedOldCode =
+            baseProfile.friendCode && isValidFriendCode(baseProfile.friendCode)
+              ? normalizeFriendCode(baseProfile.friendCode)
+              : '';
+        }
+      } catch {
+        // keep previous baseProfile on transient read failure
+      }
+      // Re-verify oldCodeExists against the refreshed code before retrying
       if (normalizedOldCode) {
         try {
           const freshOld = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
@@ -380,6 +396,8 @@ export async function regenerateUserFriendCode(
         } catch {
           // keep previous state on transient read failure
         }
+      } else {
+        oldCodeExists = false;
       }
     }
   }
@@ -661,10 +679,17 @@ export async function syncFriendShareSnapshots(params: {
 
   if (syncDecks) {
     if (profile.shareDecks) {
-      // Filter <=300 main / <=100 side AND sort by updatedAt DESC BEFORE slicing to 100 so index & docs 100% match
+      // Filter <=300 main / <=100 side AND sort by updatedAt DESC BEFORE slicing to 100 so index & docs 100% match.
+      // Also enforce firestore.rules friend_shares deckId regex ^[A-Za-z0-9_-]{1,128}$ so deck.id == deckId passes cleanly.
+      const toSafeFriendDeckId = (rawId: unknown): string => {
+        const base = sanitizeFirestoreDocId(rawId, 'deck');
+        if (/^[A-Za-z0-9_-]{1,128}$/.test(base)) return base;
+        const cleaned = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128);
+        return cleaned || sanitizeFirestoreDocId('', 'deck');
+      };
       const eligible = selectEligibleFriendSharedDecks(decks).map((d) => ({
         ...d,
-        id: sanitizeFirestoreDocId(d.id, 'deck'),
+        id: toSafeFriendDeckId(d.id),
       }));
       const indexPayload = buildDecksIndexPayload(uid, eligible);
       const ownerName = clampDisplayName(profile.displayName);
@@ -822,13 +847,45 @@ export async function updateFriendPrivacySettings(params: {
   if (patch.bio !== undefined) partialPatch.bio = merged.bio;
   if (patch.favoriteFormats !== undefined) partialPatch.favoriteFormats = merged.favoriteFormats;
 
+  let effectiveMerged = merged;
   const profileRef = doc(db, 'friend_profiles', uid);
   try {
     await updateDoc(profileRef, partialPatch);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     if (code === 'not-found') {
-      await setDoc(profileRef, stripUndefined({ ...merged, updatedAt: serverTimestamp() }));
+      // firestore.rules enforces 1:1 atomic creation of friend_codes/{code} + friend_profiles/{uid}
+      const codeDoc: FriendCodeRecord = {
+        code: effectiveMerged.friendCode,
+        uid,
+        displayName: effectiveMerged.displayName,
+        updatedAt: Date.now(),
+      };
+      try {
+        const batch = writeBatch(db);
+        batch.set(
+          doc(db, 'friend_codes', effectiveMerged.friendCode),
+          stripUndefined({ ...codeDoc, updatedAt: serverTimestamp() })
+        );
+        batch.set(
+          profileRef,
+          stripUndefined({ ...effectiveMerged, updatedAt: serverTimestamp() })
+        );
+        await batch.commit();
+      } catch {
+        const ensured = await ensureUserFriendProfile(uid, effectiveMerged.displayName);
+        effectiveMerged = sanitizeFriendProfileRecord(uid, {
+          ...ensured,
+          ...(patch.shareDecks !== undefined ? { shareDecks: patch.shareDecks } : {}),
+          ...(patch.shareTradeBinder !== undefined ? { shareTradeBinder: patch.shareTradeBinder } : {}),
+          ...(patch.shareWishlist !== undefined ? { shareWishlist: patch.shareWishlist } : {}),
+          ...(patch.tradeBinderAlbumId !== undefined ? { tradeBinderAlbumId: patch.tradeBinderAlbumId } : {}),
+          ...(patch.bio !== undefined ? { bio: patch.bio } : {}),
+          ...(patch.favoriteFormats !== undefined ? { favoriteFormats: patch.favoriteFormats } : {}),
+          updatedAt: Date.now(),
+        });
+        await updateDoc(profileRef, partialPatch);
+      }
     } else {
       throw err;
     }
@@ -836,17 +893,17 @@ export async function updateFriendPrivacySettings(params: {
 
   const tradeChanged =
     patch.shareTradeBinder !== undefined ||
-    (patch.tradeBinderAlbumId !== undefined && merged.shareTradeBinder);
+    (patch.tradeBinderAlbumId !== undefined && effectiveMerged.shareTradeBinder);
   const wishChanged = patch.shareWishlist !== undefined;
   const decksChanged = patch.shareDecks !== undefined;
 
   if (!tradeChanged && !wishChanged && !decksChanged) {
-    return merged;
+    return effectiveMerged;
   }
 
   return syncFriendShareSnapshots({
     uid,
-    profile: merged,
+    profile: effectiveMerged,
     collection: cards,
     wishlist,
     decks,
@@ -1225,15 +1282,42 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
   // 4. Delete friend_profiles/{uid}
   await safeDeleteDoc(['friend_profiles', uid], true);
 
-  // 5. Delete friendships where user is allowed (never attempts to unblock a block set by another user)
+  // 5. Delete friendships where user is allowed (never attempts to unblock a block set by another user).
+  // For friendships blocked by the other user, best-effort GDPR Art. 17 anonymization of our own cached name.
   const fsSnap = await getDocsPreferServer(
     query(collection(db, 'friendships'), where('users', 'array-contains', uid))
   );
   const deletableIds: string[] = [];
+  const anonymizeTargets: Array<{ id: string; field: 'requesterName' | 'recipientName' }> = [];
   for (const d of fsSnap.docs) {
     const data = d.data() as Record<string, unknown>;
-    if (data.status === 'blocked' && data.blockedBy !== uid) continue;
+    if (data.status === 'blocked' && data.blockedBy !== uid) {
+      const field =
+        data.requesterUid === uid
+          ? 'requesterName'
+          : data.recipientUid === uid
+            ? 'recipientName'
+            : null;
+      if (field) {
+        anonymizeTargets.push({ id: d.id, field });
+      }
+      continue;
+    }
     deletableIds.push(d.id);
+  }
+  if (anonymizeTargets.length > 0) {
+    const CONCURRENCY = 10;
+    for (let i = 0; i < anonymizeTargets.length; i += CONCURRENCY) {
+      const slice = anonymizeTargets.slice(i, i + CONCURRENCY);
+      await Promise.allSettled(
+        slice.map((t) =>
+          updateDoc(doc(db, 'friendships', t.id), {
+            [t.field]: 'Utente eliminato',
+            updatedAt: serverTimestamp(),
+          })
+        )
+      );
+    }
   }
   const CHUNK = 400;
   for (let i = 0; i < deletableIds.length; i += CHUNK) {

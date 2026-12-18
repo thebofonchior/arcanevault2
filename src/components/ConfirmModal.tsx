@@ -26,19 +26,17 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!busy) onCancel();
+    },
+  });
 
   useEffect(() => {
     if (!open) {
       setBusy(false);
-      return;
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, onCancel]);
+  }, [open]);
 
   if (!open) return null;
 

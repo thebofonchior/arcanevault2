@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
-/** Stamps a unique build hash + entry JS/CSS precache list into dist/sw.js for safe PWA offline boot & cache rotation */
+/** Stamps a deterministic SHA-256 build hash + entry JS/CSS precache list into dist/sw.js for safe PWA offline boot & cache rotation */
 function stampServiceWorkerVersion(): Plugin {
   return {
     name: 'arcane-vault-sw-version',
@@ -13,11 +14,10 @@ function stampServiceWorkerVersion(): Plugin {
       const distDir = path.resolve(process.cwd(), 'dist');
       const swDist = path.join(distDir, 'sw.js');
       if (!fs.existsSync(swDist)) return;
-      const hash = Date.now().toString(36);
       const entryAssets: string[] = [];
       const indexHtmlPath = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtmlPath)) {
-        const html = fs.readFileSync(indexHtmlPath, 'utf8');
+      const html = fs.existsSync(indexHtmlPath) ? fs.readFileSync(indexHtmlPath, 'utf8') : '';
+      if (html) {
         const assetRe = /(?:src|href)=["'](\/assets\/[^"'?#]+\.(?:js|css))["']/gi;
         let m: RegExpExecArray | null;
         while ((m = assetRe.exec(html)) !== null) {
@@ -27,6 +27,13 @@ function stampServiceWorkerVersion(): Plugin {
         }
       }
       let raw = fs.readFileSync(swDist, 'utf8');
+      const hash = crypto
+        .createHash('sha256')
+        .update(html)
+        .update('\0')
+        .update(raw)
+        .digest('hex')
+        .slice(0, 10);
       if (raw.includes('__SW_BUILD_HASH__')) {
         raw = raw.replace(/__SW_BUILD_HASH__/g, hash);
       }

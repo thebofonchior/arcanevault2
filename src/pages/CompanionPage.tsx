@@ -34,6 +34,8 @@ import {
   Flame,
   Radiation,
   Gauge,
+  Undo2,
+  Orbit,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -100,6 +102,11 @@ interface CompanionTokens {
   food: number;
   blood: number;
   creature: number;
+  lander: number;
+  heartwood: number;
+  map: number;
+  junk: number;
+  powerstone: number;
 }
 
 interface CompanionManaPool {
@@ -126,6 +133,17 @@ const DUNGEON_TRACKS = [
   'Phandelver: Tana dei Goblin / Miniera',
   'Phandelver: Pozzo / Magazzino / Pozza',
   'Phandelver: Tempio di Dumathoin',
+  'Tomb of Annihilation: Trapped Entry',
+  'Tomb of Annihilation: Veils of Fear / Oubliette',
+  'Tomb of Annihilation: Sandfall Cell',
+  'Tomb of Annihilation: Cradle of the Death God',
+  'Dungeon of the Mad Mage: Yawning Portal',
+  'Dungeon of the Mad Mage: Dungeon Level',
+  'Dungeon of the Mad Mage: Goblin Bazaar / Twisted Caverns',
+  'Dungeon of the Mad Mage: Lost Level',
+  "Dungeon of the Mad Mage: Runestone Caverns / Muiral's Graveyard",
+  'Dungeon of the Mad Mage: Deep Mines',
+  "Dungeon of the Mad Mage: Mad Wizard's Lair",
 ] as const;
 
 interface CompanionPlayer {
@@ -147,6 +165,7 @@ interface CompanionPlayer {
   ringLevel?: number;
   speed?: number;
   dungeonRoom?: string;
+  station?: number;
   ascend: boolean;
   commanderDamage: Record<string, number>;
   tokens: CompanionTokens;
@@ -165,11 +184,26 @@ interface CompanionSavedState {
   stormCount?: number;
   dayNight?: 'day' | 'night' | null;
   manaPool?: CompanionManaPool;
+  gameEpoch?: number;
   timerMode: 'stopwatch' | 'round50';
   timerSeconds: number;
   players: CompanionPlayer[];
   updatedAt?: number;
 }
+
+interface CompanionUndoSnapshot {
+  players: CompanionPlayer[];
+  turnCount: number;
+  activePlayerIdx: number;
+  firstPlayerIdx?: number;
+  monarchId: string | null;
+  initiativeId: string | null;
+  stormCount?: number;
+  dayNight?: 'day' | 'night' | null;
+  manaPool?: CompanionManaPool;
+}
+
+const MAX_UNDO_SNAPSHOTS = 30;
 
 type CompanionBoardState = Omit<CompanionSavedState, 'timerSeconds'>;
 
@@ -182,7 +216,18 @@ function getCompanionStorageKey(uid?: string, isDemo?: boolean): string {
 }
 
 function createEmptyTokens(): CompanionTokens {
-  return { treasure: 0, clue: 0, food: 0, blood: 0, creature: 0 };
+  return {
+    treasure: 0,
+    clue: 0,
+    food: 0,
+    blood: 0,
+    creature: 0,
+    lander: 0,
+    heartwood: 0,
+    map: 0,
+    junk: 0,
+    powerstone: 0,
+  };
 }
 
 function buildPlayers(
@@ -212,6 +257,7 @@ function buildPlayers(
       ringLevel: 0,
       speed: 0,
       dungeonRoom: '',
+      station: 0,
       ascend: false,
       commanderDamage: {},
       tokens: createEmptyTokens(),
@@ -263,6 +309,7 @@ function sanitizeLoadedPlayer(p: unknown, idx: number, fallbackLife = 40): Compa
     ringLevel: Math.max(0, Math.min(4, Math.round(safeNum(rec.ringLevel, 0)))),
     speed: Math.max(0, Math.min(4, Math.round(safeNum(rec.speed, 0)))),
     dungeonRoom: typeof rec.dungeonRoom === 'string' ? rec.dungeonRoom.slice(0, 80) : '',
+    station: Math.max(0, Math.min(999, Math.round(safeNum(rec.station, 0)))),
     ascend: Boolean(rec.ascend),
     commanderDamage: cleanCmdDmg,
     tokens: {
@@ -271,6 +318,11 @@ function sanitizeLoadedPlayer(p: unknown, idx: number, fallbackLife = 40): Compa
       food: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.food, 0)))),
       blood: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.blood, 0)))),
       creature: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.creature, 0)))),
+      lander: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.lander, 0)))),
+      heartwood: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.heartwood, 0)))),
+      map: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.map, 0)))),
+      junk: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.junk, 0)))),
+      powerstone: Math.max(0, Math.min(999, Math.round(safeNum(rawTokens.powerstone, 0)))),
     },
   };
 }
@@ -295,26 +347,16 @@ function hydrateStateFromCloud(
     ? cloud.presetKey
     : 'commander') as FormatPresetKey;
   const startingLife = Math.max(1, Math.min(1000, Math.round(safeNum(cloud.startingLife, 40))));
-  const curById = new Map(current.players.map((p) => [p.id, p]));
   const safePlayers = Array.isArray(cloud.players)
-    ? cloud.players.slice(0, 6).map((p, idx) => {
-        const sanitized = sanitizeLoadedPlayer(p, idx, startingLife);
-        const prevLocal = curById.get(sanitized.id);
-        return prevLocal
-          ? {
-              ...sanitized,
-              commanderTaxB: sanitized.commanderTaxB || prevLocal.commanderTaxB || 0,
-              rad: sanitized.rad || prevLocal.rad || 0,
-              ringLevel: sanitized.ringLevel || prevLocal.ringLevel || 0,
-              speed: sanitized.speed || prevLocal.speed || 0,
-              dungeonRoom: sanitized.dungeonRoom || prevLocal.dungeonRoom || '',
-            }
-          : sanitized;
-      })
+    ? cloud.players.slice(0, 6).map((p, idx) => sanitizeLoadedPlayer(p, idx, startingLife))
     : [];
   if (safePlayers.length < 2) return current;
   const validIds = new Set(safePlayers.map((p) => p.id));
   const cloudStorm = Math.max(0, ...safePlayers.map((p) => p.storm || 0));
+  const rawFirst =
+    cloud.firstPlayerIdx === null || cloud.firstPlayerIdx === undefined
+      ? 0
+      : safeNum(cloud.firstPlayerIdx, 0);
   return {
     presetKey: validPreset,
     startingLife,
@@ -322,7 +364,7 @@ function hydrateStateFromCloud(
     cmdDamageReducesLife:
       typeof cloud.cmdDamageReducesLife === 'boolean' ? cloud.cmdDamageReducesLife : true,
     turnCount: Math.max(1, Math.min(9999, Math.round(safeNum(cloud.turnNumber, 1)))),
-    firstPlayerIdx: Math.min(safePlayers.length - 1, Math.max(0, current.firstPlayerIdx ?? 0)),
+    firstPlayerIdx: Math.min(safePlayers.length - 1, Math.max(0, Math.round(rawFirst))),
     activePlayerIdx: Math.min(
       safePlayers.length - 1,
       Math.max(0, Math.round(safeNum(cloud.activePlayerIdx, 0)))
@@ -334,8 +376,9 @@ function hydrateStateFromCloud(
         ? cloud.initiativeId
         : null,
     stormCount: cloudStorm,
-    dayNight: current.dayNight ?? null,
-    manaPool: current.manaPool ? sanitizeManaPool(current.manaPool) : createEmptyManaPool(),
+    dayNight: cloud.dayNight === 'day' || cloud.dayNight === 'night' ? cloud.dayNight : null,
+    manaPool: cloud.manaPool ? sanitizeManaPool(cloud.manaPool) : createEmptyManaPool(),
+    gameEpoch: Math.max(0, Math.min(1_000_000, Math.round(safeNum(cloud.gameEpoch, 0)))),
     timerMode: current.timerMode,
     players: safePlayers,
     updatedAt: Math.max(1, Math.round(safeNum(cloud.updatedAt, Date.now()))),
@@ -344,10 +387,19 @@ function hydrateStateFromCloud(
 
 function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): CompanionCloudPayload {
   const globalStorm = Math.max(0, Math.min(999, Math.round(safeNum(s.stormCount, 0))));
+  const safePlayers = s.players.slice(0, 6);
+  const clampedActiveIdx = Math.min(
+    Math.max(0, safePlayers.length - 1),
+    Math.max(0, Math.round(safeNum(s.activePlayerIdx, 0)))
+  );
+  const clampedFirstIdx = Math.min(
+    Math.max(0, safePlayers.length - 1),
+    Math.max(0, Math.round(safeNum(s.firstPlayerIdx, 0)))
+  );
   return {
     presetKey: s.presetKey,
     startingLife: s.startingLife,
-    players: s.players.slice(0, 6).map((p, idx) => ({
+    players: safePlayers.map((p, idx) => ({
       id: p.id,
       name: p.name,
       color: p.color,
@@ -356,22 +408,38 @@ function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): Com
       energy: p.energy,
       experience: p.experience,
       commanderTax: p.commanderTax,
+      commanderTaxB: Math.max(0, Math.min(99, Math.round(safeNum(p.commanderTaxB, 0)))),
       // Sync global turn storm count via active player's `storm` field for full Firestore rules compatibility
-      storm: idx === s.activePlayerIdx ? globalStorm : 0,
+      storm: idx === clampedActiveIdx ? globalStorm : 0,
+      rad: Math.max(0, Math.min(999, Math.round(safeNum(p.rad, 0)))),
+      ringLevel: Math.max(0, Math.min(4, Math.round(safeNum(p.ringLevel, 0)))),
+      speed: Math.max(0, Math.min(4, Math.round(safeNum(p.speed, 0)))),
+      dungeonRoom: p.dungeonRoom ? p.dungeonRoom.slice(0, 80) : null,
+      station: Math.max(0, Math.min(999, Math.round(safeNum(p.station, 0)))),
       ascend: p.ascend,
       commanderDamage: p.commanderDamage,
-      tokens: p.tokens,
+      tokens: {
+        treasure: p.tokens.treasure,
+        clue: p.tokens.clue,
+        food: p.tokens.food,
+        blood: p.tokens.blood,
+        creature: p.tokens.creature,
+      },
       deckId: p.deckId,
       deckName: p.deckName,
       commanderImage: p.commanderImage,
       friendUid: p.friendUid,
     })),
     turnNumber: s.turnCount,
-    activePlayerIdx: s.activePlayerIdx,
+    activePlayerIdx: clampedActiveIdx,
+    firstPlayerIdx: clampedFirstIdx,
     cmdDamageReducesLife: s.cmdDamageReducesLife,
     tabletopRotate: s.tabletopRotate,
     monarchId: s.monarchId,
     initiativeId: s.initiativeId,
+    dayNight: s.dayNight === 'day' || s.dayNight === 'night' ? s.dayNight : null,
+    manaPool: sanitizeManaPool(s.manaPool),
+    gameEpoch: Math.max(0, Math.min(1_000_000, Math.round(safeNum(s.gameEpoch, 0)))),
     updatedAt,
   };
 }
@@ -428,6 +496,7 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
           ),
           dayNight: parsed.dayNight === 'day' || parsed.dayNight === 'night' ? parsed.dayNight : null,
           manaPool: sanitizeManaPool(parsed.manaPool),
+          gameEpoch: Math.max(0, Math.min(1_000_000, Math.round(safeNum(parsed.gameEpoch, 0)))),
           timerMode: parsed.timerMode === 'round50' ? 'round50' : 'stopwatch',
           timerSeconds: Math.max(0, Math.round(safeNum(parsed.timerSeconds, 0))),
           players: safePlayers,
@@ -451,6 +520,7 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
     stormCount: 0,
     dayNight: null,
     manaPool: createEmptyManaPool(),
+    gameEpoch: 0,
     timerMode: 'stopwatch',
     timerSeconds: 0,
     players: buildPlayers(4, 40, ownerName),
@@ -501,13 +571,14 @@ const MatchTimerText: React.FC<{
 MatchTimerText.displayName = 'MatchTimerText';
 
 export const CompanionPage: React.FC = () => {
-  const { isMobileOrTablet } = useDeviceMode();
+  const { isMobileOrTablet, isPhone, isLandscape } = useDeviceMode();
   const [fullscreenControlsOpen, setFullscreenControlsOpen] = useState(false);
   const user = useVaultStore((s) => s.user);
   const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
   const decks = useVaultStore((s) => s.decks);
-  const meta = useVaultStore((s) => s.meta);
+  const metaDisplayName = useVaultStore((s) => s.meta.displayName);
+  const metaMatchHistory = useVaultStore((s) => s.meta.matchHistory);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const recordMatchHistory = useVaultStore((s) => s.recordMatchHistory);
   const deleteMatchHistory = useVaultStore((s) => s.deleteMatchHistory);
@@ -533,10 +604,10 @@ export const CompanionPage: React.FC = () => {
   }, [isDemo, user, friendships, friendBundles]);
 
   const storageKey = getCompanionStorageKey(user?.uid, isDemo);
-  const ownerName = meta.displayName || 'Giocatore 1';
+  const ownerName = metaDisplayName || 'Giocatore 1';
   const matchHistory = useMemo(
-    () => (Array.isArray(meta.matchHistory) ? meta.matchHistory : []),
-    [meta.matchHistory]
+    () => (Array.isArray(metaMatchHistory) ? metaMatchHistory : []),
+    [metaMatchHistory]
   );
 
   const [sectionTab, setSectionTab] = useState<'table' | 'history'>('table');
@@ -545,6 +616,10 @@ export const CompanionPage: React.FC = () => {
     const { timerSeconds: _ts, ...board } = initialSaved;
     return board;
   });
+  const [undoStack, setUndoStack] = useState<CompanionUndoSnapshot[]>([]);
+  const [cloudListenerNonce, setCloudListenerNonce] = useState(0);
+  const hasHydratedCloudRef = useRef<boolean>((initialSaved.updatedAt || 0) > 0);
+  const cloudListenerErroredRef = useRef<boolean>(false);
   const timerSecondsRef = useRef<number>(initialSaved.timerSeconds);
   const [hasTimerElapsed, setHasTimerElapsed] = useState<boolean>(() => initialSaved.timerSeconds > 0);
   const [saveMatchDurationSec, setSaveMatchDurationSec] = useState<number>(0);
@@ -578,18 +653,18 @@ export const CompanionPage: React.FC = () => {
 
   // Sync Player 1 default name once Firestore profile hydrates
   useEffect(() => {
-    if (!metaHydrated || !meta.displayName) return;
+    if (!metaHydrated || !metaDisplayName) return;
     setState((prev) => {
       if (!prev.players[0]) return prev;
       const curName = prev.players[0].name;
       if (curName === 'Collezionista' || curName === 'Giocatore 1') {
         const nextPlayers = [...prev.players];
-        nextPlayers[0] = { ...nextPlayers[0], name: meta.displayName };
+        nextPlayers[0] = { ...nextPlayers[0], name: metaDisplayName };
         return { ...prev, players: nextPlayers };
       }
       return prev;
     });
-  }, [metaHydrated, meta.displayName]);
+  }, [metaHydrated, metaDisplayName]);
 
   // Per-player expandable drawers
   const [openCmdPanelId, setOpenCmdPanelId] = useState<string | null>(null);
@@ -670,35 +745,79 @@ export const CompanionPage: React.FC = () => {
     void loadAllAcceptedFriendBundles(user.uid);
   }, [isDemo, user, emailVerified, acceptedFriends.length, loadAllAcceptedFriendBundles]);
 
-  // Cross-device Companion Cloud Sync (users/{uid}/meta/companion)
+  // Cross-device Companion Cloud Sync (users/{uid}/meta/companion) with cache guard & automatic error recovery
   useEffect(() => {
     if (isDemo || !user?.uid) return;
     const uid = user.uid;
     const activeKey = getCompanionStorageKey(uid, false);
-    const unsub = subscribeCompanionState(uid, (remote) => {
-      if (!remote || remote.players.length < 2) return;
-      const localTs = Math.max(latestStateRef.current.updatedAt || 0, lastAppliedCloudTsRef.current);
-      if (remote.updatedAt > localTs) {
-        lastAppliedCloudTsRef.current = remote.updatedAt;
-        pendingCloudPushRef.current = null;
-        const merged = hydrateStateFromCloud(remote, latestStateRef.current);
-        lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(merged);
-        latestStateRef.current = merged;
-        try {
-          localStorage.setItem(
-            activeKey,
-            JSON.stringify({ ...merged, timerSeconds: timerSecondsRef.current })
-          );
-        } catch {
-          // Ignore storage quota errors
+    cloudListenerErroredRef.current = false;
+
+    const unsub = subscribeCompanionState(
+      uid,
+      (remote, fromCache, snapMeta) => {
+        cloudListenerErroredRef.current = false;
+        const isFromCache = snapMeta?.fromCache ?? fromCache;
+        if (snapMeta?.hasPendingWrites) return;
+        if (isFromCache && hasHydratedCloudRef.current) return;
+        if (!isFromCache) {
+          hasHydratedCloudRef.current = true;
         }
-        setState(merged);
+        if (!remote || remote.players.length < 2) return;
+        const localTs = Math.max(latestStateRef.current.updatedAt || 0, lastAppliedCloudTsRef.current);
+        const localEpoch = latestStateRef.current.gameEpoch || 0;
+        const remoteEpoch = remote.gameEpoch ?? 0;
+        const shouldApply =
+          remoteEpoch > localEpoch ||
+          (remoteEpoch === localEpoch && remote.updatedAt > localTs);
+        if (shouldApply) {
+          hasHydratedCloudRef.current = true;
+          lastAppliedCloudTsRef.current = Math.max(remote.updatedAt, localTs);
+          pendingCloudPushRef.current = null;
+          if (cloudSaveTimerRef.current !== null) {
+            window.clearTimeout(cloudSaveTimerRef.current);
+            cloudSaveTimerRef.current = null;
+          }
+          const merged = hydrateStateFromCloud(remote, latestStateRef.current);
+          lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(merged);
+          latestStateRef.current = merged;
+          if (remoteEpoch > localEpoch) {
+            setUndoStack([]);
+          }
+          try {
+            localStorage.setItem(
+              activeKey,
+              JSON.stringify({ ...merged, timerSeconds: timerSecondsRef.current })
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
+          setState(merged);
+        }
+      },
+      () => {
+        cloudListenerErroredRef.current = true;
       }
-    });
+    );
+
+    const tryReattachIfErrored = () => {
+      if (cloudListenerErroredRef.current) {
+        cloudListenerErroredRef.current = false;
+        setCloudListenerNonce((n) => n + 1);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tryReattachIfErrored();
+      }
+    };
+    window.addEventListener('online', tryReattachIfErrored);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       unsub();
+      window.removeEventListener('online', tryReattachIfErrored);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isDemo, user?.uid]);
+  }, [isDemo, user?.uid, cloudListenerNonce]);
 
   useEffect(() => {
     if (prevStorageKeyRef.current !== storageKey) {
@@ -724,8 +843,10 @@ export const CompanionPage: React.FC = () => {
       prevStorageKeyRef.current = storageKey;
       latestKeyRef.current = storageKey;
       latestStateRef.current = nextBoard;
+      hasHydratedCloudRef.current = (nextBoard.updatedAt || 0) > 0;
       lastAppliedCloudTsRef.current = nextBoard.updatedAt || 0;
       lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(nextBoard);
+      setUndoStack([]);
       setTimerRunning(false);
       updateTimerSeconds(nextSec, false);
       setState(nextBoard);
@@ -807,7 +928,7 @@ export const CompanionPage: React.FC = () => {
     }
   }, [timerRunning]);
 
-  // Flush local storage & any pending cloud sync on unmount or pagehide
+  // Flush local storage & any pending cloud sync on unmount, pagehide, or visibilitychange (hidden)
   useEffect(() => {
     const flush = () => {
       if (sessionClearedRef.current) return;
@@ -821,12 +942,70 @@ export const CompanionPage: React.FC = () => {
       }
       flushPendingCloudPush();
     };
+    const onVisibilityHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flush();
+      }
+    };
     window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibilityHide);
     return () => {
       window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibilityHide);
       flush();
     };
   }, []);
+
+  // Screen Wake Lock while in Fullscreen or while Match Timer is running
+  const wakeLockActive = fullscreen || timerRunning;
+  useEffect(() => {
+    if (!wakeLockActive || typeof navigator === 'undefined') return;
+    const wakeLockApi = (
+      navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      }
+    ).wakeLock;
+    if (!wakeLockApi || typeof wakeLockApi.request !== 'function') return;
+
+    let active = true;
+    let sentinel: { release: () => Promise<void> } | null = null;
+
+    const acquire = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      try {
+        const nextSentinel = await wakeLockApi.request('screen');
+        if (!active) {
+          void nextSentinel.release().catch(() => {});
+          return;
+        }
+        sentinel = nextSentinel;
+      } catch {
+        // Non-fatal: browser policy, low power mode, or hidden tab
+      }
+    };
+
+    const onVisibilityWake = () => {
+      if (document.visibilityState === 'visible') {
+        void acquire();
+      } else if (sentinel) {
+        const old = sentinel;
+        sentinel = null;
+        void old.release().catch(() => {});
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', onVisibilityWake);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibilityWake);
+      if (sentinel) {
+        const old = sentinel;
+        sentinel = null;
+        void old.release().catch(() => {});
+      }
+    };
+  }, [wakeLockActive]);
 
   // Escape exits fullscreen when no modal is open
   useEffect(() => {
@@ -893,11 +1072,75 @@ export const CompanionPage: React.FC = () => {
     }, 2400);
   };
 
-  const updatePlayer = (playerId: string, updater: (p: CompanionPlayer) => CompanionPlayer) => {
-    setState((prev) => ({
+  const snapshotOfBoard = (s: CompanionBoardState): CompanionUndoSnapshot => ({
+    players: s.players.map((p) => ({
+      ...p,
+      commanderDamage: { ...p.commanderDamage },
+      tokens: { ...p.tokens },
+    })),
+    turnCount: s.turnCount,
+    activePlayerIdx: s.activePlayerIdx,
+    firstPlayerIdx: s.firstPlayerIdx,
+    monarchId: s.monarchId,
+    initiativeId: s.initiativeId,
+    stormCount: s.stormCount,
+    dayNight: s.dayNight ?? null,
+    manaPool: s.manaPool ? { ...s.manaPool } : createEmptyManaPool(),
+  });
+
+  const applyGameplayState = (
+    updater: (prev: CompanionBoardState) => CompanionBoardState,
+    recordUndo = true
+  ) => {
+    const prev = latestStateRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    if (recordUndo) {
+      const snap = snapshotOfBoard(prev);
+      setUndoStack((stack) => [...stack.slice(-(MAX_UNDO_SNAPSHOTS - 1)), snap]);
+    }
+    latestStateRef.current = next;
+    setState(next);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const last = undoStack[undoStack.length - 1];
+    setUndoStack((stack) => stack.slice(0, -1));
+    clearAllDeltaTimers();
+    setRecentDeltas({});
+    const prev = latestStateRef.current;
+    const restored: CompanionBoardState = {
       ...prev,
-      players: prev.players.map((p) => (p.id === playerId ? updater(p) : p)),
-    }));
+      players: last.players,
+      turnCount: last.turnCount,
+      activePlayerIdx: Math.min(last.players.length - 1, Math.max(0, last.activePlayerIdx)),
+      firstPlayerIdx:
+        last.firstPlayerIdx !== undefined
+          ? Math.min(last.players.length - 1, Math.max(0, last.firstPlayerIdx))
+          : prev.firstPlayerIdx,
+      monarchId: last.monarchId,
+      initiativeId: last.initiativeId,
+      stormCount: last.stormCount ?? 0,
+      dayNight: last.dayNight ?? null,
+      manaPool: last.manaPool ? { ...last.manaPool } : createEmptyManaPool(),
+    };
+    latestStateRef.current = restored;
+    setState(restored);
+  };
+
+  const updatePlayer = (
+    playerId: string,
+    updater: (p: CompanionPlayer) => CompanionPlayer,
+    recordUndo = true
+  ) => {
+    applyGameplayState(
+      (prev) => ({
+        ...prev,
+        players: prev.players.map((p) => (p.id === playerId ? updater(p) : p)),
+      }),
+      recordUndo
+    );
   };
 
   const adjustLife = (playerId: string, delta: number) => {
@@ -910,31 +1153,17 @@ export const CompanionPage: React.FC = () => {
     const targetPlayer = curState.players.find((p) => p.id === targetPlayerId);
     if (!targetPlayer) return;
     const cur = targetPlayer.commanderDamage[sourcePlayerId] || 0;
-    const nextVal = Math.max(0, cur + delta);
+    const nextVal = Math.max(0, Math.min(999, cur + delta));
     const appliedDiff = nextVal - cur;
     if (appliedDiff === 0) return;
 
-    // Optimistically reflect commander damage in latestStateRef so rapid double-taps compute accurate deltas
-    latestStateRef.current = {
-      ...curState,
-      players: curState.players.map((p) =>
-        p.id === targetPlayerId
-          ? {
-              ...p,
-              life: p.life + (curState.cmdDamageReducesLife ? -appliedDiff : 0),
-              commanderDamage: { ...p.commanderDamage, [sourcePlayerId]: nextVal },
-            }
-          : p
-      ),
-    };
-
     const lifeDelta = curState.cmdDamageReducesLife ? -appliedDiff : 0;
-    setState((prev) => ({
+    applyGameplayState((prev) => ({
       ...prev,
       players: prev.players.map((p) => {
         if (p.id !== targetPlayerId) return p;
         const c = p.commanderDamage[sourcePlayerId] || 0;
-        const nv = Math.max(0, c + delta);
+        const nv = Math.max(0, Math.min(999, c + delta));
         const diff = nv - c;
         if (diff === 0) return p;
         return {
@@ -955,20 +1184,25 @@ export const CompanionPage: React.FC = () => {
     updateTimerSeconds(0, true);
     clearAllDeltaTimers();
     setRecentDeltas({});
-    setState((prev) => ({
-      ...prev,
-      presetKey: target.key,
-      startingLife: target.startingLife,
-      turnCount: 1,
-      firstPlayerIdx: 0,
-      activePlayerIdx: 0,
-      monarchId: null,
-      initiativeId: null,
-      stormCount: 0,
-      dayNight: null,
-      manaPool: createEmptyManaPool(),
-      players: buildPlayers(target.defaultPlayers, target.startingLife, ownerName, prev.players),
-    }));
+    setUndoStack([]);
+    applyGameplayState(
+      (prev) => ({
+        ...prev,
+        presetKey: target.key,
+        startingLife: target.startingLife,
+        turnCount: 1,
+        firstPlayerIdx: 0,
+        activePlayerIdx: 0,
+        monarchId: null,
+        initiativeId: null,
+        stormCount: 0,
+        dayNight: null,
+        manaPool: createEmptyManaPool(),
+        gameEpoch: ((prev.gameEpoch || 0) >= 1_000_000 ? 1 : (prev.gameEpoch || 0) + 1),
+        players: buildPlayers(target.defaultPlayers, target.startingLife, ownerName, prev.players),
+      }),
+      false
+    );
     setOpenCmdPanelId(null);
     setOpenTokensId(null);
     setOpenExtrasId(null);
@@ -977,7 +1211,8 @@ export const CompanionPage: React.FC = () => {
   };
 
   const setPlayerCount = (count: number) => {
-    setState((prev) => {
+    applyGameplayState((prev) => {
+      if (prev.players.length === count) return prev;
       const nextPlayersRaw: CompanionPlayer[] = Array.from({ length: count }, (_, idx) => {
         const existing = prev.players[idx];
         if (existing) return existing;
@@ -988,9 +1223,15 @@ export const CompanionPage: React.FC = () => {
           life: prev.startingLife,
           poison: 0,
           commanderTax: 0,
+          commanderTaxB: 0,
           energy: 0,
           experience: 0,
           storm: 0,
+          rad: 0,
+          ringLevel: 0,
+          speed: 0,
+          dungeonRoom: '',
+          station: 0,
           ascend: false,
           commanderDamage: {},
           tokens: createEmptyTokens(),
@@ -1020,7 +1261,7 @@ export const CompanionPage: React.FC = () => {
     setTimerRunning(false);
     updateTimerSeconds(0, true);
     clearAllDeltaTimers();
-    setState((prev) => ({
+    applyGameplayState((prev) => ({
       ...prev,
       turnCount: 1,
       firstPlayerIdx: 0,
@@ -1030,6 +1271,7 @@ export const CompanionPage: React.FC = () => {
       stormCount: 0,
       dayNight: null,
       manaPool: createEmptyManaPool(),
+      gameEpoch: ((prev.gameEpoch || 0) >= 1_000_000 ? 1 : (prev.gameEpoch || 0) + 1),
       players: prev.players.map((p) => ({
         ...p,
         life: prev.startingLife,
@@ -1043,6 +1285,7 @@ export const CompanionPage: React.FC = () => {
         ringLevel: 0,
         speed: 0,
         dungeonRoom: '',
+        station: 0,
         ascend: false,
         commanderDamage: {},
         tokens: createEmptyTokens(),
@@ -1057,7 +1300,7 @@ export const CompanionPage: React.FC = () => {
   };
 
   const passTurn = () => {
-    setState((prev) => {
+    applyGameplayState((prev) => {
       const total = prev.players.length;
       if (total === 0) return prev;
       const curPreset = FORMAT_PRESETS.find((f) => f.key === prev.presetKey) || FORMAT_PRESETS[0];
@@ -1156,15 +1399,19 @@ export const CompanionPage: React.FC = () => {
     }));
   };
 
-  const simplePlayers: SimpleTablePlayer[] = state.players.map((p) => ({
-    id: p.id,
-    name: p.name,
-    color: p.color,
-    deckId: p.deckId,
-    deckName: p.deckName,
-    life: p.life,
-    eliminated: isPlayerEliminated(p, preset).eliminated,
-  }));
+  const simplePlayers: SimpleTablePlayer[] = useMemo(
+    () =>
+      state.players.map((p) => ({
+        id: p.id,
+        name: p.name,
+        color: p.color,
+        deckId: p.deckId,
+        deckName: p.deckName,
+        life: p.life,
+        eliminated: isPlayerEliminated(p, preset).eliminated,
+      })),
+    [state.players, preset]
+  );
 
   // Match History Analytics
   const historyStats = useMemo(() => {
@@ -1230,12 +1477,17 @@ export const CompanionPage: React.FC = () => {
     };
   }, [matchHistory, ownerName]);
 
-  const topRowCount = state.players.length === 2 ? 1 : 2;
+  const topRowCount = Math.floor(state.players.length / 2);
+  const isSingleColumnPortraitStack = isPhone && !isLandscape && state.players.length > 2;
   const gridColsClass =
     state.players.length === 2
       ? state.tabletopRotate
         ? 'grid-cols-1 w-full max-w-2xl mx-auto'
         : 'grid-cols-1 md:grid-cols-2 max-md:landscape:grid-cols-2'
+      : state.players.length === 5
+      ? 'grid-cols-1 md:grid-cols-6 max-md:landscape:grid-cols-6'
+      : state.players.length === 6
+      ? 'grid-cols-1 md:grid-cols-3 max-md:landscape:grid-cols-3'
       : 'grid-cols-1 md:grid-cols-2 max-md:landscape:grid-cols-2';
 
   const containerClasses = fullscreen
@@ -1256,9 +1508,15 @@ export const CompanionPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="inline-flex rounded-xl bg-slate-900/90 p-1 border border-slate-800 text-xs">
+          <div
+            role="tablist"
+            aria-label="Sezioni Companion"
+            className="inline-flex rounded-xl bg-slate-900/90 p-1 border border-slate-800 text-xs"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={sectionTab === 'table'}
               onClick={() => setSectionTab('table')}
               className={`px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition ${
                 sectionTab === 'table'
@@ -1270,6 +1528,8 @@ export const CompanionPage: React.FC = () => {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={sectionTab === 'history'}
               onClick={() => setSectionTab('history')}
               className={`px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer transition ${
                 sectionTab === 'history'
@@ -1311,6 +1571,16 @@ export const CompanionPage: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={undoStack.length === 0}
+                  onClick={handleUndo}
+                  aria-label="Annulla ultima azione"
+                  title={undoStack.length > 0 ? `Annulla (${undoStack.length})` : 'Nessuna azione da annullare'}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 disabled:opacity-35 font-semibold flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Undo2 className="w-3.5 h-3.5" /> Annulla
+                </button>
                 <button
                   type="button"
                   onClick={() => setToolsOpen(true)}
@@ -1371,13 +1641,18 @@ export const CompanionPage: React.FC = () => {
                 ))}
               </select>
 
-              <div className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-0.5">
-                {[2, 3, 4].map((cnt) => (
+              <div
+                role="group"
+                aria-label="Numero giocatori"
+                className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-0.5"
+              >
+                {[2, 3, 4, 5, 6].map((cnt) => (
                   <button
                     key={cnt}
                     type="button"
+                    aria-pressed={state.players.length === cnt}
                     onClick={() => setPlayerCount(cnt)}
-                    className={`px-2.5 py-1 mobile-tablet:px-3 mobile-tablet:py-1.5 rounded-lg font-bold transition cursor-pointer ${
+                    className={`px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-lg font-bold transition cursor-pointer ${
                       state.players.length === cnt
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-400 hover:text-slate-200'
@@ -1467,7 +1742,7 @@ export const CompanionPage: React.FC = () => {
                   type="button"
                   aria-label="Riduci Storm globale"
                   onClick={() =>
-                    setState((p) => ({ ...p, stormCount: Math.max(0, (p.stormCount || 0) - 1) }))
+                    applyGameplayState((p) => ({ ...p, stormCount: Math.max(0, (p.stormCount || 0) - 1) }))
                   }
                   className="px-1 hover:text-white font-bold cursor-pointer"
                 >
@@ -1478,7 +1753,7 @@ export const CompanionPage: React.FC = () => {
                   type="button"
                   aria-label="Aumenta Storm globale"
                   onClick={() =>
-                    setState((p) => ({ ...p, stormCount: Math.min(999, (p.stormCount || 0) + 1) }))
+                    applyGameplayState((p) => ({ ...p, stormCount: Math.min(999, (p.stormCount || 0) + 1) }))
                   }
                   className="px-1 hover:text-white font-bold cursor-pointer"
                 >
@@ -1490,7 +1765,7 @@ export const CompanionPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() =>
-                  setState((p) => ({
+                  applyGameplayState((p) => ({
                     ...p,
                     dayNight: p.dayNight === null || p.dayNight === undefined ? 'day' : p.dayNight === 'day' ? 'night' : null,
                   }))
@@ -1540,8 +1815,26 @@ export const CompanionPage: React.FC = () => {
               })()}
             </div>
 
-            {/* Right: Tools, Quick Lookup, Rotation, Fullscreen, Save & Reset */}
+            {/* Right: Undo, Tools, Quick Lookup, Rotation, Fullscreen, Save & Reset */}
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                title={
+                  undoStack.length > 0
+                    ? `Annulla ultima modifica (${undoStack.length}/${MAX_UNDO_SNAPSHOTS})`
+                    : 'Nessuna azione da annullare'
+                }
+                aria-label="Annulla ultima azione"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-40 font-semibold flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Undo2 className="w-3.5 h-3.5" /> Annulla
+                {undoStack.length > 0 && (
+                  <span className="font-mono text-[10px] text-slate-400">({undoStack.length})</span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setToolsOpen(true)}
@@ -1642,8 +1935,9 @@ export const CompanionPage: React.FC = () => {
                         type="button"
                         aria-label={`Riduci mana ${label}`}
                         onClick={() =>
-                          setState((prev) => {
+                          applyGameplayState((prev) => {
                             const cur = prev.manaPool || createEmptyManaPool();
+                            if (cur[key] <= 0) return prev;
                             return { ...prev, manaPool: { ...cur, [key]: Math.max(0, cur[key] - 1) } };
                           })
                         }
@@ -1656,7 +1950,7 @@ export const CompanionPage: React.FC = () => {
                         type="button"
                         aria-label={`Aumenta mana ${label}`}
                         onClick={() =>
-                          setState((prev) => {
+                          applyGameplayState((prev) => {
                             const cur = prev.manaPool || createEmptyManaPool();
                             return { ...prev, manaPool: { ...cur, [key]: Math.min(999, cur[key] + 1) } };
                           })
@@ -1670,7 +1964,7 @@ export const CompanionPage: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setState((prev) => ({ ...prev, manaPool: createEmptyManaPool() }))}
+                  onClick={() => applyGameplayState((prev) => ({ ...prev, manaPool: createEmptyManaPool() }))}
                   className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] cursor-pointer"
                 >
                   Svuota Mana
@@ -1686,13 +1980,20 @@ export const CompanionPage: React.FC = () => {
               const isActiveTurn = idx === state.activePlayerIdx;
               const isMonarch = state.monarchId === p.id;
               const isInitiative = state.initiativeId === p.id;
-              const rotated = state.tabletopRotate && idx < topRowCount;
+              const rotated = state.tabletopRotate && !isSingleColumnPortraitStack && idx < topRowCount;
               const delta = recentDeltas[p.id];
               const opponents = state.players.filter((o) => o.id !== p.id);
               const totalCmdTaken = Object.values(p.commanderDamage || {}).reduce((s, v) => s + v, 0);
               const maxCmdTaken = Math.max(0, ...Object.values(p.commanderDamage || {}));
-              const totalTokens =
-                p.tokens.treasure + p.tokens.clue + p.tokens.food + p.tokens.blood + p.tokens.creature;
+              const totalTokens = Object.values(p.tokens).reduce((s, v) => s + v, 0);
+              const spanClass =
+                state.players.length === 3 && idx === 0
+                  ? 'md:col-span-2 max-md:landscape:col-span-2'
+                  : state.players.length === 5
+                  ? idx < topRowCount
+                    ? 'md:col-span-3 max-md:landscape:col-span-3'
+                    : 'md:col-span-2 max-md:landscape:col-span-2'
+                  : '';
 
               return (
                 <div
@@ -1702,11 +2003,7 @@ export const CompanionPage: React.FC = () => {
                   }}
                   className={`relative rounded-2xl overflow-hidden border transition-all flex flex-col justify-between min-h-[275px] phone:min-h-[210px] ${
                     fullscreen ? 'mobile-tablet:min-h-0' : ''
-                  } ${
-                    isMobileOrTablet && state.players.length === 3 && idx === 2
-                      ? 'md:col-span-2 max-md:landscape:col-span-2'
-                      : ''
-                  } select-none ${
+                  } ${spanClass} select-none ${
                     rotated ? 'rotate-180' : ''
                   } ${
                     elim.eliminated
@@ -1744,7 +2041,7 @@ export const CompanionPage: React.FC = () => {
                     <div className="min-w-0 flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setState((prev) => ({ ...prev, activePlayerIdx: idx }))}
+                        onClick={() => applyGameplayState((prev) => ({ ...prev, activePlayerIdx: idx }))}
                         title="Imposta come giocatore attivo"
                         aria-label={`Imposta ${p.name} come giocatore attivo`}
                         className={`w-2.5 h-2.5 av-hit-expand rounded-full shrink-0 cursor-pointer transition ${
@@ -1790,6 +2087,11 @@ export const CompanionPage: React.FC = () => {
                           {(p.speed || 0) > 0 && (
                             <span className="px-1.5 py-0.5 rounded bg-orange-500/20 border border-orange-400/40 text-orange-200 text-[9px] font-bold">
                               🏁 Speed {p.speed === 4 ? 'MAX' : p.speed}
+                            </span>
+                          )}
+                          {(p.station || 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-[9px] font-bold">
+                              🛸 Station {p.station}
                             </span>
                           )}
                           {p.dungeonRoom && (
@@ -1841,7 +2143,10 @@ export const CompanionPage: React.FC = () => {
                     <div className="relative z-10 mx-4 my-1.5 p-3 rounded-xl bg-slate-950/90 border border-slate-700 space-y-2.5 text-xs">
                       <div>
                         <div className="flex items-center justify-between gap-2 mb-1">
-                          <label className="flex items-center gap-1 text-[10px] text-sky-300 font-semibold">
+                          <label
+                            htmlFor={`friend-select-${p.id}`}
+                            className="flex items-center gap-1 text-[10px] text-sky-300 font-semibold"
+                          >
                             <Users className="w-3 h-3" aria-hidden="true" />
                             Scegli Amico dal Playgroup ({acceptedFriends.length})
                           </label>
@@ -1856,6 +2161,7 @@ export const CompanionPage: React.FC = () => {
                         </div>
                         {acceptedFriends.length > 0 || Boolean(p.friendUid) ? (
                           <select
+                            id={`friend-select-${p.id}`}
                             aria-label={`Seleziona amico per ${p.name}`}
                             value={p.friendUid || ''}
                             onChange={(e) => linkFriendToPlayer(p.id, e.target.value)}
@@ -1879,7 +2185,7 @@ export const CompanionPage: React.FC = () => {
                             <span>
                               {isDemo || !user
                                 ? 'Accedi con un account Firebase per selezionare amici dal tuo playgroup.'
-                                : !user.emailVerified
+                                : !emailVerified
                                 ? 'Verifica la tua email per abilitare la Lista Amici.'
                                 : 'Nessun amico ancora in lista: aggiungine uno per caricare nome e mazzi qui.'}
                             </span>
@@ -1896,31 +2202,41 @@ export const CompanionPage: React.FC = () => {
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <div>
-                          <label className="block text-[10px] text-slate-400 mb-1">Nome Giocatore</label>
+                          <label htmlFor={`player-name-${p.id}`} className="block text-[10px] text-slate-400 mb-1">
+                            Nome Giocatore
+                          </label>
                           <input
+                            id={`player-name-${p.id}`}
+                            aria-label={`Nome giocatore ${idx + 1}`}
                             type="text"
                             maxLength={60}
                             value={p.name}
                             onChange={(e) =>
-                              updatePlayer(p.id, (cur) => ({
-                                ...cur,
-                                name: e.target.value,
-                                friendUid: undefined,
-                                ...(cur.deckId?.startsWith('friend:')
-                                  ? { deckId: undefined, deckName: undefined, commanderImage: undefined }
-                                  : {}),
-                              }))
+                              updatePlayer(
+                                p.id,
+                                (cur) => ({
+                                  ...cur,
+                                  name: e.target.value,
+                                  friendUid: undefined,
+                                  ...(cur.deckId?.startsWith('friend:')
+                                    ? { deckId: undefined, deckName: undefined, commanderImage: undefined }
+                                    : {}),
+                                }),
+                                false
+                              )
                             }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] text-slate-400 mb-1">
+                          <label htmlFor={`player-deck-${p.id}`} className="block text-[10px] text-slate-400 mb-1">
                             {linkedFriend && linkedFriendDecks.length > 0
                               ? `Mazzo di ${linkedFriend.name} o Vault`
                               : `Collega Mazzo dal Vault (${decks.length})`}
                           </label>
                           <select
+                            id={`player-deck-${p.id}`}
+                            aria-label={`Collega mazzo per ${p.name}`}
                             value={p.deckId || ''}
                             onChange={(e) => linkDeckToPlayer(p.id, e.target.value)}
                             className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
@@ -1980,10 +2296,17 @@ export const CompanionPage: React.FC = () => {
 
                   {/* Center Life Total + Big Tactile Controls */}
                   <div className="relative z-10 px-4 max-lg:px-3 py-3 flex items-center justify-between gap-2 sm:gap-4 max-lg:md:gap-2">
-                    <div className="flex flex-col sm:flex-row max-lg:md:flex-col gap-1.5">
+                    <div
+                      className={`flex gap-1.5 ${
+                        state.players.length >= 5
+                          ? 'flex-col'
+                          : 'flex-col sm:flex-row max-lg:md:flex-col'
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, -5)}
+                        aria-label={`Togli 5 vite a ${p.name}`}
                         className="w-12 h-11 sm:w-13 sm:h-14 max-lg:md:w-12 max-lg:md:h-11 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 active:scale-95 border border-rose-500/35 text-rose-200 font-mono font-bold text-sm transition cursor-pointer touch-manipulation"
                       >
                         -5
@@ -2011,7 +2334,11 @@ export const CompanionPage: React.FC = () => {
                         </span>
                       )}
                       <div
-                        className={`font-display text-6xl sm:text-7xl max-lg:md:text-6xl font-black tracking-tight leading-none ${
+                        className={`font-display ${
+                          state.players.length >= 5
+                            ? 'text-5xl xl:text-6xl'
+                            : 'text-6xl sm:text-7xl max-lg:md:text-6xl'
+                        } font-black tracking-tight leading-none ${
                           p.life <= 0
                             ? 'text-rose-400'
                             : p.life <= 5
@@ -2023,7 +2350,13 @@ export const CompanionPage: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex flex-col sm:flex-row max-lg:md:flex-col gap-1.5">
+                    <div
+                      className={`flex gap-1.5 ${
+                        state.players.length >= 5
+                          ? 'flex-col'
+                          : 'flex-col sm:flex-row max-lg:md:flex-col'
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, 1)}
@@ -2035,6 +2368,7 @@ export const CompanionPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => adjustLife(p.id, 5)}
+                        aria-label={`Aggiungi 5 vite a ${p.name}`}
                         className="w-12 h-11 sm:w-13 sm:h-14 max-lg:md:w-12 max-lg:md:h-11 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/30 active:scale-95 border border-emerald-500/35 text-emerald-200 font-mono font-bold text-sm transition cursor-pointer touch-manipulation"
                       >
                         +5
@@ -2059,6 +2393,7 @@ export const CompanionPage: React.FC = () => {
                               color: opp.color,
                             })),
                             { key: p.id, label: `${p.name} (Proprio Cmd)`, color: p.color },
+                            { key: `${p.id}_b`, label: `${p.name} (Proprio Partner B)`, color: p.color },
                           ]
                         : []),
                     ];
@@ -2105,20 +2440,28 @@ export const CompanionPage: React.FC = () => {
                           return (
                             <div
                               key={src.key}
-                              className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                              className={`px-2 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 ${
                                 lethal
                                   ? 'bg-rose-500/20 border-rose-500/50 text-rose-100'
                                   : 'bg-slate-900 border-slate-800 text-slate-200'
                               }`}
                             >
-                              <span className="truncate text-[11px] font-medium flex items-center gap-1.5">
+                              <span className="truncate text-[11px] font-medium flex items-center gap-1.5 min-w-0">
                                 <span
                                   className="w-2 h-2 rounded-full shrink-0"
                                   style={{ backgroundColor: src.color }}
                                 />
-                                {src.label}
+                                <span className="truncate">{src.label}</span>
                               </span>
                               <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label={`Riduci di 5 danni comandante da ${src.label}`}
+                                  onClick={() => adjustCommanderDamage(p.id, src.key, -5)}
+                                  className="px-1.5 h-6 av-stepper-btn rounded bg-slate-800/80 hover:bg-slate-700 text-[10px] font-mono font-bold text-slate-300 cursor-pointer"
+                                >
+                                  -5
+                                </button>
                                 <button
                                   type="button"
                                   aria-label={`Riduci danni comandante da ${src.label}`}
@@ -2128,7 +2471,7 @@ export const CompanionPage: React.FC = () => {
                                   -
                                 </button>
                                 <span
-                                  className={`w-8 text-center font-mono font-bold ${
+                                  className={`w-7 text-center font-mono font-bold ${
                                     lethal ? 'text-rose-300' : dmg >= warnThreshold ? 'text-amber-300' : 'text-white'
                                   }`}
                                 >
@@ -2141,6 +2484,14 @@ export const CompanionPage: React.FC = () => {
                                   className="w-6 h-6 av-stepper-btn rounded bg-slate-800 hover:bg-rose-500/40 font-bold cursor-pointer"
                                 >
                                   +
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Aumenta di 5 danni comandante da ${src.label}`}
+                                  onClick={() => adjustCommanderDamage(p.id, src.key, 5)}
+                                  className="px-1.5 h-6 av-stepper-btn rounded bg-rose-500/15 hover:bg-rose-500/35 text-[10px] font-mono font-bold text-rose-200 cursor-pointer"
+                                >
+                                  +5
                                 </button>
                               </div>
                             </div>
@@ -2164,6 +2515,11 @@ export const CompanionPage: React.FC = () => {
                             ['clue', '🔎 Indizi'],
                             ['food', '🍎 Cibo'],
                             ['blood', '🩸 Sangue'],
+                            ['map', '🗺️ Map'],
+                            ['junk', '⚙️ Junk'],
+                            ['powerstone', '💎 Powerstone'],
+                            ['lander', '🚀 Lander'],
+                            ['heartwood', '🌿 Heartwood'],
                             ['creature', '⚔️ 1/1'],
                           ] as const
                         ).map(([tk, label]) => (
@@ -2175,6 +2531,7 @@ export const CompanionPage: React.FC = () => {
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
+                                aria-label={`Riduci pedina ${label} di ${p.name}`}
                                 onClick={() =>
                                   updatePlayer(p.id, (cur) => ({
                                     ...cur,
@@ -2190,10 +2547,11 @@ export const CompanionPage: React.FC = () => {
                               </span>
                               <button
                                 type="button"
+                                aria-label={`Aumenta pedina ${label} di ${p.name}`}
                                 onClick={() =>
                                   updatePlayer(p.id, (cur) => ({
                                     ...cur,
-                                    tokens: { ...cur.tokens, [tk]: cur.tokens[tk] + 1 },
+                                    tokens: { ...cur.tokens, [tk]: Math.min(999, cur.tokens[tk] + 1) },
                                   }))
                                 }
                                 className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-amber-600/40 font-bold cursor-pointer"
@@ -2207,7 +2565,7 @@ export const CompanionPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Expandable Extra Counters (Energy, Experience, Rad, Ring, Speed, Partner B Tax, Dungeon, Monarch, Initiative, Ascend) */}
+                  {/* Expandable Extra Counters (Energy, Experience, Rad, Ring, Speed, Station, Partner B Tax, Dungeon, Monarch, Initiative, Ascend) */}
                   {openExtrasId === p.id && (
                     <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-purple-500/35 space-y-2 text-xs">
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
@@ -2218,6 +2576,7 @@ export const CompanionPage: React.FC = () => {
                             ['rad', '☢️ Rad', p.rad || 0, 1, 999],
                             ['ringLevel', '💍 Anello', p.ringLevel || 0, 1, 4],
                             ['speed', '🏁 Speed', p.speed || 0, 1, 4],
+                            ['station', '🛸 Station', p.station || 0, 1, 999],
                             ...(preset.isCommander
                               ? ([
                                   [
@@ -2297,7 +2656,7 @@ export const CompanionPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() =>
-                            setState((prev) => ({
+                            applyGameplayState((prev) => ({
                               ...prev,
                               monarchId: prev.monarchId === p.id ? null : p.id,
                             }))
@@ -2313,7 +2672,7 @@ export const CompanionPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() =>
-                            setState((prev) => ({
+                            applyGameplayState((prev) => ({
                               ...prev,
                               initiativeId: prev.initiativeId === p.id ? null : p.id,
                             }))
@@ -2453,7 +2812,7 @@ export const CompanionPage: React.FC = () => {
                       <Coins className="w-3 h-3" /> Pedine{totalTokens > 0 ? ` (${totalTokens})` : ''}
                     </button>
 
-                    {/* Extras Toggle (Energy, Exp, Rad, Ring, Speed, Partner Tax, Dungeon, Monarch, Initiative, Ascend) */}
+                    {/* Extras Toggle (Energy, Exp, Rad, Ring, Speed, Station, Partner Tax, Dungeon, Monarch, Initiative, Ascend) */}
                     <button
                       type="button"
                       onClick={() => setOpenExtrasId((cur) => (cur === p.id ? null : p.id))}
@@ -2464,6 +2823,7 @@ export const CompanionPage: React.FC = () => {
                         (p.rad || 0) > 0 ||
                         (p.ringLevel || 0) > 0 ||
                         (p.speed || 0) > 0 ||
+                        (p.station || 0) > 0 ||
                         Boolean(p.dungeonRoom) ||
                         isMonarch ||
                         isInitiative ||
@@ -2492,7 +2852,17 @@ export const CompanionPage: React.FC = () => {
                           {p.speed}
                         </span>
                       )}
-                      {p.energy === 0 && p.experience === 0 && (p.rad || 0) === 0 && (p.speed || 0) === 0 && <span>Stati</span>}
+                      {(p.station || 0) > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono">
+                          <Orbit className="w-2.5 h-2.5" />
+                          {p.station}
+                        </span>
+                      )}
+                      {p.energy === 0 &&
+                        p.experience === 0 &&
+                        (p.rad || 0) === 0 &&
+                        (p.speed || 0) === 0 &&
+                        (p.station || 0) === 0 && <span>Stati</span>}
                     </button>
                   </div>
                 </div>
@@ -2685,7 +3055,7 @@ export const CompanionPage: React.FC = () => {
           players={simplePlayers}
           onClose={() => setToolsOpen(false)}
           onSelectFirstPlayer={(idx) =>
-            setState((prev) => ({ ...prev, firstPlayerIdx: idx, activePlayerIdx: idx }))
+            applyGameplayState((prev) => ({ ...prev, firstPlayerIdx: idx, activePlayerIdx: idx }))
           }
         />
       )}

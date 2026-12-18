@@ -38,12 +38,12 @@ import {
   sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
+import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import { ManaCost, ManaPip } from '../components/ManaSymbol';
 import { CardAddModal } from '../components/CardAddModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 const FORMAT_OPTIONS = [
-  { value: '', label: 'Tutti i Formati' },
   { value: 'commander', label: 'Commander' },
   { value: 'standard', label: 'Standard' },
   { value: 'modern', label: 'Modern' },
@@ -60,6 +60,68 @@ const FORMAT_OPTIONS = [
   { value: 'duel', label: 'Duel Commander' },
   { value: 'premodern', label: 'Premodern' },
 ];
+
+const COLOR_LABELS: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', string> = {
+  W: 'Bianco',
+  U: 'Blu',
+  B: 'Nero',
+  R: 'Rosso',
+  G: 'Verde',
+  C: 'Incolore',
+};
+
+const RARITY_FULL_LABELS: Record<'common' | 'uncommon' | 'rare' | 'mythic', string> = {
+  common: 'Comune',
+  uncommon: 'Non Comune',
+  rare: 'Rara',
+  mythic: 'Mitica',
+};
+
+function getDeckCardMatchKey(card: { name: string; layout?: string }): string {
+  const full = normalizeCardName(card.name);
+  if (
+    full.includes('//') &&
+    card.layout !== 'split' &&
+    card.layout !== 'room' &&
+    card.layout !== 'aftermath'
+  ) {
+    return full.split('//')[0].trim() || full;
+  }
+  return full;
+}
+
+const ScryfallSetSelect = React.memo<{
+  sets: ScryfallSetInfo[];
+  loadingSets: boolean;
+  value: string;
+  hidden: boolean;
+  onChange: (value: string) => void;
+}>(({ sets, loadingSets, value, hidden, onChange }) => {
+  const optionElements = useMemo(
+    () =>
+      sets.map((s) => (
+        <option key={s.code} value={s.code}>
+          {s.code} — {s.name} ({s.released_at?.slice(0, 4) || ''})
+        </option>
+      )),
+    [sets]
+  );
+
+  return (
+    <select
+      aria-label="Filtra per set Scryfall"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={`w-full min-w-0 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 ${hidden ? 'hidden' : ''}`}
+    >
+      <option value="">
+        {loadingSets ? 'Caricamento Set Scryfall...' : `Tutti i Set (${sets.length})`}
+      </option>
+      {optionElements}
+    </select>
+  );
+});
+ScryfallSetSelect.displayName = 'ScryfallSetSelect';
 
 const TYPE_BUTTONS = [
   { value: 'creature', label: 'Creatura' },
@@ -521,7 +583,7 @@ export const SearchPage: React.FC = () => {
               <Sparkles className="w-5 h-5 text-indigo-400" /> Ricerca Avanzata Scryfall
             </h1>
             <p className="text-xs text-slate-400">
-              14 formati, tutti i set, 5 modalità colore, 20 abilità bilingue, filtri P/T/artista e aggiunta 1-clic.
+              {FORMAT_OPTIONS.length} formati, tutti i set, 5 modalità colore, {KEYWORD_CHIPS.length} abilità bilingue, filtri P/T/artista e aggiunta 1-clic.
             </p>
           </div>
           <button
@@ -551,6 +613,7 @@ export const SearchPage: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             <input
               type="text"
+              aria-label="Nome carta"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Nome carta (IT o EN)..."
@@ -558,27 +621,22 @@ export const SearchPage: React.FC = () => {
             />
             <input
               type="text"
+              aria-label="Testo Oracle"
               value={oracle}
               onChange={(e) => setOracle(e.target.value)}
               placeholder="Testo Oracle (es. create a treasure)..."
               className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
             />
-            <select
+            <ScryfallSetSelect
+              sets={sets}
+              loadingSets={loadingSets}
               value={selectedSet}
-              onChange={(e) => setSelectedSet(e.target.value)}
-              className={`w-full min-w-0 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 ${isCompactViewport && !mobileAdvancedOpen ? 'hidden' : ''}`}
-            >
-              <option value="">
-                {loadingSets ? 'Caricamento Set Scryfall...' : `Tutti i Set (${sets.length})`}
-              </option>
-              {sets.map((s) => (
-                <option key={s.code} value={s.code}>
-                  {s.code} — {s.name} ({s.released_at?.slice(0, 4) || ''})
-                </option>
-              ))}
-            </select>
+              hidden={isCompactViewport && !mobileAdvancedOpen}
+              onChange={setSelectedSet}
+            />
             <input
               type="text"
+              aria-label="Codice set manuale"
               value={manualSetCode}
               onChange={(e) => setManualSetCode(e.target.value)}
               placeholder="Oppure codice set (es. MH3, CMM)"
@@ -620,10 +678,12 @@ export const SearchPage: React.FC = () => {
           {/* Row 2: Format + Legality, Colors + 5 Color Modes, Multi-Select Rarities */}
           <div className="flex flex-wrap items-center gap-2.5">
             <select
+              aria-label="Filtra per formato"
               value={format}
               onChange={(e) => setFormat(e.target.value)}
               className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
             >
+              <option value="">Tutti i Formati</option>
               {FORMAT_OPTIONS.map((f) => (
                 <option key={f.value} value={f.value}>
                   {f.label}
@@ -633,6 +693,7 @@ export const SearchPage: React.FC = () => {
 
             {format && (
               <select
+                aria-label="Stato di legalità nel formato"
                 value={legalityStatus}
                 onChange={(e) => setLegalityStatus(e.target.value as typeof legalityStatus)}
                 className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
@@ -644,8 +705,13 @@ export const SearchPage: React.FC = () => {
             )}
 
             {/* Colors with 5 modes */}
-            <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800">
+            <div
+              role="group"
+              aria-label="Filtro colori"
+              className="flex flex-wrap items-center gap-1.5 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800"
+            >
               <select
+                aria-label="Modalità filtro colore"
                 value={colorMode}
                 onChange={(e) => setColorMode(e.target.value as typeof colorMode)}
                 className="bg-transparent text-slate-200 text-[11px] focus:outline-none"
@@ -662,6 +728,8 @@ export const SearchPage: React.FC = () => {
                   <button
                     key={col}
                     type="button"
+                    aria-label={`Colore ${COLOR_LABELS[col]}`}
+                    aria-pressed={on}
                     onClick={() => toggleColor(col)}
                     className={`p-0.5 mobile-tablet:p-1.5 rounded-lg border cursor-pointer ${
                       on ? 'bg-indigo-600/35 border-indigo-400' : 'border-transparent opacity-65 hover:opacity-100'
@@ -674,7 +742,11 @@ export const SearchPage: React.FC = () => {
             </div>
 
             {/* Multi-select Rarity buttons */}
-            <div className="flex items-center gap-1 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800">
+            <div
+              role="group"
+              aria-label="Filtro rarità"
+              className="flex items-center gap-1 bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-slate-800"
+            >
               {(
                 [
                   ['common', 'C'],
@@ -688,6 +760,8 @@ export const SearchPage: React.FC = () => {
                   <button
                     key={val}
                     type="button"
+                    aria-label={`Rarità ${RARITY_FULL_LABELS[val]}`}
+                    aria-pressed={on}
                     onClick={() =>
                       setRarities((p) => (p.includes(val) ? p.filter((x) => x !== val) : [...p, val]))
                     }
@@ -710,6 +784,7 @@ export const SearchPage: React.FC = () => {
                 <button
                   key={tb.value}
                   type="button"
+                  aria-pressed={on}
                   onClick={() =>
                     setSelectedTypes((p) =>
                       p.includes(tb.value) ? p.filter((x) => x !== tb.value) : [...p, tb.value]
@@ -727,6 +802,7 @@ export const SearchPage: React.FC = () => {
             })}
             <input
               type="text"
+              aria-label="Sottotipi o tribù"
               value={subtypes}
               onChange={(e) => setSubtypes(e.target.value)}
               placeholder="Sottotipi / Tribù (es. elf, dragon, equipment)"
@@ -740,6 +816,7 @@ export const SearchPage: React.FC = () => {
               type="number"
               inputMode="numeric"
               min="0"
+              aria-label="Costo di mana minimo (CMC)"
               value={cmcMin}
               onChange={(e) => setCmcMin(e.target.value)}
               placeholder="CMC min"
@@ -749,6 +826,7 @@ export const SearchPage: React.FC = () => {
               type="number"
               inputMode="numeric"
               min="0"
+              aria-label="Costo di mana massimo (CMC)"
               value={cmcMax}
               onChange={(e) => setCmcMax(e.target.value)}
               placeholder="CMC max"
@@ -756,6 +834,7 @@ export const SearchPage: React.FC = () => {
             />
             <input
               type="text"
+              aria-label="Simboli di mana esatti"
               value={manaSymbols}
               onChange={(e) => setManaSymbols(e.target.value)}
               placeholder="Mana esatto {U}{U}"
@@ -766,6 +845,7 @@ export const SearchPage: React.FC = () => {
               inputMode="decimal"
               min="0"
               step="0.5"
+              aria-label="Prezzo minimo in euro"
               value={priceMin}
               onChange={(e) => setPriceMin(e.target.value)}
               placeholder="€ min"
@@ -776,6 +856,7 @@ export const SearchPage: React.FC = () => {
               inputMode="decimal"
               min="0"
               step="0.5"
+              aria-label="Prezzo massimo in euro"
               value={priceMax}
               onChange={(e) => setPriceMax(e.target.value)}
               placeholder="€ max"
@@ -785,6 +866,7 @@ export const SearchPage: React.FC = () => {
               type="number"
               inputMode="numeric"
               min="0"
+              aria-label="Forza minima"
               value={powerMin}
               onChange={(e) => setPowerMin(e.target.value)}
               placeholder="Forza ≥"
@@ -794,6 +876,7 @@ export const SearchPage: React.FC = () => {
               type="number"
               inputMode="numeric"
               min="0"
+              aria-label="Costituzione minima"
               value={toughnessMin}
               onChange={(e) => setToughnessMin(e.target.value)}
               placeholder="Costit. ≥"
@@ -801,6 +884,7 @@ export const SearchPage: React.FC = () => {
             />
             <input
               type="text"
+              aria-label="Filtra per artista"
               value={artist}
               onChange={(e) => setArtist(e.target.value)}
               placeholder="Artista..."
@@ -840,6 +924,7 @@ export const SearchPage: React.FC = () => {
                 <button
                   key={ab.kw}
                   type="button"
+                  aria-pressed={active}
                   onClick={() =>
                     setSelectedKws((prev) =>
                       prev.includes(ab.kw) ? prev.filter((x) => x !== ab.kw) : [...prev, ab.kw]
@@ -867,6 +952,7 @@ export const SearchPage: React.FC = () => {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <select
+                  aria-label="Ordina risultati Scryfall"
                   value={sortKey}
                   onChange={(e) => {
                     const next = e.target.value as keyof typeof SORT_MAP;
@@ -883,6 +969,7 @@ export const SearchPage: React.FC = () => {
                 </select>
 
                 <select
+                  aria-label="Filtra risultati per possesso nel Vault"
                   value={ownershipFilter}
                   onChange={(e) => setOwnershipFilter(e.target.value as typeof ownershipFilter)}
                   className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
@@ -907,6 +994,7 @@ export const SearchPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800 text-[11px]">
               <span className="text-slate-400 font-semibold">Destinazioni 1-clic:</span>
               <select
+                aria-label="Album di destinazione 1-clic"
                 value={targetAlbumId}
                 onChange={(e) => setTargetAlbumId(e.target.value)}
                 className="min-w-0 max-w-full sm:max-w-[220px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-indigo-200"
@@ -918,6 +1006,7 @@ export const SearchPage: React.FC = () => {
                 ))}
               </select>
               <select
+                aria-label="Wishlist di destinazione 1-clic"
                 value={targetWishlistId}
                 onChange={(e) => setTargetWishlistId(e.target.value)}
                 className="min-w-0 max-w-full sm:max-w-[220px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-amber-200"
@@ -930,6 +1019,7 @@ export const SearchPage: React.FC = () => {
               </select>
               {decks.length > 0 && (
                 <select
+                  aria-label="Mazzo di destinazione 1-clic"
                   value={targetDeckId}
                   onChange={(e) => setTargetDeckId(e.target.value)}
                   className="min-w-0 max-w-full sm:max-w-[220px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-purple-200"
@@ -1003,6 +1093,7 @@ export const SearchPage: React.FC = () => {
                   className="w-full block cursor-pointer"
                 >
                   <img
+                    key={`${c.id}-${isFlipped}`}
                     src={
                       isFlipped && backImg
                         ? backImg
@@ -1011,6 +1102,7 @@ export const SearchPage: React.FC = () => {
                     alt={c.name}
                     onError={(e) => handleCardImgError(e, c.name, c.id)}
                     loading="lazy"
+                    decoding="async"
                     className="w-full aspect-[5/7] object-cover group-hover:scale-[1.02] transition"
                   />
                 </button>
@@ -1024,6 +1116,7 @@ export const SearchPage: React.FC = () => {
                   <button
                     type="button"
                     aria-label="Gira carta (DFC)"
+                    aria-pressed={isFlipped}
                     title="Gira Carta (DFC)"
                     onClick={() =>
                       setFlippedIds((prev) => {
@@ -1154,14 +1247,60 @@ export const SearchPage: React.FC = () => {
                     onClick={async () => {
                       const key = `deck:${c.id}`;
                       if (addingCardKeys.has(key)) return;
+                      const deckId = targetDeckId || decks[0]?.id;
+                      const targetDeck = useVaultStore.getState().decks.find((d) => d.id === deckId);
+                      if (!targetDeck) return;
+
+                      const deckCard = scryfallToDeckCard(c, 1, priceSettings);
+                      const cardKey = getDeckCardMatchKey(deckCard);
+                      const cmdKeys = new Set<string>();
+                      let existingCopies = 0;
+                      const countZoneCard = (entry: { name: string; layout?: string; qty?: number }, isCmd: boolean) => {
+                        const ek = getDeckCardMatchKey(entry);
+                        if (ek === cardKey) {
+                          existingCopies += Math.max(1, entry.qty || 1);
+                          if (isCmd) cmdKeys.add(ek);
+                        }
+                      };
+                      if (targetDeck.commander) countZoneCard(targetDeck.commander, true);
+                      if (targetDeck.partnerCommander) countZoneCard(targetDeck.partnerCommander, true);
+                      for (const mc of targetDeck.mainboard) countZoneCard(mc, false);
+                      for (const scCard of targetDeck.sideboard || []) countZoneCard(scCard, false);
+
+                      if (cmdKeys.has(cardKey)) {
+                        addToast(`"${c.name}" è già Comandante nel mazzo "${targetDeck.name}".`, 'warning');
+                        return;
+                      }
+                      const maxAllowed = getMaxAllowedCopiesForCard(deckCard, targetDeck.format);
+                      if (existingCopies + 1 > maxAllowed) {
+                        addToast(
+                          `Limite copie raggiunto per "${c.name}" (${existingCopies}/${maxAllowed}x in ${targetDeck.format}).`,
+                          'warning'
+                        );
+                        return;
+                      }
+
+                      const issues = getCardLegalityIssues(
+                        { ...deckCard, id: 'preview', qty: existingCopies + 1 },
+                        targetDeck,
+                        { isCommanderSlot: false }
+                      );
+
                       setAddingCardKeys((prev) => new Set(prev).add(key));
                       try {
-                        await addCardToDeck(
-                          targetDeckId || decks[0].id,
-                          scryfallToDeckCard(c, 1, priceSettings),
-                          'mainboard'
-                        );
-                        addToast(`"${c.name}" aggiunta al mazzo!`, 'success');
+                        await addCardToDeck(targetDeck.id, deckCard, 'mainboard');
+                        const warnReasons: string[] = [];
+                        if (issues.banned) warnReasons.push(`bandita in ${targetDeck.format}`);
+                        else if (issues.notLegal) warnReasons.push(`non legale in ${targetDeck.format}`);
+                        if (issues.colorViolation) warnReasons.push('fuori identità colore del Comandante');
+                        if (warnReasons.length > 0) {
+                          addToast(
+                            `"${c.name}" aggiunta a "${targetDeck.name}" — Attenzione: ${warnReasons.join(', ')}.`,
+                            'warning'
+                          );
+                        } else {
+                          addToast(`"${c.name}" aggiunta al mazzo "${targetDeck.name}"!`, 'success');
+                        }
                       } catch {
                         // Error toast already emitted by useVaultStore.addCardToDeck
                       } finally {

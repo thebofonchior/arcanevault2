@@ -3,8 +3,10 @@ import { RefreshCw, Settings2, ExternalLink, TrendingUp, Library, Layers, Tag, C
 import { useVaultStore } from '../store/useVaultStore';
 import { buildCardmarketSearchUrl, formatEur, normalizeCardName, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
-import { PriceSourceModal } from './PriceSourceModal';
 
+const PriceSourceModal = lazy(() =>
+  import('./PriceSourceModal').then((m) => ({ default: m.PriceSourceModal }))
+);
 const CardmarketDealsModal = lazy(() =>
   import('./CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
 );
@@ -212,9 +214,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
             </button>
           </div>
 
-          {/* Expandable touch-swipeable KPI cards strip */}
+          {/* Expandable touch-swipeable KPI cards strip (wraps cleanly on 768-1023px desktop windows) */}
           {mobileExpanded && (
-            <div className="av-scroll-tabs flex gap-2.5 pb-1">
+            <div className="av-scroll-tabs flex flex-wrap overflow-x-auto gap-2.5 pb-1">
               <div className="vault-panel rounded-2xl p-3.5 w-[210px] flex flex-col justify-between">
                 <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
                   <TrendingUp className="w-3.5 h-3.5 text-emerald-400" /> Valore Collezione
@@ -444,7 +446,11 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
       </section>
       )}
 
-      {priceModalOpen && <PriceSourceModal open={true} onClose={() => setPriceModalOpen(false)} />}
+      {priceModalOpen && (
+        <Suspense fallback={null}>
+          <PriceSourceModal open={true} onClose={() => setPriceModalOpen(false)} />
+        </Suspense>
+      )}
       {!onOpenDeals && dealsModalOpen && (
         <Suspense fallback={null}>
           <CardmarketDealsModal open={true} onClose={() => setDealsModalOpen(false)} />

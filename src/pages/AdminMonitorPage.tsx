@@ -757,7 +757,7 @@ export const AdminMonitorPage: React.FC = () => {
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cerca utente, email, mazzo, azione..."
+            placeholder="Cerca utente, email, pagina, azione..."
             className="w-full pl-8 pr-8 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
           />
           {searchQuery && (

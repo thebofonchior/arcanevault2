@@ -198,13 +198,13 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
         </div>
 
         {/* Visual 1 -> 5 Scale Bar */}
-        <div className="grid grid-cols-5 phone:flex phone:overflow-x-auto phone:gap-2 phone:pb-1 av-scroll-tabs gap-2 pt-2">
+        <div className="flex overflow-x-auto pb-1 lg:grid lg:grid-cols-5 lg:overflow-visible lg:pb-0 av-scroll-tabs gap-2 pt-2">
           {BRACKET_SCALE.map((item) => {
             const active = item.b === report.bracket;
             return (
               <div
                 key={item.b}
-                className={`p-2.5 phone:min-w-[105px] rounded-xl border text-center transition ${
+                className={`p-2.5 flex-1 min-w-[112px] lg:min-w-0 rounded-xl border text-center transition ${
                   active ? 'bg-black/60 scale-[1.03] shadow-lg' : 'bg-slate-900/50 border-slate-800 opacity-55'
                 }`}
                 style={active ? { borderColor: item.color } : undefined}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Plus,
@@ -54,7 +54,7 @@ import {
   searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
-import { ColorIdentityPips, ManaPip } from '../components/ManaSymbol';
+import { ColorIdentityPips, MANA_COLOR_NAMES, ManaPip } from '../components/ManaSymbol';
 import { DeckCompareModal } from '../components/DeckCompareModal';
 import { ShoppingListModal } from '../components/ShoppingListModal';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -208,6 +208,33 @@ export const DecksPage: React.FC = () => {
   const [initialListFilename, setInitialListFilename] = useState('');
   const [creating, setCreating] = useState(false);
 
+  const mountedRef = useRef(true);
+  const importReaderRef = useRef<FileReader | null>(null);
+  const abortImportReader = useCallback(() => {
+    const reader = importReaderRef.current;
+    if (!reader) return;
+    reader.onload = null;
+    reader.onerror = null;
+    try {
+      reader.abort();
+    } catch {
+      // ignore abort state errors
+    }
+    importReaderRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortImportReader();
+    };
+  }, [abortImportReader]);
+
+  useEffect(() => {
+    if (!newModal) abortImportReader();
+  }, [newModal, abortImportReader]);
+
   useEffect(() => {
     if (
       metaHydrated &&
@@ -333,6 +360,19 @@ export const DecksPage: React.FC = () => {
     }
     return map;
   }, [decks, gcSet, liveCombosBySig]);
+
+  const folderStatsById = useMemo(() => {
+    const map = new Map<string, { count: number; totalPrice: number }>();
+    for (const d of decks) {
+      if (!d.folderId) continue;
+      const summary = deckSummaries.get(d.id);
+      const prev = map.get(d.folderId) || { count: 0, totalPrice: 0 };
+      prev.count += 1;
+      prev.totalPrice += summary?.totalPrice || 0;
+      map.set(d.folderId, prev);
+    }
+    return map;
+  }, [decks, deckSummaries]);
 
   const unfiledCount = useMemo(() => decks.filter((d) => !d.folderId).length, [decks]);
   const activeFolderObj = folders.find((f) => f.id === activeFolder) || null;
@@ -675,15 +715,7 @@ export const DecksPage: React.FC = () => {
         {activeFolder === 'ALL' && folders.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
             {folders.map((f) => {
-              const fDecks = decks.filter((d) => d.folderId === f.id);
-              const fVal = fDecks.reduce(
-                (sum, d) =>
-                  sum +
-                  (d.commander?.priceEur || 0) +
-                  (d.partnerCommander?.priceEur || 0) +
-                  [...d.mainboard, ...d.sideboard].reduce((s, c) => s + (c.priceEur || 0) * (c.qty || 1), 0),
-                0
-              );
+              const stats = folderStatsById.get(f.id) || { count: 0, totalPrice: 0 };
               const isOver = dragOverFolderId === f.id;
               return (
                 <div
@@ -694,8 +726,7 @@ export const DecksPage: React.FC = () => {
                   }}
                   onDragLeave={() => setDragOverFolderId(null)}
                   onDrop={() => handleDropOnFolder(f.id)}
-                  onClick={() => setActiveFolder(f.id)}
-                  className={`rounded-2xl bg-slate-900/85 border overflow-hidden transition cursor-pointer ${
+                  className={`rounded-2xl bg-slate-900/85 border overflow-hidden transition ${
                     isOver
                       ? 'border-indigo-400 ring-2 ring-indigo-500/50 scale-[1.01]'
                       : 'border-slate-800 hover:border-indigo-500/50'
@@ -703,7 +734,12 @@ export const DecksPage: React.FC = () => {
                 >
                   <div className="h-1.5 w-full" style={{ backgroundColor: resolveColorHex(f.color) }} />
                   <div className="p-3.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
+                    <button
+                      type="button"
+                      aria-label={`Apri cartella ${f.name} (${stats.count} ${stats.count === 1 ? 'mazzo' : 'mazzi'})`}
+                      onClick={() => setActiveFolder(f.id)}
+                      className="min-w-0 flex-1 text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                    >
                       <div className="font-display text-sm font-bold text-white truncate">
                         📁 {f.name}
                       </div>
@@ -711,20 +747,17 @@ export const DecksPage: React.FC = () => {
                         <div className="text-[11px] text-slate-400 truncate">{f.description}</div>
                       )}
                       <div className="text-xs text-slate-300 mt-1">
-                        {fDecks.length} mazz{fDecks.length === 1 ? 'o' : 'i'} •{' '}
-                        <strong className="text-emerald-300">{formatEur(fVal)}</strong>
+                        {stats.count} mazz{stats.count === 1 ? 'o' : 'i'} •{' '}
+                        <strong className="text-emerald-300">{formatEur(stats.totalPrice)}</strong>
                       </div>
-                    </div>
+                    </button>
                     <button
                       type="button"
                       aria-label={`Modifica cartella ${f.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openFolderModal(f);
-                      }}
+                      onClick={() => openFolderModal(f)}
                       className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
                     >
-                      <Edit3 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
+                      <Edit3 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
@@ -978,6 +1011,7 @@ export const DecksPage: React.FC = () => {
                 <label className="block text-slate-400 mb-1">Nome Mazzo</label>
                 <input
                   type="text"
+                  aria-label="Nome Mazzo"
                   autoFocus={!isTouchDevice}
                   maxLength={150}
                   disabled={creating}
@@ -990,6 +1024,7 @@ export const DecksPage: React.FC = () => {
               <div>
                 <label className="block text-slate-400 mb-1">Formato</label>
                 <select
+                  aria-label="Formato nuovo mazzo"
                   disabled={creating}
                   value={format}
                   onChange={(e) => {
@@ -1026,6 +1061,7 @@ export const DecksPage: React.FC = () => {
               <div>
                 <label className="block text-slate-400 mb-1">Cartella</label>
                 <select
+                  aria-label="Cartella nuovo mazzo"
                   value={folderId}
                   onChange={(e) => setFolderId(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
@@ -1087,6 +1123,7 @@ export const DecksPage: React.FC = () => {
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
+                    aria-label="Cerca comandante o creatura leggendaria"
                     value={cmdQuery}
                     onChange={(e) => setCmdQuery(e.target.value)}
                     placeholder="Cerca creatura leggendaria / comandante (Collezione + Scryfall)..."
@@ -1168,6 +1205,8 @@ export const DecksPage: React.FC = () => {
                   <button
                     key={col}
                     type="button"
+                    aria-label={`Identità colore ${MANA_COLOR_NAMES[col] || col}`}
+                    aria-pressed={on}
                     onClick={() =>
                       setColorIdentity((prev) =>
                         prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
@@ -1187,6 +1226,7 @@ export const DecksPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione / Note</label>
               <input
                 type="text"
+                aria-label="Descrizione e note del mazzo"
                 maxLength={4000}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
@@ -1202,6 +1242,7 @@ export const DecksPage: React.FC = () => {
               </label>
               <input
                 type="file"
+                aria-label="Carica file lista mazzo TXT o CSV"
                 accept=".txt,.csv,.dec,.mwdeck,text/plain,text/csv"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -1211,17 +1252,28 @@ export const DecksPage: React.FC = () => {
                     addToast('File troppo grande (massimo 5 MB).', 'warning');
                     return;
                   }
+                  abortImportReader();
                   setInitialListFilename(file.name);
                   if (!name) setName(file.name.replace(/\.(txt|csv|dec|mwdeck)$/i, ''));
                   const r = new FileReader();
-                  r.onload = () => setInitialListText(String(r.result || ''));
-                  r.onerror = () => addToast('Errore lettura file selezionato.', 'error');
+                  importReaderRef.current = r;
+                  r.onload = () => {
+                    if (!mountedRef.current || importReaderRef.current !== r) return;
+                    importReaderRef.current = null;
+                    setInitialListText(String(r.result || ''));
+                  };
+                  r.onerror = () => {
+                    if (!mountedRef.current || importReaderRef.current !== r) return;
+                    importReaderRef.current = null;
+                    addToast('Errore lettura file selezionato.', 'error');
+                  };
                   r.readAsText(file);
                 }}
                 className="block w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600/25 file:text-indigo-200"
               />
               <textarea
                 rows={5}
+                aria-label="Lista carte iniziale da importare"
                 value={initialListText}
                 onChange={(e) => setInitialListText(e.target.value)}
                 placeholder={`Lascia vuoto per iniziare da zero, oppure incolla:\nCommander\n1 Atraxa, Praetors' Voice\n\nDeck\n1 Sol Ring #Ramp`}
@@ -1280,6 +1332,7 @@ export const DecksPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Nome Cartella *</label>
               <input
                 type="text"
+                aria-label="Nome Cartella"
                 required
                 maxLength={80}
                 autoFocus={!isTouchDevice}
@@ -1294,6 +1347,7 @@ export const DecksPage: React.FC = () => {
               <label className="block text-slate-400 mb-1">Descrizione</label>
               <input
                 type="text"
+                aria-label="Descrizione Cartella"
                 maxLength={300}
                 value={fDesc}
                 onChange={(e) => setFDesc(e.target.value)}

@@ -1,5 +1,11 @@
 import type { CardCondition, DeckCard } from '../types/mtg';
 
+/**
+ * Current legality & B&R / Commander Game Changer epoch (WotC Dec 14, 2026 announcement).
+ * Stored here to avoid circular imports between `scryfall.ts` and `analytics.ts`.
+ */
+export const LEGALITY_EPOCH = '2026-12-14';
+
 export function generateId(prefix = 'id'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
@@ -167,7 +173,7 @@ export function normalizeCardName(name: string): string {
 export function getFrontFaceLookupKey(name: string, layout?: string): string {
   const norm = normalizeCardName(name);
   if (!norm.includes('//')) return norm;
-  if (layout === 'split') return norm;
+  if (layout === 'split' || layout === 'room' || layout === 'aftermath') return norm;
   const parts = norm.split('//').map((p) => p.trim()).filter(Boolean);
   if (parts.length !== 2) return norm;
   // Heuristic when layout is missing: classic split halves are short single/two-word titles (no commas)
@@ -276,10 +282,13 @@ export function getCardColorCategory(card: { colors?: string[]; colorIdentity?: 
 
 /**
  * Counts colored mana pips with v1 hybrid weighting:
- * - Standard `{U}` or Phyrexian `{U/P}` or twobrid `{2/U}` = 1.0 pip
+ * - Standard `{U}` or Phyrexian `{U/P}` or twobrid `{2/U}` = 1.0 pip (Phyrexian skipped when `options.ignorePhyrexian` is true)
  * - Hybrid `{W/U}` = 0.5 W + 0.5 U
  */
-export function parseColoredManaPips(manaCost?: string): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
+export function parseColoredManaPips(
+  manaCost?: string,
+  options?: { ignorePhyrexian?: boolean }
+): Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C', number> {
   const counts = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
   if (!manaCost) return counts;
   const matches = manaCost.match(/\{([^}]+)\}/g) || [];
@@ -291,6 +300,9 @@ export function parseColoredManaPips(manaCost?: string): Record<'W' | 'U' | 'B' 
     }
     if (inner.includes('/')) {
       const parts = inner.split('/');
+      if (options?.ignorePhyrexian && parts.includes('P')) {
+        continue;
+      }
       const colorParts = parts.filter((p) => ['W', 'U', 'B', 'R', 'G'].includes(p)) as Array<
         'W' | 'U' | 'B' | 'R' | 'G'
       >;
@@ -418,6 +430,8 @@ const KNOWN_RAMP_NAMES = new Set([
   'rampant growth',
   'skyshroud claim',
   'chromatic lantern',
+  'chromatic orrery',
+  'carpet of flowers',
   'thran dynamo',
   'gilded lotus',
   'hedron archive',
@@ -522,12 +536,16 @@ export function inferCardStrategicRoles(card: {
     ) ||
     /put all creatures on the bottom of their owners' libraries/.test(text) ||
     /return all nonland permanents target player controls to their owner's hand/.test(text) ||
-    /each player sacrifices all creatures they control, then/.test(text) ||
+    /(?:each player|then) sacrifices all creatures they control/.test(text) ||
     /(each|all) creatures? get[s]? -[x\d]+\/-[x\d]+/.test(text) ||
+    /put (?:x|\d+) -1\/-1 counters? on each creature/.test(text) ||
     /deals (\d+|x) damage to each creature/.test(text) ||
-    /each player sacrifices (all|half|two|three|x|\d+) /.test(text) ||
+    /each player sacrifices (all|half|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|x|\d+) /.test(
+      text
+    ) ||
     /choose one or more —[^]*exile all/.test(text) ||
-    /overload/.test(text) && /(return|destroy|exile) target/.test(text)
+    (/overload/.test(text) &&
+      (/(return|destroy|exile) target/.test(text) || /deals (?:\d+|x) damage to target creature/.test(text)))
   ) {
     roles.add('wipe');
   }
@@ -538,6 +556,12 @@ export function inferCardStrategicRoles(card: {
       text
     ) ||
     /exile target spell/.test(text) ||
+    /exile (?:any number of target|all other) spells/.test(text) ||
+    /for each spell(?: and ability)?[^.\n]*counter it/.test(text) ||
+    /return target [^.\n]{0,40}spell to its owner's hand/.test(text) ||
+    /target [a-z ]*spell[\s\S]{0,80}puts? it on (?:the )?(?:top|bottom) of (?:its|their) (?:owner's )?library/.test(
+      text
+    ) ||
     /change the target(s)? of target spell/.test(text)
   ) {
     roles.add('counter');
@@ -546,7 +570,11 @@ export function inferCardStrategicRoles(card: {
   // 3. Single-target Removal / Disruption (exclude self-blink/flicker spells like Ephemerate/Cloudshift)
   const isSelfBlinkOnly =
     /exile target (creature|permanent) you control[^.\n]*then return (it|that card) to the battlefield/.test(text);
+  const isPhaseOutRemoval =
+    /(?:target creature|enchanted (?:permanent|creature)) phases out until /.test(text) || normName === 'oubliette';
   if (
+    normName === 'song of the dryads' ||
+    isPhaseOutRemoval ||
     (!isSelfBlinkOnly &&
       /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(text)) ||
     (!isSelfBlinkOnly &&
@@ -563,14 +591,15 @@ export function inferCardStrategicRoles(card: {
       text
     ) ||
     /fights target creature|deals damage equal to its power to target creature/.test(text) ||
-    (/enchant creature/.test(text) && /loses all abilities|can't attack or block/.test(text))
+    (/enchant (?:creature|permanent)/.test(text) &&
+      /loses all abilities|can't attack or block|is a (?:colorless )?forest land/.test(text))
   ) {
     roles.add('removal');
   }
 
   // 4. Ramp / Mana acceleration (inspects front-face spellText on MDFC lands!)
   const producesManaText =
-    /add \{|add (one|two|three|x|\d+) mana of any|any color in your commander|any color among|add an additional/.test(
+    /add \{|add (?:up to )?(one|two|three|x|\d+) mana of any|any color in your commander|any color among|adds? an additional/.test(
       spellText
     );
   const reducesSpellCost =
@@ -627,12 +656,12 @@ export function inferCardStrategicRoles(card: {
     roles.add('draw');
   }
 
-  // 6. Protection / Defensive utility
+  // 6. Protection / Defensive utility (exclude offensive phase-out removal like Oubliette)
   if (
     KNOWN_PROTECTION_NAMES.has(normName) ||
     isSelfBlinkOnly ||
     /gain(s)? (hexproof|indestructible|shroud|protection from)/.test(text) ||
-    /phases out/.test(text) ||
+    (/phases out/.test(text) && !isPhaseOutRemoval) ||
     /prevent all (combat )?damage that would be dealt to/.test(text) ||
     /(equipped|enchanted) creature has (hexproof|shroud|indestructible)/.test(text) ||
     /can't be the target of spells or abilities your opponents control/.test(text)
@@ -702,7 +731,7 @@ export function getCardCustomGroups(card: Pick<DeckCard, 'customGroup' | 'custom
   return Array.from(set);
 }
 
-export function buildCardmarketSearchUrl(cardName: string, setName?: string): string {
+export function buildCardmarketSearchUrl(cardName: string, setName?: string, layout?: string): string {
   const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
   const isShortSplit =
     parts.length === 2 &&
@@ -710,7 +739,14 @@ export function buildCardmarketSearchUrl(cardName: string, setName?: string): st
     parts[1].split(/\s+/).length === 1 &&
     parts[0].length <= 12 &&
     parts[1].length <= 12;
-  const cleanName = isShortSplit ? `${parts[0]} // ${parts[1]}` : parts[0] || cardName.trim();
+  const keepBothHalves =
+    parts.length === 2 &&
+    (layout === 'split' ||
+      layout === 'aftermath' ||
+      layout === 'room' ||
+      /\broom\b/i.test(layout || '') ||
+      isShortSplit);
+  const cleanName = keepBothHalves ? `${parts[0]} // ${parts[1]}` : parts[0] || cardName.trim();
   const fullQuery = setName && setName.trim() ? `${cleanName} ${setName.trim()}` : cleanName;
   const query = encodeURIComponent(fullQuery);
   const base = `https://www.cardmarket.com/it/Magic/Products/Search?searchString=${query}`;
@@ -815,24 +851,24 @@ export function getCardImageUrl(card: {
   const safeImg = sanitizeScryfallImageUrl(card.image);
   if (safeImg) return safeImg;
   if (card.scryfallId && SCRYFALL_UUID_RE.test(card.scryfallId)) {
-    return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=normal`;
+    return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=grid`;
   }
   const set = (card.setCode || '').trim().toLowerCase();
   const cn = (card.collectorNumber || '').trim();
   if (set && set !== '???' && cn) {
-    return `https://api.scryfall.com/cards/${encodeURIComponent(set)}/${encodeURIComponent(cn)}?format=image&version=normal`;
+    return `https://api.scryfall.com/cards/${encodeURIComponent(set)}/${encodeURIComponent(cn)}?format=image&version=grid`;
   }
   const cleanName = (card.name || '').trim();
   if (cleanName) {
     if (set && set !== '???') {
-      return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(cleanName)}&set=${encodeURIComponent(set)}&format=image&version=normal`;
+      return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(cleanName)}&set=${encodeURIComponent(set)}&format=image&version=grid`;
     }
-    return `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(cleanName)}&format=image&version=normal`;
+    return `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(cleanName)}&format=image&version=grid`;
   }
   return getFallbackCardSvg(card.name || 'Arcane Vault');
 }
 
-/** 3-tier self-healing card image onError handler (backup Scryfall redirect -> live fuzzy -> SVG) */
+/** Multi-tier self-healing card image onError handler (WebP grid -> JPEG fallback -> fuzzy WebP -> SVG) */
 export function handleCardImgError(
   e: React.SyntheticEvent<HTMLImageElement>,
   cardName: string,
@@ -845,25 +881,42 @@ export function handleCardImgError(
     img.dataset.errStep = '0';
   }
   const step = Number(img.dataset.errStep || '0');
-  if (step >= 3) return;
-  if (step === 0 && scryfallId && SCRYFALL_UUID_RE.test(scryfallId)) {
-    const idUrl = `https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}?format=image&version=normal`;
-    if (img.src !== idUrl) {
+  if (step >= 5) return;
+  const hasValidId = Boolean(scryfallId && SCRYFALL_UUID_RE.test(scryfallId));
+  const clean = (cardName || '').trim();
+  if (step === 0 && hasValidId && scryfallId) {
+    const idGridUrl = `https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}?format=image&version=grid`;
+    if (img.src !== idGridUrl) {
       img.dataset.errStep = '1';
-      img.src = idUrl;
+      img.src = idGridUrl;
       return;
     }
   }
-  if (step <= 1 && cardName) {
-    const clean = cardName.trim();
-    const fuzzyUrl = `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}&format=image&version=normal`;
-    if (img.src !== fuzzyUrl) {
+  if (step <= 1 && hasValidId && scryfallId) {
+    const idJpegUrl = `https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}?format=image&version=jpeg`;
+    if (img.src !== idJpegUrl) {
       img.dataset.errStep = '2';
-      img.src = fuzzyUrl;
+      img.src = idJpegUrl;
       return;
     }
   }
-  img.dataset.errStep = '3';
+  if (step <= 2 && clean) {
+    const fuzzyGridUrl = `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}&format=image&version=grid`;
+    if (img.src !== fuzzyGridUrl) {
+      img.dataset.errStep = '3';
+      img.src = fuzzyGridUrl;
+      return;
+    }
+  }
+  if (step <= 3 && clean) {
+    const fuzzyJpegUrl = `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(clean)}&format=image&version=jpeg`;
+    if (img.src !== fuzzyJpegUrl) {
+      img.dataset.errStep = '4';
+      img.src = fuzzyJpegUrl;
+      return;
+    }
+  }
+  img.dataset.errStep = '5';
   img.src = getFallbackCardSvg(cardName);
 }
 

@@ -96,16 +96,28 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     .sort()
     .join('|')}`;
   const prevDeckListSigRef = useRef(deckListSig);
+  const bottomedUidsRef = useRef<Set<string>>(new Set());
+  const remainingBottomRef = useRef<number>(sim.pendingBottomCount);
+
+  useEffect(() => {
+    remainingBottomRef.current = sim.pendingBottomCount;
+  }, [sim.pendingBottomCount]);
 
   useEffect(() => {
     if (prevDeckListSigRef.current === deckListSig) return;
     prevDeckListSigRef.current = deckListSig;
-    setSim(buildInitialState(deck, 0));
+    const nextState = buildInitialState(deck, 0);
+    bottomedUidsRef.current.clear();
+    remainingBottomRef.current = nextState.pendingBottomCount;
+    setSim(nextState);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckListSig]);
 
   const dealHand = (mullCount: number) => {
-    setSim(buildInitialState(deck, mullCount));
+    const nextState = buildInitialState(deck, mullCount);
+    bottomedUidsRef.current.clear();
+    remainingBottomRef.current = nextState.pendingBottomCount;
+    setSim(nextState);
   };
 
   const drawOne = () => {
@@ -128,8 +140,18 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   };
 
   const nextTurn = () => {
+    if (sim.pendingBottomCount > 0) {
+      addToast(
+        `Completa prima il London Mulligan: metti ${sim.pendingBottomCount} ${
+          sim.pendingBottomCount === 1 ? 'carta' : 'carte'
+        } in fondo al grimorio.`,
+        'warning'
+      );
+      return;
+    }
     const isEmpty = !sim.library.length;
     setSim((prev) => {
+      if (prev.pendingBottomCount > 0) return prev;
       const untappedBf = prev.battlefield.map((p) => ({ ...p, tapped: false }));
       if (!prev.library.length) {
         return {
@@ -158,8 +180,11 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   };
 
   const putOnBottomFromHand = (uid: string) => {
+    if (remainingBottomRef.current <= 0 || bottomedUidsRef.current.has(uid)) return;
     const entry = sim.hand.find((x) => x.uid === uid);
     if (!entry) return;
+    bottomedUidsRef.current.add(uid);
+    remainingBottomRef.current = Math.max(0, remainingBottomRef.current - 1);
     setSim((prev) => {
       const target = prev.hand.find((x) => x.uid === uid);
       if (!target || prev.pendingBottomCount <= 0) return prev;
@@ -228,6 +253,15 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   };
 
   const castFromCommandZone = (uid: string) => {
+    if (sim.pendingBottomCount > 0) {
+      addToast(
+        `Completa prima il London Mulligan: metti ${sim.pendingBottomCount} ${
+          sim.pendingBottomCount === 1 ? 'carta' : 'carte'
+        } in fondo al grimorio.`,
+        'warning'
+      );
+      return;
+    }
     const cmdSnap = sim.commandZone.find((c) => c.uid === uid);
     if (!cmdSnap) return;
     const isSpell =
@@ -238,6 +272,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     const taxNote = prevCasts > 0 ? ` (+${prevCasts * 2} tassa comandante)` : '';
 
     setSim((prev) => {
+      if (prev.pendingBottomCount > 0) return prev;
       const cmd = prev.commandZone.find((c) => c.uid === uid);
       if (!cmd) return prev;
       const nextCounts = { ...prev.commandCastCounts, [uid]: (prev.commandCastCounts[uid] || 0) + 1 };
@@ -352,8 +387,14 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           <div className="flex flex-wrap gap-2 text-xs">
             <button
               type="button"
+              disabled={pendingBottomCount > 0}
+              title={
+                pendingBottomCount > 0
+                  ? 'Completa prima il London Mulligan mettendo le carte in fondo al grimorio'
+                  : undefined
+              }
               onClick={nextTurn}
-              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <SkipForward className="w-3.5 h-3.5" /> Turno Successivo
             </button>
@@ -414,12 +455,20 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
               <button
                 key={uid}
                 type="button"
+                disabled={pendingBottomCount > 0}
+                title={
+                  pendingBottomCount > 0
+                    ? 'Completa prima il London Mulligan mettendo le carte in fondo al grimorio'
+                    : undefined
+                }
                 onClick={() => castFromCommandZone(uid)}
-                className="w-28 group text-left rounded-xl bg-amber-500/10 border border-amber-400/40 hover:border-amber-300 p-1.5 transition flex flex-col gap-1 cursor-pointer"
+                className="w-28 group text-left rounded-xl bg-amber-500/10 border border-amber-400/40 hover:border-amber-300 disabled:opacity-45 disabled:cursor-not-allowed p-1.5 transition flex flex-col gap-1 cursor-pointer"
               >
                 <img
                   src={getCardImageUrl(card)}
                   alt={card.name}
+                  loading="lazy"
+                  decoding="async"
                   onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
                   className="w-full aspect-[5/7] object-cover rounded-lg group-hover:scale-[1.03] transition"
                 />
@@ -531,6 +580,8 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                   <img
                     src={getCardImageUrl(perm.card)}
                     alt={perm.card.name}
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => handleCardImgError(e, perm.card.name, perm.card.scryfallId)}
                     className="w-full aspect-[5/7] object-cover"
                   />

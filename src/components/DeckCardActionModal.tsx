@@ -15,7 +15,9 @@ import {
 import {
   extractScryfallBackImage,
   extractScryfallImage,
+  extractScryfallOracleText,
   extractScryfallPriceEur,
+  extractScryfallPriceUsd,
   fetchCardPrintings,
   type ScryfallCard,
 } from '../lib/scryfall';
@@ -464,6 +466,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 <label className="block text-slate-400 mb-1">Quantità</label>
                 <input
                   type="number"
+                  aria-label="Quantità carta"
                   min={1}
                   max={999}
                   value={qty}
@@ -474,6 +477,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               <div>
                 <label className="block text-slate-400 mb-1">Zona Mazzo</label>
                 <select
+                  aria-label="Zona del mazzo"
                   value={destZone}
                   onChange={(e) => setDestZone(e.target.value as typeof destZone)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
@@ -516,6 +520,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                 Cambia Edizione / Artwork {loadingPrints ? '(caricamento Scryfall...)' : `(${printings.length})`}
               </label>
               <select
+                aria-label="Cambia Edizione o Artwork"
                 value={
                   activeCard.scryfallId && printings.some((p) => p.id === activeCard.scryfallId)
                     ? activeCard.scryfallId
@@ -528,13 +533,22 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                     setActiveCard({
                       ...activeCard,
                       scryfallId: card.scryfallId,
+                      printedName: card.printedName,
                       setCode: card.setCode,
                       setName: card.setName,
                       collectorNumber: card.collectorNumber,
                       rarity: card.rarity,
+                      oracleText: card.oracleText,
+                      power: card.power,
+                      toughness: card.toughness,
                       image: card.image,
                       imageBack: card.imageBack,
                       priceEur: card.priceEur,
+                      priceUsd: card.priceUsd,
+                      edhrecRank: card.edhrecRank,
+                      reserved: card.reserved,
+                      layout: card.layout,
+                      producedMana: card.producedMana,
                       legalities: card.legalities,
                       cardmarketUrl: card.cardmarketUrl,
                       edhrecUrl: card.edhrecUrl,
@@ -544,17 +558,26 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   const chosen = printings.find((p) => p.id === val);
                   if (chosen) {
                     const nextPrice = extractScryfallPriceEur(chosen, Boolean(activeCard.foil), priceSettings);
+                    const nextPriceUsd = extractScryfallPriceUsd(chosen, Boolean(activeCard.foil));
+                    const nextOracle = extractScryfallOracleText(chosen);
                     setFlipped(false);
                     setActiveCard({
                       ...activeCard,
                       scryfallId: chosen.id,
+                      printedName: chosen.printed_name || chosen.card_faces?.[0]?.printed_name || undefined,
                       setCode: chosen.set.toUpperCase(),
                       setName: chosen.set_name,
                       collectorNumber: chosen.collector_number,
                       rarity: chosen.rarity || activeCard.rarity,
+                      oracleText: nextOracle || activeCard.oracleText,
+                      power: chosen.power ?? chosen.card_faces?.[0]?.power ?? activeCard.power,
+                      toughness: chosen.toughness ?? chosen.card_faces?.[0]?.toughness ?? activeCard.toughness,
                       image: sanitizeScryfallImageUrl(extractScryfallImage(chosen, 'normal')) || activeCard.image,
                       imageBack: sanitizeScryfallImageUrl(extractScryfallBackImage(chosen)),
                       priceEur: nextPrice > 0 ? nextPrice : activeCard.priceEur,
+                      priceUsd: nextPriceUsd ?? activeCard.priceUsd,
+                      edhrecRank: typeof chosen.edhrec_rank === 'number' ? chosen.edhrec_rank : activeCard.edhrecRank,
+                      reserved: typeof chosen.reserved === 'boolean' ? chosen.reserved : activeCard.reserved,
                       legalities: chosen.legalities || activeCard.legalities,
                       cardmarketUrl: sanitizeCardmarketUrl(chosen.purchase_uris?.cardmarket) || activeCard.cardmarketUrl,
                       edhrecUrl: sanitizeEdhrecUrl(chosen.related_uris?.edhrec) || activeCard.edhrecUrl,
@@ -621,6 +644,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               <div className="flex gap-1.5 pt-1">
                 <input
                   type="text"
+                  aria-label="Nome nuovo gruppo custom"
                   value={newGroupInput}
                   onChange={(e) => setNewGroupInput(e.target.value)}
                   onKeyDown={(e) => {

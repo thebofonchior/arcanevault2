@@ -7,11 +7,13 @@ import type {
   WishlistRecord,
 } from '../types/mtg';
 import {
+  LEGALITY_EPOCH,
   createTimeoutSignal,
   normalizeCardName,
   normalizeSearchText,
   sanitizeExternalUrl,
 } from './mtgUtils';
+import { registerSessionCleanupHook } from './sessionCleanup';
 
 export interface ScryfallCard {
   id: string;
@@ -51,6 +53,14 @@ export interface ScryfallCard {
     edhrec?: string;
   };
   image_uris?: {
+    // Scryfall Oct 14, 2026 WebP keys + renamed legacy JPEG key (preferred)
+    thumb?: string;
+    grid?: string;
+    display?: string;
+    crop?: string;
+    art?: string;
+    jpeg?: string;
+    // Deprecated legacy keys (scheduled removal Jan 1, 2027)
     small?: string;
     normal?: string;
     large?: string;
@@ -70,6 +80,12 @@ export interface ScryfallCard {
     loyalty?: string;
     colors?: string[];
     image_uris?: {
+      thumb?: string;
+      grid?: string;
+      display?: string;
+      crop?: string;
+      art?: string;
+      jpeg?: string;
       small?: string;
       normal?: string;
       large?: string;
@@ -101,25 +117,51 @@ import {
 } from './priceUtils';
 export { DEFAULT_PRICE_SETTINGS, computePriceFromSnapshot, sanitizePricesSnapshot };
 
+export type ScryfallImageSize =
+  | 'normal'
+  | 'small'
+  | 'art_crop'
+  | 'grid'
+  | 'thumb'
+  | 'display'
+  | 'crop'
+  | 'art';
+
+function pickScryfallImageFromUris(
+  uris: ScryfallCard['image_uris'],
+  size: ScryfallImageSize
+): string | undefined {
+  if (!uris) return undefined;
+  switch (size) {
+    case 'small':
+    case 'thumb':
+      return uris.thumb || uris.small || uris.grid || uris.normal || uris.jpeg;
+    case 'art_crop':
+    case 'art':
+      return uris.art || uris.art_crop || uris.grid || uris.normal || uris.jpeg;
+    case 'display':
+      return uris.display || uris.large || uris.grid || uris.normal || uris.jpeg;
+    case 'crop':
+      return uris.crop || uris.border_crop || uris.grid || uris.normal || uris.jpeg;
+    case 'grid':
+    case 'normal':
+    default:
+      return uris.grid || uris.normal || uris.jpeg || uris.display || uris.large || uris.crop || uris.border_crop;
+  }
+}
+
 export function extractScryfallImage(
   card: ScryfallCard,
-  size: 'normal' | 'small' | 'art_crop' = 'normal'
+  size: ScryfallImageSize = 'normal'
 ): string | undefined {
-  if (card.image_uris?.[size]) return card.image_uris[size];
-  if (card.image_uris?.normal) return card.image_uris.normal;
-  if (card.image_uris?.large) return card.image_uris.large;
-  if (card.image_uris?.border_crop) return card.image_uris.border_crop;
-  if (card.card_faces?.[0]?.image_uris?.[size]) return card.card_faces[0].image_uris[size];
-  if (card.card_faces?.[0]?.image_uris?.normal) return card.card_faces[0].image_uris.normal;
-  return undefined;
+  return (
+    pickScryfallImageFromUris(card.image_uris, size) ||
+    pickScryfallImageFromUris(card.card_faces?.[0]?.image_uris, size)
+  );
 }
 
 export function extractScryfallBackImage(card: ScryfallCard): string | undefined {
-  return (
-    card.card_faces?.[1]?.image_uris?.normal ||
-    card.card_faces?.[1]?.image_uris?.large ||
-    undefined
-  );
+  return pickScryfallImageFromUris(card.card_faces?.[1]?.image_uris, 'grid');
 }
 
 export function extractPricesSnapshot(card: ScryfallCard): PricesSnapshot {
@@ -131,7 +173,7 @@ export function extractScryfallPriceEur(
   foil = false,
   settings: PriceSettings = DEFAULT_PRICE_SETTINGS
 ): number {
-  return computePriceFromSnapshot(extractPricesSnapshot(card), foil, settings);
+  return computePriceFromSnapshot(card.prices as PricesSnapshot | undefined, foil, settings);
 }
 
 export function extractScryfallManaCost(card: ScryfallCard): string {
@@ -205,7 +247,7 @@ export function scryfallToCardBase(
   settings: PriceSettings = DEFAULT_PRICE_SETTINGS
 ): Omit<CardRecord, 'id' | 'addedAt' | 'albumId' | 'condition' | 'qty'> {
   const pricesSnapshot = extractPricesSnapshot(card);
-  const priceEur = computePriceFromSnapshot(pricesSnapshot, foil, settings);
+  const priceEur = extractScryfallPriceEur(card, foil, settings);
   return {
     scryfallId: card.id,
     oracleId: extractScryfallOracleId(card),
@@ -224,6 +266,7 @@ export function scryfallToCardBase(
     power: card.power ?? card.card_faces?.[0]?.power,
     toughness: card.toughness ?? card.card_faces?.[0]?.toughness,
     loyalty: card.loyalty ?? card.card_faces?.[0]?.loyalty,
+    layout: card.layout,
     image: sanitizeExternalUrl(extractScryfallImage(card, 'normal')),
     imageBack: sanitizeExternalUrl(extractScryfallBackImage(card)),
     foil,
@@ -286,7 +329,7 @@ export function scryfallToWishlistBase(
   foil = false
 ): Omit<WishlistRecord, 'id' | 'addedAt'> {
   const pricesSnapshot = extractPricesSnapshot(card);
-  const priceEur = computePriceFromSnapshot(pricesSnapshot, foil, settings);
+  const priceEur = extractScryfallPriceEur(card, foil, settings);
   return {
     scryfallId: card.id,
     name: card.name,
@@ -351,7 +394,7 @@ function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-const SCRYFALL_MIN_INTERVAL_MS = 65;
+const SCRYFALL_MIN_INTERVAL_MS = 105;
 let nextScryfallSlotMs = 0;
 
 /** Propagate 429 Retry-After backoff globally so parallel callers respect Scryfall's cooldown */
@@ -363,18 +406,48 @@ function applyScryfallBackoff(waitMs: number): void {
 }
 
 /**
- * Lightweight client-side pacer honoring Scryfall's 50-100ms API etiquette
- * without starving parallel callers or ignoring AbortSignal.
+ * Lightweight client-side pacer honoring Scryfall's <= 10 req/s (105ms) API etiquette
+ * without starving parallel callers or advancing the global slot when aborted.
  */
 async function waitScryfallSlot(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) throw makeAbortError();
   const now = Date.now();
   const scheduled = Math.max(now, nextScryfallSlotMs);
-  nextScryfallSlotMs = scheduled + SCRYFALL_MIN_INTERVAL_MS;
+  const reservedEnd = scheduled + SCRYFALL_MIN_INTERVAL_MS;
+  nextScryfallSlotMs = reservedEnd;
   const waitMs = scheduled - now;
   if (waitMs > 0) {
-    await delayWithAbort(waitMs, signal);
+    try {
+      await delayWithAbort(waitMs, signal);
+    } catch (err) {
+      if (nextScryfallSlotMs === reservedEnd) {
+        nextScryfallSlotMs = scheduled;
+      }
+      throw err;
+    }
   }
+  if (signal?.aborted) {
+    if (nextScryfallSlotMs === reservedEnd) {
+      nextScryfallSlotMs = scheduled;
+    }
+    throw makeAbortError();
+  }
+}
+
+/**
+ * Shared rate-limited fetch wrapper for all direct Scryfall REST endpoints
+ * (e.g. Game Changers lookup, Daily Suggestions pool) so every module honors the 10 req/s pacer.
+ */
+export async function throttledScryfallFetch(url: string, init?: RequestInit): Promise<Response> {
+  const signal = init?.signal ?? undefined;
+  await waitScryfallSlot(signal);
+  const res = await fetch(url, init);
+  if (res.status === 429) {
+    const retryAfter = parseFloat(res.headers.get('Retry-After') || '');
+    const waitMs = Math.min(10000, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000);
+    applyScryfallBackoff(waitMs);
+  }
+  return res;
 }
 
 function createRequestSignal(callerSignal?: AbortSignal, timeoutMs = 12000): {
@@ -432,8 +505,8 @@ export function stripDecklistDecorations(raw: string): string {
   s = s.replace(/\s+#\S+/g, '').replace(/\s+\^[^^]*\^/g, '');
   // Strip trailing foil/etched flags
   s = s.replace(/\s+\*[FE]\*\s*$/i, '');
-  // Strip trailing set code + optional collector number: (CMM) 410 or [MH3] 123
-  s = s.replace(/\s+[\[(][A-Za-z0-9]{2,6}[\])](?:\s+[A-Za-z0-9★†-]+)?\s*$/, '');
+  // Strip trailing set code + optional collector number: (CMM) 410 or [MH3] 123☆
+  s = s.replace(/\s+[\[(][A-Za-z0-9]{2,6}[\])](?:\s+[A-Za-z0-9★☆†‡φ+-]+)?\s*$/, '');
   // Strip trailing marketplace finish/frame suffixes after " - "
   s = s.replace(
     /\s+-\s+(?:borderless|showcase|extended\s*art|full\s*art|retro\s*frame|foil(?:\s*etched)?|etched|promo|prerelease|prerelease\s*promo|surge\s*foil|textured\s*foil|serialized|alt\s*art|alternate\s*art|jp\s*alt|anime|halo\s*foil|confetti\s*foil|galaxy\s*foil|rainbow\s*foil|gilded\s*foil|step-and-compleat|oil\s*slick)\b.*$/i,
@@ -783,16 +856,20 @@ async function executeCardNameSearch(
       }
     }
 
-    // 4. Relax game:paper filter if user explicitly searched a digital/Arena/special card
+    // 4. Preserve game:paper when requested (never leak digital-only Alchemy/Arena cards into paper searches)
     if (cards.length === 0 && /\bgame:paper\b/i.test(extraFilter)) {
-      const relaxedFilter = extraFilter.replace(/\bgame:paper\b/gi, '').replace(/\s+/g, ' ').trim();
       const targetName = stripped.length >= 2 ? stripped : cleaned;
-      const relaxedRes = await searchScryfall(buildSafeScryfallNameQuery(targetName, relaxedFilter), {
-        order: 'edhrec',
-        includeMultilingual,
-        signal,
-      });
-      cards = relaxedRes.data;
+      if (targetName.includes('//')) {
+        const frontTarget = targetName.split('//')[0].trim();
+        if (frontTarget.length >= 2) {
+          const frontPaperRes = await searchScryfall(buildSafeScryfallNameQuery(frontTarget, extraFilter), {
+            order: 'edhrec',
+            includeMultilingual,
+            signal,
+          });
+          cards = frontPaperRes.data;
+        }
+      }
     }
   }
 
@@ -1277,21 +1354,24 @@ export async function resolveScryfallBatch(
 ): Promise<ScryfallCard[]> {
   const results: ScryfallCard[] = [];
   const CHUNK = 75;
-  let succeededChunks = 0;
   let failedChunks = 0;
   for (let i = 0; i < identifiers.length; i += CHUNK) {
     if (signal?.aborted) {
       throw signal.reason || new DOMException('Aborted', 'AbortError');
     }
     const chunk = identifiers.slice(i, i + CHUNK);
-    const { cards, ok } = await fetchCollectionChunkWithBisect(chunk, 0, signal);
-    if (cards.length) results.push(...cards);
-    if (ok) succeededChunks++;
-    else failedChunks++;
+    let outcome = await fetchCollectionChunkWithBisect(chunk, 0, signal);
+    if (!outcome.ok) {
+      // Retry failed chunk once before failing loudly instead of silently dropping cards
+      await delayWithAbort(500, signal);
+      outcome = await fetchCollectionChunkWithBisect(chunk, 0, signal);
+    }
+    if (outcome.cards.length) results.push(...outcome.cards);
+    if (!outcome.ok) failedChunks++;
     onProgress?.(Math.min(i + CHUNK, identifiers.length), identifiers.length);
     if (i + CHUNK < identifiers.length) await delayWithAbort(110, signal);
   }
-  if (identifiers.length > 0 && succeededChunks === 0 && failedChunks > 0) {
+  if (identifiers.length > 0 && failedChunks > 0) {
     throw new Error('Scryfall non raggiungibile o temporaneamente sovraccarico. Riprova tra poco.');
   }
   return results;
@@ -1375,11 +1455,27 @@ export async function resolveScryfallEntriesBatch(
   const pass1Cards = await resolveScryfallBatch(identifiers, onProgress, signal);
   const lookup = indexResolvedCards(pass1Cards);
 
-  // Pass 1.5: preserve set printing via `{ name, set }` for entries whose collector_number or scryfallId missed Pass 1
+  // Pass 1.5: preserve set printing via `{ name, set }` for entries whose exact printing missed Pass 1
+  // (never skip just because a DIFFERENT printing of the same card name exists in `lookup.byName`!)
+  const hasExactPrintingMatch = (e: ResolvableEntry): boolean => {
+    if (e.scryfallId && lookup.byId.has(e.scryfallId)) return true;
+    const setLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
+    if (setLow && e.collectorNumber) {
+      if (lookup.bySetNum.has(`${setLow}|${e.collectorNumber.trim().toLowerCase()}`)) return true;
+    }
+    if (setLow) {
+      const normFull = normalizeCardName(e.name);
+      const normFront = e.name.includes('//') ? normalizeCardName(e.name.split('//')[0]) : normFull;
+      if (lookup.byNameSet.has(`${normFull}|${setLow}`) || lookup.byNameSet.has(`${normFront}|${setLow}`)) {
+        return true;
+      }
+    }
+    return false;
+  };
   const pass15Ids: BatchIdentifier[] = [];
   const pass15Seen = new Set<string>();
   for (const e of entries) {
-    if (findResolvedCard(e, lookup)) continue;
+    if (hasExactPrintingMatch(e)) continue;
     const fullName = e.name.trim();
     const rawSetLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
     const setLow = VALID_SCRYFALL_SET_RE.test(rawSetLow) ? rawSetLow : '';
@@ -1422,7 +1518,7 @@ export async function resolveScryfallEntriesBatch(
       stillMissedSet.add(e.name.trim());
     }
   }
-  const stillMissed = Array.from(stillMissedSet).slice(0, 25);
+  const stillMissed = Array.from(stillMissedSet).slice(0, 100);
   if (stillMissed.length > 0) {
     for (const localName of stillMissed) {
       if (signal?.aborted) throw makeAbortError();
@@ -1505,35 +1601,112 @@ export async function syncAllVaultPrices(
     return true;
   };
 
+  const syncTs = Date.now();
+  const shallowArrayEq = (a?: string[], b?: string[]): boolean => {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  const shallowRecordEq = (
+    a?: Record<string, string | number | undefined>,
+    b?: Record<string, string | number | undefined>
+  ): boolean => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+    const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k) => a[k] === b[k]);
+  };
+
   const nextCollection = collection.map((c) => {
     const match = findResolvedCard(c, lookup);
     if (!match) return c;
     const exactPrinting = isPrintingMatch(c, match);
     const snap = extractPricesSnapshot(match);
     const hasSnap = Object.keys(snap).length > 0;
-    const newPrice = exactPrinting ? computePriceFromSnapshot(snap, c.foil, priceSettings) : 0;
+    const newPrice = exactPrinting ? extractScryfallPriceEur(match, c.foil, priceSettings) : 0;
     const priceActuallyChanged = newPrice > 0 && Math.abs(newPrice - c.priceEur) >= 0.01;
+    const nextScryfallId = exactPrinting ? match.id : c.scryfallId;
+    const nextOracleId = extractScryfallOracleId(match) || c.oracleId;
+    const nextPrintedName = c.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined;
+    const nextImage = c.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal'));
+    const nextImageBack = c.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match));
+    const nextTypeLine = c.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '';
+    const nextManaCost = c.manaCost || extractScryfallManaCost(match);
+    const nextCmc = c.cmc && c.cmc > 0 ? c.cmc : extractScryfallCmc(match) || c.cmc || 0;
+    const nextColors = c.colors?.length ? c.colors : extractScryfallColors(match);
+    const nextColorIdentity = c.colorIdentity?.length ? c.colorIdentity : match.color_identity || [];
+    const nextOracleText = c.oracleText || extractScryfallOracleText(match);
+    const nextPower = c.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined;
+    const nextToughness = c.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined;
+    const nextLoyalty = c.loyalty ?? match.loyalty ?? match.card_faces?.[0]?.loyalty ?? undefined;
+    const nextLayout = c.layout || match.layout;
+    const nextLegalities = match.legalities || c.legalities;
+    const nextCardmarketUrl = exactPrinting
+      ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || c.cardmarketUrl
+      : c.cardmarketUrl;
+    const nextEdhrecUrl = sanitizeExternalUrl(match.related_uris?.edhrec) || c.edhrecUrl;
+    const nextPricesSnapshot = exactPrinting && hasSnap ? snap : c.pricesSnapshot;
+    const nextInitialPrice =
+      c.initialPrice !== undefined && Number.isFinite(c.initialPrice) ? c.initialPrice : c.priceEur || newPrice;
+    const nextPreviousPrice = priceActuallyChanged && c.priceEur > 0 ? c.priceEur : c.previousPriceEur;
+    const nextPriceEur = newPrice > 0 ? newPrice : c.priceEur;
+
+    const changed =
+      nextScryfallId !== c.scryfallId ||
+      nextOracleId !== c.oracleId ||
+      nextPrintedName !== c.printedName ||
+      nextImage !== c.image ||
+      nextImageBack !== c.imageBack ||
+      nextTypeLine !== c.typeLine ||
+      nextManaCost !== c.manaCost ||
+      nextCmc !== c.cmc ||
+      !shallowArrayEq(nextColors, c.colors) ||
+      !shallowArrayEq(nextColorIdentity, c.colorIdentity) ||
+      nextOracleText !== c.oracleText ||
+      nextPower !== c.power ||
+      nextToughness !== c.toughness ||
+      nextLoyalty !== c.loyalty ||
+      nextLayout !== c.layout ||
+      !shallowRecordEq(nextLegalities, c.legalities) ||
+      nextCardmarketUrl !== c.cardmarketUrl ||
+      nextEdhrecUrl !== c.edhrecUrl ||
+      !shallowRecordEq(
+        nextPricesSnapshot as Record<string, number | undefined> | undefined,
+        c.pricesSnapshot as Record<string, number | undefined> | undefined
+      ) ||
+      nextInitialPrice !== c.initialPrice ||
+      nextPreviousPrice !== c.previousPriceEur ||
+      nextPriceEur !== c.priceEur;
+
+    if (!changed) return c;
     return {
       ...c,
-      scryfallId: exactPrinting ? match.id : c.scryfallId,
-      oracleId: extractScryfallOracleId(match) || c.oracleId,
-      printedName: c.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
-      image: c.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal')),
-      imageBack: c.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match)),
-      typeLine: c.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '',
-      manaCost: c.manaCost || extractScryfallManaCost(match),
-      cmc: c.cmc && c.cmc > 0 ? c.cmc : extractScryfallCmc(match) || c.cmc || 0,
-      colors: c.colors?.length ? c.colors : extractScryfallColors(match),
-      colorIdentity: c.colorIdentity?.length ? c.colorIdentity : match.color_identity || [],
-      oracleText: c.oracleText || extractScryfallOracleText(match),
-      legalities: match.legalities || c.legalities,
-      cardmarketUrl: exactPrinting ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || c.cardmarketUrl : c.cardmarketUrl,
-      edhrecUrl: sanitizeExternalUrl(match.related_uris?.edhrec) || c.edhrecUrl,
-      pricesSnapshot: exactPrinting && hasSnap ? snap : c.pricesSnapshot,
-      initialPrice: c.initialPrice !== undefined && Number.isFinite(c.initialPrice) ? c.initialPrice : c.priceEur || newPrice,
-      previousPriceEur: priceActuallyChanged && c.priceEur > 0 ? c.priceEur : c.previousPriceEur,
-      priceEur: newPrice > 0 ? newPrice : c.priceEur,
-      updatedAt: Date.now(),
+      scryfallId: nextScryfallId,
+      oracleId: nextOracleId,
+      printedName: nextPrintedName,
+      image: nextImage,
+      imageBack: nextImageBack,
+      typeLine: nextTypeLine,
+      manaCost: nextManaCost,
+      cmc: nextCmc,
+      colors: nextColors,
+      colorIdentity: nextColorIdentity,
+      oracleText: nextOracleText,
+      power: nextPower,
+      toughness: nextToughness,
+      loyalty: nextLoyalty,
+      layout: nextLayout,
+      legalities: nextLegalities,
+      cardmarketUrl: nextCardmarketUrl,
+      edhrecUrl: nextEdhrecUrl,
+      pricesSnapshot: nextPricesSnapshot,
+      initialPrice: nextInitialPrice,
+      previousPriceEur: nextPreviousPrice,
+      priceEur: nextPriceEur,
+      updatedAt: syncTs,
     };
   });
 
@@ -1543,7 +1716,7 @@ export async function syncAllVaultPrices(
     const exactPrinting = isPrintingMatch(w, match);
     const snap = extractPricesSnapshot(match);
     const hasSnap = Object.keys(snap).length > 0;
-    const newPrice = exactPrinting ? computePriceFromSnapshot(snap, Boolean(w.foil), priceSettings) : 0;
+    const newPrice = exactPrinting ? extractScryfallPriceEur(match, Boolean(w.foil), priceSettings) : 0;
     return {
       ...w,
       scryfallId: exactPrinting ? match.id : w.scryfallId,
@@ -1556,6 +1729,8 @@ export async function syncAllVaultPrices(
       colors: w.colors?.length ? w.colors : extractScryfallColors(match),
       colorIdentity: w.colorIdentity?.length ? w.colorIdentity : match.color_identity || [],
       oracleText: w.oracleText || extractScryfallOracleText(match),
+      power: w.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined,
+      toughness: w.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined,
       legalities: match.legalities || w.legalities,
       cardmarketUrl: exactPrinting ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || w.cardmarketUrl : w.cardmarketUrl,
       edhrecUrl: sanitizeExternalUrl(match.related_uris?.edhrec) || w.edhrecUrl,
@@ -1565,47 +1740,122 @@ export async function syncAllVaultPrices(
     };
   });
 
-  const hydrateDeckCard = (dc: DeckCard): DeckCard => {
+  const hydrateDeckCard = (dc: DeckCard): { card: DeckCard; changed: boolean } => {
     const match = findResolvedCard(dc, lookup);
-    if (!match) return dc;
+    if (!match) return { card: dc, changed: false };
     const exactPrinting = isPrintingMatch(dc, match);
     const newPrice = exactPrinting ? extractScryfallPriceEur(match, Boolean(dc.foil), priceSettings) : 0;
     const newUsd = exactPrinting ? extractScryfallPriceUsd(match, Boolean(dc.foil)) : undefined;
+    const nextScryfallId = exactPrinting ? match.id : dc.scryfallId;
+    const nextPrintedName = dc.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined;
+    const nextImage = dc.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal'));
+    const nextImageBack = dc.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match));
+    const nextTypeLine = dc.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '';
+    const nextManaCost = dc.manaCost || extractScryfallManaCost(match);
+    const nextCmc = dc.cmc && dc.cmc > 0 ? dc.cmc : extractScryfallCmc(match) || dc.cmc || 0;
+    const nextColors = dc.colors?.length ? dc.colors : extractScryfallColors(match);
+    const nextColorIdentity = dc.colorIdentity?.length ? dc.colorIdentity : match.color_identity || [];
+    const nextOracleText = dc.oracleText || extractScryfallOracleText(match);
+    const nextPower = dc.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined;
+    const nextToughness = dc.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined;
+    const nextLegalities = match.legalities || dc.legalities;
+    const nextCardmarketUrl = exactPrinting
+      ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || dc.cardmarketUrl
+      : dc.cardmarketUrl;
+    const nextEdhrecUrl = sanitizeExternalUrl(match.related_uris?.edhrec) || dc.edhrecUrl;
+    const nextPriceEur = newPrice > 0 ? newPrice : dc.priceEur;
+    const nextPriceUsd = newUsd ?? dc.priceUsd;
+    const nextEdhrecRank = typeof match.edhrec_rank === 'number' ? match.edhrec_rank : dc.edhrecRank;
+    const nextReserved = typeof match.reserved === 'boolean' ? match.reserved : dc.reserved;
+    const nextProducedMana = Array.isArray(match.produced_mana) ? match.produced_mana : dc.producedMana ?? [];
+    const nextLayout = match.layout || dc.layout;
+
+    const changed =
+      nextScryfallId !== dc.scryfallId ||
+      nextPrintedName !== dc.printedName ||
+      nextImage !== dc.image ||
+      nextImageBack !== dc.imageBack ||
+      nextTypeLine !== dc.typeLine ||
+      nextManaCost !== dc.manaCost ||
+      nextCmc !== dc.cmc ||
+      !shallowArrayEq(nextColors, dc.colors) ||
+      !shallowArrayEq(nextColorIdentity, dc.colorIdentity) ||
+      nextOracleText !== dc.oracleText ||
+      nextPower !== dc.power ||
+      nextToughness !== dc.toughness ||
+      !shallowRecordEq(nextLegalities, dc.legalities) ||
+      nextCardmarketUrl !== dc.cardmarketUrl ||
+      nextEdhrecUrl !== dc.edhrecUrl ||
+      nextPriceEur !== dc.priceEur ||
+      nextPriceUsd !== dc.priceUsd ||
+      nextEdhrecRank !== dc.edhrecRank ||
+      nextReserved !== dc.reserved ||
+      !shallowArrayEq(nextProducedMana, dc.producedMana) ||
+      nextLayout !== dc.layout;
+
+    if (!changed) return { card: dc, changed: false };
     return {
-      ...dc,
-      scryfallId: exactPrinting ? match.id : dc.scryfallId,
-      printedName: dc.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
-      image: dc.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal')),
-      imageBack: dc.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match)),
-      typeLine: dc.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '',
-      manaCost: dc.manaCost || extractScryfallManaCost(match),
-      cmc: dc.cmc && dc.cmc > 0 ? dc.cmc : extractScryfallCmc(match) || dc.cmc || 0,
-      colors: dc.colors?.length ? dc.colors : extractScryfallColors(match),
-      colorIdentity: dc.colorIdentity?.length ? dc.colorIdentity : match.color_identity || [],
-      oracleText: dc.oracleText || extractScryfallOracleText(match),
-      power: dc.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined,
-      toughness: dc.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined,
-      legalities: match.legalities || dc.legalities,
-      cardmarketUrl: exactPrinting ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || dc.cardmarketUrl : dc.cardmarketUrl,
-      edhrecUrl: sanitizeExternalUrl(match.related_uris?.edhrec) || dc.edhrecUrl,
-      priceEur: newPrice > 0 ? newPrice : dc.priceEur,
-      priceUsd: newUsd ?? dc.priceUsd,
-      edhrecRank: typeof match.edhrec_rank === 'number' ? match.edhrec_rank : dc.edhrecRank,
-      reserved: typeof match.reserved === 'boolean' ? match.reserved : dc.reserved,
-      producedMana: Array.isArray(match.produced_mana) ? match.produced_mana : dc.producedMana ?? [],
-      layout: match.layout || dc.layout,
+      changed: true,
+      card: {
+        ...dc,
+        scryfallId: nextScryfallId,
+        printedName: nextPrintedName,
+        image: nextImage,
+        imageBack: nextImageBack,
+        typeLine: nextTypeLine,
+        manaCost: nextManaCost,
+        cmc: nextCmc,
+        colors: nextColors,
+        colorIdentity: nextColorIdentity,
+        oracleText: nextOracleText,
+        power: nextPower,
+        toughness: nextToughness,
+        legalities: nextLegalities,
+        cardmarketUrl: nextCardmarketUrl,
+        edhrecUrl: nextEdhrecUrl,
+        priceEur: nextPriceEur,
+        priceUsd: nextPriceUsd,
+        edhrecRank: nextEdhrecRank,
+        reserved: nextReserved,
+        producedMana: nextProducedMana,
+        layout: nextLayout,
+      },
     };
   };
 
-  const nextDecks = decks.map((d) => ({
-    ...d,
-    commander: d.commander ? hydrateDeckCard(d.commander) : null,
-    partnerCommander: d.partnerCommander ? hydrateDeckCard(d.partnerCommander) : null,
-    mainboard: d.mainboard.map(hydrateDeckCard),
-    sideboard: d.sideboard.map(hydrateDeckCard),
-    maybeboard: d.maybeboard.map(hydrateDeckCard),
-    updatedAt: Date.now(),
-  }));
+  const nextDecks = decks.map((d) => {
+    let deckChanged = d.legalityEpoch !== LEGALITY_EPOCH;
+    const cmdRes = d.commander ? hydrateDeckCard(d.commander) : null;
+    if (cmdRes?.changed) deckChanged = true;
+    const partnerRes = d.partnerCommander ? hydrateDeckCard(d.partnerCommander) : null;
+    if (partnerRes?.changed) deckChanged = true;
+    const nextMain = d.mainboard.map((c) => {
+      const r = hydrateDeckCard(c);
+      if (r.changed) deckChanged = true;
+      return r.card;
+    });
+    const nextSide = d.sideboard.map((c) => {
+      const r = hydrateDeckCard(c);
+      if (r.changed) deckChanged = true;
+      return r.card;
+    });
+    const nextMaybe = d.maybeboard.map((c) => {
+      const r = hydrateDeckCard(c);
+      if (r.changed) deckChanged = true;
+      return r.card;
+    });
+    if (!deckChanged) return d;
+    return {
+      ...d,
+      commander: cmdRes ? cmdRes.card : null,
+      partnerCommander: partnerRes ? partnerRes.card : null,
+      mainboard: nextMain,
+      sideboard: nextSide,
+      maybeboard: nextMaybe,
+      legalityEpoch: LEGALITY_EPOCH,
+      updatedAt: syncTs,
+    };
+  });
 
   return { collection: nextCollection, wishlist: nextWishlist, decks: nextDecks };
 }
@@ -1695,8 +1945,25 @@ export interface AnalyticsCardMetadata {
   oracleText?: string;
 }
 
-const analyticsMetaCache = new Map<string, AnalyticsCardMetadata>();
+const analyticsMetaCache = new Map<string, { ts: number; data: AnalyticsCardMetadata }>();
 const MAX_ANALYTICS_CACHE = 2000;
+const ANALYTICS_META_TTL_MS = 30 * 60 * 1000;
+
+export function clearAnalyticsMetaCache(): void {
+  analyticsMetaCache.clear();
+}
+
+registerSessionCleanupHook(clearAnalyticsMetaCache);
+
+function getCachedAnalyticsMeta(key: string): AnalyticsCardMetadata | undefined {
+  const hit = analyticsMetaCache.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.ts > ANALYTICS_META_TTL_MS) {
+    analyticsMetaCache.delete(key);
+    return undefined;
+  }
+  return hit.data;
+}
 
 function getAnalyticsCardKey(c: Pick<DeckCard, 'scryfallId' | 'setCode' | 'collectorNumber' | 'name'>): string {
   if (c.scryfallId && UUID_REGEX.test(c.scryfallId)) return `id:${c.scryfallId}`;
@@ -1731,13 +1998,14 @@ export async function fetchMissingAnalyticsMetadata(
       typeof c.priceUsd === 'number' &&
       Array.isArray(c.producedMana) &&
       typeof c.reserved === 'boolean';
-    if (!hasAll && !analyticsMetaCache.has(key)) {
+    if (!hasAll && !getCachedAnalyticsMeta(key)) {
       missing.push(c);
     }
   }
 
   if (missing.length > 0) {
     const lookup = await resolveScryfallEntriesBatch(missing, { signal });
+    const now = Date.now();
     for (const c of missing) {
       const sc = findResolvedCard(c, lookup);
       if (!sc) continue;
@@ -1759,11 +2027,23 @@ export async function fetchMissingAnalyticsMetadata(
         const firstKey = analyticsMetaCache.keys().next().value;
         if (firstKey) analyticsMetaCache.delete(firstKey);
       }
-      analyticsMetaCache.set(key, meta);
+      analyticsMetaCache.set(key, { ts: now, data: meta });
     }
   }
 
-  return new Map(analyticsMetaCache);
+  const scoped = new Map<string, AnalyticsCardMetadata>();
+  for (const c of cards) {
+    const key = getAnalyticsCardKey(c);
+    const cached = getCachedAnalyticsMeta(key);
+    if (cached) {
+      scoped.set(key, cached);
+    } else {
+      const nameKey = `n:${normalizeCardName(c.name)}`;
+      const byName = getCachedAnalyticsMeta(nameKey);
+      if (byName) scoped.set(nameKey, byName);
+    }
+  }
+  return scoped;
 }
 
 export function applyAnalyticsMetadataToDeck(

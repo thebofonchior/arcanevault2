@@ -22,17 +22,26 @@ import { DurableObject } from 'cloudflare:workers';
 export class AiQuotaLimiter extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.schemaInitialized = false;
+    this.scheduledAlarmMs = 0;
     ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS quota_slots (
-          slot INTEGER PRIMARY KEY,
-          count INTEGER NOT NULL
-        )
-      `);
+      this.ensureSchema();
     });
   }
 
+  ensureSchema() {
+    if (this.schemaInitialized) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS quota_slots (
+        slot INTEGER PRIMARY KEY,
+        count INTEGER NOT NULL
+      )
+    `);
+    this.schemaInitialized = true;
+  }
+
   consumeDailyQuota(slot, limit, slotResetMs, nowMs) {
+    this.ensureSchema();
     const safeSlot = Math.floor(Number(slot) || 0);
     const safeLimit = Math.max(1, Math.floor(Number(limit) || 1));
     const now = Number(nowMs) || Date.now();
@@ -55,12 +64,39 @@ export class AiQuotaLimiter extends DurableObject {
       safeSlot,
       next
     );
-    // Schedule automatic cleanup alarm after the day window expires so idle user DOs reclaim SQLite storage
+    // Schedule automatic cleanup alarm after the day window expires (deduplicated + waitUntil-tracked, never redundant per-request writes)
     if (typeof this.ctx?.storage?.setAlarm === 'function' && Number.isFinite(slotResetMs) && slotResetMs > now) {
-      try {
-        void Promise.resolve(this.ctx.storage.setAlarm(slotResetMs + 60_000)).catch(() => {});
-      } catch {
-        // non-fatal
+      const targetAlarm = slotResetMs + 60_000;
+      const needsAlarmSchedule =
+        current === 0 || !this.scheduledAlarmMs || this.scheduledAlarmMs <= now || this.scheduledAlarmMs < targetAlarm;
+      if (needsAlarmSchedule) {
+        try {
+          let alarmPromise;
+          if (current === 0 || typeof this.ctx?.storage?.getAlarm !== 'function') {
+            this.scheduledAlarmMs = targetAlarm;
+            alarmPromise = Promise.resolve(this.ctx.storage.setAlarm(targetAlarm)).catch(() => {
+              this.scheduledAlarmMs = 0;
+            });
+          } else {
+            this.scheduledAlarmMs = targetAlarm;
+            alarmPromise = Promise.resolve(this.ctx.storage.getAlarm())
+              .then((existingAlarm) => {
+                if (existingAlarm && existingAlarm > now && existingAlarm >= targetAlarm) {
+                  this.scheduledAlarmMs = existingAlarm;
+                  return;
+                }
+                return this.ctx.storage.setAlarm(targetAlarm);
+              })
+              .catch(() => {
+                this.scheduledAlarmMs = 0;
+              });
+          }
+          if (typeof this.ctx?.waitUntil === 'function') {
+            this.ctx.waitUntil(alarmPromise);
+          }
+        } catch {
+          this.scheduledAlarmMs = 0;
+        }
       }
     }
     return {
@@ -72,6 +108,7 @@ export class AiQuotaLimiter extends DurableObject {
   }
 
   refundDailyQuota(slot) {
+    this.ensureSchema();
     const safeSlot = Math.floor(Number(slot) || 0);
     const rows = this.ctx.storage.sql
       .exec('SELECT count FROM quota_slots WHERE slot = ?', safeSlot)
@@ -85,6 +122,8 @@ export class AiQuotaLimiter extends DurableObject {
   }
 
   async alarm() {
+    this.ensureSchema();
+    this.scheduledAlarmMs = 0;
     const currentSlot = Math.floor(Date.now() / DAY_WINDOW_MS);
     try {
       this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', currentSlot);
@@ -93,6 +132,8 @@ export class AiQuotaLimiter extends DurableObject {
         .toArray();
       const activeCount = remaining.length > 0 ? Number(remaining[0].cnt) || 0 : 0;
       if (activeCount === 0 && typeof this.ctx?.storage?.deleteAll === 'function') {
+        this.schemaInitialized = false;
+        this.scheduledAlarmMs = 0;
         await this.ctx.storage.deleteAll();
       }
     } catch {
@@ -122,11 +163,34 @@ const AI_DEEP_SSE_PER_ATTEMPT_TIMEOUT_MS = 45000;
 const AI_FALLBACK_TIMEOUT_MS = 22000;
 const AI_LAST_FALLBACK_TIMEOUT_MS = 34000;
 const AI_SSE_CHUNK_IDLE_TIMEOUT_MS = 65000;
-// Short isolate-local circuit breaker for degraded/overloaded models (never blocks final fallback)
+// Short isolate-local circuit breaker for degraded/overloaded models (never blocks final fallback;
+// requires 2 consecutive failures within 60s so a single slow user request never degrades the isolate)
 const MODEL_COOLDOWN_UNTIL = new Map();
+const MODEL_FAILURE_TRACKER = new Map();
+const MODEL_FAILURE_WINDOW_MS = 60_000;
+const MODEL_FAILURE_THRESHOLD = 2;
 const MODEL_COOLDOWN_TIMEOUT_MS = 120_000;
 const MODEL_COOLDOWN_OVERLOAD_MS = 90_000;
 const MODEL_COOLDOWN_RATELIMIT_MS = 60_000;
+
+function recordModelFailureForCooldown(model, cooldownMs) {
+  const now = Date.now();
+  const prev = MODEL_FAILURE_TRACKER.get(model);
+  const withinWindow = Boolean(prev && now - prev.firstAt <= MODEL_FAILURE_WINDOW_MS);
+  const count = withinWindow ? prev.count + 1 : 1;
+  const firstAt = withinWindow ? prev.firstAt : now;
+  if (count >= MODEL_FAILURE_THRESHOLD) {
+    MODEL_COOLDOWN_UNTIL.set(model, now + cooldownMs);
+    MODEL_FAILURE_TRACKER.delete(model);
+  } else {
+    MODEL_FAILURE_TRACKER.set(model, { count, firstAt });
+  }
+}
+
+function clearModelCooldown(model) {
+  MODEL_COOLDOWN_UNTIL.delete(model);
+  MODEL_FAILURE_TRACKER.delete(model);
+}
 const SCRYFALL_WORKER_TIMEOUT_MS = 8500;
 const JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
 const DEFAULT_AI_DAILY_LIMIT = 30;
@@ -350,7 +414,8 @@ function checkInMemoryRateLimit(bucketKey, limit, windowMs) {
   timestamps.push(now);
   rateLimitStore.set(bucketKey, { timestamps, windowMs: safeWindow });
 
-  // Periodic pruning using each bucket's own windowMs so 60s buckets never wipe valid 24h daily buckets
+  // Tiered pruning: expire stale entries first, then evict non-AI buckets before AI burst buckets,
+  // with a hard ceiling so ai:day:* buckets can never cause isolate OOM.
   if (rateLimitStore.size > MAX_RATE_BUCKETS) {
     for (const [k, entry] of rateLimitStore.entries()) {
       const entryWindow = Array.isArray(entry) ? safeWindow : entry.windowMs || safeWindow;
@@ -361,12 +426,29 @@ function checkInMemoryRateLimit(bucketKey, limit, windowMs) {
       else rateLimitStore.set(k, { timestamps: fresh, windowMs: entryWindow });
       if (rateLimitStore.size <= MAX_RATE_BUCKETS / 2) break;
     }
+    const targetSize = Math.floor(MAX_RATE_BUCKETS * 0.75);
     if (rateLimitStore.size > MAX_RATE_BUCKETS) {
-      const targetSize = Math.floor(MAX_RATE_BUCKETS * 0.75);
+      // Pass 1: evict non-AI buckets (e.g. Spellbook / auth bursts) so they never wipe ai:ip:* or ai:status:*
+      for (const k of rateLimitStore.keys()) {
+        if (k === bucketKey || k.startsWith('ai:') || k.startsWith('AI_')) continue;
+        rateLimitStore.delete(k);
+        if (rateLimitStore.size <= targetSize) break;
+      }
+    }
+    if (rateLimitStore.size > MAX_RATE_BUCKETS) {
+      // Pass 2: evict oldest non-daily AI buckets
       for (const k of rateLimitStore.keys()) {
         if (k === bucketKey || k.startsWith('ai:day:')) continue;
         rateLimitStore.delete(k);
         if (rateLimitStore.size <= targetSize) break;
+      }
+    }
+    if (rateLimitStore.size > MAX_RATE_BUCKETS * 2) {
+      // Pass 3: hard OOM ceiling even if thousands of unique ai:day:* keys arrive in one isolate
+      for (const k of rateLimitStore.keys()) {
+        if (k === bucketKey) continue;
+        rateLimitStore.delete(k);
+        if (rateLimitStore.size <= MAX_RATE_BUCKETS) break;
       }
     }
   }
@@ -485,9 +567,18 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
   if (kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
     const kvKey = `rl:${bucketKey}:${slot}`;
 
-    if (persistentKvInflightMap.size > 5000) {
+    const MAX_KV_INFLIGHT_ENTRIES = 5000;
+    if (persistentKvInflightMap.size >= MAX_KV_INFLIGHT_ENTRIES) {
       for (const [k, v] of persistentKvInflightMap.entries()) {
         if (!v || v.slotResetMs <= now) persistentKvInflightMap.delete(k);
+      }
+      if (persistentKvInflightMap.size >= MAX_KV_INFLIGHT_ENTRIES) {
+        const targetSize = Math.floor(MAX_KV_INFLIGHT_ENTRIES * 0.75);
+        for (const k of persistentKvInflightMap.keys()) {
+          if (k === kvKey) continue;
+          persistentKvInflightMap.delete(k);
+          if (persistentKvInflightMap.size <= targetSize) break;
+        }
       }
     }
 
@@ -577,6 +668,21 @@ async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot)
     const localEntry = persistentKvInflightMap.get(kvKey);
     if (localEntry && localEntry.count > 0) {
       localEntry.count -= 1;
+    }
+    try {
+      const raw = await kv.get(kvKey);
+      const kvCurrent = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+      if (kvCurrent > 0) {
+        const next = kvCurrent - 1;
+        const slotResetMs = (slot + 1) * windowMs;
+        const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
+        await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
+        if (localEntry) {
+          localEntry.count = Math.min(localEntry.count, next);
+        }
+      }
+    } catch {
+      // non-fatal best-effort KV refund failure
     }
     return;
   }
@@ -1230,6 +1336,30 @@ function extractScryfallCardCompact(sc) {
       ? sc.card_faces.map((f) => f?.oracle_text || '').filter(Boolean).join(' // ')
       : '');
   const manaCost = sc.mana_cost || sc.card_faces?.[0]?.mana_cost || '';
+  const rawCmc =
+    sc.cmc !== undefined && sc.cmc !== null && Number.isFinite(Number(sc.cmc))
+      ? Number(sc.cmc)
+      : sc.card_faces?.[0]?.cmc !== undefined &&
+          sc.card_faces?.[0]?.cmc !== null &&
+          Number.isFinite(Number(sc.card_faces[0].cmc))
+        ? Number(sc.card_faces[0].cmc)
+        : 0;
+  const rawTypeLine = sc.type_line || sc.card_faces?.[0]?.type_line || '';
+  const colorsSet = new Set();
+  if (Array.isArray(sc.colors)) {
+    for (const c of sc.colors) {
+      if (ALLOWED_COLORS.has(c)) colorsSet.add(c);
+    }
+  }
+  if (colorsSet.size === 0 && Array.isArray(sc.card_faces)) {
+    for (const face of sc.card_faces) {
+      if (Array.isArray(face?.colors)) {
+        for (const c of face.colors) {
+          if (ALLOWED_COLORS.has(c)) colorsSet.add(c);
+        }
+      }
+    }
+  }
   const norm = normalizeCardNameWorker(sc.name);
   const layout = typeof sc.layout === 'string' ? sc.layout : '';
   const front = getFrontFaceKeyWorker(norm, layout);
@@ -1244,9 +1374,10 @@ function extractScryfallCardCompact(sc) {
     name: String(sc.name),
     layout,
     manaCost: clampStr(manaCost, 32),
-    cmc: Number.isFinite(Number(sc.cmc)) ? Number(sc.cmc) : 0,
-    typeLine: clampStr(sc.type_line, 80),
+    cmc: rawCmc,
+    typeLine: clampStr(rawTypeLine, 80),
     oracleText: clampStr(oracleText, 320),
+    colors: Array.from(colorsSet),
     colorIdentity: Array.isArray(sc.color_identity) ? sc.color_identity : [],
     legalities: sc.legalities && typeof sc.legalities === 'object' ? sc.legalities : {},
     priceEur,
@@ -1254,6 +1385,23 @@ function extractScryfallCardCompact(sc) {
     isGameChanger,
     isPermanentFastManaGc,
   };
+}
+
+function extractCastingColorsWorker(card) {
+  const cols = new Set();
+  if (Array.isArray(card?.colors)) {
+    for (const c of card.colors) {
+      if (ALLOWED_COLORS.has(c)) cols.add(c);
+    }
+  }
+  const manaStr = String(card?.manaCost || '');
+  for (const m of manaStr.matchAll(/\{([^}]+)\}/g)) {
+    const sym = m[1].toUpperCase();
+    for (const ch of ['W', 'U', 'B', 'R', 'G']) {
+      if (sym.includes(ch)) cols.add(ch);
+    }
+  }
+  return Array.from(cols);
 }
 
 function hasBalancedParentheses(str) {
@@ -1389,8 +1537,12 @@ async function fetchScryfallSearchWorker(query, limit = 14, signal) {
   }
 }
 
-async function resolveScryfallBatchWorker(names, signal) {
+async function resolveScryfallBatchWorker(names, signal, timeoutMs = SCRYFALL_WORKER_TIMEOUT_MS) {
   if (signal?.aborted) return { ok: false, byNorm: new Map() };
+  const effectiveTimeoutMs = Math.max(
+    1000,
+    Math.min(SCRYFALL_WORKER_TIMEOUT_MS, Number(timeoutMs) || SCRYFALL_WORKER_TIMEOUT_MS)
+  );
   const unique = [];
   const seen = new Set();
   for (const raw of names) {
@@ -1416,7 +1568,7 @@ async function resolveScryfallBatchWorker(names, signal) {
         'User-Agent': 'ArcaneVault/2.0',
       },
       body: JSON.stringify({ identifiers: unique }),
-      signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
+      signal: combineAbortSignals(effectiveTimeoutMs, signal),
     });
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {});
@@ -1449,11 +1601,14 @@ async function resolveScryfallBatchWorker(names, signal) {
 function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = []) {
   const isSingleton = isSingletonFormatWorker(ctx.format);
   const defaultMaxCopies = isSingleton ? 1 : 4;
+  const isExactSizeFull =
+    isSingleton && Number(ctx.totalMainCards || 0) >= getFormatTargetTotalWorker(ctx.format);
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
   const allowedColors = new Set(ctx.colorIdentity);
-  // Strict MTG color-identity enforcement applies ONLY to Commander / Historic Brawl / Duel / PDH / Brawl / Oathbreaker (CR 903.4)
+  // Strict MTG color-identity enforcement applies to Commander-family singleton formats (CR 903.4);
+  // 60-card Constructed formats enforce casting colors + mana pips when deck colors are known.
   const enforceColorIdentity = Boolean(isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0));
-  const enforceDeckColors = enforceColorIdentity;
+  const enforceConstructedColors = Boolean(!isSingleton && ctx.colorIdentity.length > 0);
   const lockedNorms = new Set();
   for (const n of ctx.lockedCards || []) addNormWithFrontFace(lockedNorms, n);
   const excludedAddNorms = new Set();
@@ -1468,10 +1623,36 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
     for (const n of ctx.includedComboCards) addNormWithFrontFace(comboProtectedNorms, n);
   }
 
-  const existingGcSet = new Set((ctx.existingGameChangers || []).map(normalizeCardNameWorker));
-  const existingFastManaGcSet = new Set(
-    Array.from(existingGcSet).filter((n) => SERVER_PERMANENT_FAST_MANA_GC.has(n))
-  );
+  // Derive existing Game Changers server-side from union of client-reported list and actual deck cards
+  // intersected with SERVER_FALLBACK_GAME_CHANGERS (prevents client spoofing and fixes DFC Tergrid decrement).
+  const existingGcLookup = new Set();
+  const existingGcCanonical = new Set();
+  const addExistingGc = (rawName) => {
+    const norm = normalizeCardNameWorker(rawName);
+    if (!norm) return;
+    existingGcCanonical.add(getFrontFaceKeyWorker(norm));
+    addNormWithFrontFace(existingGcLookup, norm);
+  };
+  for (const n of ctx.existingGameChangers || []) {
+    addExistingGc(n);
+  }
+  if (ctx.allDeckQtyByNorm && typeof ctx.allDeckQtyByNorm.entries === 'function') {
+    for (const [normKey, qty] of ctx.allDeckQtyByNorm.entries()) {
+      if (!qty || qty <= 0) continue;
+      const front = getFrontFaceKeyWorker(normKey);
+      if (SERVER_FALLBACK_GAME_CHANGERS.has(normKey) || SERVER_FALLBACK_GAME_CHANGERS.has(front)) {
+        addExistingGc(normKey);
+      }
+    }
+  }
+  const existingFastManaGcLookup = new Set();
+  const existingFastManaGcCanonical = new Set();
+  for (const canon of existingGcCanonical) {
+    if (SERVER_PERMANENT_FAST_MANA_GC.has(canon)) {
+      existingFastManaGcCanonical.add(canon);
+      addNormWithFrontFace(existingFastManaGcLookup, canon);
+    }
+  }
   // Dec 14, 2026 WotC Bracket caps: enforce targetBracket on goal='bracket' AND avoid inadvertently pushing a deck above its currentBracket!
   const effectiveBracketCap =
     ctx.format === 'Commander'
@@ -1499,8 +1680,8 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
         : effectiveBracketCap === 4
           ? 3
           : Infinity;
-  let runningGcCount = existingGcSet.size;
-  let runningFastManaGcCount = existingFastManaGcSet.size;
+  let runningGcCount = existingGcCanonical.size;
+  let runningFastManaGcCount = existingFastManaGcCanonical.size;
 
   const usedCutCounts = new Map();
   const usedAddNorms = new Set();
@@ -1525,8 +1706,12 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
       reasons.push(`Self-swap inutile ("${rawCut}" -> "${rawAdd}")`);
     }
 
-    // 2. Cut existence, lock & duplicate cut check
-    if (cutNorm) {
+    // 2. Cut existence, exact-size requirement, lock & duplicate cut check
+    if (!cutNorm && isExactSizeFull) {
+      reasons.push(
+        `Il mazzo ${ctx.format} ha già ${ctx.totalMainCards} carte: ogni swap deve specificare una carta da tagliare ("cut")`
+      );
+    } else if (cutNorm) {
       const inMainQty = Math.max(ctx.qtyByNorm.get(cutNorm) || 0, ctx.qtyByNorm.get(cutFront) || 0);
       if (inMainQty <= 0) {
         reasons.push(`La carta da tagliare "${rawCut}" non è nel Mainboard`);
@@ -1546,103 +1731,141 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
       }
     }
 
-    // 3. Duplicate add, excluded add, or already in deck (honoring basic lands, Relentless Rats, Seven Dwarves, Nazgûl, etc.)
-    const isBasicAdd = BASIC_LAND_NAMES_WORKER.has(addNorm) || BASIC_LAND_NAMES_WORKER.has(addFront);
-    const maxCopies = getWorkerMaxCopies(addNorm, addFront, defaultMaxCopies);
-    if (excludedAddNorms.has(addNorm) || excludedAddNorms.has(addFront)) {
-      reasons.push(`"${rawAdd}" è tra le carte escluse/già scartate`);
-    }
-    if (Number.isFinite(maxCopies) && (usedAddNorms.has(addNorm) || usedAddNorms.has(addFront))) {
-      reasons.push(`"${rawAdd}" è proposta più volte negli swap`);
-    }
-    const inDeckAddQty = Math.max(
-      ctx.allDeckQtyByNorm.get(addNorm) || 0,
-      ctx.allDeckQtyByNorm.get(addFront) || 0
-    );
-    if (Number.isFinite(maxCopies) && inDeckAddQty >= maxCopies) {
-      reasons.push(`"${rawAdd}" è già presente nel mazzo al limite di copie (${inDeckAddQty}/${maxCopies})`);
-    }
-
-    // 4. Vault-only goal check
-    const ownedInVault = ctx.vaultByNorm.has(addNorm) || ctx.vaultByNorm.has(addFront);
-    if (ctx.goal === 'vault_only' && !isBasicAdd && !ownedInVault) {
-      reasons.push(`Obiettivo "Solo dal Vault": "${rawAdd}" non è nel Vault fornito`);
-    }
-
-    // 5. Scryfall authoritative checks (only when Scryfall batch actually succeeded)
+    // 3. Resolve Scryfall card first (when Scryfall batch succeeded) so oracleText informs copy limits
     let resolvedCard = null;
     if (scLookup && scLookup.ok) {
       resolvedCard = scLookup.byNorm.get(addNorm) || scLookup.byNorm.get(addFront) || null;
       if (!resolvedCard) {
         reasons.push(`"${rawAdd}" non esiste su Scryfall (nome inesatto o inventato)`);
-      } else {
-        const resNorm = normalizeCardNameWorker(resolvedCard.name);
-        const resFront = getFrontFaceKeyWorker(resNorm, resolvedCard.layout);
-        if (
-          (excludedAddNorms.has(resNorm) || excludedAddNorms.has(resFront)) &&
-          !excludedAddNorms.has(addNorm) &&
-          !excludedAddNorms.has(addFront)
-        ) {
-          reasons.push(`"${resolvedCard.name}" è tra le carte escluse/già scartate`);
-        }
-        const resInDeck = Math.max(
-          ctx.allDeckQtyByNorm.get(resNorm) || 0,
-          ctx.allDeckQtyByNorm.get(resFront) || 0
-        );
-        const resMaxCopies = getWorkerMaxCopies(resNorm, resFront, defaultMaxCopies, resolvedCard.oracleText);
-        if (Number.isFinite(resMaxCopies) && resInDeck >= resMaxCopies && inDeckAddQty < resMaxCopies) {
-          reasons.push(`"${resolvedCard.name}" è già presente nel mazzo`);
-        }
-        if (sfFmt && resolvedCard.legalities) {
-          const st = resolvedCard.legalities[sfFmt];
-          if (st === 'banned') {
-            reasons.push(`"${resolvedCard.name}" è BANDITA in ${ctx.format}`);
-          } else if (st === 'not_legal') {
-            reasons.push(`"${resolvedCard.name}" non è legale in ${ctx.format}`);
-          } else if (st === 'restricted' && resInDeck >= 1) {
+      }
+    }
+
+    const resNorm = resolvedCard ? normalizeCardNameWorker(resolvedCard.name) : addNorm;
+    const resFront = resolvedCard ? getFrontFaceKeyWorker(resNorm, resolvedCard.layout) : addFront;
+    const displayAddName = resolvedCard?.name || rawAdd;
+
+    // 4. Excluded add, duplicate add, or already in deck (using Scryfall oracleText when resolved)
+    const isBasicAdd =
+      BASIC_LAND_NAMES_WORKER.has(addNorm) ||
+      BASIC_LAND_NAMES_WORKER.has(addFront) ||
+      BASIC_LAND_NAMES_WORKER.has(resNorm) ||
+      BASIC_LAND_NAMES_WORKER.has(resFront);
+    const maxCopies = getWorkerMaxCopies(
+      resNorm,
+      resFront,
+      defaultMaxCopies,
+      resolvedCard?.oracleText || ''
+    );
+    if (
+      excludedAddNorms.has(addNorm) ||
+      excludedAddNorms.has(addFront) ||
+      excludedAddNorms.has(resNorm) ||
+      excludedAddNorms.has(resFront)
+    ) {
+      reasons.push(`"${displayAddName}" è tra le carte escluse/già scartate`);
+    }
+    if (
+      Number.isFinite(maxCopies) &&
+      (usedAddNorms.has(addNorm) ||
+        usedAddNorms.has(addFront) ||
+        usedAddNorms.has(resNorm) ||
+        usedAddNorms.has(resFront))
+    ) {
+      reasons.push(`"${displayAddName}" è proposta più volte negli swap`);
+    }
+    const inDeckAddQty = Math.max(
+      ctx.allDeckQtyByNorm.get(addNorm) || 0,
+      ctx.allDeckQtyByNorm.get(addFront) || 0,
+      ctx.allDeckQtyByNorm.get(resNorm) || 0,
+      ctx.allDeckQtyByNorm.get(resFront) || 0
+    );
+    if (Number.isFinite(maxCopies) && inDeckAddQty >= maxCopies) {
+      reasons.push(`"${displayAddName}" è già presente nel mazzo al limite di copie (${inDeckAddQty}/${maxCopies})`);
+    }
+
+    // 5. Vault-only goal check
+    const ownedInVault =
+      ctx.vaultByNorm.has(addNorm) ||
+      ctx.vaultByNorm.has(addFront) ||
+      ctx.vaultByNorm.has(resNorm) ||
+      ctx.vaultByNorm.has(resFront);
+    if (ctx.goal === 'vault_only' && !isBasicAdd && !ownedInVault) {
+      reasons.push(`Obiettivo "Solo dal Vault": "${displayAddName}" non è nel Vault fornito`);
+    }
+
+    // 6. Scryfall authoritative legality, color & budget checks
+    if (resolvedCard) {
+      if (sfFmt && resolvedCard.legalities) {
+        const st = resolvedCard.legalities[sfFmt];
+        if (st === 'banned') {
+          reasons.push(`"${resolvedCard.name}" è BANDITA in ${ctx.format}`);
+        } else if (st === 'not_legal') {
+          reasons.push(`"${resolvedCard.name}" non è legale in ${ctx.format}`);
+        } else if (st === 'restricted') {
+          if (ctx.format === 'Pauper Commander') {
+            reasons.push(`"${resolvedCard.name}" è legale in Pauper Commander solo come Comandante, non nelle 99 carte`);
+          } else if (inDeckAddQty >= 1) {
             reasons.push(`"${resolvedCard.name}" è limitata a 1x in ${ctx.format}`);
           }
         }
-        if (enforceDeckColors) {
-          const ci = Array.isArray(resolvedCard.colorIdentity) ? resolvedCard.colorIdentity : [];
-          const badCols = ci.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c) && !allowedColors.has(c));
-          if (badCols.length > 0) {
-            reasons.push(
-              `"${resolvedCard.name}" ha identità colore ${ci.join('')} fuori dai colori del mazzo (${ctx.colorIdentity.join('') || 'Incolore'})`
-            );
-          }
-        }
-        if (
-          ctx.budgetMaxEur &&
-          ctx.budgetMaxEur > 0 &&
-          !ownedInVault &&
-          resolvedCard.priceEur !== null &&
-          resolvedCard.priceEur > ctx.budgetMaxEur * 1.15
-        ) {
+      }
+      if (enforceColorIdentity) {
+        const ci = Array.isArray(resolvedCard.colorIdentity) ? resolvedCard.colorIdentity : [];
+        const badCols = ci.filter((c) => ALLOWED_COLORS.has(c) && !allowedColors.has(c));
+        if (badCols.length > 0) {
           reasons.push(
-            `"${resolvedCard.name}" costa circa €${resolvedCard.priceEur.toFixed(2)}, oltre il budget massimo di €${ctx.budgetMaxEur}`
+            `"${resolvedCard.name}" ha identità colore ${ci.join('')} fuori dai colori del mazzo (${ctx.colorIdentity.join('') || 'Incolore'})`
           );
         }
-        if (Number.isFinite(targetGcCap)) {
-          const cutWasGc = cutNorm && (existingGcSet.has(cutNorm) || existingGcSet.has(cutFront));
-          const addIsGc = Boolean(resolvedCard.isGameChanger);
-          const projectedGc = runningGcCount + (addIsGc ? 1 : 0) - (cutWasGc ? 1 : 0);
-          if (addIsGc && projectedGc > targetGcCap) {
-            reasons.push(
-              `"${resolvedCard.name}" è un Game Changer ufficiale WotC e supera il limite del Bracket ${effectiveBracketCap} (max ${targetGcCap})`
-            );
-          }
+      } else if (enforceConstructedColors) {
+        const castCols = extractCastingColorsWorker(resolvedCard);
+        const badCols = castCols.filter((c) => ALLOWED_COLORS.has(c) && !allowedColors.has(c));
+        if (badCols.length > 0) {
+          reasons.push(
+            `"${resolvedCard.name}" richiede colori (${castCols.join('')}) fuori dai colori del mazzo (${ctx.colorIdentity.join('')})`
+          );
         }
-        if (Number.isFinite(targetFastManaGcCap)) {
-          const cutWasFastGc =
-            cutNorm && (existingFastManaGcSet.has(cutNorm) || existingFastManaGcSet.has(cutFront));
-          const addIsFastGc = Boolean(resolvedCard.isPermanentFastManaGc);
-          const projectedFast = runningFastManaGcCount + (addIsFastGc ? 1 : 0) - (cutWasFastGc ? 1 : 0);
-          if (addIsFastGc && projectedFast > targetFastManaGcCap) {
-            reasons.push(
-              `"${resolvedCard.name}" è un Permanent Fast Mana Game Changer (limite Bracket ${effectiveBracketCap}: max ${targetFastManaGcCap})`
-            );
-          }
+      }
+      if (
+        ctx.budgetMaxEur &&
+        ctx.budgetMaxEur > 0 &&
+        !ownedInVault &&
+        resolvedCard.priceEur !== null &&
+        resolvedCard.priceEur > ctx.budgetMaxEur * 1.15
+      ) {
+        reasons.push(
+          `"${resolvedCard.name}" costa circa €${resolvedCard.priceEur.toFixed(2)}, oltre il budget massimo di €${ctx.budgetMaxEur}`
+        );
+      }
+    }
+
+    // 7. Unconditional WotC Game Changers & Permanent Fast Mana GC cap checks (active even when Scryfall is degraded)
+    const addIsGc = resolvedCard
+      ? Boolean(resolvedCard.isGameChanger)
+      : SERVER_FALLBACK_GAME_CHANGERS.has(addNorm) || SERVER_FALLBACK_GAME_CHANGERS.has(addFront);
+    const addIsFastGc = resolvedCard
+      ? Boolean(resolvedCard.isPermanentFastManaGc)
+      : SERVER_PERMANENT_FAST_MANA_GC.has(addNorm) || SERVER_PERMANENT_FAST_MANA_GC.has(addFront);
+
+    if (!(scLookup && scLookup.ok && !resolvedCard)) {
+      if (Number.isFinite(targetGcCap)) {
+        const cutWasGc = Boolean(cutNorm && (existingGcLookup.has(cutNorm) || existingGcLookup.has(cutFront)));
+        const projectedGc = runningGcCount + (addIsGc ? 1 : 0) - (cutWasGc ? 1 : 0);
+        if (addIsGc && projectedGc > targetGcCap) {
+          reasons.push(
+            `"${displayAddName}" è un Game Changer ufficiale WotC e supera il limite del Bracket ${effectiveBracketCap} (max ${targetGcCap})`
+          );
+        }
+      }
+      if (Number.isFinite(targetFastManaGcCap)) {
+        const cutWasFastGc = Boolean(
+          cutNorm && (existingFastManaGcLookup.has(cutNorm) || existingFastManaGcLookup.has(cutFront))
+        );
+        const projectedFast = runningFastManaGcCount + (addIsFastGc ? 1 : 0) - (cutWasFastGc ? 1 : 0);
+        if (addIsFastGc && projectedFast > targetFastManaGcCap) {
+          reasons.push(
+            `"${displayAddName}" è un Permanent Fast Mana Game Changer (limite Bracket ${effectiveBracketCap}: max ${targetFastManaGcCap})`
+          );
         }
       }
     }
@@ -1656,16 +1879,21 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
         : '';
       if (finalCutName) {
         const cn = normalizeCardNameWorker(finalCutName);
+        const cf = getFrontFaceKeyWorker(cn);
         usedCutCounts.set(cn, (usedCutCounts.get(cn) || 0) + 1);
-        if (existingGcSet.has(cn)) runningGcCount = Math.max(0, runningGcCount - 1);
-        if (existingFastManaGcSet.has(cn)) runningFastManaGcCount = Math.max(0, runningFastManaGcCount - 1);
+        if (existingGcLookup.has(cn) || existingGcLookup.has(cf)) {
+          runningGcCount = Math.max(0, runningGcCount - 1);
+        }
+        if (existingFastManaGcLookup.has(cn) || existingFastManaGcLookup.has(cf)) {
+          runningFastManaGcCount = Math.max(0, runningFastManaGcCount - 1);
+        }
       }
       const finalAddNorm = normalizeCardNameWorker(finalAddName);
       usedAddNorms.add(finalAddNorm);
       const finalAddFront = getFrontFaceKeyWorker(finalAddNorm, resolvedCard?.layout || '');
       if (finalAddFront && finalAddFront !== finalAddNorm) usedAddNorms.add(finalAddFront);
-      if (resolvedCard?.isGameChanger) runningGcCount += 1;
-      if (resolvedCard?.isPermanentFastManaGc) runningFastManaGcCount += 1;
+      if (addIsGc) runningGcCount += 1;
+      if (addIsFastGc) runningFastManaGcCount += 1;
       validSwaps.push({
         ...sw,
         cut: finalCutName,
@@ -1870,11 +2098,14 @@ function sanitizeDeckReviewContext(payload) {
   const totalMainCards = Number.isFinite(Number(deckInfo.totalMainCards))
     ? Number(deckInfo.totalMainCards)
     : parsedMain.names.length;
+  const isExactSizeFull = isSingleton && totalMainCards >= minDeckTarget;
   const cutEnum =
     cutCandidatesPool.length > 0
       ? totalMainCards < minDeckTarget
         ? ['', ...cutCandidatesPool]
-        : [...cutCandidatesPool, '']
+        : isExactSizeFull
+          ? [...cutCandidatesPool]
+          : [...cutCandidatesPool, '']
       : [''];
 
   const safeCategories = Array.isArray(payload.balanceSummary?.categories)
@@ -2259,8 +2490,10 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
   const onPhase = typeof options.onPhase === 'function' ? options.onPhase : null;
   const idleTimeoutMs = Math.max(5000, Number(options.idleTimeoutMs) || AI_SSE_CHUNK_IDLE_TIMEOUT_MS);
 
+  const MAX_SSE_BYTES = 2 * 1024 * 1024;
   const decoder = new TextDecoder();
   let buffer = '';
+  let accumulatedTextBytes = 0;
   const stepOrder = [];
   const stepTypes = new Map();
   const stepTextParts = new Map();
@@ -2351,6 +2584,10 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       const delta = payload?.delta;
       if (delta && typeof delta === 'object') {
         if (delta.type === 'text' && typeof delta.text === 'string') {
+          accumulatedTextBytes += SSE_ENCODER.encode(delta.text).byteLength;
+          if (accumulatedTextBytes > MAX_SSE_BYTES) {
+            throw new Error('Upstream Gemini SSE text exceeded 2 MiB limit');
+          }
           if (!stepTypes.has(idx)) recordStep(idx, 'model_output');
           let arr = stepTextParts.get(idx);
           if (!arr) {
@@ -2399,6 +2636,9 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       const decodedChunk = decoder.decode(value, { stream: true });
       // Normalize \r\n AFTER concatenating so CRLF split across chunk boundaries is framed accurately
       buffer = buffer + decodedChunk;
+      if (buffer.length > MAX_SSE_BYTES) {
+        throw new Error('Upstream Gemini SSE buffer exceeded 2 MiB limit');
+      }
       if (buffer.includes('\r')) {
         buffer = buffer.replace(/\r\n/g, '\n');
       }
@@ -2420,6 +2660,7 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       if (trimmed) processBlock(trimmed);
     }
   } catch (err) {
+    void reader.cancel().catch(() => {});
     if (idleTimedOut) {
       throw new DOMException('Upstream Gemini SSE stream timed out while idle', 'TimeoutError');
     }
@@ -2524,6 +2765,17 @@ function waitAbortableWorkerMs(ms, signal) {
   });
 }
 
+function isRefundableAiFailure(result) {
+  if (!result || result.ok || result.spentUpstreamTokens) return false;
+  return (
+    result.status === 429 ||
+    result.status === 503 ||
+    result.status === 504 ||
+    result.status === 401 ||
+    result.status === 403
+  );
+}
+
 async function callGeminiStructured(
   apiKey,
   models,
@@ -2533,6 +2785,7 @@ async function callGeminiStructured(
   options = {}
 ) {
   let sawRateLimit = false;
+  let spentUpstreamTokens = false;
   let lastStatus = 502;
   let lastCode = 'GEMINI_ERROR';
   let lastSafeError = 'Servizio AI temporaneamente non disponibile. Riprova tra poco.';
@@ -2547,6 +2800,13 @@ async function callGeminiStructured(
   const externalSignal = options.signal;
   const streamUpstream = Boolean(options.streamUpstream);
   const onPhase = typeof options.onPhase === 'function' ? options.onPhase : null;
+  const onTokensSpent = typeof options.onTokensSpent === 'function' ? options.onTokensSpent : null;
+  const markTokensSpent = () => {
+    if (!spentUpstreamTokens) {
+      spentUpstreamTokens = true;
+      onTokensSpent?.();
+    }
+  };
   const deadlineMs = Date.now() + overallBudgetMs;
   const maxPasses = overallBudgetMs >= 30000 ? 2 : 1;
 
@@ -2564,7 +2824,13 @@ async function callGeminiStructured(
       try {
         await waitAbortableWorkerMs(backoffMs, externalSignal);
       } catch {
-        return { ok: false, status: 499, code: 'ABORTED', error: 'Richiesta annullata dal client.' };
+        return {
+          ok: false,
+          status: 499,
+          code: 'ABORTED',
+          error: 'Richiesta annullata dal client.',
+          spentUpstreamTokens,
+        };
       }
     }
 
@@ -2573,7 +2839,13 @@ async function callGeminiStructured(
       const isFallback = attemptIdx > 0 || passIdx > 0;
       const isLastModel = attemptIdx === models.length - 1;
       if (externalSignal?.aborted) {
-        return { ok: false, status: 499, code: 'ABORTED', error: 'Richiesta annullata dal client.' };
+        return {
+          ok: false,
+          status: 499,
+          code: 'ABORTED',
+          error: 'Richiesta annullata dal client.',
+          spentUpstreamTokens,
+        };
       }
       // Short-circuit models currently on isolate cooldown (NEVER skip the final fallback model)
       const cooldownUntil = MODEL_COOLDOWN_UNTIL.get(model) || 0;
@@ -2696,7 +2968,7 @@ async function callGeminiStructured(
             }
             if (upstream.status === 429) {
               if (!isLastModel) {
-                MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_RATELIMIT_MS);
+                recordModelFailureForCooldown(model, MODEL_COOLDOWN_RATELIMIT_MS);
               }
               sawRateLimit = true;
               lastStatus = 429;
@@ -2715,7 +2987,7 @@ async function callGeminiStructured(
               upstream.status === 504
             ) {
               if (!isLastModel && (upstream.status === 503 || upstream.status === 504 || upstream.status === 404)) {
-                MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_OVERLOAD_MS);
+                recordModelFailureForCooldown(model, MODEL_COOLDOWN_OVERLOAD_MS);
               }
               if (upstream.status >= 500) {
                 sawTransientInPass = true;
@@ -2735,6 +3007,7 @@ async function callGeminiStructured(
                 code: 'GEMINI_MISCONFIGURED',
                 error: 'Servizio AI temporaneamente non disponibile per configurazione server.',
                 model,
+                spentUpstreamTokens,
               };
               break;
             }
@@ -2744,9 +3017,13 @@ async function callGeminiStructured(
               code: 'GEMINI_ERROR',
               error: 'Errore temporaneo del servizio AI. Riprova tra qualche secondo.',
               model,
+              spentUpstreamTokens,
             };
             break;
           }
+
+          // Upstream accepted inference (HTTP 2xx): tokens have been consumed even if body later truncates/fails
+          markTokensSpent();
 
           const contentType = (upstream.headers.get('Content-Type') || '').toLowerCase();
           if (contentType.includes('text/event-stream')) {
@@ -2769,12 +3046,22 @@ async function callGeminiStructured(
           break;
         } catch (err) {
           if (externalSignal?.aborted) {
-            hardReturn = { ok: false, status: 499, code: 'ABORTED', error: 'Richiesta annullata dal client.' };
+            hardReturn = {
+              ok: false,
+              status: 499,
+              code: 'ABORTED',
+              error: 'Richiesta annullata dal client.',
+              spentUpstreamTokens,
+            };
             break;
           }
           const errName = err instanceof Error ? err.name : 'Error';
           const errMsg = err instanceof Error ? err.message : String(err);
           const isTimeout = errName === 'TimeoutError' || /timed?\s*out|timeout/i.test(errMsg);
+          if (isTimeout) {
+            // Post-dispatch timeout: upstream Gemini inference may already have run and consumed tokens
+            markTokensSpent();
+          }
           attempts.push(`${model}:${isTimeout ? 'timeout' : 'err'}`);
           logWorkerEvent('warn', 'gemini_request_exception', {
             model,
@@ -2790,7 +3077,7 @@ async function callGeminiStructured(
           if (!isTimeout) {
             sawTransientInPass = true;
           } else if (!isLastModel) {
-            MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_TIMEOUT_MS);
+            recordModelFailureForCooldown(model, MODEL_COOLDOWN_TIMEOUT_MS);
           }
           lastStatus = 502;
           lastCode = 'GEMINI_ERROR';
@@ -2886,8 +3173,8 @@ async function callGeminiStructured(
         lastSafeError = 'Risposta AI incompleta o non valida. Riprova tra qualche secondo.';
         continue;
       }
-      MODEL_COOLDOWN_UNTIL.delete(model);
-      return { ok: true, model, data: parsed };
+      clearModelCooldown(model);
+      return { ok: true, model, data: parsed, spentUpstreamTokens: true };
     }
 
     if (!sawTransientInPass || sawRateLimit) {
@@ -2895,16 +3182,23 @@ async function callGeminiStructured(
     }
   }
 
-  logWorkerEvent('error', 'gemini_chain_exhausted', { attempts, lastStatus, lastCode, sawRateLimit });
+  logWorkerEvent('error', 'gemini_chain_exhausted', {
+    attempts,
+    lastStatus,
+    lastCode,
+    sawRateLimit,
+    spentUpstreamTokens,
+  });
   if (sawRateLimit) {
     return {
       ok: false,
       status: 429,
       code: 'RATE_LIMITED',
       error: 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.',
+      spentUpstreamTokens,
     };
   }
-  return { ok: false, status: lastStatus, code: lastCode, error: lastSafeError };
+  return { ok: false, status: lastStatus, code: lastCode, error: lastSafeError, spentUpstreamTokens };
 }
 
 async function runVerifyAndRepairReview(
@@ -2922,8 +3216,23 @@ async function runVerifyAndRepairReview(
     return { review: reviewData, repairedCount: 0, verifiedOnServer: false };
   }
 
+  const preVerifyRemainingMs = deadlineMs - Date.now();
+  if (preVerifyRemainingMs < 2500 || signal?.aborted) {
+    const localOnly = validateSwapsServerSide(rawSwaps, ctx, { ok: false, byNorm: new Map() });
+    return {
+      review: { ...reviewData, swaps: localOnly.validSwaps },
+      repairedCount: 0,
+      verifiedOnServer: false,
+    };
+  }
+
   onStage?.('verifying', 'Verifica rigorosa di legalità, colori, budget e Bracket su Scryfall...');
-  const scLookup = await resolveScryfallBatchWorker(rawSwaps.map((s) => s?.add || ''), signal);
+  const verifyTimeoutMs = Math.min(SCRYFALL_WORKER_TIMEOUT_MS, Math.max(1500, preVerifyRemainingMs - 1000));
+  const scLookup = await resolveScryfallBatchWorker(
+    rawSwaps.map((s) => s?.add || ''),
+    signal,
+    verifyTimeoutMs
+  );
   const { validSwaps, invalidEntries } = validateSwapsServerSide(rawSwaps, ctx, scLookup);
 
   if (invalidEntries.length === 0) {
@@ -2959,8 +3268,10 @@ async function runVerifyAndRepairReview(
       alreadyCutCounts.set(k, (alreadyCutCounts.get(k) || 0) + 1);
     }
   }
+  const isExactSizeFull =
+    ctx.isSingleton && Number(ctx.totalMainCards || 0) >= getFormatTargetTotalWorker(ctx.format);
   const availableCutEnum = ctx.cutEnum.filter((name) => {
-    if (!name) return true;
+    if (!name) return !isExactSizeFull;
     const k = normalizeCardNameWorker(name);
     const totalQty = ctx.qtyByNorm.get(k) || 1;
     return (alreadyCutCounts.get(k) || 0) < totalQty;
@@ -2971,7 +3282,9 @@ async function runVerifyAndRepairReview(
       const n = normalizeCardNameWorker(c.name);
       const front = getFrontFaceKeyWorker(n, c.layout);
       const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
-      const isRestricted = Boolean(sfFmt && c.legalities?.[sfFmt] === 'restricted');
+      const st = sfFmt ? c.legalities?.[sfFmt] : '';
+      if (ctx.format === 'Pauper Commander' && st === 'restricted') return false;
+      const isRestricted = Boolean(st === 'restricted');
       const maxAllowed = isRestricted ? 1 : getWorkerMaxCopies(n, front, ctx.isSingleton ? 1 : 4, c.oracleText);
       return !alreadyUsedAdds.has(n) && !(Number.isFinite(maxAllowed) && (ctx.allDeckQtyByNorm.get(n) || 0) >= maxAllowed);
     })
@@ -3015,6 +3328,7 @@ async function runVerifyAndRepairReview(
     vaultPool: ctx.vaultList.slice(0, 50),
   });
 
+  const repairOverallBudgetMs = Math.max(8000, deadlineMs - Date.now() - 3000);
   const repairRes = await callGeminiStructured(
     apiKey,
     getGeminiModelChain(env, 'fast'),
@@ -3023,8 +3337,8 @@ async function runVerifyAndRepairReview(
     buildSwapRepairSchema(availableCutEnum),
     {
       thinkingLevel: 'medium',
-      overallBudgetMs: Math.max(10000, deadlineMs - Date.now()),
-      perAttemptTimeoutMs: Math.min(26000, Math.max(10000, deadlineMs - Date.now())),
+      overallBudgetMs: repairOverallBudgetMs,
+      perAttemptTimeoutMs: Math.min(26000, repairOverallBudgetMs),
       signal,
     }
   );
@@ -3037,8 +3351,25 @@ async function runVerifyAndRepairReview(
     };
   }
 
+  const preRepairVerifyRemainingMs = deadlineMs - Date.now();
+  if (preRepairVerifyRemainingMs < 2500 || signal?.aborted) {
+    return {
+      review: { ...reviewData, swaps: validSwaps },
+      repairedCount: 0,
+      verifiedOnServer: scLookup.ok && validSwaps.length > 0,
+    };
+  }
+
   const repairedRaw = repairRes.data.replacements.slice(0, invalidEntries.length + 1);
-  const repairLookup = await resolveScryfallBatchWorker(repairedRaw.map((s) => s?.add || ''), signal);
+  const repairVerifyTimeoutMs = Math.min(
+    SCRYFALL_WORKER_TIMEOUT_MS,
+    Math.max(1500, preRepairVerifyRemainingMs - 1000)
+  );
+  const repairLookup = await resolveScryfallBatchWorker(
+    repairedRaw.map((s) => s?.add || ''),
+    signal,
+    repairVerifyTimeoutMs
+  );
   // Fail closed on repair verification: never admit unverified/potentially banned repaired cards on Scryfall outage
   if (!repairLookup.ok) {
     logWorkerEvent('warn', 'ai_swap_repair_scryfall_unavailable', {
@@ -3051,28 +3382,91 @@ async function runVerifyAndRepairReview(
       verifiedOnServer: scLookup.ok && validSwaps.length > 0,
     };
   }
-  const mergedLookup = {
-    ok: scLookup.ok && repairLookup.ok,
-    byNorm: new Map([...scLookup.byNorm, ...repairLookup.byNorm]),
-  };
-  const combined = [...validSwaps, ...repairedRaw];
-  const revalidated = validateSwapsServerSide(combined, ctx, mergedLookup);
-  const repairedCount = Math.max(0, revalidated.validSwaps.length - validSwaps.length);
+
+  let finalSwaps;
+  let repairedCount;
+  let verifiedOnServer;
+
+  if (scLookup.ok) {
+    const mergedLookup = {
+      ok: true,
+      byNorm: new Map([...scLookup.byNorm, ...repairLookup.byNorm]),
+    };
+    const combined = [...validSwaps, ...repairedRaw];
+    const revalidated = validateSwapsServerSide(combined, ctx, mergedLookup);
+    finalSwaps = revalidated.validSwaps;
+    repairedCount = Math.max(0, finalSwaps.length - validSwaps.length);
+    verifiedOnServer = finalSwaps.length > 0;
+  } else {
+    // Initial Scryfall lookup was unavailable while repairLookup succeeded:
+    // validate repairedRaw explicitly against repairLookup (ok: true) so repairs NEVER fail open!
+    const adjustedQtyByNorm = new Map(ctx.qtyByNorm);
+    const adjustedAllDeckQtyByNorm = new Map(ctx.allDeckQtyByNorm);
+    const adjustedExistingGcs = new Set(ctx.existingGameChangers || []);
+    for (const vs of validSwaps) {
+      if (vs.cut) {
+        const cn = normalizeCardNameWorker(vs.cut);
+        const cf = getFrontFaceKeyWorker(cn);
+        if (adjustedQtyByNorm.has(cn)) {
+          adjustedQtyByNorm.set(cn, Math.max(0, (adjustedQtyByNorm.get(cn) || 0) - 1));
+        }
+        if (cf && cf !== cn && adjustedQtyByNorm.has(cf)) {
+          adjustedQtyByNorm.set(cf, Math.max(0, (adjustedQtyByNorm.get(cf) || 0) - 1));
+        }
+        for (const existing of Array.from(adjustedExistingGcs)) {
+          const en = normalizeCardNameWorker(existing);
+          if (en === cn || getFrontFaceKeyWorker(en) === cf) adjustedExistingGcs.delete(existing);
+        }
+        if (adjustedAllDeckQtyByNorm.has(cn)) {
+          const rem = Math.max(0, (adjustedAllDeckQtyByNorm.get(cn) || 0) - 1);
+          if (rem === 0) adjustedAllDeckQtyByNorm.delete(cn);
+          else adjustedAllDeckQtyByNorm.set(cn, rem);
+        }
+        if (cf && cf !== cn && adjustedAllDeckQtyByNorm.has(cf)) {
+          const rem = Math.max(0, (adjustedAllDeckQtyByNorm.get(cf) || 0) - 1);
+          if (rem === 0) adjustedAllDeckQtyByNorm.delete(cf);
+          else adjustedAllDeckQtyByNorm.set(cf, rem);
+        }
+      }
+      if (vs.add) {
+        const an = normalizeCardNameWorker(vs.add);
+        const af = getFrontFaceKeyWorker(an);
+        if (SERVER_FALLBACK_GAME_CHANGERS.has(an) || SERVER_FALLBACK_GAME_CHANGERS.has(af)) {
+          adjustedExistingGcs.add(vs.add);
+        }
+      }
+    }
+    const repairCtx = {
+      ...ctx,
+      qtyByNorm: adjustedQtyByNorm,
+      allDeckQtyByNorm: adjustedAllDeckQtyByNorm,
+      existingGameChangers: Array.from(adjustedExistingGcs),
+    };
+    const repairedValidated = validateSwapsServerSide(
+      repairedRaw,
+      repairCtx,
+      repairLookup,
+      validSwaps.map((s) => s.add)
+    );
+    finalSwaps = [...validSwaps, ...repairedValidated.validSwaps];
+    repairedCount = repairedValidated.validSwaps.length;
+    verifiedOnServer = validSwaps.length === 0 && repairedValidated.validSwaps.length > 0;
+  }
 
   logWorkerEvent('info', 'ai_swap_repair_completed', {
     initialInvalid: invalidEntries.length,
     repairedCount,
-    finalValid: revalidated.validSwaps.length,
+    finalValid: finalSwaps.length,
   });
 
   return {
-    review: { ...reviewData, swaps: revalidated.validSwaps },
+    review: { ...reviewData, swaps: finalSwaps },
     repairedCount,
-    verifiedOnServer: mergedLookup.ok && revalidated.validSwaps.length > 0,
+    verifiedOnServer,
   };
 }
 
-async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) {
+async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal, onTokensSpent) {
   const ctx = sanitizeDeckReviewContext(payload);
   const isDeep = ctx.analysisMode === 'deep';
   const isStreamingClient = typeof onStage === 'function';
@@ -3086,6 +3480,12 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
   let retrievedCandidates = [];
   let plannerQueries = [];
   let spentUpstreamTokens = false;
+  const markTokensSpent = () => {
+    if (!spentUpstreamTokens) {
+      spentUpstreamTokens = true;
+      onTokensSpent?.();
+    }
+  };
 
   if (isDeep) {
     // STAGE 1: Planner (Diagnose + generate targeted Scryfall synergy queries & lookup cards)
@@ -3104,11 +3504,12 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
         perAttemptTimeoutMs: 16000,
         fallbackTimeoutMs: 14000,
         signal,
+        onTokensSpent: markTokensSpent,
       }
     );
 
-    if (planRes.ok) {
-      spentUpstreamTokens = true;
+    if (planRes.ok || planRes.spentUpstreamTokens) {
+      markTokensSpent();
     }
 
     if (signal?.aborted) {
@@ -3124,9 +3525,10 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
       const isColorlessCmd = ctx.isSingleton && ctx.hasCommander && ctx.colorIdentity.length === 0;
       const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
       const allowedColors = new Set(ctx.colorIdentity);
-      const enforceDeckColors = Boolean(
+      const enforceColorIdentity = Boolean(
         ctx.isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0)
       );
+      const enforceConstructedColors = Boolean(!ctx.isSingleton && ctx.colorIdentity.length > 0);
 
       onStage?.(
         'retrieving',
@@ -3138,21 +3540,27 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
         if (!c || !c.name) return;
         const norm = normalizeCardNameWorker(c.name);
         const front = getFrontFaceKeyWorker(norm, c.layout);
-        const isRestricted = Boolean(sfFmt && c.legalities?.[sfFmt] === 'restricted');
+        const st = sfFmt ? c.legalities?.[sfFmt] : '';
+        // Enforce format legality for both search queries and lookupCardNames (Pauper Commander 'restricted' is commander-only!)
+        if (sfFmt && c.legalities) {
+          if (st === 'banned' || st === 'not_legal') return;
+          if (ctx.format === 'Pauper Commander' && st === 'restricted') return;
+        }
+        const isRestricted = Boolean(st === 'restricted');
         const maxAllowed = isRestricted
           ? 1
           : getWorkerMaxCopies(norm, front, ctx.isSingleton ? 1 : 4, c.oracleText);
         const inDeck = Math.max(ctx.allDeckQtyByNorm.get(norm) || 0, ctx.allDeckQtyByNorm.get(front) || 0);
         if (Number.isFinite(maxAllowed) && inDeck >= maxAllowed) return;
-        // Enforce format legality for both search queries and lookupCardNames
-        if (sfFmt && c.legalities) {
-          const st = c.legalities[sfFmt];
-          if (st === 'banned' || st === 'not_legal') return;
-        }
-        // Enforce color identity
-        if (enforceDeckColors) {
+        // Enforce color identity (Commander-family) or casting colors (Constructed)
+        if (enforceColorIdentity) {
           const ci = Array.isArray(c.colorIdentity) ? c.colorIdentity : [];
-          if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !allowedColors.has(col))) {
+          if (ci.some((col) => ALLOWED_COLORS.has(col) && !allowedColors.has(col))) {
+            return;
+          }
+        } else if (enforceConstructedColors) {
+          const castCols = extractCastingColorsWorker(c);
+          if (castCols.some((col) => ALLOWED_COLORS.has(col) && !allowedColors.has(col))) {
             return;
           }
         }
@@ -3237,8 +3645,13 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
         : AI_PER_ATTEMPT_TIMEOUT_MS,
       streamUpstream: isStreamingClient && String(env?.ENABLE_UPSTREAM_GEMINI_SSE || '').toLowerCase() === 'true',
       signal,
+      onTokensSpent: markTokensSpent,
     }
   );
+
+  if (synthRes.ok || synthRes.spentUpstreamTokens) {
+    markTokensSpent();
+  }
 
   if (!synthRes.ok) {
     return { ...synthRes, spentUpstreamTokens };
@@ -3788,17 +4201,22 @@ function isOriginAllowed(origin, requestUrl, env, method, request) {
   return extra.includes(origin);
 }
 
+const BASE_SECURITY_HEADERS = {
+  'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
 function buildCorsHeaders(origin) {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, X-Firebase-AppCheck',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
-    'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
-    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    ...BASE_SECURITY_HEADERS,
   };
   if (origin) {
     headers['Access-Control-Allow-Origin'] = origin;
@@ -3810,20 +4228,13 @@ function jsonResponse(body, status, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
+      ...BASE_SECURITY_HEADERS,
+      'Cache-Control': 'no-store',
       'Content-Type': 'application/json; charset=utf-8',
-      'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
       ...headers,
     },
   });
 }
-
-const BASE_SECURITY_HEADERS = {
-  'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
-  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'strict-origin-when-cross-origin',
-};
 
 function applyBaselineSecurityHeaders(response) {
   const headers = new Headers(response.headers);
@@ -4020,10 +4431,18 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
     }
   };
 
-  const onReqAbort = () => {
+  const onDisconnect = () => {
+    if (closed && streamAbort.signal.aborted) return;
     stopKeepalive();
     closed = true;
     streamAbort.abort();
+  };
+
+  // Detect client disconnects immediately when downstream cancels readable stream
+  writer.closed.catch(onDisconnect);
+
+  const onReqAbort = () => {
+    onDisconnect();
     void writer.abort().catch(() => {});
   };
   if (requestSignal) {
@@ -4036,23 +4455,21 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
   }
 
   let writeChain = Promise.resolve();
-  let writeInFlight = false;
+  let pendingWrites = 0;
   const enqueueBytes = (bytes, isKeepalive = false) => {
     if (closed || streamAbort.signal.aborted) return;
-    if (isKeepalive && writeInFlight) return; // Avoid stacking keepalives behind backpressure
-    writeInFlight = true;
+    if (isKeepalive && pendingWrites > 0) return; // Avoid stacking keepalives behind backpressure
+    pendingWrites += 1;
     writeChain = writeChain
       .then(() => {
         if (closed || streamAbort.signal.aborted) return;
         return writer.write(bytes);
       })
       .catch(() => {
-        stopKeepalive();
-        closed = true;
-        streamAbort.abort();
+        onDisconnect();
       })
       .finally(() => {
-        writeInFlight = false;
+        pendingWrites = Math.max(0, pendingWrites - 1);
       });
   };
 
@@ -4248,17 +4665,14 @@ export default {
       if (
         url.pathname === '/sitemap.xml' ||
         url.pathname === '/sitemap_index.xml' ||
-        /^\/sitemap-[a-z0-9_-]+\.xml$/i.test(url.pathname)
+        /^\/sitemap-[^/]+\.xml$/i.test(url.pathname)
       ) {
         return new Response('Gone', {
           status: 410,
           headers: {
+            ...BASE_SECURITY_HEADERS,
             'Content-Type': 'text/plain; charset=utf-8',
-            'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
-            'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
-            'X-Frame-Options': 'DENY',
             'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
           },
         });
       }
@@ -4435,8 +4849,9 @@ export default {
             aiHeaders,
             async (sendEvent, streamSignal) => {
               let refunded = false;
+              let spentUpstreamTokens = false;
               const refundOnce = async () => {
-                if (refunded) return;
+                if (refunded || spentUpstreamTokens) return;
                 refunded = true;
                 await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
               };
@@ -4458,6 +4873,9 @@ export default {
                     perAttemptTimeoutMs: spec.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
                     fallbackTimeoutMs: spec.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS,
                     streamUpstream: useUpstreamSse,
+                    onTokensSpent: () => {
+                      spentUpstreamTokens = true;
+                    },
                     onPhase: (phase) => {
                       if (phase === 'thinking') {
                         sendEvent('stage', {
@@ -4490,9 +4908,10 @@ export default {
                     signal: streamSignal,
                   }
                 );
+                if (result.spentUpstreamTokens) spentUpstreamTokens = true;
                 if (streamSignal?.aborted) return;
                 if (!result.ok) {
-                  if (result.status >= 500 || result.status === 429) {
+                  if (isRefundableAiFailure(result)) {
                     await refundOnce();
                   }
                   sendEvent('error', {
@@ -4510,7 +4929,9 @@ export default {
                 }
                 sendEvent('done', { ok: true, model: result.model, result: result.data });
               } catch (err) {
-                await refundOnce();
+                if (!spentUpstreamTokens && !streamSignal?.aborted) {
+                  await refundOnce();
+                }
                 throw err;
               }
             },
@@ -4519,6 +4940,7 @@ export default {
           );
         }
 
+        let wizardSpentTokens = false;
         try {
           const result = await callGeminiStructured(
             gate.apiKey,
@@ -4533,11 +4955,15 @@ export default {
               perAttemptTimeoutMs: spec.syncPerAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
               fallbackTimeoutMs: spec.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS,
               signal: request.signal,
+              onTokensSpent: () => {
+                wizardSpentTokens = true;
+              },
             }
           );
+          if (result.spentUpstreamTokens) wizardSpentTokens = true;
 
           if (!result.ok) {
-            if (result.status >= 500 || result.status === 429) {
+            if (isRefundableAiFailure(result)) {
               await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
@@ -4558,7 +4984,9 @@ export default {
 
           return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, aiHeaders);
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          if (!wizardSpentTokens && !request.signal?.aborted) {
+            await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          }
           logWorkerEvent('error', 'ai_wizard_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4620,8 +5048,9 @@ export default {
             aiHeaders,
             async (sendEvent, streamSignal) => {
               let refunded = false;
+              let spentUpstreamTokens = false;
               const refundOnce = async () => {
-                if (refunded) return;
+                if (refunded || spentUpstreamTokens) return;
                 refunded = true;
                 await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
               };
@@ -4633,11 +5062,15 @@ export default {
                   (stage, message, detail) => {
                     sendEvent('stage', { stage, message, detail });
                   },
-                  streamSignal
+                  streamSignal,
+                  () => {
+                    spentUpstreamTokens = true;
+                  }
                 );
+                if (result.spentUpstreamTokens) spentUpstreamTokens = true;
                 if (streamSignal?.aborted) return;
                 if (!result.ok) {
-                  if (!result.spentUpstreamTokens && (result.status >= 500 || result.status === 429)) {
+                  if (isRefundableAiFailure(result)) {
                     await refundOnce();
                   }
                   sendEvent('error', {
@@ -4660,7 +5093,9 @@ export default {
                   meta: result.meta,
                 });
               } catch (err) {
-                await refundOnce();
+                if (!spentUpstreamTokens && !streamSignal?.aborted) {
+                  await refundOnce();
+                }
                 throw err;
               }
             },
@@ -4669,11 +5104,22 @@ export default {
           );
         }
 
+        let reviewSpentTokens = false;
         try {
-          const result = await executeDeckReviewPipeline(gate.apiKey, env, payload, undefined, request.signal);
+          const result = await executeDeckReviewPipeline(
+            gate.apiKey,
+            env,
+            payload,
+            undefined,
+            request.signal,
+            () => {
+              reviewSpentTokens = true;
+            }
+          );
+          if (result.spentUpstreamTokens) reviewSpentTokens = true;
 
           if (!result.ok) {
-            if (!result.spentUpstreamTokens && (result.status >= 500 || result.status === 429)) {
+            if (isRefundableAiFailure(result)) {
               await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
@@ -4698,7 +5144,9 @@ export default {
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          if (!reviewSpentTokens && !request.signal?.aborted) {
+            await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          }
           logWorkerEvent('error', 'ai_review_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4750,6 +5198,7 @@ export default {
         const consumedSlot = quota.slot;
         const dailyBucketKey = `ai:day:${gate.authRes.uid}`;
 
+        let rerollSpentTokens = false;
         try {
           const spec = buildSwapRerollRequest(payload);
           const result = await callGeminiStructured(
@@ -4758,10 +5207,21 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', maxOutputTokens: 3072, overallBudgetMs: 38000, perAttemptTimeoutMs: 14000, fallbackTimeoutMs: 14000, signal: request.signal }
+            {
+              thinkingLevel: 'medium',
+              maxOutputTokens: 3072,
+              overallBudgetMs: 38000,
+              perAttemptTimeoutMs: 14000,
+              fallbackTimeoutMs: 14000,
+              signal: request.signal,
+              onTokensSpent: () => {
+                rerollSpentTokens = true;
+              },
+            }
           );
+          if (result.spentUpstreamTokens) rerollSpentTokens = true;
           if (!result.ok) {
-            if (result.status >= 500 || result.status === 429) {
+            if (isRefundableAiFailure(result)) {
               await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
@@ -4782,6 +5242,7 @@ export default {
 
           let finalSwap = null;
           let finalNote = result.data?.note || '';
+          let verifiedOnServer = false;
           const candidateSwap = result.data?.swap;
           if (candidateSwap?.add) {
             const scLookup = await resolveScryfallBatchWorker([candidateSwap.add], request.signal);
@@ -4793,6 +5254,7 @@ export default {
             );
             if (check.validSwaps.length > 0) {
               finalSwap = check.validSwaps[0];
+              verifiedOnServer = Boolean(scLookup.ok);
             } else {
               const failReasons = check.invalidEntries[0]?.reasons || ['Swap fuori vincolo'];
               const retryExclude = Array.from(
@@ -4813,7 +5275,17 @@ export default {
                 `${spec.systemInstruction}\nATTENZIONE: il tentativo precedente è stato scartato (vedi campo JSON "previousInvalidAttempt.errors"). Scegli una carta diversa e 100% legale nel rispetto di tutti i vincoli.`,
                 repairUserPrompt,
                 spec.schema,
-                { thinkingLevel: 'medium', maxOutputTokens: 3072, overallBudgetMs: 22000, perAttemptTimeoutMs: 12000, fallbackTimeoutMs: 12000, signal: request.signal }
+                {
+                  thinkingLevel: 'medium',
+                  maxOutputTokens: 3072,
+                  overallBudgetMs: 22000,
+                  perAttemptTimeoutMs: 12000,
+                  fallbackTimeoutMs: 12000,
+                  signal: request.signal,
+                  onTokensSpent: () => {
+                    rerollSpentTokens = true;
+                  },
+                }
               );
               const repairedSwap = repairRes.ok ? repairRes.data?.swap : null;
               if (repairedSwap?.add) {
@@ -4828,6 +5300,7 @@ export default {
                   if (recheck.validSwaps.length > 0) {
                     finalSwap = recheck.validSwaps[0];
                     finalNote = repairRes.data?.note || finalNote;
+                    verifiedOnServer = true;
                   } else {
                     finalNote =
                       recheck.invalidEntries[0]?.reasons?.join(' · ') ||
@@ -4844,12 +5317,14 @@ export default {
           }
 
           return jsonResponse(
-            { ok: true, model: result.model, swap: finalSwap, note: finalNote },
+            { ok: true, model: result.model, swap: finalSwap, note: finalNote, verifiedOnServer },
             200,
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          if (!rerollSpentTokens && !request.signal?.aborted) {
+            await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          }
           logWorkerEvent('error', 'ai_swap_reroll_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4888,6 +5363,7 @@ export default {
         const consumedSlot = quota.slot;
         const dailyBucketKey = `ai:day:${gate.authRes.uid}`;
 
+        let followupSpentTokens = false;
         try {
           const result = await callGeminiStructured(
             gate.apiKey,
@@ -4895,10 +5371,21 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', maxOutputTokens: 4096, overallBudgetMs: 42000, perAttemptTimeoutMs: 16000, fallbackTimeoutMs: 14000, signal: request.signal }
+            {
+              thinkingLevel: 'medium',
+              maxOutputTokens: 4096,
+              overallBudgetMs: 42000,
+              perAttemptTimeoutMs: 16000,
+              fallbackTimeoutMs: 14000,
+              signal: request.signal,
+              onTokensSpent: () => {
+                followupSpentTokens = true;
+              },
+            }
           );
+          if (result.spentUpstreamTokens) followupSpentTokens = true;
           if (!result.ok) {
-            if (result.status >= 500 || result.status === 429) {
+            if (isRefundableAiFailure(result)) {
               await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
@@ -4930,7 +5417,9 @@ export default {
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          if (!followupSpentTokens && !request.signal?.aborted) {
+            await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+          }
           logWorkerEvent('error', 'ai_followup_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4956,7 +5445,7 @@ export default {
           const offset = Math.min(5000, Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10) || 0));
           const upstreamUrl = `https://backend.commanderspellbook.com/variants/?limit=${limit}&offset=${offset}&ordering=-popularity&q=legal%3Acommander`;
           const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
-          const cacheKey = edgeCache ? new Request(`https://arcane-vault.edge-cache/spellbook/variants?limit=${limit}&offset=${offset}`) : null;
+          const cacheKey = edgeCache ? new Request(`${url.origin}/__cache/spellbook/variants?limit=${limit}&offset=${offset}`) : null;
           if (edgeCache && cacheKey) {
             const cached = await edgeCache.match(cacheKey).catch(() => null);
             if (cached) {
@@ -4996,6 +5485,7 @@ export default {
             const cacheableClone = response.clone();
             const cacheableHeaders = new Headers(cacheableClone.headers);
             cacheableHeaders.delete('Access-Control-Allow-Origin');
+            cacheableHeaders.delete('Vary');
             const sanitizedToCache = new Response(cacheableClone.body, {
               status: cacheableClone.status,
               headers: cacheableHeaders,

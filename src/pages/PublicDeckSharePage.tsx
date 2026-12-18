@@ -42,7 +42,9 @@ export const PublicDeckSharePage: React.FC = () => {
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const previewPanelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(Boolean(previewCard), previewPanelRef);
+  useModalFocusTrap(Boolean(previewCard), previewPanelRef, {
+    onEscape: () => setPreviewCard(null),
+  });
 
   useEffect(() => {
     let alive = true;
@@ -56,15 +58,6 @@ export const PublicDeckSharePage: React.FC = () => {
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    if (!previewCard) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPreviewCard(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [previewCard]);
 
   useEffect(() => {
     setPreviewCard(null);
@@ -431,6 +424,7 @@ export const PublicDeckSharePage: React.FC = () => {
                 </button>
               </div>
               <img
+                key={`${previewCard.id || previewCard.name}-${previewFlipped}`}
                 src={previewFlipped && backUrl ? backUrl : getCardImageUrl(previewCard)}
                 alt={previewCard.name}
                 referrerPolicy="no-referrer"
