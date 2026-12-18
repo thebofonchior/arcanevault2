@@ -41,6 +41,8 @@ import { CardAddModal } from './CardAddModal';
 import { GlobalKpiBar } from './GlobalKpiBar';
 import { LegalFooter } from './LegalFooter';
 import { NicknameModal } from './NicknameModal';
+import { attemptSafeChunkReload, isChunkLoadError } from '../lib/chunkRecovery';
+import { broadcastSessionEvent } from '../lib/sessionCleanup';
 
 const CardmarketDealsModal = lazy(() =>
   import('./CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
@@ -51,21 +53,28 @@ const PrivacyAccountModal = lazy(() =>
 
 class RouteErrorBoundary extends React.Component<
   { routeKey: string; children: React.ReactNode },
-  { hasError: boolean; message: string }
+  { hasError: boolean; message: string; isChunkError: boolean }
 > {
   constructor(props: { routeKey: string; children: React.ReactNode }) {
     super(props);
-    this.state = { hasError: false, message: '' };
+    this.state = { hasError: false, message: '', isChunkError: false };
   }
   static getDerivedStateFromError(error: Error) {
-    return { hasError: true, message: error?.message || 'Errore imprevisto nella sezione.' };
+    return {
+      hasError: true,
+      message: error?.message || 'Errore imprevisto nella sezione.',
+      isChunkError: isChunkLoadError(error),
+    };
   }
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('[ArcaneVault RouteErrorBoundary]', this.props.routeKey, error, info.componentStack);
+    if (isChunkLoadError(error)) {
+      attemptSafeChunkReload();
+    }
   }
   componentDidUpdate(prevProps: { routeKey: string }) {
     if (prevProps.routeKey !== this.props.routeKey && this.state.hasError) {
-      this.setState({ hasError: false, message: '' });
+      this.setState({ hasError: false, message: '', isChunkError: false });
     }
   }
   render() {
@@ -74,22 +83,40 @@ class RouteErrorBoundary extends React.Component<
         <div className="vault-panel rounded-2xl p-6 my-4 text-center space-y-3 border border-rose-500/35">
           <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" aria-hidden="true" />
           <h2 className="font-display text-lg font-bold text-white">
-            Errore nel caricamento di questa sezione
+            {this.state.isChunkError
+              ? 'Nuova versione disponibile'
+              : 'Errore nel caricamento di questa sezione'}
           </h2>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            {this.state.message} Puoi riprovare o navigare in un&apos;altra sezione dal menu in alto.
+            {this.state.isChunkError
+              ? 'È stato pubblicato un aggiornamento dell’app. Ricarica la pagina per caricare i file aggiornati.'
+              : 'Si è verificato un errore durante il caricamento di questa sezione. Puoi ricaricare la pagina o navigare dal menu in alto.'}
           </p>
-          <div className="flex items-center justify-center gap-2 pt-1">
+          {import.meta.env.DEV && this.state.message && (
+            <pre className="text-[10px] text-rose-300/90 bg-slate-950/70 border border-rose-500/20 rounded-xl p-2.5 text-left overflow-x-auto max-w-md mx-auto max-h-28">
+              {this.state.message}
+            </pre>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <button
               type="button"
-              onClick={() => this.setState({ hasError: false, message: '' })}
+              onClick={() => window.location.reload()}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
             >
-              Riprova sezione
+              Ricarica pagina
             </button>
+            {!this.state.isChunkError && (
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '', isChunkError: false })}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Riprova sezione
+              </button>
+            )}
             <Link
               to="/"
-              onClick={() => this.setState({ hasError: false, message: '' })}
+              onClick={() => this.setState({ hasError: false, message: '', isChunkError: false })}
               className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold"
             >
               Torna alla Home
@@ -117,6 +144,7 @@ export const Layout: React.FC = () => {
   const location = useLocation();
   const user = useVaultStore((s) => s.user);
   const emailVerified = useVaultStore((s) => s.emailVerified);
+  const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
   const isDemo = useVaultStore((s) => s.isDemo);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const meta = useVaultStore((s) => s.meta);
@@ -323,11 +351,11 @@ export const Layout: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
-    if (isDemo || !user) {
+    if (isDemo || !user || !emailVerified) {
       setIsAdmin(false);
       return;
     }
-    checkIsAdminUser(user)
+    checkIsAdminUser(user, authRefreshNonce > 0)
       .then((ok) => {
         if (alive) setIsAdmin(ok);
       })
@@ -337,7 +365,7 @@ export const Layout: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, [isDemo, user]);
+  }, [isDemo, user, emailVerified, authRefreshNonce]);
 
   const unverifiedEmail = !isDemo && Boolean(user) && !emailVerified;
 
@@ -376,7 +404,6 @@ export const Layout: React.FC = () => {
           ]);
         }
         try {
-          const { broadcastSessionEvent } = await import('../lib/sessionCleanup');
           broadcastSessionEvent('signed-out', uid);
         } catch {
           // non-fatal

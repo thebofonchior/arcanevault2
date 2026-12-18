@@ -115,6 +115,13 @@ export function useModalFocusTrap(
       if (!root) return;
       const target = e.target as Node | null;
       if (target && !root.contains(target)) {
+        // Never steal focus from native top-layer overlays (e.g. <dialog open> or [popover] toasts/menus)
+        if (
+          target instanceof Element &&
+          (target.closest('dialog[open]') || target.closest('[popover]'))
+        ) {
+          return;
+        }
         const items = getFocusable();
         if (items.length > 0) {
           items[0].focus();

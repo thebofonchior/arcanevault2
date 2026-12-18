@@ -39,6 +39,7 @@ import {
 } from '../lib/activityTracker';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { sanitizeDomainHttpsUrl } from '../lib/mtgUtils';
+import { useDeviceMode } from '../lib/useDeviceMode';
 import type {
   ActivityCategory,
   ActivityLogRecord,
@@ -169,6 +170,59 @@ function formatDateTimeShort(ts: number): string {
   }
 }
 
+// Lightweight shared 5s visibility-aware ticker so ONLY timestamp leaf nodes re-render every 5s
+const clockListeners = new Set<() => void>();
+let clockTimer: number | null = null;
+let clockVisBound = false;
+
+function notifyClockListeners(): void {
+  for (const fn of clockListeners) fn();
+}
+
+function handleClockVisibility(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    notifyClockListeners();
+  }
+}
+
+function subscribeLiveClock(fn: () => void): () => void {
+  clockListeners.add(fn);
+  if (typeof window !== 'undefined' && clockTimer === null) {
+    clockTimer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        notifyClockListeners();
+      }
+    }, 5000);
+    if (!clockVisBound && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleClockVisibility);
+      clockVisBound = true;
+    }
+  }
+  return () => {
+    clockListeners.delete(fn);
+    if (clockListeners.size === 0 && clockTimer !== null) {
+      window.clearInterval(clockTimer);
+      clockTimer = null;
+      if (clockVisBound && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleClockVisibility);
+        clockVisBound = false;
+      }
+    }
+  };
+}
+
+const LiveRelativeTime: React.FC<{ ts: number }> = React.memo(({ ts }) => {
+  const [, setTick] = useState(0);
+  useEffect(() => subscribeLiveClock(() => setTick((n) => n + 1)), []);
+  return <>{formatRelativeTimeIt(ts, Date.now())}</>;
+});
+
+const LiveSessionDuration: React.FC<{ startedAt: number }> = React.memo(({ startedAt }) => {
+  const [, setTick] = useState(0);
+  useEffect(() => subscribeLiveClock(() => setTick((n) => n + 1)), []);
+  return <>{formatSessionDuration(startedAt, Date.now())}</>;
+});
+
 export const AdminMonitorPage: React.FC = () => {
   const user = useVaultStore((s) => s.user);
   const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
@@ -223,8 +277,9 @@ export const AdminMonitorPage: React.FC = () => {
   const [clearModalMode, setClearModalMode] = useState<'old' | 'all' | null>(null);
   const [clearing, setClearing] = useState(false);
   const [brokenAvatarUids, setBrokenAvatarUids] = useState<Set<string>>(() => new Set());
+  const { isPhone } = useDeviceMode();
 
-  // Tick every 5s only while authorized and tab is visible so relative times stay fresh without waking background tabs
+  // Coarse 30s tick for presence status/KPI rollups; per-item relative timestamps tick in isolated leaf spans every 5s
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!authorized) return;
@@ -232,7 +287,7 @@ export const AdminMonitorPage: React.FC = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         setNowMs(Date.now());
       }
-    }, 5000);
+    }, 30_000);
     const onVis = () => {
       if (document.visibilityState === 'visible') setNowMs(Date.now());
     };
@@ -852,7 +907,7 @@ export const AdminMonitorPage: React.FC = () => {
                             <span className="text-slate-200">{u.lastAction}</span>
                             {Boolean(u.lastActionAt) && (
                               <span className="text-slate-500 ml-1.5">
-                                ({formatRelativeTimeIt(u.lastActionAt!, nowMs)})
+                                (<LiveRelativeTime ts={u.lastActionAt!} />)
                               </span>
                             )}
                           </div>
@@ -878,7 +933,7 @@ export const AdminMonitorPage: React.FC = () => {
                             title={`Dispositivo ${u.deviceType} (${u.viewport})`}
                           >
                             <DeviceIcon type={u.deviceType} className="w-3 h-3" />
-                            <span>{formatSessionDuration(u.sessionStartedAt, nowMs)}</span>
+                            <span><LiveSessionDuration startedAt={u.sessionStartedAt} /></span>
                           </span>
                           <button
                             type="button"
@@ -938,7 +993,7 @@ export const AdminMonitorPage: React.FC = () => {
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-[11px] text-slate-400">
-                            {formatRelativeTimeIt(u.lastSeenAt, nowMs)}
+                            <LiveRelativeTime ts={u.lastSeenAt} />
                           </span>
                           <button
                             type="button"
@@ -1034,7 +1089,7 @@ export const AdminMonitorPage: React.FC = () => {
                           className="text-[10px] text-slate-500 shrink-0 tabular-nums"
                           title={formatDateTimeShort(log.timestamp)}
                         >
-                          {formatClockTime(log.timestamp)} · {formatRelativeTimeIt(log.timestamp, nowMs)}
+                          {formatClockTime(log.timestamp)} · <LiveRelativeTime ts={log.timestamp} />
                         </span>
                       </div>
 
@@ -1088,8 +1143,9 @@ export const AdminMonitorPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Phone Stacked Cards (< 768px only) */}
-          <div className="hidden phone:block divide-y divide-slate-800/70">
+          {/* Render EITHER Phone Stacked Cards (< 768px) OR Desktop Table to avoid duplicate DOM trees */}
+          {isPhone ? (
+          <div className="divide-y divide-slate-800/70">
             {filteredUsers.length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-400">
                 Nessun utente trovato con i filtri attuali.
@@ -1114,7 +1170,7 @@ export const AdminMonitorPage: React.FC = () => {
                     <div className="text-[11px] text-slate-300 truncate">
                       {u.lastAction}
                       {Boolean(u.lastActionAt) && (
-                        <span className="text-slate-500"> · {formatRelativeTimeIt(u.lastActionAt!, nowMs)}</span>
+                        <span className="text-slate-500"> · <LiveRelativeTime ts={u.lastActionAt!} /></span>
                       )}
                     </div>
                   )}
@@ -1125,7 +1181,7 @@ export const AdminMonitorPage: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <span className="inline-flex items-center gap-1 text-[10px]">
                         <DeviceIcon type={u.deviceType} className="w-3 h-3" />
-                        {formatRelativeTimeIt(u.lastSeenAt, nowMs)}
+                        <LiveRelativeTime ts={u.lastSeenAt} />
                       </span>
                       <button
                         type="button"
@@ -1143,24 +1199,24 @@ export const AdminMonitorPage: React.FC = () => {
               ))
             )}
           </div>
-
+          ) : (
           <div
             tabIndex={0}
             role="region"
             aria-label="Elenco completo utenti"
-            className="overflow-x-auto av-table-scroll phone:hidden"
+            className="overflow-x-auto av-table-scroll"
           >
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-[11px] text-slate-400 uppercase tracking-wider">
-                  <th className="py-2.5 px-4 font-semibold whitespace-nowrap av-sticky-col">Utente</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Stato</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Posizione Attuale / Ultima</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Ultima Azione</th>
-                  <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Vault</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Dispositivo</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Ultimo Segnale</th>
-                  <th className="py-2.5 px-4 font-semibold text-right whitespace-nowrap">Azioni</th>
+                  <th scope="col" className="py-2.5 px-4 font-semibold whitespace-nowrap av-sticky-col">Utente</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Stato</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Posizione Attuale / Ultima</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Ultima Azione</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Vault</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Dispositivo</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Ultimo Segnale</th>
+                  <th scope="col" className="py-2.5 px-4 font-semibold text-right whitespace-nowrap">Azioni</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -1190,7 +1246,7 @@ export const AdminMonitorPage: React.FC = () => {
                         <div className="text-slate-200 truncate">{u.lastAction || '—'}</div>
                         {Boolean(u.lastActionAt) && (
                           <div className="text-[10px] text-slate-500">
-                            {formatRelativeTimeIt(u.lastActionAt!, nowMs)}
+                            <LiveRelativeTime ts={u.lastActionAt!} />
                           </div>
                         )}
                       </td>
@@ -1204,7 +1260,7 @@ export const AdminMonitorPage: React.FC = () => {
                         </span>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap text-[11px] text-slate-400">
-                        <div>{formatRelativeTimeIt(u.lastSeenAt, nowMs)}</div>
+                        <div><LiveRelativeTime ts={u.lastSeenAt} /></div>
                         <div className="text-[10px] text-slate-500">
                           {formatDateTimeShort(u.lastSeenAt)}
                         </div>
@@ -1227,6 +1283,7 @@ export const AdminMonitorPage: React.FC = () => {
               </tbody>
             </table>
           </div>
+          )}
         </section>
       )}
 
@@ -1285,8 +1342,9 @@ export const AdminMonitorPage: React.FC = () => {
             </button>
           </div>
 
-          {/* Phone Stacked Activity Cards (< 768px only) */}
-          <div className="hidden phone:block divide-y divide-slate-800/70">
+          {/* Render EITHER Phone Stacked Activity Cards (< 768px) OR Desktop Table to avoid duplicate DOM trees */}
+          {isPhone ? (
+          <div className="divide-y divide-slate-800/70">
             {filteredLogs.length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-400">Nessun evento trovato.</div>
             ) : (
@@ -1325,22 +1383,22 @@ export const AdminMonitorPage: React.FC = () => {
               })
             )}
           </div>
-
+          ) : (
           <div
             tabIndex={0}
             role="region"
             aria-label="Storico eventi attività"
-            className="overflow-x-auto av-table-scroll phone:hidden"
+            className="overflow-x-auto av-table-scroll"
           >
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-[11px] text-slate-400 uppercase tracking-wider">
-                  <th className="py-2.5 px-4 font-semibold whitespace-nowrap av-sticky-col">Orario</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Utente</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Categoria</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Azione</th>
-                  <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Dettaglio</th>
-                  <th className="py-2.5 px-4 font-semibold whitespace-nowrap">Percorso</th>
+                  <th scope="col" className="py-2.5 px-4 font-semibold whitespace-nowrap av-sticky-col">Orario</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Utente</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Categoria</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Azione</th>
+                  <th scope="col" className="py-2.5 px-3 font-semibold whitespace-nowrap">Dettaglio</th>
+                  <th scope="col" className="py-2.5 px-4 font-semibold whitespace-nowrap">Percorso</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -1398,6 +1456,7 @@ export const AdminMonitorPage: React.FC = () => {
               </tbody>
             </table>
           </div>
+          )}
         </section>
       )}
 

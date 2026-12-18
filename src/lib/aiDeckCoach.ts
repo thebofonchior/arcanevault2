@@ -1,5 +1,5 @@
 import type { CardRecord, DeckCard, DeckRecord, PriceSettings } from '../types/mtg';
-import { getCurrentAuthToken } from './firebase';
+import { getAppCheckTokenBestEffort, getCurrentAuthToken } from './firebase';
 import {
   FORMAT_RULES,
   computeDeckPlayabilityReport,
@@ -26,6 +26,7 @@ import {
 import {
   createTimeoutSignal,
   generateId,
+  getFrontFaceLookupKey,
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
@@ -1192,18 +1193,16 @@ export async function verifySwapsWithScryfall(
   ]) {
     const norm = normalizeCardName(c.name);
     deckQtyByNorm.set(norm, (deckQtyByNorm.get(norm) || 0) + (c.qty || 1));
-    if (norm.includes('//')) {
-      const front = norm.split('//')[0].trim();
+    const front = getFrontFaceLookupKey(c.name, c.layout);
+    if (front && front !== norm) {
       deckQtyByNorm.set(front, (deckQtyByNorm.get(front) || 0) + (c.qty || 1));
     }
   }
   for (const c of deck.mainboard) {
     const norm = normalizeCardName(c.name);
     mainByNorm.set(norm, c);
-    if (norm.includes('//')) {
-      const front = norm.split('//')[0].trim();
-      if (!mainByNorm.has(front)) mainByNorm.set(front, c);
-    }
+    const front = getFrontFaceLookupKey(c.name, c.layout);
+    if (front && front !== norm && !mainByNorm.has(front)) mainByNorm.set(front, c);
   }
 
   const lockedSet = new Set<string>();
@@ -1211,10 +1210,8 @@ export async function verifySwapsWithScryfall(
     const n = normalizeCardName(name);
     if (!n) continue;
     lockedSet.add(n);
-    if (n.includes('//')) {
-      const f = n.split('//')[0].trim();
-      if (f) lockedSet.add(f);
-    }
+    const f = getFrontFaceLookupKey(name);
+    if (f && f !== n) lockedSet.add(f);
   }
   const activeComboCardMap = new Map<string, string>();
   const isBracketDowngrade =
@@ -1228,10 +1225,8 @@ export async function verifySwapsWithScryfall(
       for (const cc of combo.cards) {
         const cn = normalizeCardName(cc.name);
         activeComboCardMap.set(cn, partnerDesc);
-        if (cn.includes('//')) {
-          const cf = cn.split('//')[0].trim();
-          if (cf && !activeComboCardMap.has(cf)) activeComboCardMap.set(cf, partnerDesc);
-        }
+        const cf = getFrontFaceLookupKey(cc.name);
+        if (cf && cf !== cn && !activeComboCardMap.has(cf)) activeComboCardMap.set(cf, partnerDesc);
       }
     }
   }
@@ -1865,6 +1860,8 @@ export async function runAiDeckReview(
           Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
+        const appCheckToken = await getAppCheckTokenBestEffort();
+        if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
 
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(
           Math.max(15000, remainingMs),
@@ -2155,6 +2152,8 @@ export async function rerollSingleAiSwap(params: {
           Accept: 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
+        const appCheckToken = await getAppCheckTokenBestEffort();
+        if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(80000, params.options.signal);
         try {
           let res: Response | null = null;
@@ -2350,7 +2349,8 @@ export async function askAiDeckFollowup(params: {
         cleaned.map((c) => ({ name: c.name })),
         { strict: true }
       );
-      if (lookup.byName.size === 0) return cleaned;
+      // With strict: true, a genuine Scryfall network outage throws into catch;
+      // reaching here with 0 resolved cards means every AI suggestion was hallucinated -> drop them!
       return cleaned
         .map((c) => {
           const sc = findResolvedCard({ name: c.name }, lookup);
@@ -2382,6 +2382,8 @@ export async function askAiDeckFollowup(params: {
           Accept: 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
+        const appCheckToken = await getAppCheckTokenBestEffort();
+        if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(55000, params.options.signal);
         try {
           let res: Response | null = null;

@@ -36,6 +36,7 @@ const ENV_FIREBASE_PROJECT_ID = (import.meta.env.VITE_FIREBASE_PROJECT_ID || '')
 const ENV_FIREBASE_STORAGE_BUCKET = (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim();
 const ENV_FIREBASE_MESSAGING_SENDER_ID = (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim();
 const ENV_FIREBASE_APP_ID = (import.meta.env.VITE_FIREBASE_APP_ID || '').trim();
+const ENV_FIREBASE_RECAPTCHA_SITE_KEY = (import.meta.env.VITE_FIREBASE_RECAPTCHA_SITE_KEY || '').trim();
 
 /** True when all mandatory Firebase client variables are explicitly configured */
 export const IS_FIREBASE_CONFIGURED = Boolean(
@@ -87,62 +88,136 @@ function createFirestoreInstance(): Firestore {
 
 export let db: Firestore = createFirestoreInstance();
 
+let pendingCacheClearPromise: Promise<void> | null = null;
+let appCheckInitPromise: Promise<{ getToken: (forceRefresh?: boolean) => Promise<{ token: string }> } | null> | null = null;
+
+/**
+ * Optional opt-in Firebase App Check (ReCaptchaV3Provider) when VITE_FIREBASE_RECAPTCHA_SITE_KEY is configured.
+ * Dynamically imported so builds without a site key pay zero extra bundle bytes.
+ */
+export async function getAppCheckTokenBestEffort(forceRefresh = false): Promise<string | null> {
+  if (!IS_FIREBASE_CONFIGURED || !ENV_FIREBASE_RECAPTCHA_SITE_KEY || typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    if (!appCheckInitPromise) {
+      appCheckInitPromise = (async () => {
+        const mod = await import('firebase/app-check');
+        const ac = mod.initializeAppCheck(app, {
+          provider: new mod.ReCaptchaV3Provider(ENV_FIREBASE_RECAPTCHA_SITE_KEY),
+          isTokenAutoRefreshEnabled: true,
+        });
+        return {
+          getToken: (force = false) => mod.getToken(ac, force),
+        };
+      })().catch(() => null);
+    }
+    const handle = await appCheckInitPromise;
+    if (!handle) return null;
+    const res = await handle.getToken(forceRefresh);
+    return res?.token || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Terminates this tab's Firestore handle without touching IndexedDB so another tab executing
+ * GDPR deletion / logout can delete IndexedDB cleanly without hitting `onblocked`, then
+ * re-initializes a fresh Firestore handle for future logins in this tab.
+ */
+export async function terminateFirestoreForCrossTabCleanup(): Promise<void> {
+  if (pendingCacheClearPromise) {
+    await pendingCacheClearPromise;
+    return;
+  }
+  const prevDb = db;
+  try {
+    await terminate(prevDb);
+  } catch {
+    // ignore if already terminated or unsupported
+  }
+  // Brief yield so the deleting tab can finish deleteDatabase before this tab re-opens a fresh handle
+  await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  try {
+    db = createFirestoreInstance();
+  } catch {
+    // Non-fatal
+  }
+}
+
 /**
  * Scrubs local Firestore IndexedDB caches on logout, account switch, and GDPR Art. 17 deletion
  * by terminating the active Firestore handle first so `clearIndexedDbPersistence` / `deleteDatabase`
  * does not silently fail with `onblocked`, then re-initializing a clean Firestore instance.
+ * Serialized behind a mutex Promise so concurrent callers (e.g. fast account switch) wait cleanly.
  */
 export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
-  try {
-    const prevDb = db;
+  if (pendingCacheClearPromise) {
+    return pendingCacheClearPromise;
+  }
+  pendingCacheClearPromise = (async () => {
     try {
-      await terminate(prevDb);
-    } catch {
-      // ignore if already terminated or unsupported
-    }
-    try {
-      await clearIndexedDbPersistence(prevDb);
-    } catch {
-      // Fall back to direct IndexedDB deletion when multi-tab or unsupported
-      if (typeof indexedDB !== 'undefined') {
-        const idb = indexedDB as IDBFactory & {
-          databases?: () => Promise<Array<{ name?: string }>>;
-        };
-        const names = new Set<string>();
-        if (ENV_FIREBASE_PROJECT_ID) {
-          names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
-        }
-        if (typeof idb.databases === 'function') {
-          const list = await idb.databases().catch(() => []);
-          for (const entry of list) {
-            if (entry?.name && entry.name.startsWith('firestore/')) {
-              names.add(entry.name);
+      const prevDb = db;
+      try {
+        await terminate(prevDb);
+      } catch {
+        // ignore if already terminated or unsupported
+      }
+      try {
+        await clearIndexedDbPersistence(prevDb);
+      } catch {
+        // Fall back to direct IndexedDB deletion when multi-tab or unsupported
+        if (typeof indexedDB !== 'undefined') {
+          const idb = indexedDB as IDBFactory & {
+            databases?: () => Promise<Array<{ name?: string }>>;
+          };
+          const names = new Set<string>();
+          if (ENV_FIREBASE_PROJECT_ID) {
+            names.add(`firestore/[DEFAULT]/${ENV_FIREBASE_PROJECT_ID}/main`);
+          }
+          if (typeof idb.databases === 'function') {
+            const list = await idb.databases().catch(() => []);
+            for (const entry of list) {
+              if (entry?.name && entry.name.startsWith('firestore/')) {
+                names.add(entry.name);
+              }
             }
           }
+          await Promise.all(
+            Array.from(names).map(
+              (name) =>
+                new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    resolve();
+                  };
+                  try {
+                    const req = indexedDB.deleteDatabase(name);
+                    req.onsuccess = finish;
+                    req.onerror = finish;
+                    // Give secondary tabs a short window to terminate(db) before giving up on blocked
+                    req.onblocked = () => setTimeout(finish, 600);
+                  } catch {
+                    finish();
+                  }
+                })
+            )
+          );
         }
-        await Promise.all(
-          Array.from(names).map(
-            (name) =>
-              new Promise<void>((resolve) => {
-                try {
-                  const req = indexedDB.deleteDatabase(name);
-                  req.onsuccess = () => resolve();
-                  req.onerror = () => resolve();
-                  req.onblocked = () => resolve();
-                } catch {
-                  resolve();
-                }
-              })
-          )
-        );
+      } finally {
+        // Re-initialize live ES module binding so subsequent logins in the same tab work cleanly
+        db = createFirestoreInstance();
       }
+    } catch {
+      // Non-fatal
     } finally {
-      // Re-initialize live ES module binding so subsequent logins in the same tab work cleanly
-      db = createFirestoreInstance();
+      pendingCacheClearPromise = null;
     }
-  } catch {
-    // Non-fatal
-  }
+  })();
+  return pendingCacheClearPromise;
 }
 
 /**

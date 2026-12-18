@@ -4,6 +4,7 @@ import type { DeckRecord } from '../types/mtg';
 import {
   evaluateCommanderBracket,
   fetchOfficialGameChangers,
+  isPermanentFastManaGameChanger,
 } from '../lib/analytics';
 import {
   findDeckCombosSpellbook,
@@ -24,11 +25,11 @@ interface DeckBracketTabProps {
 }
 
 const BRACKET_SCALE: Array<{ b: 1 | 2 | 3 | 4 | 5; name: string; pace: string; color: string; rules: string }> = [
-  { b: 1, name: 'Exhibition', pace: '9+ turni', color: '#38bdf8', rules: '0 Game Changers, 0 MLD, 0 Combo 2 carte, tematico' },
-  { b: 2, name: 'Core', pace: '8+ turni', color: '#4ade80', rules: '0 Game Changers, 0 MLD, 0 Combo 2 carte, livello Precon' },
-  { b: 3, name: 'Upgraded', pace: '6–8 turni', color: '#fbbf24', rules: 'Max 3 Game Changers, 0 MLD, solo combo late-game' },
-  { b: 4, name: 'Optimized', pace: '4–6 turni', color: '#f97316', rules: 'Nessun limite a Game Changers, MLD, Turni Extra o Combo' },
-  { b: 5, name: 'cEDH', pace: '2–4 turni', color: '#f43f5e', rules: 'Ottimizzato per il metagame competitivo da torneo' },
+  { b: 1, name: 'Exhibition', pace: '9+ turni', color: '#38bdf8', rules: '0 Game Changers, 0 Permanent Fast Mana GC, 0 MLD, 0 Combo 2 carte — tematico' },
+  { b: 2, name: 'Battlecruiser', pace: '~8 turni', color: '#4ade80', rules: '0 Game Changers, 0 Permanent Fast Mana GC, 0 MLD, 0 Combo 2 carte — Commander classico' },
+  { b: 3, name: 'Clash', pace: '~7 turni', color: '#fbbf24', rules: 'Max 3 Game Changers, 0 Permanent Fast Mana GC, 0 Combo 2 carte, 0 MLD' },
+  { b: 4, name: 'High-Power', pace: '~5 turni', color: '#f97316', rules: 'Max 6 Game Changers, max 3 Permanent Fast Mana GC, Combo 2 carte & Turni Extra OK, 0 MLD' },
+  { b: 5, name: 'Unlimited', pace: 'Qualsiasi', color: '#f43f5e', rules: 'Nessun limite: Game Changers, Permanent Fast Mana, MLD, combo e cEDH tutti consentiti' },
 ];
 
 export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
@@ -140,14 +141,21 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              Stima Commander Brackets (linee guida WotC — non ufficiale)
+              Stima Commander Brackets (WotC Update 14 Dic 2026)
             </div>
-            <h2
-              className="font-display text-2xl sm:text-3xl font-bold"
-              style={{ color: report.accentColor }}
-            >
-              {report.title}
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2
+                className="font-display text-2xl sm:text-3xl font-bold"
+                style={{ color: report.accentColor }}
+              >
+                {report.title}
+              </h2>
+              {report.hasBannedCards && (
+                <span className="px-2.5 py-1 rounded-lg bg-rose-600/90 text-white text-[11px] font-bold uppercase tracking-wide">
+                  Non Legale ({report.bannedCards.length} Bandite)
+                </span>
+              )}
+            </div>
             <p className="text-sm text-slate-300">{report.subtitle}</p>
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/40 border border-white/15 text-xs text-slate-200 mt-1">
               ⏱ Partite tipiche: <strong>{report.pace}</strong>
@@ -240,14 +248,28 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
           <h3 className="text-xs font-bold text-amber-300 uppercase">
             ⭐ Game Changers ({report.gameChangers.length})
           </h3>
-          <p className="text-[11px] text-slate-500">Limite Bracket 3: max 3 carte</p>
+          <p className="text-[11px] text-slate-500">
+            B3 Clash: max 3 (0 Fast Mana GC) · B4 High-Power: max 6 (max 3 Fast Mana GC) · Rilevati {report.permanentFastManaGc.length} Permanent Fast Mana GC
+          </p>
           <div className="flex flex-wrap gap-1.5">
             {report.gameChangers.length ? (
-              report.gameChangers.map((c) => (
-                <span key={c} className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 text-xs">
-                  {c}
-                </span>
-              ))
+              report.gameChangers.map((c) => {
+                const isFastMana = isPermanentFastManaGameChanger(c);
+                return (
+                  <span
+                    key={c}
+                    className={`px-2 py-0.5 rounded text-xs inline-flex items-center gap-1 ${
+                      isFastMana
+                        ? 'bg-orange-500/20 border border-orange-400/35 text-orange-200'
+                        : 'bg-amber-500/15 text-amber-200'
+                    }`}
+                    title={isFastMana ? 'Permanent Fast Mana GC (vietato in B1–B3, max 3 in B4)' : undefined}
+                  >
+                    {isFastMana && <span aria-hidden="true">⚡</span>}
+                    {c}
+                  </span>
+                );
+              })
             ) : (
               <span className="text-xs text-slate-500">Nessuna rilevata</span>
             )}
@@ -258,7 +280,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
           <h3 className="text-xs font-bold text-rose-300 uppercase">
             💥 Mass Land Denial ({report.mldCards.length})
           </h3>
-          <p className="text-[11px] text-slate-500">Consentite da Bracket 4+</p>
+          <p className="text-[11px] text-slate-500">Consentita solo in Bracket 5 (Unlimited)</p>
           <div className="flex flex-wrap gap-1.5">
             {report.mldCards.length ? (
               report.mldCards.map((c) => (
@@ -294,7 +316,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
           <h3 className="text-xs font-bold text-indigo-300 uppercase">
             🔍 Tutori Non-Terra ({report.tutors.length})
           </h3>
-          <p className="text-[11px] text-slate-500">Rilevati per lista + testo Oracle</p>
+          <p className="text-[11px] text-slate-500">Solo informativo (tetti numerici rimossi da WotC)</p>
           <div className="flex flex-wrap gap-1.5">
             {report.tutors.length ? (
               report.tutors.map((c) => (
@@ -394,7 +416,7 @@ export const DeckBracketTab: React.FC<DeckBracketTabProps> = ({
                         : cb.tier === 'early'
                         ? `Veloce · ${cb.bracketLabel || 'B4–5'}`
                         : cb.tier === 'late'
-                        ? `Late-Game · ${cb.bracketLabel || 'B3–5'}`
+                        ? `2-Carte · ${cb.bracketLabel || 'B4–5'}`
                         : cb.bracketLabel || 'B1–5'}
                     </span>
                   </div>

@@ -271,7 +271,7 @@ export const ScatterPlotChart: React.FC<{
   return (
     <div className="relative w-full select-none">
       <svg
-        role="img"
+        role="graphics-document"
         aria-label={`Grafico a dispersione ${xLabel} vs ${yLabel}`}
         viewBox={`0 0 ${w} ${h}`}
         className="w-full h-auto overflow-visible"
@@ -603,7 +603,7 @@ export const AreaLineChart: React.FC<{
   return (
     <div className="relative w-full">
       <svg
-        role="img"
+        role="graphics-document"
         aria-label="Grafico andamento storico"
         viewBox={`0 0 ${w} ${h}`}
         className="w-full h-auto overflow-visible"

@@ -16,8 +16,9 @@ function parseSafePositivePrice(v: unknown): number | undefined {
   if (typeof v !== 'string') return undefined;
   let cleaned = v.trim().replace(/[€$£\s\u00A0]/g, '');
   if (!cleaned) return undefined;
-  // Handle both EU ("1.250,50") and US ("1,250.50") thousands/decimal formats accurately
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+  // Handle both EU ("1.250,50", "1.250.000") and US ("1,250.50") thousands/decimal formats accurately
+  // Never misclassify 3-decimal floats like "0.050" or "1.500" as thousands!
+  if (/^[1-9]\d{0,2}(\.\d{3})+(,\d+)$/.test(cleaned) || /^[1-9]\d{0,2}(\.\d{3}){2,}$/.test(cleaned)) {
     cleaned = cleaned.replace(/\./g, '').replace(',', '.');
   } else if (/^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
     cleaned = cleaned.replace(/,/g, '');

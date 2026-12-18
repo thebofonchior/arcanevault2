@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   Star,
   Plus,
@@ -24,11 +24,14 @@ import {
 } from '../lib/mtgUtils';
 import { CardAddModal } from '../components/CardAddModal';
 import { CardDetailModal } from '../components/CardDetailModal';
-import { CardmarketDealsModal } from '../components/CardmarketDealsModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import { ManaCost } from '../components/ManaSymbol';
 import { useDeviceMode } from '../lib/useDeviceMode';
+
+const CardmarketDealsModal = lazy(() =>
+  import('../components/CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
+);
 
 export const WishlistPage: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
@@ -181,23 +184,18 @@ export const WishlistPage: React.FC = () => {
               const cost = items.reduce((s, w) => s + (w.priceEur || 0) * (w.qty || 1), 0);
               const previews = items.slice(0, 3);
               return (
-                <div
+                <article
                   key={wl.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`Apri wishlist ${wl.name}`}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault();
-                      setActiveList(wl.id);
-                    }
-                  }}
-                  onClick={() => setActiveList(wl.id)}
-                  className="rounded-2xl bg-slate-900/85 border border-slate-800 hover:border-amber-500/50 overflow-hidden transition cursor-pointer flex flex-col focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  className="relative rounded-2xl bg-slate-900/85 border border-slate-800 hover:border-amber-500/50 overflow-hidden transition flex flex-col focus-within:ring-2 focus-within:ring-amber-400"
                 >
                   <div className="h-1.5 w-full" style={{ backgroundColor: resolveColorHex(wl.color) }} />
                   <div className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
+                    <button
+                      type="button"
+                      aria-label={`Apri wishlist ${wl.name}`}
+                      onClick={() => setActiveList(wl.id)}
+                      className="min-w-0 flex-1 text-left space-y-1 cursor-pointer focus:outline-none after:absolute after:inset-0 after:content-['']"
+                    >
                       <div className="font-display text-sm font-bold text-white truncate">
                         {wl.icon || '⭐'} {wl.name}
                       </div>
@@ -207,14 +205,16 @@ export const WishlistPage: React.FC = () => {
                       <div className="text-xs text-slate-300">
                         {copies} copie • <strong className="text-amber-300">{formatEur(cost)}</strong>
                       </div>
-                    </div>
+                    </button>
                     <div className="flex items-center gap-2 shrink-0">
-                      <div className="flex -space-x-4 pr-1">
+                      <div className="flex -space-x-4 pr-1 pointer-events-none">
                         {previews.map((p) => (
                           <img
                             key={p.id}
                             src={getCardImageUrl(p)}
                             alt={p.name}
+                            loading="lazy"
+                            decoding="async"
                             onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
                             className="w-8 h-11 rounded object-cover border border-slate-700"
                           />
@@ -227,13 +227,13 @@ export const WishlistPage: React.FC = () => {
                           e.stopPropagation();
                           openWlModal(wl);
                         }}
-                        className="p-1.5 mobile-tablet:p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                        className="relative z-10 p-1.5 mobile-tablet:p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5 mobile-tablet:w-4 mobile-tablet:h-4" />
                       </button>
                     </div>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
@@ -305,29 +305,25 @@ export const WishlistPage: React.FC = () => {
             const dealAlert = Boolean(item.priceEur > 0 && item.targetPriceEur && item.targetPriceEur > 0 && item.priceEur <= item.targetPriceEur);
             const delta = computePriceDelta(item.priceEur, item.initialPrice, 1);
             return (
-              <div
+              <article
                 key={item.id}
-                role="button"
-                tabIndex={0}
-                aria-label={`Dettagli ${item.printedName || item.name}`}
-                onKeyDown={(e) => {
-                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                    e.preventDefault();
-                    setInspectItemId(item.id);
-                  }
-                }}
-                onClick={() => setInspectItemId(item.id)}
-                className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 cursor-pointer hover:border-amber-500/50 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 hover:border-amber-500/50 transition ${
                   dealAlert ? 'border-emerald-500/60' : ''
                 }`}
               >
-                <div className="flex gap-3">
+                <button
+                  type="button"
+                  aria-label={`Dettagli ${item.printedName || item.name}`}
+                  onClick={() => setInspectItemId(item.id)}
+                  className="flex gap-3 text-left w-full cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                >
                   <div className={`w-20 h-28 rounded-xl overflow-hidden shrink-0 ${item.foil ? 'foil-shimmer' : ''}`}>
                     <img
                       src={getCardImageUrl(item)}
                       alt={item.name}
                       onError={(e) => handleCardImgError(e, item.name, item.scryfallId)}
                       loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover shadow"
                     />
                   </div>
@@ -358,14 +354,12 @@ export const WishlistPage: React.FC = () => {
                       </span>
                     )}
                   </div>
-                </div>
+                </button>
 
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70"
-                  onClick={(e) => e.stopPropagation()}
-                >
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
                   <select
                     value={item.priority || 'media'}
+                    aria-label={`Priorità per ${item.printedName || item.name}`}
                     disabled={movingIds.has(item.id)}
                     onChange={async (e) => {
                       try {
@@ -449,7 +443,7 @@ export const WishlistPage: React.FC = () => {
                     </button>
                   </div>
                 </div>
-              </div>
+              </article>
             );
           })}
         </div>
@@ -569,7 +563,11 @@ export const WishlistPage: React.FC = () => {
           />
         );
       })()}
-      {dealsOpen && <CardmarketDealsModal open={true} onClose={() => setDealsOpen(false)} />}
+      {dealsOpen && (
+        <Suspense fallback={null}>
+          <CardmarketDealsModal open={true} onClose={() => setDealsOpen(false)} />
+        </Suspense>
+      )}
       {confirmState && (
         <ConfirmModal
           open={true}

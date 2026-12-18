@@ -1,5 +1,11 @@
 import type { DeckRecord } from '../types/mtg';
-import { createTimeoutSignal, getCardImageUrl, normalizeCardName, sanitizeExternalUrl } from './mtgUtils';
+import {
+  createTimeoutSignal,
+  getCardImageUrl,
+  getFrontFaceLookupKey,
+  normalizeCardName,
+  sanitizeExternalUrl,
+} from './mtgUtils';
 import { getDeckColorIdentity, type LiveBracketComboInput } from './analytics';
 import { registerSessionCleanupHook } from './sessionCleanup';
 
@@ -289,9 +295,11 @@ export function getCachedLiveCombosForBracket(deck: DeckRecord): LiveBracketComb
 }
 
 export function getDeckComboSignature(deck: DeckRecord): string {
+  const companionCards = (deck.sideboard || []).filter((c) => /\bcompanion\s*[—-]/i.test(c.oracleText || ''));
   const parts = [
     deck.commander ? `C:${normalizeCardName(deck.commander.name)}` : '',
     deck.partnerCommander ? `P:${normalizeCardName(deck.partnerCommander.name)}` : '',
+    ...companionCards.map((c) => `COMP:${normalizeCardName(c.name)}`).sort(),
     ...deck.mainboard.map((c) => `${normalizeCardName(c.name)}#${c.qty || 1}`).sort(),
   ].filter(Boolean);
   return `${deck.id}|${parts.join('|')}`;
@@ -498,10 +506,17 @@ export async function findDeckCombosSpellbook(
   if (deck.commander) commanders.push({ card: deck.commander.name, quantity: 1 });
   if (deck.partnerCommander) commanders.push({ card: deck.partnerCommander.name, quantity: 1 });
 
-  const main = deck.mainboard.map((c) => ({
-    card: c.name,
-    quantity: c.qty || 1,
-  }));
+  const companionCards = (deck.sideboard || []).filter((c) => /\bcompanion\s*[—-]/i.test(c.oracleText || ''));
+  const main = [
+    ...deck.mainboard.map((c) => ({
+      card: c.name,
+      quantity: c.qty || 1,
+    })),
+    ...companionCards.map((c) => ({
+      card: c.name,
+      quantity: 1,
+    })),
+  ];
 
   if (commanders.length === 0 && main.length === 0) {
     return { included: [], almostIncluded: [], scannedAt: Date.now(), source: 'spellbook-live' };
@@ -524,11 +539,13 @@ export async function findDeckCombosSpellbook(
     for (const c of [
       ...(deck.commander ? [deck.commander] : []),
       ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+      ...companionCards,
       ...deck.mainboard,
     ]) {
       const n = normalizeCardName(c.name);
       deckNames.add(n);
-      if (n.includes('//')) deckNames.add(n.split('//')[0].trim());
+      const front = getFrontFaceLookupKey(c.name, c.layout);
+      if (front && front !== n) deckNames.add(front);
     }
 
     const endpoints = getSpellbookEndpoints();
@@ -552,7 +569,11 @@ export async function findDeckCombosSpellbook(
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         if (!res.ok) {
           lastError = new Error(`HTTP_${res.status}`);
-          if (ep.usingProxy) lastProxyFailure = { error: lastError, url: ep.url };
+          if (ep.usingProxy) {
+            lastProxyFailure = { error: lastError, url: ep.url };
+            // Respect proxy 429 rate limiting: never bypass directly to upstream Spellbook backend!
+            if (res.status === 429) break;
+          }
           continue;
         }
         if (!contentType.includes('application/json')) {

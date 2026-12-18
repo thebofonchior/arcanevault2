@@ -59,6 +59,14 @@ export const getDoc = async () => ({ exists: () => false });
 export const getDocFromServer = async () => ({ exists: () => false });
 export const getDocs = async () => ({ docs: [], size: 0, forEach: () => {} });
 export const getDocsFromServer = async () => ({ docs: [], size: 0, forEach: () => {} });
+export const getCountFromServer = async () => ({ data: () => ({ count: 0 }) });
+export const initializeAppCheck = () => ({});
+export class ReCaptchaV3Provider {
+  constructor(siteKey) {
+    this.siteKey = siteKey;
+  }
+}
+export const getToken = async () => ({ token: '' });
 export const onSnapshot = () => () => {};
 export const setDoc = async () => {};
 export const updateDoc = async () => {};

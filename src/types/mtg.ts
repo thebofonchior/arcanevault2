@@ -4,12 +4,16 @@ export type DeckZone = 'mainboard' | 'sideboard' | 'maybeboard';
 
 export type DeckFormat =
   | 'Commander'
+  | 'Historic Brawl'
+  | 'Duel Commander'
+  | 'Pauper Commander'
   | 'Standard'
   | 'Modern'
   | 'Pioneer'
   | 'Pauper'
   | 'Legacy'
   | 'Vintage'
+  | 'Premodern'
   | 'Brawl'
   | 'Oathbreaker'
   | 'Casual';
@@ -77,6 +81,8 @@ export interface WishlistRecord {
   colors?: string[];
   colorIdentity?: string[];
   oracleText?: string;
+  power?: string;
+  toughness?: string;
   image?: string;
   imageBack?: string;
   foil?: boolean;
@@ -144,6 +150,8 @@ export interface DeckCard {
   colors?: string[];
   colorIdentity?: string[];
   oracleText?: string;
+  power?: string;
+  toughness?: string;
   image?: string;
   imageBack?: string;
   priceEur?: number;
@@ -203,6 +211,7 @@ export interface DeckRecord {
   isPublic?: boolean;
   shareWithFriends?: boolean;
   shareId?: string;
+  legalityEpoch?: string;
   createdAt: number;
   updatedAt: number;
 }

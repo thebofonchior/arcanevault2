@@ -1,10 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Settings2, ExternalLink, TrendingUp, Library, Layers, Tag, ChevronDown, ChevronUp } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { buildCardmarketSearchUrl, formatEur, normalizeCardName, sanitizeExternalUrl } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { PriceSourceModal } from './PriceSourceModal';
-import { CardmarketDealsModal } from './CardmarketDealsModal';
+
+const CardmarketDealsModal = lazy(() =>
+  import('./CardmarketDealsModal').then((m) => ({ default: m.CardmarketDealsModal }))
+);
 
 const AUTO_SYNC_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const AUTO_SYNC_RETRY_BACKOFF_MS = 10 * 60 * 1000; // 10 min backoff on failure
@@ -443,7 +446,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
 
       {priceModalOpen && <PriceSourceModal open={true} onClose={() => setPriceModalOpen(false)} />}
       {!onOpenDeals && dealsModalOpen && (
-        <CardmarketDealsModal open={true} onClose={() => setDealsModalOpen(false)} />
+        <Suspense fallback={null}>
+          <CardmarketDealsModal open={true} onClose={() => setDealsModalOpen(false)} />
+        </Suspense>
       )}
     </>
   );

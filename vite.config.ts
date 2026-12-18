@@ -4,19 +4,36 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
-/** Stamps a unique build hash into dist/sw.js so each deployment cleanly rotates PWA Cache Storage */
+/** Stamps a unique build hash + entry JS/CSS precache list into dist/sw.js for safe PWA offline boot & cache rotation */
 function stampServiceWorkerVersion(): Plugin {
   return {
     name: 'arcane-vault-sw-version',
     apply: 'build',
     closeBundle() {
-      const swDist = path.resolve(process.cwd(), 'dist', 'sw.js');
+      const distDir = path.resolve(process.cwd(), 'dist');
+      const swDist = path.join(distDir, 'sw.js');
       if (!fs.existsSync(swDist)) return;
       const hash = Date.now().toString(36);
-      const raw = fs.readFileSync(swDist, 'utf8');
-      if (raw.includes('__SW_BUILD_HASH__')) {
-        fs.writeFileSync(swDist, raw.replace(/__SW_BUILD_HASH__/g, hash), 'utf8');
+      const entryAssets: string[] = [];
+      const indexHtmlPath = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexHtmlPath)) {
+        const html = fs.readFileSync(indexHtmlPath, 'utf8');
+        const assetRe = /(?:src|href)=["'](\/assets\/[^"'?#]+\.(?:js|css))["']/gi;
+        let m: RegExpExecArray | null;
+        while ((m = assetRe.exec(html)) !== null) {
+          if (m[1] && !entryAssets.includes(m[1])) {
+            entryAssets.push(m[1]);
+          }
+        }
       }
+      let raw = fs.readFileSync(swDist, 'utf8');
+      if (raw.includes('__SW_BUILD_HASH__')) {
+        raw = raw.replace(/__SW_BUILD_HASH__/g, hash);
+      }
+      if (raw.includes('/* __SW_PRECACHE_ASSETS__ */ []')) {
+        raw = raw.replace(/\/\* __SW_PRECACHE_ASSETS__ \*\/ \[\]/g, JSON.stringify(entryAssets));
+      }
+      fs.writeFileSync(swDist, raw, 'utf8');
     },
   };
 }

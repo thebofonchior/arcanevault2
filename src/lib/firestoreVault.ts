@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getCountFromServer,
   getDoc,
   getDocFromServer,
   getDocs,
@@ -49,8 +50,8 @@ export const DEFAULT_WISHLISTS: WishlistMeta[] = [
 ];
 
 export const DEFAULT_PROFILE_META = (displayName = 'Collezionista', email = ''): UserProfileMeta => ({
-  displayName,
-  email,
+  displayName: (String(displayName || 'Collezionista').trim().slice(0, 100)) || 'Collezionista',
+  email: String(email || '').trim().slice(0, 200),
   albums: DEFAULT_ALBUMS,
   wishlists: DEFAULT_WISHLISTS,
   deckFolders: [],
@@ -386,6 +387,8 @@ function sanitizeDeckCardEntry(c: DeckCard): DeckCard {
     colors: clampStringList(c.colors, 10, 10),
     colorIdentity: clampStringList(c.colorIdentity, 10, 10),
     oracleText: typeof c.oracleText === 'string' ? c.oracleText.slice(0, 4000) : undefined,
+    power: clampOptionalString(c.power, 16),
+    toughness: clampOptionalString(c.toughness, 16),
     image: clampScryfallUrl(c.image, 600),
     imageBack: clampScryfallUrl(c.imageBack, 600),
     priceEur: clampOptionalFiniteNonNeg(c.priceEur, MAX_PRICE_EUR),
@@ -452,60 +455,119 @@ export function sanitizeDeckForFirestore(deck: DeckRecord): DeckRecord {
     // Omit shareWithFriends when false so default decks remain compatible even with pre-friends Firestore rules
     shareWithFriends: deck.shareWithFriends === true ? true : undefined,
     shareId: clampOptionalString(deck.shareId, 64),
+    legalityEpoch: clampOptionalString(deck.legalityEpoch, 32),
     createdAt: clampFiniteNonNeg(deck.createdAt, Number.MAX_SAFE_INTEGER, Date.now()),
     updatedAt: clampFiniteNonNeg(deck.updatedAt, Number.MAX_SAFE_INTEGER, Date.now()),
   });
 }
 
-/** Clamps UserProfileMeta patches to `firestore.rules` `isValidProfileMeta()` limits */
+/** Clamps UserProfileMeta patches strictly to `firestore.rules` `isValidProfileMeta()` allowlists & bounds */
 export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Partial<UserProfileMeta> {
   const out: Partial<UserProfileMeta> = {};
   if (patch.displayName !== undefined) out.displayName = String(patch.displayName).trim().slice(0, 100);
   if (patch.nicknameConfirmed !== undefined) out.nicknameConfirmed = Boolean(patch.nicknameConfirmed);
   if (patch.email !== undefined) out.email = String(patch.email).trim().slice(0, 200);
-  if (patch.albums !== undefined) {
-    out.albums = patch.albums.slice(0, 100).map((a) => ({
-      ...a,
-      id: sanitizeFirestoreDocId(a.id, 'album'),
-      name: (a.name || 'Album').trim().slice(0, 80) || 'Album',
-      description: clampOptionalString(a.description, 300),
-    }));
+  if (Array.isArray(patch.albums)) {
+    out.albums = patch.albums
+      .filter((a) => Boolean(a && typeof a === 'object'))
+      .slice(0, 100)
+      .map((a) => ({
+        id: sanitizeFirestoreDocId(a.id, 'album'),
+        name: (String(a.name || 'Album').trim().slice(0, 80)) || 'Album',
+        description: clampOptionalString(a.description, 300),
+        icon: clampOptionalString(a.icon, 12),
+        color: typeof a.color === 'string' && a.color.trim() ? resolveColorHex(a.color) : undefined,
+      }));
   }
-  if (patch.wishlists !== undefined) {
-    out.wishlists = patch.wishlists.slice(0, 100).map((w) => ({
-      ...w,
-      id: sanitizeFirestoreDocId(w.id, 'wl'),
-      name: (w.name || 'Wishlist').trim().slice(0, 80) || 'Wishlist',
-      description: clampOptionalString(w.description, 300),
-    }));
+  if (Array.isArray(patch.wishlists)) {
+    out.wishlists = patch.wishlists
+      .filter((w) => Boolean(w && typeof w === 'object'))
+      .slice(0, 100)
+      .map((w) => ({
+        id: sanitizeFirestoreDocId(w.id, 'wl'),
+        name: (String(w.name || 'Wishlist').trim().slice(0, 80)) || 'Wishlist',
+        description: clampOptionalString(w.description, 300),
+        icon: clampOptionalString(w.icon, 12),
+        color: typeof w.color === 'string' && w.color.trim() ? resolveColorHex(w.color) : undefined,
+      }));
   }
-  if (patch.deckFolders !== undefined) {
-    out.deckFolders = patch.deckFolders.slice(0, 100).map((f) => ({
-      ...f,
-      id: sanitizeFirestoreDocId(f.id, 'folder'),
-      name: (f.name || 'Cartella').trim().slice(0, 80) || 'Cartella',
-      description: clampOptionalString(f.description, 300),
-    }));
+  if (Array.isArray(patch.deckFolders)) {
+    out.deckFolders = patch.deckFolders
+      .filter((f) => Boolean(f && typeof f === 'object'))
+      .slice(0, 100)
+      .map((f) => ({
+        id: sanitizeFirestoreDocId(f.id, 'folder'),
+        name: (String(f.name || 'Cartella').trim().slice(0, 80)) || 'Cartella',
+        description: clampOptionalString(f.description, 300),
+        icon: clampOptionalString(f.icon, 12),
+        color: typeof f.color === 'string' && f.color.trim() ? resolveColorHex(f.color) : '#6366f1',
+      }));
   }
-  if (patch.valueHistory !== undefined) {
-    out.valueHistory = patch.valueHistory.slice(-365);
+  if (Array.isArray(patch.valueHistory)) {
+    out.valueHistory = patch.valueHistory
+      .filter((p) => Boolean(p && typeof p === 'object' && typeof p.date === 'string' && p.date.trim()))
+      .slice(-365)
+      .map((p) => ({
+        date: String(p.date).trim().slice(0, 32),
+        totalValue: clampFiniteNonNeg(p.totalValue, 1_000_000_000, 0),
+        totalCards: Math.round(clampFiniteNonNeg(p.totalCards, 10_000_000, 0)),
+      }));
   }
-  if (patch.matchHistory !== undefined) {
-    out.matchHistory = patch.matchHistory.slice(0, 250).map((m) => ({
-      ...m,
-      format: String(m.format || 'Commander').slice(0, 40),
-      winnerName: String(m.winnerName || 'Sconosciuto').slice(0, 60),
-      notes: clampOptionalString(m.notes, 500),
-      players: Array.isArray(m.players)
-        ? m.players.slice(0, 12).map((p) => ({
-            ...p,
-            name: String(p.name || 'Giocatore').slice(0, 60),
-            deckName: clampOptionalString(p.deckName, 150),
-          }))
-        : [],
-    }));
+  if (Array.isArray(patch.matchHistory)) {
+    out.matchHistory = patch.matchHistory
+      .filter((m) => Boolean(m && typeof m === 'object'))
+      .slice(0, 250)
+      .map((m) => ({
+        id: sanitizeFirestoreDocId(m.id, 'match'),
+        date: clampFiniteNonNeg(m.date, Number.MAX_SAFE_INTEGER, Date.now()),
+        format: (String(m.format || 'Commander').trim().slice(0, 40)) || 'Commander',
+        winnerName: (String(m.winnerName || 'Sconosciuto').trim().slice(0, 60)) || 'Sconosciuto',
+        winnerDeckId: clampOptionalString(m.winnerDeckId, 128),
+        winnerDeckName: clampOptionalString(m.winnerDeckName, 150),
+        turns: Math.max(1, Math.round(clampFiniteNonNeg(m.turns, 9999, 1))),
+        durationSeconds: Math.round(clampFiniteNonNeg(m.durationSeconds, 86400 * 7, 0)),
+        notes: clampOptionalString(m.notes, 500),
+        players: Array.isArray(m.players)
+          ? m.players
+              .filter((p) => Boolean(p && typeof p === 'object'))
+              .slice(0, 12)
+              .map((p) => ({
+                name: (String(p.name || 'Giocatore').trim().slice(0, 60)) || 'Giocatore',
+                deckId: clampOptionalString(p.deckId, 128),
+                deckName: clampOptionalString(p.deckName, 150),
+                finalLife: Number.isFinite(Number(p.finalLife))
+                  ? Math.max(-9999, Math.min(99999, Math.round(Number(p.finalLife))))
+                  : 0,
+                eliminated: Boolean(p.eliminated),
+              }))
+          : [],
+      }));
   }
-  if (patch.priceSettings !== undefined) out.priceSettings = patch.priceSettings;
+  if (patch.priceSettings && typeof patch.priceSettings === 'object' && !Array.isArray(patch.priceSettings)) {
+    const ps = patch.priceSettings;
+    const validSource =
+      ps.priceSource === 'cardmarket_live' || ps.priceSource === 'hybrid' || ps.priceSource === 'tcgplayer'
+        ? ps.priceSource
+        : DEFAULT_PRICE_SETTINGS.priceSource;
+    const rawRate = Number(ps.usdToEurRate);
+    out.priceSettings = {
+      priceSource: validSource,
+      usdToEurRate:
+        Number.isFinite(rawRate) && rawRate > 0 && rawRate <= 100
+          ? rawRate
+          : DEFAULT_PRICE_SETTINGS.usdToEurRate,
+      autoSyncEnabled:
+        typeof ps.autoSyncEnabled === 'boolean'
+          ? ps.autoSyncEnabled
+          : DEFAULT_PRICE_SETTINGS.autoSyncEnabled,
+      autoSyncOnLoad:
+        typeof ps.autoSyncOnLoad === 'boolean'
+          ? ps.autoSyncOnLoad
+          : DEFAULT_PRICE_SETTINGS.autoSyncOnLoad,
+      lastSyncedAt: clampOptionalFiniteNonNeg(ps.lastSyncedAt, Number.MAX_SAFE_INTEGER),
+      currency: 'EUR',
+    };
+  }
   if (patch.telemetryConsent !== undefined) out.telemetryConsent = Boolean(patch.telemetryConsent);
   if (patch.telemetryConsentUpdatedAt !== undefined) {
     out.telemetryConsentUpdatedAt = clampFiniteNonNeg(patch.telemetryConsentUpdatedAt, Number.MAX_SAFE_INTEGER, Date.now());
@@ -566,16 +628,48 @@ function compactDeckCardForVersion(c: DeckCard, dropLegalities = false): DeckCar
   };
 }
 
-function measureJsonBytes(obj: unknown): number {
+/**
+ * Estimates the Firestore binary Protobuf document wire size (in bytes) rather than raw JSON length.
+ * Accounts for document name overhead (~128B), per-field key UTF-8 bytes + 1 byte, value bytes,
+ * and ~16B structural framing per map/array entry (matching Firestore's documented size calculation).
+ */
+export function estimateFirestoreWireBytes(value: unknown, depth = 0): number {
+  if (depth > 20) return 32;
+  if (value === null || value === undefined) return 1;
+  const t = typeof value;
+  if (t === 'boolean') return 1;
+  if (t === 'number') return 8;
+  if (t === 'string') return utf8Encoder.encode(value as string).byteLength + 1;
+  if (value instanceof Date) return 8;
+  if (Array.isArray(value)) {
+    let bytes = 8;
+    for (let i = 0; i < value.length; i++) {
+      bytes += 4 + estimateFirestoreWireBytes(value[i], depth + 1);
+    }
+    return bytes;
+  }
+  if (t === 'object') {
+    let bytes = depth === 0 ? 160 : 16;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      bytes += utf8Encoder.encode(k).byteLength + 1 + 4 + estimateFirestoreWireBytes(v, depth + 1);
+    }
+    return bytes;
+  }
+  return 16;
+}
+
+function measureDeckWireBytes(obj: unknown): number {
   try {
-    return utf8Encoder.encode(JSON.stringify(obj)).byteLength;
+    return estimateFirestoreWireBytes(obj, 0);
   } catch {
     return 0;
   }
 }
 
 export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
-  const MAX_DOC_BYTES = 850 * 1024; // Safe headroom under Firestore 1 MiB limit
+  // 720 KiB estimated Firestore binary wire ceiling leaves ~300 KiB safety headroom below 1 MiB (1,048,576 B)
+  const MAX_DOC_BYTES = 720 * 1024;
   const rawVersions = Array.isArray(deck.versions) ? deck.versions : [];
   const compactVersionsWith = (dropLegalities: boolean) =>
     rawVersions.slice(0, 20).map((v) => ({
@@ -588,18 +682,18 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
     }));
 
   let candidate: DeckRecord = { ...deck, versions: compactVersionsWith(false) };
-  if (candidate.versions && candidate.versions.length > 0 && measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+  if (candidate.versions && candidate.versions.length > 0 && measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
     // First try stripping heavy legalities/long oracleText from historical snapshots before pruning versions
     candidate = { ...deck, versions: compactVersionsWith(true) };
   }
   while (candidate.versions && candidate.versions.length > 0) {
-    if (measureJsonBytes(candidate) <= MAX_DOC_BYTES) break;
+    if (measureDeckWireBytes(candidate) <= MAX_DOC_BYTES) break;
     candidate = { ...candidate, versions: candidate.versions.slice(0, -1) };
   }
 
   // If the base deck itself (even with 0 versions, e.g. 500 main + 300 maybeboard cards with full legalities/oracle)
   // exceeds Firestore's 1 MiB ceiling, progressively strip reconstructible metadata so writes never fail.
-  if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+  if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
     const stripLegalities = (c: DeckCard): DeckCard => {
       const { legalities: _leg, ...rest } = c;
       return rest;
@@ -618,7 +712,7 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
       maybeboard: candidate.maybeboard.map(stripLegalities),
       sideboard: candidate.sideboard.map(stripLegalities),
     };
-    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+    if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
       // Pass 2: slim maybeboard & sideboard cards (truncate oracleText)
       candidate = {
         ...candidate,
@@ -626,14 +720,14 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
         sideboard: candidate.sideboard.map((c) => slimCard(c, 240)),
       };
     }
-    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+    if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
       // Pass 3: drop legalities from mainboard (still reconstructible via Scryfall price sync)
       candidate = {
         ...candidate,
         mainboard: candidate.mainboard.map(stripLegalities),
       };
     }
-    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
+    if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
       // Pass 4: truncate long oracleText across mainboard/maybeboard/sideboard
       candidate = {
         ...candidate,
@@ -642,8 +736,8 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
         maybeboard: candidate.maybeboard.map((c) => slimCard(c, 0)),
       };
     }
-    if (measureJsonBytes(candidate) > MAX_DOC_BYTES) {
-      // Pass 5: extreme fallback — drop oracleText on list entries to guarantee < 850 KB
+    if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 5: extreme fallback — drop oracleText on list entries to guarantee < 720 KiB wire size
       const minimalCard = (c: DeckCard): DeckCard => ({
         id: c.id,
         scryfallId: c.scryfallId,
@@ -668,6 +762,23 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
         mainboard: candidate.mainboard.map(minimalCard),
         sideboard: candidate.sideboard.map(minimalCard),
         maybeboard: candidate.maybeboard.map(minimalCard),
+      };
+    }
+    if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
+      // Pass 6: ultra-slim fallback — drop image URLs & secondary arrays on maybeboard/sideboard so writes NEVER fail 1 MiB
+      const ultraSlimCard = (c: DeckCard): DeckCard => ({
+        id: c.id,
+        scryfallId: c.scryfallId,
+        name: c.name,
+        setCode: c.setCode,
+        cmc: c.cmc,
+        qty: c.qty,
+        foil: c.foil,
+      });
+      candidate = {
+        ...candidate,
+        maybeboard: candidate.maybeboard.map(ultraSlimCard),
+        sideboard: candidate.sideboard.map(ultraSlimCard),
       };
     }
   }
@@ -905,7 +1016,7 @@ export function subscribeUserVault(
           if (!info.fromCache && !cancelled && !metaHasExisted && !initialProfileCreated) {
             initialProfileCreated = true;
             try {
-              await setDoc(metaRef, stripUndefined(initial), { merge: true });
+              await setDoc(metaRef, stripUndefined(sanitizeProfileMetaPatch(initial)), { merge: true });
             } catch (e) {
               initialProfileCreated = false;
               if (!cancelled) cb.onError(e as Error, 'meta');
@@ -1255,10 +1366,23 @@ export async function commitAtomicVaultOps(
     let batch = writeBatch(db);
     let batchOps = 0;
     let batchBytes = 0;
+    let committedBatches = 0;
+
+    const tagPartialError = (err: unknown) => {
+      if (committedBatches > 0 && err && typeof err === 'object') {
+        (err as { partialCommit?: boolean }).partialCommit = true;
+      }
+      return err;
+    };
 
     const flush = async () => {
       if (batchOps === 0) return;
-      await batch.commit();
+      try {
+        await batch.commit();
+        committedBatches++;
+      } catch (err) {
+        throw tagPartialError(err);
+      }
       batch = writeBatch(db);
       batchOps = 0;
       batchBytes = 0;
@@ -1286,17 +1410,31 @@ export async function commitAtomicVaultOps(
       if (groupOpCount > MAX_BATCH_OPS || groupBytes > FIRESTORE_MAX_BATCH_BYTES) {
         // Extremely large single group (>450 ops): flush previous batch then write safely in chunks
         await flush();
-        if (upCards.length) await upsertCardsBatch(uid, group.upsertCards || []);
-        if (upWish.length) await upsertWishlistBatch(uid, group.upsertWishlist || []);
-        if (delCards.length) await deleteCardsBatch(uid, delCards);
-        if (delWish.length) {
-          for (let i = 0; i < delWish.length; i += 400) {
-            const b = writeBatch(db);
-            for (const id of delWish.slice(i, i + 400)) {
-              b.delete(doc(db, 'users', uid, 'wishlist', id));
-            }
-            await b.commit();
+        try {
+          if (upCards.length) {
+            await upsertCardsBatch(uid, group.upsertCards || []);
+            committedBatches++;
           }
+          if (upWish.length) {
+            await upsertWishlistBatch(uid, group.upsertWishlist || []);
+            committedBatches++;
+          }
+          if (delCards.length) {
+            await deleteCardsBatch(uid, delCards);
+            committedBatches++;
+          }
+          if (delWish.length) {
+            for (let i = 0; i < delWish.length; i += 400) {
+              const b = writeBatch(db);
+              for (const id of delWish.slice(i, i + 400)) {
+                b.delete(doc(db, 'users', uid, 'wishlist', id));
+              }
+              await b.commit();
+              committedBatches++;
+            }
+          }
+        } catch (err) {
+          throw tagPartialError(err);
         }
         continue;
       }
@@ -1387,15 +1525,31 @@ export async function clearUserSubcollection(
   const fetchDocs = typeof getDocsFromServer === 'function' ? getDocsFromServer : getDocs;
   const colRef = collection(db, 'users', uid, subcol);
   // Paginate in 400-doc chunks so huge collections never load unbounded documents into memory
-  for (let pass = 0; pass < 200; pass++) {
+  const MAX_PASSES = 200;
+  let finished = false;
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
     const snap = await fetchDocs(query(colRef, limit(400)));
-    if (!snap.docs.length) break;
+    if (!snap.docs.length) {
+      finished = true;
+      break;
+    }
     const batch = writeBatch(db);
     for (const d of snap.docs) {
       batch.delete(d.ref);
     }
     await batch.commit();
-    if (snap.docs.length < 400) break;
+    if (snap.docs.length < 400) {
+      finished = true;
+      break;
+    }
+  }
+  if (!finished) {
+    const probe = await fetchDocs(query(colRef, limit(1)));
+    if (probe.docs.length > 0) {
+      throw new Error(
+        `Eliminazione della raccolta "${subcol}" incompleta dopo ${MAX_PASSES} batch: riprova per completare la cancellazione.`
+      );
+    }
   }
 }
 
@@ -1536,17 +1690,22 @@ export async function fetchPublicDeck(shareId: string): Promise<PublicDeckShare 
   }
   const d = raw.deck;
   const emptyMap = new Map<string, string>();
+  const stripNotesOnRead = (c: unknown): DeckCard => {
+    const normalized = normalizeV1DeckCard(c, emptyMap);
+    const { notes: _notes, ...rest } = normalized;
+    return rest;
+  };
   const mainboard = Array.isArray(d.mainboard)
-    ? d.mainboard.slice(0, 300).filter((c: unknown) => Boolean(c && typeof c === 'object')).map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+    ? d.mainboard.slice(0, 300).filter((c: unknown) => Boolean(c && typeof c === 'object')).map(stripNotesOnRead)
     : [];
   const sideboard = Array.isArray(d.sideboard)
-    ? d.sideboard.slice(0, 100).filter((c: unknown) => Boolean(c && typeof c === 'object')).map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+    ? d.sideboard.slice(0, 100).filter((c: unknown) => Boolean(c && typeof c === 'object')).map(stripNotesOnRead)
     : [];
   const commander = d.commander && typeof d.commander === 'object'
-    ? { ...normalizeV1DeckCard(d.commander, emptyMap), qty: 1, isCommander: true }
+    ? { ...stripNotesOnRead(d.commander), qty: 1, isCommander: true }
     : null;
   const partnerCommander = d.partnerCommander && typeof d.partnerCommander === 'object'
-    ? { ...normalizeV1DeckCard(d.partnerCommander, emptyMap), qty: 1, isCommander: true }
+    ? { ...stripNotesOnRead(d.partnerCommander), qty: 1, isCommander: true }
     : null;
 
   const rawUpdatedAt = raw.updatedAt;
@@ -1604,6 +1763,14 @@ export function normalizeV1Format(raw?: unknown): DeckFormat {
     legacy: 'Legacy',
     vintage: 'Vintage',
     brawl: 'Brawl',
+    'historic brawl': 'Historic Brawl',
+    historicbrawl: 'Historic Brawl',
+    'duel commander': 'Duel Commander',
+    duel: 'Duel Commander',
+    'pauper commander': 'Pauper Commander',
+    paupercommander: 'Pauper Commander',
+    pdh: 'Pauper Commander',
+    premodern: 'Premodern',
     oathbreaker: 'Oathbreaker',
     casual: 'Casual',
   };
@@ -1676,6 +1843,8 @@ export function normalizeV1DeckCard(raw: any, groupIdToName: Map<string, string>
     colors: clampStringList(raw?.colors, 10, 10) || [],
     colorIdentity: clampStringList(raw?.colorIdentity ?? raw?.color_identity, 10, 10) || [],
     oracleText: rawOracle,
+    power: clampOptionalString(raw?.power, 16),
+    toughness: clampOptionalString(raw?.toughness, 16),
     image: clampScryfallUrl(raw?.image ?? raw?.imageUrl, 600),
     imageBack: clampScryfallUrl(raw?.imageBack ?? raw?.backImageUrl, 600),
     priceEur: Math.max(0, Math.min(MAX_PRICE_EUR, Number(raw?.priceEur ?? raw?.price ?? 0) || 0)),
@@ -2298,6 +2467,11 @@ export async function saveCompanionStateCloud(
 }
 
 export async function getUserCardsCount(uid: string): Promise<number> {
-  const snap = await getDocs(collection(db, 'users', uid, 'cards'));
+  const colRef = collection(db, 'users', uid, 'cards');
+  if (typeof getCountFromServer === 'function') {
+    const agg = await getCountFromServer(colRef);
+    return agg.data().count;
+  }
+  const snap = await getDocs(colRef);
   return snap.size;
 }

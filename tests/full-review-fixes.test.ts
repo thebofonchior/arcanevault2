@@ -396,7 +396,8 @@ describe('29. Full Code Review P0–P3 Regressions', () => {
         url: 'https://evil.example/phish',
       },
     ]);
-    assert.equal(brRuthless.bracket, 4);
+    // Dec 14, 2026 official Commander Brackets: Mass Land Denial (Winter Moon) escalates deck to Bracket 5 (Unlimited)
+    assert.equal(brRuthless.bracket, 5);
     assert.ok(brRuthless.mldCards.includes('Winter Moon'));
     assert.equal(brRuthless.reasons.some((r) => r.includes('0 combo')), false);
 

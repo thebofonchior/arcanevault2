@@ -5,6 +5,7 @@ import {
   computeSharedDecksFingerprint,
   computeTradeBinderFingerprint,
   computeWishlistFingerprint,
+  selectEligibleFriendSharedDecks,
 } from '../lib/tradeMatch';
 import type { FriendProfileRecord } from '../types/friends';
 
@@ -119,10 +120,37 @@ const FriendsShareAutoSync: React.FC<{ userUid: string; myProfile: FriendProfile
           decks: persisted.decks,
         };
       } else {
-        const baseline = { trade: tradeFp, wish: wishFp, decks: decksFp };
+        // Fresh login or new device (no cached fingerprints): compare local eligible counts against remote profile counts
+        // so out-of-sync shares (e.g. edited on another device or cleared on logout) sync immediately instead of silently skipping!
+        const tradeAlbumId = myProfile.tradeBinderAlbumId || 'album_trades';
+        const localTradeCount = myProfile.shareTradeBinder
+          ? collection.filter((c) => c.albumId === tradeAlbumId && (c.qty || 0) > 0).length
+          : 0;
+        const localWishCount = myProfile.shareWishlist
+          ? wishlist.filter((w) => (w.qty || 0) > 0).length
+          : 0;
+        const localDecksCount = myProfile.shareDecks
+          ? selectEligibleFriendSharedDecks(decks).length
+          : 0;
+        const baseline = {
+          trade:
+            myProfile.shareTradeBinder && localTradeCount !== (myProfile.sharedTradeCount || 0)
+              ? ''
+              : tradeFp,
+          wish:
+            myProfile.shareWishlist && localWishCount !== (myProfile.sharedWishlistCount || 0)
+              ? ''
+              : wishFp,
+          decks:
+            myProfile.shareDecks && localDecksCount !== (myProfile.sharedDecksCount || 0)
+              ? ''
+              : decksFp,
+        };
         lastSyncedRef.current = { uid: userUid, ...baseline };
-        savePersistedFingerprints(userUid, baseline);
-        return;
+        if (baseline.trade === tradeFp && baseline.wish === wishFp && baseline.decks === decksFp) {
+          savePersistedFingerprints(userUid, baseline);
+          return;
+        }
       }
     }
 

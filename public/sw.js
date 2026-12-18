@@ -1,6 +1,7 @@
 // Arcane Vault 2.0 — Minimal, Safe App-Shell Service Worker
 // Never caches /api/*, /__/auth/*, Firestore, Auth, or cross-origin dynamic endpoints.
 const CACHE_NAME = 'arcane-vault-shell-__SW_BUILD_HASH__';
+const PRECACHE_ENTRY_ASSETS = /* __SW_PRECACHE_ASSETS__ */ [];
 const APP_SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -10,15 +11,29 @@ const APP_SHELL_URLS = [
   '/apple-touch-icon.png',
   '/icon-maskable-512.png',
   '/icon-maskable.svg',
+  ...(Array.isArray(PRECACHE_ENTRY_ASSETS) ? PRECACHE_ENTRY_ASSETS : []),
 ];
 
+const CACHEABLE_ASSET_MIME_RE =
+  /^(?:text\/javascript|application\/javascript|text\/css|image\/|font\/|application\/font-|application\/manifest\+json)/i;
+
+function isSafeCacheableResponse(response, allowHtml) {
+  if (!response || response.status !== 200 || response.type !== 'basic' || response.redirected) {
+    return false;
+  }
+  const ct = (response.headers.get('content-type') || '').toLowerCase().trim();
+  if (allowHtml) {
+    return ct.includes('text/html');
+  }
+  if (ct.includes('text/html')) return false;
+  return CACHEABLE_ASSET_MIME_RE.test(ct);
+}
+
 self.addEventListener('install', (event) => {
+  // Do NOT call self.skipWaiting() unconditionally here: active tabs must keep their
+  // current SW & hashed asset cache until reload or explicit SKIP_WAITING, avoiding lazy ChunkLoadErrors.
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL_URLS))
-      .catch(() => {})
-      .then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(Array.from(new Set(APP_SHELL_URLS))))
   );
 });
 
@@ -72,8 +87,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const ct = (response.headers.get('content-type') || '').toLowerCase();
-          if (response.ok && ct.includes('text/html')) {
+          if (isSafeCacheableResponse(response, true)) {
             const copy = response.clone();
             event.waitUntil(
               caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {})
@@ -95,15 +109,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Content-hashed immutable Vite bundles: pure cache-first with MIME guard (never cache HTML SPA fallbacks!)
+  // Content-hashed immutable Vite bundles: pure cache-first with strict MIME/status/type guard
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request)
           .then((response) => {
-            const ct = (response.headers.get('content-type') || '').toLowerCase();
-            if (response.ok && !ct.includes('text/html')) {
+            if (isSafeCacheableResponse(response, false)) {
               const copy = response.clone();
               event.waitUntil(
                 caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
@@ -127,8 +140,7 @@ self.addEventListener('fetch', (event) => {
       caches.match(request).then((cached) => {
         const networkFetch = fetch(request)
           .then((response) => {
-            const ct = (response.headers.get('content-type') || '').toLowerCase();
-            if (response.ok && !ct.includes('text/html')) {
+            if (isSafeCacheableResponse(response, false)) {
               const copy = response.clone();
               event.waitUntil(
                 caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})

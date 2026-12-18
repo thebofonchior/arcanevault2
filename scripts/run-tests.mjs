@@ -53,6 +53,7 @@ try {
       target: 'node20',
       alias: {
         'firebase/app': firebaseStub,
+        'firebase/app-check': firebaseStub,
         'firebase/auth': firebaseStub,
         'firebase/firestore': firebaseStub,
         'cloudflare:workers': cloudflareWorkersStub,

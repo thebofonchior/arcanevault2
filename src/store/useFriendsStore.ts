@@ -23,7 +23,7 @@ import type {
   FriendshipRecord,
 } from '../types/friends';
 
-const BUNDLE_FRESH_MS = 60_000;
+const BUNDLE_FRESH_MS = 300_000; // 5-minute TTL reduces repeated friend bundle reads on Spark Free Plan
 
 interface FriendsStoreState {
   listeningUid: string | null;

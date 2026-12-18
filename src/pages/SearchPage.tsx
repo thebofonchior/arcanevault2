@@ -58,6 +58,7 @@ const FORMAT_OPTIONS = [
   { value: 'oathbreaker', label: 'Oathbreaker' },
   { value: 'paupercommander', label: 'Pauper Commander' },
   { value: 'duel', label: 'Duel Commander' },
+  { value: 'premodern', label: 'Premodern' },
 ];
 
 const TYPE_BUTTONS = [

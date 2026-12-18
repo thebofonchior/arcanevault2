@@ -96,11 +96,12 @@ export const ImportExportPage: React.FC = () => {
     onConfirm: () => void;
   } | null>(null);
 
+  const usdToEurRate = meta.priceSettings?.usdToEurRate;
   const deferredBulkText = useDeferredValue(bulkText);
   const parsedPreview = useMemo(() => {
     if (!deferredBulkText.trim()) return null;
-    return parseImportContentAuto(deferredBulkText, fileName);
-  }, [deferredBulkText, fileName]);
+    return parseImportContentAuto(deferredBulkText, fileName, { usdToEurRate });
+  }, [deferredBulkText, fileName, usdToEurRate]);
 
   const mountedRef = useRef(true);
   const fileReaderRef = useRef<FileReader | null>(null);
@@ -152,7 +153,9 @@ export const ImportExportPage: React.FC = () => {
     e.preventDefault();
     if (anyBusy) return;
     // Parse live bulkText synchronously so immediate submit after paste/drop never uses stale useDeferredValue preview
-    const liveParsed = bulkText.trim() ? parseImportContentAuto(bulkText, fileName) : null;
+    const liveParsed = bulkText.trim()
+      ? parseImportContentAuto(bulkText, fileName, { usdToEurRate })
+      : null;
     if (!liveParsed || !liveParsed.entries.length) {
       addToast('Nessuna carta riconosciuta nel testo o file.', 'warning');
       return;

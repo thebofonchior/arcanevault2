@@ -68,7 +68,7 @@
 //   - rarity: string (optional, <= 30 chars)
 //   - typeLine: string (optional, <= 250 chars)
 //   - manaCost: string (optional, <= 100 chars)
-//   - cmc: number (optional)
+//   - cmc: number (optional, 0..1000000)
 //   - colors: list (optional, <= 10 items)
 //   - colorIdentity: list (optional, <= 10 items)
 //   - oracleText: string (optional, <= 4000 chars)
@@ -82,10 +82,10 @@
 //   - language: string (optional, <= 20 chars)
 //   - qty: int (required, 1..9999)
 //   - priceEur: number (optional, 0..10000000)
-//   - initialPrice: number (optional)
-//   - previousPriceEur: number (optional)
-//   - targetPriceEur: number (optional)
-//   - pricesSnapshot: map (optional, strict keys ['eur','eurFoil','usd','usdFoil'], numeric values)
+//   - initialPrice: number (optional, 0..10000000)
+//   - previousPriceEur: number (optional, 0..10000000)
+//   - targetPriceEur: number (optional, 0..10000000)
+//   - pricesSnapshot: map (optional, strict keys ['eur','eurFoil','usd','usdFoil'], numeric values 0..10000000)
 //   - cardmarketUrl: string (optional, '' or Cardmarket/EDHREC/Scryfall HTTPS URL <= 600 chars)
 //   - edhrecUrl: string (optional, '' or Cardmarket/EDHREC/Scryfall HTTPS URL <= 600 chars)
 //   - albumId: string (optional, <= 128 chars)
@@ -94,19 +94,19 @@
 //   - tags: list (optional, <= 50 items; elem 0 string <= 60)
 //   - notes: string (optional, <= 2000 chars)
 //   - legalities: map (optional, <= 40 keys)
-//   - addedAt: number (optional)
-//   - updatedAt: number (optional)
+//   - addedAt: number (optional, >= 0)
+//   - updatedAt: number (optional, >= 0)
 //
 // Collection: users/{userId}/decks/{deckId}
 // Document ID: {deckId} (owner-only read/create/update/delete)
 // CEL Limitation Note:
 //   - Firestore Security Rules CEL cannot iterate over arbitrary-length lists and enforces a hard
-//     1,000 CEL AST node ceiling per evaluated request. To stay safely under ~750 AST nodes worst case,
+//     1,000 CEL AST node ceiling per evaluated request. To stay safely under ~920 AST nodes worst case,
 //     deck card arrays validate sampled boundary elements (mainboard[0] full security check, commander
-//     & mainboard[last] lite allowlist + Scryfall image check, partnerCommander / sideboard[0] /
+//     & mainboard[last] lite allowlist + all 4 domain-pinned URLs check, partnerCommander / sideboard[0] /
 //     maybeboard[0] strict key allowlist; friend payload lists validate first/middle/last).
 //     Client-side sanitizers also clamp all elements.
-// Fields (strict 19-key hasOnly allowlist matching DeckRecord):
+// Fields (strict 20-key hasOnly allowlist matching DeckRecord):
 //   - id: string (optional, <= 128 chars)
 //   - name: string (required, 1..150 chars)
 //   - format: string (optional, <= 40 chars)
@@ -114,8 +114,8 @@
 //   - description: string (optional, <= 4000 chars)
 //   - coverImage: string (optional, '' or Scryfall CDN HTTPS URL <= 600 chars)
 //   - colorIdentity: list (optional, <= 10 items)
-//   - commander: map | null (optional, strict 31-key allowlist + domain-pinned image via isValidDeckCardLite)
-//   - partnerCommander: map | null (optional, strict 31-key allowlist via isValidDeckCardSlot)
+//   - commander: map | null (optional, strict 33-key allowlist + all 4 domain-pinned URLs via isValidDeckCardLite)
+//   - partnerCommander: map | null (optional, strict 33-key allowlist via isValidDeckCardSlot)
 //   - mainboard: list (required, <= 500 items; elem 0 via isValidDeckCard, last via isValidDeckCardLite)
 //   - sideboard: list (optional, <= 150 items; elem 0 via isValidDeckCardSlot)
 //   - maybeboard: list (optional, <= 300 items; elem 0 via isValidDeckCardSlot)
@@ -124,8 +124,9 @@
 //   - isPublic: bool (optional)
 //   - shareWithFriends: bool (optional)
 //   - shareId: string (optional, <= 64 chars)
-//   - createdAt: number (optional)
-//   - updatedAt: number (optional)
+//   - legalityEpoch: string (optional, <= 32 chars)
+//   - createdAt: number (optional, >= 0)
+//   - updatedAt: number (optional, >= 0)
 //
 // Collection: public_decks/{shareId}
 // Document ID: {shareId} (matches ^[A-Za-z0-9_-]{6,64}$; public get, list forbidden;
@@ -133,12 +134,12 @@
 // Fields (strict allowlist):
 //   - shareId: string (required, immutable, must equal shareId)
 //   - ownerUid: string (required, immutable, must equal request.auth.uid)
-//   - ownerName: string (required, <= 100 chars)
+//   - ownerName: string (required, 1..100 chars)
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +5m])
 //   - deck: map (required, strict allowlist of 17 sanitized DeckRecord keys;
 //     folderId forbidden, coverImage domain-pinned Scryfall HTTPS-only, maybeboard/versions empty,
 //     customGroups <= 50 elem 0 validated, commander & mainboard[0, last] & partnerCommander &
-//     sideboard[0] validated with strict 30-key publicDeckCardAllowedKeys omitting private `notes`
+//     sideboard[0] validated with strict 32-key publicDeckCardAllowedKeys omitting private `notes`
 //     and domain-pinned URLs)
 //
 // Collection: artifacts/{appId}/public/data/{document=**}
@@ -150,7 +151,7 @@
 // Fields (strict allowlist):
 //   - uid: string (required, immutable, must equal userId)
 //   - email: string (required, <= 200 chars, matches auth token email or '' if absent)
-//   - displayName: string (required, <= 100 chars)
+//   - displayName: string (required, 1..100 chars)
 //   - photoUrl: string (optional, <= 500 chars, trusted Google avatar HTTPS host
 //     ^https://([a-z0-9-]+\\.)*googleusercontent\\.com/.*, no '@' userinfo)
 //   - status: string (required, enum: 'online' | 'idle' | 'offline')
@@ -160,7 +161,7 @@
 //   - lastAction: string (optional, <= 250 chars)
 //   - lastActionAt: number (optional, 0..request.time+5m)
 //   - lastSeenAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +5m]) (required)
-//   - sessionStartedAt: number (required, > 0, <= (lastSeenAt is timestamp ? request.time.toMillis() : lastSeenAt) + 5000,
+//   - sessionStartedAt: number (required, >= request.time - 30d, <= (lastSeenAt is timestamp ? request.time.toMillis() : lastSeenAt) + 5m,
 //     immutable within same sessionId)
 //   - cardsCount: int (required, 0..1000000)
 //   - decksCount: int (required, 0..10000)
@@ -189,7 +190,7 @@
 //   - expireAt: timestamp (required, TTL expiration: > request.time && <= request.time + 15d)
 //
 // Collection: friend_codes/{code}
-// Document ID: {code} (matches ^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$;
+// Document ID: {code} (matches ^AV-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$;
 //   get: verified user, list: denied to prevent enumeration;
 //   create: verified owner atomically coupled with friend_profiles/{uid}.friendCode == code;
 //   update: verified owner;
@@ -236,7 +237,7 @@
 //   - displayName: string (required, 1..100 chars)
 //   - friendCode: string (required, matches friend code regex)
 //   - bio: string (required, <= 160 chars)
-//   - favoriteFormats: list (required, <= 10 items, allowed DeckFormat enum values)
+//   - favoriteFormats: list (required, <= 14 items, allowed DeckFormat enum values)
 //   - shareDecks: bool (required)
 //   - shareTradeBinder: bool (required)
 //   - shareWishlist: bool (required)
@@ -254,7 +255,7 @@
 //   first, middle & last array elements validated within CEL expression budget):
 //   - trade_binder: ownerUid (== userId), albumName (1..80), items (list <= 1500, elem 0/mid/last validated),
 //     totalCopies (int 0..1000000), truncated (optional bool), updatedAt (serverTimestamp or recent ms)
-//   - wishlist: ownerUid (== userId), items (list <= 1500, elem 0/mid/last validated),
+//   - wishlist: ownerUid (== userId), items (list <= 1500, elem 0/mid/last validated, 16-key allowlist incl. optional collectorNumber),
 //     totalCopies (int 0..1000000), truncated (optional bool), updatedAt (serverTimestamp or recent ms)
 //   - decks_index: ownerUid (== userId), decks (list <= 100, elem 0/mid/last validated),
 //     updatedAt (serverTimestamp or recent ms)
@@ -360,13 +361,13 @@ service cloud.firestore {
     function isValidPricesSnapshot(snap) {
       return snap is map
         && snap.keys().hasOnly(['eur', 'eurFoil', 'usd', 'usdFoil'])
-        && (!('eur' in snap) || snap.eur is number)
-        && (!('eurFoil' in snap) || snap.eurFoil is number)
-        && (!('usd' in snap) || snap.usd is number)
-        && (!('usdFoil' in snap) || snap.usdFoil is number);
+        && (!('eur' in snap) || (snap.eur is number && snap.eur >= 0 && snap.eur <= 10000000))
+        && (!('eurFoil' in snap) || (snap.eurFoil is number && snap.eurFoil >= 0 && snap.eurFoil <= 10000000))
+        && (!('usd' in snap) || (snap.usd is number && snap.usd >= 0 && snap.usd <= 10000000))
+        && (!('usdFoil' in snap) || (snap.usdFoil is number && snap.usdFoil >= 0 && snap.usdFoil <= 10000000));
     }
 
-    // Exact 31-key allowlist matching sanitizeDeckCardEntry in src/lib/firestoreVault.ts
+    // Exact 33-key allowlist matching sanitizeDeckCardEntry in src/lib/firestoreVault.ts
     function deckCardAllowedKeys() {
       return [
         'id',
@@ -383,6 +384,8 @@ service cloud.firestore {
         'colors',
         'colorIdentity',
         'oracleText',
+        'power',
+        'toughness',
         'image',
         'imageBack',
         'priceEur',
@@ -403,7 +406,7 @@ service cloud.firestore {
       ];
     }
 
-    // Exact 30-key allowlist for shared decks (omits private `notes` so hasOnly enforces stripping automatically)
+    // Exact 32-key allowlist for shared decks (omits private `notes` so hasOnly enforces stripping automatically)
     function publicDeckCardAllowedKeys() {
       return [
         'id',
@@ -420,6 +423,8 @@ service cloud.firestore {
         'colors',
         'colorIdentity',
         'oracleText',
+        'power',
+        'toughness',
         'image',
         'imageBack',
         'priceEur',
@@ -439,8 +444,8 @@ service cloud.firestore {
       ];
     }
 
-    // Security-first compact DeckCard validator (~165 CEL AST nodes worst case):
-    // Enforces exact key allowlist, required name, bounded qty/oracleText/notes, and all 4 domain-pinned URLs
+    // Security-first compact DeckCard validator (~193 CEL AST nodes worst case):
+    // Enforces exact key allowlist, required name, bounded qty/oracleText/power/toughness/notes, and all 4 domain-pinned URLs
     // while keeping worst-case deck writes strictly below Firestore's 1,000 CEL AST node ceiling.
     function isValidDeckCard(m, cardKeys) {
       return m is map
@@ -452,6 +457,8 @@ service cloud.firestore {
         && (!('cardmarketUrl' in m) || isValidOptionalExternalCardUrl(m.cardmarketUrl))
         && (!('edhrecUrl' in m) || isValidOptionalExternalCardUrl(m.edhrecUrl))
         && (!('oracleText' in m) || (m.oracleText is string && m.oracleText.size() <= 4000))
+        && (!('power' in m) || (m.power is string && m.power.size() <= 16))
+        && (!('toughness' in m) || (m.toughness is string && m.toughness.size() <= 16))
         && (!('notes' in m) || (m.notes is string && m.notes.size() <= 500));
     }
 
@@ -465,14 +472,19 @@ service cloud.firestore {
         && (!('imageBack' in m) || isValidOptionalScryfallImageUrl(m.imageBack))
         && (!('cardmarketUrl' in m) || isValidOptionalExternalCardUrl(m.cardmarketUrl))
         && (!('edhrecUrl' in m) || isValidOptionalExternalCardUrl(m.edhrecUrl))
-        && (!('oracleText' in m) || (m.oracleText is string && m.oracleText.size() <= 4000));
+        && (!('oracleText' in m) || (m.oracleText is string && m.oracleText.size() <= 4000))
+        && (!('power' in m) || (m.power is string && m.power.size() <= 16))
+        && (!('toughness' in m) || (m.toughness is string && m.toughness.size() <= 16));
     }
 
-    // Ultra-compact validator (~31 CEL AST nodes) for secondary sampled deck-card slots (commander, mainboard[last]).
+    // Compact validator (~92 CEL AST nodes) for secondary sampled deck-card slots (commander, mainboard[last]).
     function isValidDeckCardLite(m, cardKeys) {
       return m is map
         && m.keys().hasOnly(cardKeys)
-        && (!('image' in m) || isValidOptionalScryfallImageUrl(m.image));
+        && (!('image' in m) || isValidOptionalScryfallImageUrl(m.image))
+        && (!('imageBack' in m) || isValidOptionalScryfallImageUrl(m.imageBack))
+        && (!('cardmarketUrl' in m) || isValidOptionalExternalCardUrl(m.cardmarketUrl))
+        && (!('edhrecUrl' in m) || isValidOptionalExternalCardUrl(m.edhrecUrl));
     }
 
     function isValidDeckCardSlot(m, cardKeys) {
@@ -537,11 +549,11 @@ service cloud.firestore {
       ];
     }
 
-    // Compact strict validator (~73 CEL AST nodes per player) so up to 6 full players stay safely below 750 AST nodes.
+    // Compact strict validator (~79 CEL AST nodes per player) so up to 6 full players stay safely below 800 AST nodes.
     function isValidCompanionPlayer(p, playerKeys) {
       return p is map
         && p.keys().hasOnly(playerKeys)
-        && p.id is string && p.id.size() <= 64
+        && p.id is string && p.id.size() >= 1 && p.id.size() <= 64
         && p.name is string && p.name.size() >= 1 && p.name.size() <= 60
         && p.life is int && p.life >= -9999 && p.life <= 9999
         && (!('commanderImage' in p) || isValidOptionalScryfallImageUrl(p.commanderImage));
@@ -560,7 +572,7 @@ service cloud.firestore {
     }
 
     function isValidFriendCode(code) {
-      return code is string && code.matches('^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$');
+      return code is string && code.matches('^AV-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$');
     }
 
     // Safe prefix/suffix check for non-existent friendship pairIds even when a UID contains '_'
@@ -601,8 +613,8 @@ service cloud.firestore {
     }
 
     // Note: Firestore Rules CEL cannot iterate over arbitrary-length lists and enforces a 1,000 AST node limit.
-    // Shared decks enforce exact 30-key allowlist (omitting private `notes`) + domain-pinned URLs across sampled cards
-    // while keeping worst-case AST node evaluation safely below 750 (including update wrappers).
+    // Shared decks enforce exact 32-key allowlist (omitting private `notes`) + all 4 domain-pinned URLs across sampled cards
+    // while keeping worst-case AST node evaluation safely below 920 (including update wrappers).
     function isValidSanitizedDeckBody(deck) {
       let cardKeys = publicDeckCardAllowedKeys();
       return deck is map
@@ -649,8 +661,8 @@ service cloud.firestore {
         )
         && (!('versions' in deck) || deck.versions == [])
         && (!('isPublic' in deck) || deck.isPublic is bool)
-        && (!('createdAt' in deck) || deck.createdAt is number)
-        && (!('updatedAt' in deck) || deck.updatedAt is number);
+        && (!('createdAt' in deck) || (deck.createdAt is number && deck.createdAt >= 0))
+        && (!('updatedAt' in deck) || (deck.updatedAt is number && deck.updatedAt >= 0));
     }
 
     function profileMetaAllowedKeys() {
@@ -841,7 +853,7 @@ service cloud.firestore {
         && (!('rarity' in data) || (data.rarity is string && data.rarity.size() <= 30))
         && (!('typeLine' in data) || (data.typeLine is string && data.typeLine.size() <= 250))
         && (!('manaCost' in data) || (data.manaCost is string && data.manaCost.size() <= 100))
-        && (!('cmc' in data) || data.cmc is number)
+        && (!('cmc' in data) || (data.cmc is number && data.cmc >= 0 && data.cmc <= 1000000))
         && (!('colors' in data) || (data.colors is list && data.colors.size() <= 10))
         && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
         && (!('oracleText' in data) || (data.oracleText is string && data.oracleText.size() <= 4000))
@@ -857,9 +869,9 @@ service cloud.firestore {
         && data.qty >= 1
         && data.qty <= 9999
         && (!('priceEur' in data) || (data.priceEur is number && data.priceEur >= 0 && data.priceEur <= 10000000))
-        && (!('initialPrice' in data) || data.initialPrice is number)
-        && (!('previousPriceEur' in data) || data.previousPriceEur is number)
-        && (!('targetPriceEur' in data) || data.targetPriceEur is number)
+        && (!('initialPrice' in data) || (data.initialPrice is number && data.initialPrice >= 0 && data.initialPrice <= 10000000))
+        && (!('previousPriceEur' in data) || (data.previousPriceEur is number && data.previousPriceEur >= 0 && data.previousPriceEur <= 10000000))
+        && (!('targetPriceEur' in data) || (data.targetPriceEur is number && data.targetPriceEur >= 0 && data.targetPriceEur <= 10000000))
         && (!('pricesSnapshot' in data) || isValidPricesSnapshot(data.pricesSnapshot))
         && (!('cardmarketUrl' in data) || isValidOptionalExternalCardUrl(data.cardmarketUrl))
         && (!('edhrecUrl' in data) || isValidOptionalExternalCardUrl(data.edhrecUrl))
@@ -869,13 +881,13 @@ service cloud.firestore {
         && (!('tags' in data) || isSmallStrList1(data.tags, 50, 60))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
         && (!('legalities' in data) || (data.legalities is map && data.legalities.keys().size() <= 40))
-        && (!('addedAt' in data) || data.addedAt is number)
-        && (!('updatedAt' in data) || data.updatedAt is number);
+        && (!('addedAt' in data) || (data.addedAt is number && data.addedAt >= 0))
+        && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
     }
 
     // Note: Firestore Rules CEL cannot iterate over arbitrary-length lists and enforces a 1,000 AST node limit.
-    // Private decks enforce exact 31-key allowlist + domain-pinned URLs across commander, partnerCommander,
-    // mainboard[0, last], sideboard[0], maybeboard[0], and customGroups[0] safely under 750 AST nodes worst case.
+    // Private decks enforce exact 33-key allowlist + all 4 domain-pinned URLs across commander, partnerCommander,
+    // mainboard[0, last], sideboard[0], maybeboard[0], and customGroups[0] safely under 900 AST nodes worst case.
     function isValidDeck() {
       let data = request.resource.data;
       let cardKeys = deckCardAllowedKeys();
@@ -897,6 +909,7 @@ service cloud.firestore {
           'isPublic',
           'shareWithFriends',
           'shareId',
+          'legalityEpoch',
           'createdAt',
           'updatedAt'
         ])
@@ -926,8 +939,9 @@ service cloud.firestore {
         && (!('isPublic' in data) || data.isPublic is bool)
         && (!('shareWithFriends' in data) || data.shareWithFriends is bool)
         && (!('shareId' in data) || (data.shareId is string && data.shareId.size() <= 64))
-        && (!('createdAt' in data) || data.createdAt is number)
-        && (!('updatedAt' in data) || data.updatedAt is number);
+        && (!('legalityEpoch' in data) || (data.legalityEpoch is string && data.legalityEpoch.size() <= 32))
+        && (!('createdAt' in data) || (data.createdAt is number && data.createdAt >= 0))
+        && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0));
     }
 
     function isValidUserPresence(userId) {
@@ -974,6 +988,7 @@ service cloud.firestore {
         && data.uid == userId
         && matchesAuthEmail(data.email)
         && data.displayName is string
+        && data.displayName.size() >= 1
         && data.displayName.size() <= 100
         && (!('photoUrl' in data) || isValidGoogleAvatarUrl(data.photoUrl, 500))
         && data.status is string
@@ -989,11 +1004,11 @@ service cloud.firestore {
         && (!('lastActionAt' in data) || (data.lastActionAt is number && data.lastActionAt >= 0 && data.lastActionAt <= request.time.toMillis() + 300000))
         && isRecentMillisOrServerTimestamp(data.lastSeenAt)
         && data.sessionStartedAt is number
-        && data.sessionStartedAt > 0
+        && data.sessionStartedAt >= request.time.toMillis() - 2592000000
         && (
           data.lastSeenAt is timestamp
-            ? data.sessionStartedAt <= request.time.toMillis() + 5000
-            : data.sessionStartedAt <= data.lastSeenAt + 5000
+            ? data.sessionStartedAt <= request.time.toMillis() + 300000
+            : data.sessionStartedAt <= data.lastSeenAt + 300000
         )
         && data.cardsCount is int
         && data.cardsCount >= 0
@@ -1089,6 +1104,7 @@ service cloud.firestore {
         && data.shareId == shareId
         && data.ownerUid == request.auth.uid
         && data.ownerName is string
+        && data.ownerName.size() >= 1
         && data.ownerName.size() <= 100
         && isRecentMillisOrServerTimestamp(data.updatedAt)
         && isValidSanitizedDeckBody(data.deck)
@@ -1216,15 +1232,19 @@ service cloud.firestore {
         && data.bio is string
         && data.bio.size() <= 160
         && data.favoriteFormats is list
-        && data.favoriteFormats.size() <= 10
+        && data.favoriteFormats.size() <= 14
         && data.favoriteFormats.hasOnly([
           'Commander',
+          'Historic Brawl',
+          'Duel Commander',
+          'Pauper Commander',
           'Standard',
           'Modern',
           'Pioneer',
           'Pauper',
           'Legacy',
           'Vintage',
+          'Premodern',
           'Brawl',
           'Oathbreaker',
           'Casual'
@@ -1316,6 +1336,7 @@ service cloud.firestore {
         'printedName',
         'setCode',
         'setName',
+        'collectorNumber',
         'rarity',
         'typeLine',
         'image',
@@ -1341,6 +1362,7 @@ service cloud.firestore {
         && (!('printedName' in item) || (item.printedName is string && item.printedName.size() <= 200))
         && (!('setCode' in item) || (item.setCode is string && item.setCode.size() <= 20))
         && (!('setName' in item) || (item.setName is string && item.setName.size() <= 150))
+        && (!('collectorNumber' in item) || (item.collectorNumber is string && item.collectorNumber.size() <= 30))
         && (!('rarity' in item) || (item.rarity is string && item.rarity.size() <= 30))
         && (!('typeLine' in item) || (item.typeLine is string && item.typeLine.size() <= 250))
         && (!('image' in item) || isValidOptionalScryfallImageUrl(item.image))

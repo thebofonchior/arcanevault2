@@ -61,6 +61,19 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
   const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const pointerDownOutsideRef = useRef(false);
+
+  const isPointerOutsideDialog = (e: React.PointerEvent<HTMLDialogElement>): boolean => {
+    const dialog = dialogRef.current;
+    if (!dialog) return false;
+    const rect = dialog.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
 
   useEffect(() => {
     return () => {
@@ -198,13 +211,22 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      onClose={() => {
-        if (open) onClose();
+      onCancel={(e) => {
+        if (cloning) {
+          e.preventDefault();
+        }
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) {
+      onClose={() => {
+        if (open && !cloning) onClose();
+      }}
+      onPointerDown={(e) => {
+        pointerDownOutsideRef.current = !cloning && isPointerOutsideDialog(e);
+      }}
+      onPointerUp={(e) => {
+        if (!cloning && pointerDownOutsideRef.current && isPointerOutsideDialog(e)) {
           dialogRef.current?.close();
         }
+        pointerDownOutsideRef.current = false;
       }}
       className="av-native-modal m-auto w-[min(96vw,64rem)] max-h-[90dvh] rounded-2xl bg-[#0d1019] border border-slate-700/90 text-slate-100 p-0 shadow-2xl overflow-hidden backdrop:bg-black/80 backdrop:backdrop-blur-sm"
     >
@@ -239,9 +261,12 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => dialogRef.current?.close()}
+            disabled={cloning}
+            onClick={() => {
+              if (!cloning) dialogRef.current?.close();
+            }}
             aria-label="Chiudi anteprima mazzo"
-            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0 av-modal-close"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-40 transition cursor-pointer shrink-0 av-modal-close"
           >
             <X className="w-5 h-5" aria-hidden="true" />
           </button>
@@ -377,6 +402,8 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                         <img
                           src={getCardImageUrl(cmd)}
                           alt={cmd.name}
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           onError={(e) => handleCardImgError(e, cmd.name, cmd.scryfallId)}
                           className="w-11 h-15 rounded-lg object-cover shrink-0 bg-slate-900"
@@ -406,12 +433,14 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                       return (
                         <>
                           <img
+                            key={`${previewCard.id || previewCard.name}-${previewFlipped && safeBack ? 'b' : 'f'}`}
                             src={
                               previewFlipped && safeBack
                                 ? safeBack
                                 : getCardImageUrl(previewCard) || getFallbackCardSvg(previewCard.name)
                             }
                             alt={previewCard.name}
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             onError={(e) => handleCardImgError(e, previewCard.name, previewCard.scryfallId)}
                             className="w-40 rounded-xl shadow-lg border border-slate-700"

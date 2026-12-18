@@ -51,14 +51,15 @@ import {
 } from '../lib/deckBalance';
 import {
   applyDeckCardReplacement,
+  buildSwapTargetGroups,
   fetchScryfallSuggestionPageForNeed,
   findVaultSuggestionsForNeed,
   getCardNameKeys,
   getDeckSlotStatus,
-  getDefaultSwapTarget,
   reconcileVisibleSuggestionSlots,
   replaceSingleSuggestionSlot,
   type SmartCardSuggestion,
+  type SuggestedSwapTarget,
   type SuggestionNeed,
 } from '../lib/deckSuggestions';
 import {
@@ -260,6 +261,32 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
 
   const formatRule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
   const slotStatus = useMemo(() => getDeckSlotStatus(deck), [deck]);
+  // Memoize base swap target groups once per (deck, balanceReport, activeNeed.role) instead of recomputing inside .map()
+  const baseSwapTargetGroups = useMemo(
+    () =>
+      slotStatus.canOfferSwap
+        ? buildSwapTargetGroups(deck, balanceReport, activeNeed.role, '')
+        : null,
+    [slotStatus.canOfferSwap, deck, balanceReport, activeNeed.role]
+  );
+  const pickDefaultSwapTarget = (incomingCardName: string): SuggestedSwapTarget | null => {
+    if (!baseSwapTargetGroups) return null;
+    const incomingKeys = new Set(getCardNameKeys(incomingCardName));
+    const differs = (name: string) => !getCardNameKeys(name).some((k) => incomingKeys.has(k));
+    const cutHit = baseSwapTargetGroups.cuts.find((x) => differs(x.card.name));
+    if (cutHit) {
+      return { card: cutHit.card, source: 'cut', reasons: cutHit.reasons };
+    }
+    const roleHit = baseSwapTargetGroups.sameRole.find((c) => differs(c.name));
+    if (roleHit) {
+      return { card: roleHit, source: 'sameRole', reasons: [] };
+    }
+    const otherHit = baseSwapTargetGroups.others.find((c) => differs(c.name));
+    if (otherHit) {
+      return { card: otherHit, source: 'other', reasons: [] };
+    }
+    return null;
+  };
   const deckColorSig = balanceReport.deckColors.join(',');
   useEffect(() => {
     if (suggestionSource !== 'scryfall') return;
@@ -1819,7 +1846,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                 const inMaybeQty = getSuggestionMaybeQty(s.name);
                 const inDeckQty = getSuggestionDeckQty(s.name);
                 const defaultSwapTarget = slotStatus.canOfferSwap
-                  ? getDefaultSwapTarget(deck, balanceReport, activeNeed.role, s.name)
+                  ? pickDefaultSwapTarget(s.name)
                   : null;
 
                 return (
@@ -1837,12 +1864,14 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                         className="w-full block cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                       >
                         <img
+                          key={`${s.id}-${isFlipped && safeBack ? 'b' : 'f'}`}
                           src={imgSrc}
                           alt={s.name}
                           onError={(e) =>
                             handleCardImgError(e, s.name, s.deckCardPayload.scryfallId)
                           }
                           loading="lazy"
+                          decoding="async"
                           className="w-full aspect-[5/7] phone:max-h-[260px] object-contain group-hover:scale-[1.02] transition"
                         />
                         <span className="pointer-events-none absolute inset-x-0 bottom-0 py-1.5 px-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent opacity-0 group-hover:opacity-100 av-touch-reveal transition flex items-center justify-center gap-1 text-[10px] font-semibold text-white">
@@ -2030,8 +2059,9 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[540px] overflow-y-auto pr-1 av-untrap-scroll">
               {visibleSuggestions.map((s) => {
                 const inMaybeQty = getSuggestionMaybeQty(s.name);
+                const inDeckQty = getSuggestionDeckQty(s.name);
                 const defaultSwapTarget = slotStatus.canOfferSwap
-                  ? getDefaultSwapTarget(deck, balanceReport, activeNeed.role, s.name)
+                  ? pickDefaultSwapTarget(s.name)
                   : null;
                 return (
                   <div
@@ -2052,6 +2082,7 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                           handleCardImgError(e, s.name, s.deckCardPayload.scryfallId)
                         }
                         loading="lazy"
+                        decoding="async"
                         className="w-14 aspect-[5/7] object-contain shadow group-hover:scale-105 transition"
                       />
                     </button>
@@ -2087,7 +2118,11 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
                         <div className="flex flex-wrap items-center gap-1">
                           <button
                             type="button"
-                            disabled={mutatingDeck}
+                            disabled={
+                              mutatingDeck ||
+                              (!isBasicLandName(s.name) &&
+                                inDeckQty >= getMaxAllowedCopiesForCard(s.deckCardPayload, deck.format))
+                            }
                             onClick={() => handleQuickAddSuggestion(s.deckCardPayload, 'mainboard')}
                             title="Aggiungi questa carta al Mainboard"
                             className="px-2 py-0.5 mobile-tablet:px-2.5 mobile-tablet:py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] mobile-tablet:text-[11px] font-bold cursor-pointer"
@@ -2196,7 +2231,11 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
               <h3 className="font-display text-base font-bold text-white flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4 text-indigo-400" /> 4. Coach Sinergie & Swap AI
               </h3>
-              {aiStatus?.workerConfigured ? (
+              {aiStatus === null ? (
+                <span className="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-semibold">
+                  Verifica AI...
+                </span>
+              ) : aiStatus.workerConfigured ? (
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-[10px] font-bold">
                   ✓ Servizio AI Attivo
                 </span>

@@ -1017,10 +1017,10 @@ describe('28. Synergy Engine, Analytics, Scryfall Strict/Bisect, Parsers & Trade
     assert.equal(summary.friendHasForMe.every((m) => !m.exactPrintMatch), true);
     assert.equal(
       summary.totalValueFriendHasEur,
-      30,
-      'DFC front/full variants must share one wantedQty=1 cap (€30, NOT €55)'
+      25,
+      'DFC front/full variants must share one wantedQty=1 cap using cheapest non-exact printing (€25, NOT €55 or inflated €30)'
     );
-    assert.equal(computeCappedTradeMatchesTotalEur(summary.friendHasForMe), 30);
+    assert.equal(computeCappedTradeMatchesTotalEur(summary.friendHasForMe), 25);
 
     // 5. buildTradeBinderPayload clamps totalCopies <= 1_000_000 (firestore.rules ceiling)
     const albums: Album[] = [{ id: 'album_trades', name: 'Trades' }];

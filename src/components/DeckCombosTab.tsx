@@ -25,10 +25,12 @@ import {
 import { exportDeckToTxt } from '../lib/parsers';
 import {
   getFallbackCardSvg,
+  getFrontFaceLookupKey,
   handleCardImgError,
   normalizeCardName,
   sanitizeExternalUrl,
 } from '../lib/mtgUtils';
+import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import {
   findResolvedCard,
   resolveScryfallEntriesBatch,
@@ -122,8 +124,9 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
     const set = new Set<string>();
     for (const c of collection) {
       set.add(normalizeCardName(c.name));
-      if (c.name.includes('//')) {
-        set.add(normalizeCardName(c.name.split('//')[0]));
+      const front = getFrontFaceLookupKey(c.name);
+      if (front && front !== normalizeCardName(c.name)) {
+        set.add(front);
       }
     }
     return set;
@@ -160,7 +163,13 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
 
   useEffect(() => {
     setScan(null);
-    runScan(false);
+    const timer = window.setTimeout(() => {
+      void runScan(false);
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      scanReqIdRef.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckSig]);
 
@@ -224,7 +233,26 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
       const sc = findResolvedCard({ name: cardName }, lookup);
       if (dest === 'deck') {
         if (sc) {
-          await addCardToDeck(deck.id, scryfallToDeckCard(sc, 1, priceSettings), 'mainboard');
+          const payload = scryfallToDeckCard(sc, 1, priceSettings);
+          const issues = getCardLegalityIssues({ ...payload, id: 'check' }, deck);
+          if (issues.banned || issues.notLegal || issues.colorViolation) {
+            const why = issues.banned
+              ? `bandita in ${deck.format}`
+              : issues.notLegal
+              ? `non legale in ${deck.format}`
+              : 'fuori identità colore del mazzo';
+            addToast(`"${payload.name}" non aggiunta: ${why}.`, 'warning');
+            return;
+          }
+          const existingQty = deck.mainboard
+            .filter((c) => normalizeCardName(c.name) === normalizeCardName(payload.name))
+            .reduce((sum, c) => sum + (c.qty || 1), 0);
+          const maxCopies = getMaxAllowedCopiesForCard(payload, deck.format);
+          if (Number.isFinite(maxCopies) && existingQty >= maxCopies) {
+            addToast(`"${payload.name}" è già al limite di copie (${existingQty}/${maxCopies}) nel mazzo.`, 'warning');
+            return;
+          }
+          await addCardToDeck(deck.id, payload, 'mainboard');
         } else {
           await addCardToDeck(deck.id, { name: cardName, qty: 1 }, 'mainboard');
         }

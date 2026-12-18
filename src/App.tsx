@@ -4,6 +4,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { auth, reconnectFirestoreNetwork, resolveGoogleRedirectResult } from './lib/firebase';
 import { subscribeSessionEvents } from './lib/sessionCleanup';
+import { attemptSafeChunkReload, isChunkLoadError } from './lib/chunkRecovery';
 import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
 import { useVaultStore } from './store/useVaultStore';
 import { Layout } from './components/Layout';
@@ -90,21 +91,8 @@ class AppErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ArcaneVault ErrorBoundary]', error, info.componentStack);
-    const msg = String(error?.message || '');
-    const isChunkErr =
-      error?.name === 'ChunkLoadError' ||
-      /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk/i.test(msg);
-    if (isChunkErr && typeof window !== 'undefined') {
-      try {
-        const guardKey = 'av2_chunk_reload_ts';
-        const last = Number(sessionStorage.getItem(guardKey) || '0');
-        if (!Number.isFinite(last) || Date.now() - last > 30_000) {
-          sessionStorage.setItem(guardKey, String(Date.now()));
-          window.location.reload();
-        }
-      } catch {
-        // Ignore storage errors
-      }
+    if (isChunkLoadError(error)) {
+      attemptSafeChunkReload();
     }
   }
 
@@ -280,16 +268,8 @@ export const App: React.FC = () => {
     const onVitePreloadError = (event: Event) => {
       event.preventDefault();
       if (preloadReloadAttempted) return;
-      try {
-        const guardKey = 'av2_chunk_reload_ts';
-        const last = Number(sessionStorage.getItem(guardKey) || '0');
-        if (!Number.isFinite(last) || Date.now() - last > 30_000) {
-          preloadReloadAttempted = true;
-          sessionStorage.setItem(guardKey, String(Date.now()));
-          window.location.reload();
-        }
-      } catch {
-        // Avoid infinite reload loops when sessionStorage is unavailable (Safari Private / restricted webviews)
+      if (attemptSafeChunkReload()) {
+        preloadReloadAttempted = true;
       }
     };
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
@@ -320,7 +300,8 @@ export const App: React.FC = () => {
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
-        triggerBackgroundSyncRecovery(true, true);
+        // Spark Free Plan protection: reconnect transport without forcing a full 4-collection re-read unless degraded
+        triggerBackgroundSyncRecovery(true, false);
       }
     };
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -346,7 +327,7 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('beforeunload', onBeforeUnload);
-      useVaultStore.getState()._unsubscribeVault?.();
+      useVaultStore.getState().detachVaultListeners();
     };
   }, [setAuthUser, setAuthRedirectError]);
 

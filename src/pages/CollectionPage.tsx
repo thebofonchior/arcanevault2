@@ -683,6 +683,7 @@ export const CollectionPage: React.FC = () => {
                           alt={p.name}
                           onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
                           loading="lazy"
+                          decoding="async"
                           className="w-9 h-12 rounded-md object-cover border border-slate-700 shadow-lg"
                         />
                       ))}
@@ -1169,38 +1170,33 @@ export const CollectionPage: React.FC = () => {
               const isSel = selectedIds.has(c.id);
               const delta = computePriceDelta(c.priceEur, c.initialPrice, 1);
               return (
-                <div
+                <article
                   key={c.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`${c.printedName || c.name} (${c.qty}x)`}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault();
-                      if (selectMode) toggleSelect(c.id);
-                      else setInspectCardId(c.id);
-                    }
-                  }}
-                  onClick={(e) => {
-                    if (selectMode || e.ctrlKey || e.metaKey) {
-                      setSelectMode(true);
-                      toggleSelect(c.id);
-                    } else {
-                      setInspectCardId(c.id);
-                    }
-                  }}
-                  className={`group rounded-2xl bg-slate-900/85 border transition p-2 cursor-pointer flex flex-col gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
+                  className={`relative group rounded-2xl bg-slate-900/85 border transition p-2 flex flex-col gap-1.5 focus-within:ring-2 focus-within:ring-indigo-400 ${
                     isSel
                       ? 'border-indigo-400 ring-2 ring-indigo-500/40'
                       : 'border-slate-800 hover:border-indigo-500/50'
                   }`}
                 >
-                  <div className={`relative rounded-xl overflow-hidden ${c.foil ? 'foil-shimmer' : ''}`}>
+                  <button
+                    type="button"
+                    aria-label={`${c.printedName || c.name} (${c.qty}x)`}
+                    onClick={(e) => {
+                      if (selectMode || e.ctrlKey || e.metaKey) {
+                        setSelectMode(true);
+                        toggleSelect(c.id);
+                      } else {
+                        setInspectCardId(c.id);
+                      }
+                    }}
+                    className={`relative rounded-xl overflow-hidden block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0 after:content-[''] ${c.foil ? 'foil-shimmer' : ''}`}
+                  >
                     <img
                       src={getCardImageUrl(c)}
                       alt={c.name}
                       onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                       loading="lazy"
+                      decoding="async"
                       className="w-full aspect-[5/7] object-cover group-hover:scale-[1.03] transition duration-200"
                     />
                     <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/80 text-[11px] font-bold text-white">
@@ -1222,7 +1218,7 @@ export const CollectionPage: React.FC = () => {
                         FOIL
                       </span>
                     )}
-                  </div>
+                  </button>
 
                   <div className="space-y-1 px-0.5 flex-1 flex flex-col justify-between">
                     <div>
@@ -1235,8 +1231,9 @@ export const CollectionPage: React.FC = () => {
                           href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
                           target="_blank"
                           rel="noopener noreferrer"
+                          aria-label={`Cerca ${c.name} su Cardmarket`}
                           onClick={(e) => e.stopPropagation()}
-                          className="text-[10px] text-blue-300 hover:underline flex items-center gap-0.5 av-hit-expand"
+                          className="relative z-10 text-[10px] text-blue-300 hover:underline flex items-center gap-0.5 av-hit-expand"
                         >
                           CM <ExternalLink className="w-2.5 h-2.5" />
                         </a>
@@ -1277,7 +1274,7 @@ export const CollectionPage: React.FC = () => {
                       )}
                     </div>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
@@ -1322,16 +1319,16 @@ export const CollectionPage: React.FC = () => {
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-800 text-slate-400 bg-slate-900/60">
               <tr>
-                {selectMode && <th className="p-3 w-8">✓</th>}
-                <th className="p-3 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>
-                <th className="p-3 phone:hidden">Mana</th>
-                <th className="p-3 whitespace-nowrap">Set / Lingua</th>
-                <th className="p-3 phone:hidden">Rarità</th>
-                <th className="p-3 phone:hidden">Album</th>
-                <th className="p-3 text-center">Qty</th>
-                <th className="p-3 text-right whitespace-nowrap">Prezzo</th>
-                <th className="p-3 text-right whitespace-nowrap">Totale</th>
-                <th className="p-3 text-right">CM</th>
+                {selectMode && <th scope="col" className="p-3 w-8">✓</th>}
+                <th scope="col" className="p-3 av-sticky-col mobile-tablet:min-w-[155px]">Carta</th>
+                <th scope="col" className="p-3 phone:hidden">Mana</th>
+                <th scope="col" className="p-3 whitespace-nowrap">Set / Lingua</th>
+                <th scope="col" className="p-3 phone:hidden">Rarità</th>
+                <th scope="col" className="p-3 phone:hidden">Album</th>
+                <th scope="col" className="p-3 text-center">Qty</th>
+                <th scope="col" className="p-3 text-right whitespace-nowrap">Prezzo</th>
+                <th scope="col" className="p-3 text-right whitespace-nowrap">Totale</th>
+                <th scope="col" className="p-3 text-right">CM</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -1353,8 +1350,14 @@ export const CollectionPage: React.FC = () => {
                     className="hover:bg-white/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                   >
                     {selectMode && (
-                      <td className="p-3">
-                        <input type="checkbox" checked={selectedIds.has(c.id)} readOnly className="mobile-tablet:w-4 mobile-tablet:h-4" />
+                      <td className="p-3" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(c.id)}
+                          onChange={() => toggleSelect(c.id)}
+                          aria-label={`Seleziona ${c.printedName || c.name}`}
+                          className="mobile-tablet:w-4 mobile-tablet:h-4 cursor-pointer"
+                        />
                       </td>
                     )}
                     <td className="p-3 font-semibold text-slate-100 av-sticky-col">
@@ -1587,6 +1590,7 @@ export const CollectionPage: React.FC = () => {
                               alt={card.name}
                               onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
                               loading="lazy"
+                              decoding="async"
                               className="w-full h-full object-cover rounded-xl phone:rounded-lg group-hover:scale-[1.03] transition"
                             />
                             <span className="absolute top-1 left-1 px-1.5 phone:px-1 py-0.5 rounded bg-black/80 text-[10px] phone:text-[9px] font-bold text-white">

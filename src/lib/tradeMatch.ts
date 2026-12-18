@@ -15,7 +15,7 @@ import type {
 
 /** Unambiguous uppercase alphanumeric alphabet (excludes 0/O, 1/I/L) */
 const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-export const FRIEND_CODE_REGEX = /^AV-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
+export const FRIEND_CODE_REGEX = /^AV-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$/;
 export const PENDING_INVITE_STORAGE_KEY = 'arcane_vault_pending_friend_invite_v1';
 export const MAX_SHARED_CARDS_PER_PAYLOAD = 1500;
 export const MAX_SHARED_DECKS_IN_INDEX = 100;
@@ -31,6 +31,10 @@ export const ALLOWED_FRIEND_FORMATS: DeckFormat[] = [
   'Legacy',
   'Vintage',
   'Brawl',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
+  'Premodern',
   'Oathbreaker',
   'Casual',
 ];
@@ -323,6 +327,7 @@ export function buildWishlistSharePayload(
       ...(w.printedName ? { printedName: String(w.printedName).trim().slice(0, 200) } : {}),
       ...(w.setCode ? { setCode: String(w.setCode).trim().toUpperCase().slice(0, 20) } : {}),
       ...(w.setName ? { setName: String(w.setName).trim().slice(0, 120) } : {}),
+      ...(w.collectorNumber ? { collectorNumber: String(w.collectorNumber).trim().slice(0, 30) } : {}),
       ...(w.rarity ? { rarity: String(w.rarity).trim().slice(0, 30) } : {}),
       ...(w.typeLine ? { typeLine: String(w.typeLine).trim().slice(0, 160) } : {}),
       ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
@@ -552,7 +557,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
       language: fc.language,
       availableQty: fcQty,
       wantedQty: totalWantedQty,
-      priceEur: clampPrice(fc.priceEur) || clampPrice(displayWish.priceEur),
+      priceEur: clampPrice(fc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0),
       priority: displayWish.priority,
       targetPriceEur: displayWish.targetPriceEur,
       exactPrintMatch: Boolean(exactMatchWish),
@@ -595,7 +600,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
         language: mc.language,
         availableQty: mcQty,
         wantedQty: totalWantedQty,
-        priceEur: clampPrice(mc.priceEur) || clampPrice(displayWish.priceEur),
+        priceEur: clampPrice(mc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0),
         priority: displayWish.priority,
         exactPrintMatch: Boolean(exactMatchWish),
       });
@@ -603,11 +608,19 @@ function computeFriendTradeMatchesWithIndexes(params: {
   }
   const iHaveForFriend: TradeMatchItem[] = Array.from(iHaveByDedup.values());
 
-  const sortMatches = (a: TradeMatchItem, b: TradeMatchItem) =>
-    priorityRank(a.priority) - priorityRank(b.priority) ||
-    Number(Boolean(b.exactPrintMatch)) - Number(Boolean(a.exactPrintMatch)) ||
-    b.priceEur - a.priceEur ||
-    a.cardName.localeCompare(b.cardName);
+  const sortMatches = (a: TradeMatchItem, b: TradeMatchItem) => {
+    const prioDiff = priorityRank(a.priority) - priorityRank(b.priority);
+    if (prioDiff !== 0) return prioDiff;
+    const exactDiff = Number(Boolean(b.exactPrintMatch)) - Number(Boolean(a.exactPrintMatch));
+    if (exactDiff !== 0) return exactDiff;
+    // For multiple non-exact printings of the SAME card, prefer cheapest printing first so trade estimates
+    // don't value a €2 staple at a €600 Alpha printing when cheaper copies are available.
+    if (a.normalizedName === b.normalizedName && !a.exactPrintMatch && !b.exactPrintMatch) {
+      const cheapDiff = a.priceEur - b.priceEur;
+      if (cheapDiff !== 0) return cheapDiff;
+    }
+    return b.priceEur - a.priceEur || a.cardName.localeCompare(b.cardName);
+  };
 
   friendHasForMe.sort(sortMatches);
   iHaveForFriend.sort(sortMatches);
@@ -729,7 +742,7 @@ export function computeWishlistFingerprint(wishlist: WishlistRecord[]): string {
     .filter((w) => (w.qty || 0) > 0)
     .map(
       (w) =>
-        `${w.id}:${w.name}:${w.printedName || ''}:${w.setCode || ''}:${w.condition || ''}:${w.language || ''}:${w.qty}:${w.foil ? 1 : 0}:${w.priority || 'media'}:${Math.round((w.priceEur || 0) * 100)}:${w.image || ''}`
+        `${w.id}:${w.name}:${w.printedName || ''}:${w.setCode || ''}:${w.collectorNumber || ''}:${w.condition || ''}:${w.language || ''}:${w.qty}:${w.foil ? 1 : 0}:${w.priority || 'media'}:${Math.round((w.priceEur || 0) * 100)}:${w.image || ''}`
     )
     .sort();
   return parts.join('|');

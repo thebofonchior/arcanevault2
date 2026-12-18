@@ -125,7 +125,14 @@ export interface DeckBalanceReport {
 }
 
 function getFormatCategory(format: DeckFormat): DeckBalanceReport['formatCategory'] {
-  if (format === 'Commander') return 'commander100';
+  if (
+    format === 'Commander' ||
+    format === 'Historic Brawl' ||
+    format === 'Duel Commander' ||
+    format === 'Pauper Commander'
+  ) {
+    return 'commander100';
+  }
   if (format === 'Brawl' || format === 'Oathbreaker') return 'singleton60';
   if (format === 'Casual') return 'casual40';
   return 'constructed60';
@@ -384,7 +391,9 @@ export function computeDeckBalanceReport(
       actualLandCards.push(c);
     } else {
       const effectiveCmc = row ? row.cmc : Math.round(Number(c.cmc || 0));
-      if (effectiveCmc >= 0 && effectiveCmc <= 2) earlyPlaysCount += qty;
+      const isXSpell = /\{X\}/i.test(c.manaCost || '');
+      // Exclude {X} spells (e.g. Walking Ballista, Torment of Hailfire) from early T1–T2 plays
+      if (effectiveCmc >= 0 && effectiveCmc <= 2 && !isXSpell) earlyPlaysCount += qty;
       if (effectiveCmc >= 5) highCmcCount += qty;
     }
   }

@@ -26,9 +26,12 @@ export interface UnifiedImportParseResult {
 /**
  * True RFC-4180 character-by-character CSV parser supporting embedded newlines inside quoted fields.
  */
-export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: string } {
+export function parseCsvMatrix(
+  rawText: string,
+  overrideDelimiter?: string
+): { rows: string[][]; delimiter: string } {
   let clean = rawText.replace(/^\uFEFF/, '');
-  let forcedDelimiter: string | null = null;
+  let forcedDelimiter: string | null = overrideDelimiter || null;
   // Support Excel `sep=,` / `sep=;` / `sep=\t` directive on the first non-empty line
   const sepMatch = clean.match(/^(?:[ \t]*\r?\n)*sep=(.|\\t)[ \t]*(?:\r?\n|$)/i);
   if (sepMatch) {
@@ -100,11 +103,11 @@ export function parseCsvMatrix(rawText: string): { rows: string[][]; delimiter: 
         row.push(firstCells[c].trim());
       }
       if (row.some((cell) => cell !== '')) rows.push(row);
-      // Parse remaining lines normally
+      // Parse remaining lines normally preserving the original file delimiter
       for (let li = 1; li < tailLines.length; li++) {
         const line = tailLines[li];
         if (!line.trim()) continue;
-        const parsedLine = parseCsvMatrix(line).rows;
+        const parsedLine = parseCsvMatrix(line, delimiter).rows;
         for (const r of parsedLine) rows.push(r);
       }
       return { rows, delimiter };
@@ -131,6 +134,7 @@ function normalizeCondition(raw?: string): CardCondition {
     .toUpperCase()
     .replace(/_/g, ' ')
     .replace(/\s+(?:NON[-\s]?FOIL|FOIL|ETCHED)\b/g, '')
+    .replace(/[+-]+$/g, '')
     .trim();
   if (!up) return 'NM';
   if (up === 'NM' || up === 'M' || up === 'MT' || up.includes('NEAR MINT') || up === 'MINT') return 'NM';
@@ -170,7 +174,7 @@ function normalizeLanguage(raw?: string): string {
   return up.slice(0, 2);
 }
 
-function parsePrice(raw?: string, currencyHint?: string): number | undefined {
+function parsePrice(raw?: string, currencyHint?: string, usdToEurRate = 0.92): number | undefined {
   if (!raw) return undefined;
   const rawUpper = `${raw} ${currencyHint || ''}`.toUpperCase();
   const isCad = /\bCAD\b|CA\$/.test(rawUpper);
@@ -203,9 +207,10 @@ function parsePrice(raw?: string, currencyHint?: string): number | undefined {
   }
   let num = parseFloat(cleaned);
   if (!Number.isFinite(num) || num < 0) return undefined;
+  const safeUsdRate = Number.isFinite(usdToEurRate) && usdToEurRate > 0.1 && usdToEurRate < 10 ? usdToEurRate : 0.92;
   if (isCad) num = Math.round(num * 0.68 * 100) / 100;
   else if (isAud) num = Math.round(num * 0.61 * 100) / 100;
-  else if (isUsd) num = Math.round(num * 0.92 * 100) / 100;
+  else if (isUsd) num = Math.round(num * safeUsdRate * 100) / 100;
   else if (isGbp) num = Math.round(num * 1.17 * 100) / 100;
   else if (isChf) num = Math.round(num * 1.04 * 100) / 100;
   return Math.min(10_000_000, num);
@@ -230,8 +235,14 @@ const HEADER_ALIASES = {
 
 const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const CSV_FORMULA_PREFIX_RE =
+  /^[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]*[=+\-@|\t\r]/;
+
 function unescapeFormulaPrefix(val: string): string {
-  return val.replace(/^'(?=[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2060\uFEFF]*[=+\-@|\t\r])/, '');
+  return val.replace(
+    /^'(?=[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]*[=+\-@|\t\r])/,
+    ''
+  );
 }
 
 /**
@@ -239,7 +250,8 @@ function unescapeFormulaPrefix(val: string): string {
  */
 export function parseCsvImport(
   text: string,
-  preParsedRows?: string[][]
+  preParsedRows?: string[][],
+  options?: { usdToEurRate?: number }
 ): { entries: ParsedCardEntry[]; recognizedCols: string[] } {
   const rows = preParsedRows || parseCsvMatrix(text).rows;
   if (rows.length < 2) return { entries: [], recognizedCols: [] };
@@ -322,7 +334,8 @@ export function parseCsvImport(
     const condition = condIdx >= 0 ? normalizeCondition(cols[condIdx]) : 'NM';
     const language = langIdx >= 0 ? normalizeLanguage(cols[langIdx]) : 'IT';
     const currencyRaw = currencyIdx >= 0 ? (cols[currencyIdx] || '').trim() : undefined;
-    const priceEur = priceIdx >= 0 ? parsePrice(cols[priceIdx], currencyRaw) : undefined;
+    const priceEur =
+      priceIdx >= 0 ? parsePrice(cols[priceIdx], currencyRaw, options?.usdToEurRate) : undefined;
     const albumName = albumIdx >= 0 ? unescapeFormulaPrefix((cols[albumIdx] || '').trim()).trim() || undefined : undefined;
     const notes = notesIdx >= 0 ? unescapeFormulaPrefix((cols[notesIdx] || '').trim()).trim() || undefined : undefined;
 
@@ -564,14 +577,27 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     // Normalize collector number prefixed with `#` right after (SET) / [SET] (e.g. "(CMM) #410") before #Tag parsing
     body = body.replace(/(\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s+#([A-Za-z0-9★†‡φ\-]+\*?)(?=\s|$)/, '$1 $2');
 
-    // Extract inline Moxfield/Archidekt custom group tags like #Ramp #!Card_Draw
+    // Extract inline Moxfield/Archidekt custom group tags including multi-word Moxfield tags like "#Card Draw #Board Wipe"
     const customGroups: string[] = [];
-    body = body
-      .replace(/\s+#!?([^\s#]+)/g, (_, tag: string) => {
-        customGroups.push(tag.replace(/_/g, ' '));
-        return '';
-      })
-      .trim();
+    const firstHashIdx = body.search(/\s+#!?[^\s#]/);
+    if (firstHashIdx >= 0) {
+      const beforeTags = body.slice(0, firstHashIdx).trim();
+      const tagTail = body.slice(firstHashIdx).trim();
+      // Preserve any trailing markers (*F*, *CMDR*, [Category]) that appear after tags
+      const cleanedTagTail = tagTail
+        .replace(/\*CMDR\*/gi, '')
+        .replace(/\*[fFeE]\*/g, '')
+        .trim();
+      for (const rawTag of cleanedTagTail.split(/\s+#!?/)) {
+        const cleanTag = rawTag.replace(/^#!?/, '').replace(/_/g, ' ').trim();
+        if (cleanTag) customGroups.push(cleanTag);
+      }
+      // Keep any *CMDR* or *F* markers that were inside the tag tail so foil/commander flags still register
+      const preservedFlags: string[] = [];
+      if (/\*CMDR\*/i.test(tagTail)) preservedFlags.push('*CMDR*');
+      if (/\*[fFeE]\*/.test(tagTail)) preservedFlags.push('*F*');
+      body = [beforeTags, ...preservedFlags].filter(Boolean).join(' ').trim();
+    }
 
     // Detect *CMDR* and Foil/Etched markers (including trailing `410*` or ` *` notation)
     let foil = false;
@@ -679,12 +705,16 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
 /**
  * Safely auto-detects CSV vs TXT (NEVER breaks on TXT lines containing commas in card names!).
  */
-export function parseImportContentAuto(rawText: string, filename = ''): UnifiedImportParseResult {
+export function parseImportContentAuto(
+  rawText: string,
+  filename = '',
+  options?: { usdToEurRate?: number }
+): UnifiedImportParseResult {
   const isExplicitTxt = /\.(txt|dec|mwdeck)$/i.test(filename);
   if (!isExplicitTxt) {
     const { rows } = parseCsvMatrix(rawText);
     if (rows.length >= 2 && rows[0].length >= 2) {
-      const csvRes = parseCsvImport(rawText, rows);
+      const csvRes = parseCsvImport(rawText, rows, options);
       if (csvRes.entries.length > 0) {
         return { entries: csvRes.entries, isCsv: true, recognizedCols: csvRes.recognizedCols };
       }
@@ -799,8 +829,8 @@ export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = [])
   const albumById = new Map(albums.map((a) => [a.id, a.name]));
   const esc = (v: unknown) => {
     let s = String(v ?? '');
-    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, bidi & control char bypasses)
-    if (/^[\s\r\n\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2060\uFEFF]*[=+\-@|\t\r]/.test(s)) {
+    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, Unicode bidi & control char bypasses)
+    if (CSV_FORMULA_PREFIX_RE.test(s)) {
       s = `'${s}`;
     }
     return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;

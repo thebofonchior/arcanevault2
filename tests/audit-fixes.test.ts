@@ -386,10 +386,11 @@ describe('24. Cross-Device Cloud Sync, Friends System & Trade Match Engine', () 
     assert.equal(summary.friendHasForMe.length, 2);
     assert.equal(summary.friendHasForMe[0].wantedQty, 3);
     assert.equal(summary.friendHasForMe[1].wantedQty, 3);
-    // Capped EUR total should take 2 * 40 + 1 * 30 = 110 (capped at 3 copies wanted, NOT 2*40 + 2*30 = 140)
+    // Capped EUR total uses cheapest-first for non-exact printings of the same card:
+    // 2 * 30 + 1 * 40 = 100 (capped at 3 copies wanted, NOT 2*40 + 1*30 = 110 or 2*40 + 2*30 = 140)
     const capped = computeCappedTradeMatchesTotalEur(summary.friendHasForMe);
-    assert.equal(capped, 110);
-    assert.equal(summary.totalValueFriendHasEur, 110);
+    assert.equal(capped, 100);
+    assert.equal(summary.totalValueFriendHasEur, 100);
   });
 
   it('reads pending invite from localStorage fallback with TTL enforcement and clears cleanly', () => {

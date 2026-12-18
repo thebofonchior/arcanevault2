@@ -25,25 +25,32 @@ import type {
   UserPresenceRecord,
 } from '../types/monitoring';
 
-export const PRESENCE_HEARTBEAT_MS = 45_000;
+export const PRESENCE_HEARTBEAT_MS = 150_000;
 export const PRESENCE_IDLE_AFTER_MS = 180_000; // 3 minutes without interaction -> idle
-export const PRESENCE_OFFLINE_THRESHOLD_MS = 115_000; // > 2.5 heartbeats without update -> offline (active tab)
+export const PRESENCE_OFFLINE_THRESHOLD_MS = 375_000; // > 2.5 heartbeats without update -> offline (active tab)
 export const PRESENCE_IDLE_OFFLINE_THRESHOLD_MS = 30 * 60_000; // 30 minutes idle without heartbeat -> offline
 export const ACTIVITY_LOG_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day retention TTL
 
-/** Restrict presence avatars strictly to trusted Google avatar HTTPS hosts (matches firestore.rules & CSP) */
+const FIRESTORE_GOOGLE_AVATAR_RE =
+  /^https:\/\/([a-z0-9-]+\.)*googleusercontent\.com\/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+$/;
+
+/** Restrict presence avatars strictly to trusted Google avatar HTTPS hosts (exact parity with firestore.rules RE2 & CSP) */
 export function sanitizeGoogleAvatarUrl(raw?: string | null): string | undefined {
   if (!raw || typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 500 || trimmed.includes('@')) return undefined;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return undefined;
     const host = parsed.hostname.toLowerCase();
     if (host !== 'googleusercontent.com' && !host.endsWith('.googleusercontent.com')) {
       return undefined;
     }
-    return parsed.toString().slice(0, 500);
+    const serialized = parsed.toString();
+    if (serialized.length > 500 || !FIRESTORE_GOOGLE_AVATAR_RE.test(serialized)) {
+      return undefined;
+    }
+    return serialized;
   } catch {
     return undefined;
   }
@@ -75,7 +82,9 @@ let lastPresenceSnapshot: UserPresenceRecord | null = null;
 let lastActivitySignature = '';
 let lastActivitySignatureAt = 0;
 let liveDetailOverride: { path: string; detail: string } | null = null;
+let lastDetailWriteAt = 0;
 let telemetryConsentEnabled = false;
+const LIVE_DETAIL_MIN_INTERVAL_MS = 10_000;
 
 export function setTelemetryConsentRuntime(enabled: boolean): void {
   telemetryConsentEnabled = Boolean(enabled);
@@ -113,6 +122,7 @@ export function setLiveContextDetail(path: string, detail?: string): void {
   liveDetailOverride = { path: normPath, detail: clean };
   if (lastPresenceSnapshot && lastPresenceSnapshot.currentPath === normPath) {
     const now = Date.now();
+    const detailChanged = lastPresenceSnapshot.currentDetail !== clean;
     lastPresenceSnapshot = {
       ...lastPresenceSnapshot,
       currentDetail: clean,
@@ -120,10 +130,19 @@ export function setLiveContextDetail(path: string, detail?: string): void {
       updatedAt: now,
       status: 'online',
     };
-    void setDoc(
-      doc(db, 'user_presence', lastPresenceSnapshot.uid),
-      stripUndefined({ ...lastPresenceSnapshot, updatedAt: serverTimestamp() })
-    ).catch(() => {});
+    // Throttle detail-only presence writes (>= 10s) to protect Spark quota and send serverTimestamp() for lastSeenAt (H-FS-2)
+    if (detailChanged && now - lastDetailWriteAt >= LIVE_DETAIL_MIN_INTERVAL_MS) {
+      lastDetailWriteAt = now;
+      lastPresenceWriteAt = now;
+      void setDoc(
+        doc(db, 'user_presence', lastPresenceSnapshot.uid),
+        stripUndefined({
+          ...lastPresenceSnapshot,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      ).catch(() => {});
+    }
   }
 }
 
@@ -603,6 +622,7 @@ export async function deleteOwnActivityLogs(uid: string, maxBatches = 100): Prom
   if (!uid) return 0;
   const fetchDocs = typeof getDocsFromServer === 'function' ? getDocsFromServer : getDocs;
   let totalDeleted = 0;
+  let finished = false;
   for (let pass = 0; pass < maxBatches; pass++) {
     const q = query(
       collection(db, 'activity_logs'),
@@ -610,14 +630,30 @@ export async function deleteOwnActivityLogs(uid: string, maxBatches = 100): Prom
       limit(400)
     );
     const snap = await fetchDocs(q);
-    if (!snap.docs.length) break;
+    if (!snap.docs.length) {
+      finished = true;
+      break;
+    }
     const batch = writeBatch(db);
     for (const d of snap.docs) {
       batch.delete(d.ref);
     }
     await batch.commit();
     totalDeleted += snap.docs.length;
-    if (snap.docs.length < 400) break;
+    if (snap.docs.length < 400) {
+      finished = true;
+      break;
+    }
+  }
+  if (!finished) {
+    const probe = await fetchDocs(
+      query(collection(db, 'activity_logs'), where('uid', '==', uid), limit(1))
+    );
+    if (probe.docs.length > 0) {
+      throw new Error(
+        `Rimozione log attività incompleta dopo ${maxBatches} batch (${totalDeleted} eliminati): riprova per completare la cancellazione GDPR.`
+      );
+    }
   }
   return totalDeleted;
 }

@@ -6,7 +6,9 @@ import {
   getPrimaryCardTypeLabel,
   handleCardImgError,
   isLandCard,
+  isModalDfcLandHeuristic,
 } from '../lib/mtgUtils';
+import { FORMAT_RULES } from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
 
 interface GoldfishCardInstance {
@@ -27,22 +29,12 @@ interface GoldfishState {
   graveyard: GoldfishCardInstance[];
   commandZone: GoldfishCardInstance[];
   mulligans: number;
+  /** London Mulligan (CR 103.5): cards remaining to place on bottom of library before starting play */
+  pendingBottomCount: number;
+  /** Commander / Signature Spell cast counts for +2 Commander Tax tracking (CR 903.8) */
+  commandCastCounts: Record<string, number>;
   turn: number;
-  landPlayedUidsThisTurn: string[];
-}
-
-function isMdfcLand(card: DeckCard): boolean {
-  if (isLandCard(card.typeLine)) return false;
-  if (card.layout && card.layout !== 'modal_dfc') return false;
-  const tl = (card.typeLine || '').toLowerCase();
-  if (!tl.includes('//')) return false;
-  const parts = tl.split('//');
-  const hasBackLand = parts.slice(1).some((p) => /\bland\b/.test(p));
-  if (!hasBackLand) return false;
-  if (card.layout === 'modal_dfc') return true;
-  const frontType = parts[0] || '';
-  const text = (card.oracleText || '').toLowerCase();
-  return !/\bbattle\b/.test(frontType) && !/\btransform\b|\bcraft with\b|\bconvert\b/.test(text);
+  landPlayedCountThisTurn: number;
 }
 
 function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
@@ -61,11 +53,13 @@ function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
     [expanded[i], expanded[j]] = [expanded[j], expanded[i]];
   }
 
-  const isCommander = deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
+  const isCommander = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
   const safeMull = Math.min(isCommander ? 7 : 6, Math.max(0, mullCount));
-  // Commander / multiplayer grants 1 free mulligan back to 7
+  // London Mulligan (CR 103.5): ALWAYS draw 7 cards, then place `effectivePenalty` cards on bottom of library!
+  // Commander / multiplayer grants 1 free mulligan back to 7 (effectivePenalty = 0 on 1st mulligan).
   const effectivePenalty = isCommander ? Math.max(0, safeMull - 1) : safeMull;
-  const drawSize = Math.min(expanded.length, Math.max(1, 7 - effectivePenalty));
+  const drawSize = Math.min(expanded.length, 7);
+  const pendingBottomCount = Math.min(Math.max(0, drawSize - 1), effectivePenalty);
 
   const commandZone: GoldfishCardInstance[] = [];
   if (deck.commander) {
@@ -86,8 +80,10 @@ function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
     graveyard: [],
     commandZone,
     mulligans: safeMull,
+    pendingBottomCount,
+    commandCastCounts: {},
     turn: 1,
-    landPlayedUidsThisTurn: [],
+    landPlayedCountThisTurn: 0,
   };
 }
 
@@ -140,7 +136,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           ...prev,
           battlefield: untappedBf,
           turn: prev.turn + 1,
-          landPlayedUidsThisTurn: [],
+          landPlayedCountThisTurn: 0,
         };
       }
       const nextCard = prev.library[0];
@@ -148,7 +144,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ...prev,
         battlefield: untappedBf,
         turn: prev.turn + 1,
-        landPlayedUidsThisTurn: [],
+        landPlayedCountThisTurn: 0,
         library: prev.library.slice(1),
         hand: [
           ...prev.hand,
@@ -161,35 +157,58 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     }
   };
 
+  const putOnBottomFromHand = (uid: string) => {
+    const entry = sim.hand.find((x) => x.uid === uid);
+    if (!entry) return;
+    setSim((prev) => {
+      const target = prev.hand.find((x) => x.uid === uid);
+      if (!target || prev.pendingBottomCount <= 0) return prev;
+      return {
+        ...prev,
+        hand: prev.hand.filter((x) => x.uid !== uid),
+        library: [...prev.library, target.card],
+        pendingBottomCount: Math.max(0, prev.pendingBottomCount - 1),
+      };
+    });
+    addToast(`"${entry.card.name}" messa in fondo al grimorio (London Mulligan).`, 'info');
+  };
+
   const playFromHand = (uid: string, forceLand = false) => {
+    if (sim.pendingBottomCount > 0) {
+      putOnBottomFromHand(uid);
+      return;
+    }
     const entrySnapshot = sim.hand.find((x) => x.uid === uid);
     if (!entrySnapshot) return;
+    // Compute toast payload BEFORE setSim so the state updater remains 100% pure in React 19 StrictMode
+    const asLandSnap = forceLand || isLandCard(entrySnapshot.card.typeLine);
+    const typeLabelSnap = getPrimaryCardTypeLabel(entrySnapshot.card.typeLine);
     let toastPayload: { message: string; type: 'warning' | 'info' } | null = null;
+    if (asLandSnap && sim.landPlayedCountThisTurn > 0) {
+      toastPayload = {
+        message: 'Nota: hai già giocato una terra in questo turno!',
+        type: 'warning',
+      };
+    } else if (!asLandSnap && (typeLabelSnap === 'Istantanei' || typeLabelSnap === 'Stregonerie')) {
+      toastPayload = {
+        message: `Lanciata "${entrySnapshot.card.name}" → Cimitero`,
+        type: 'info',
+      };
+    }
 
     setSim((prev) => {
       const entry = prev.hand.find((x) => x.uid === uid);
       if (!entry) return prev;
       const asLand = forceLand || isLandCard(entry.card.typeLine);
       const typeLabel = getPrimaryCardTypeLabel(entry.card.typeLine);
-      if (asLand && prev.landPlayedUidsThisTurn.length > 0) {
-        toastPayload = {
-          message: 'Nota: hai già giocato una terra in questo turno!',
-          type: 'warning',
-        };
-      } else if (!asLand && (typeLabel === 'Istantanei' || typeLabel === 'Stregonerie')) {
-        toastPayload = {
-          message: `Lanciata "${entry.card.name}" → Cimitero`,
-          type: 'info',
-        };
-      }
-      const nextLandUids = asLand ? [...prev.landPlayedUidsThisTurn, entry.uid] : prev.landPlayedUidsThisTurn;
+      const nextLandCount = asLand ? prev.landPlayedCountThisTurn + 1 : prev.landPlayedCountThisTurn;
       const nextHand = prev.hand.filter((x) => x.uid !== uid);
       if (!asLand && (typeLabel === 'Istantanei' || typeLabel === 'Stregonerie')) {
         return {
           ...prev,
           hand: nextHand,
           graveyard: [entry, ...prev.graveyard],
-          landPlayedUidsThisTurn: nextLandUids,
+          landPlayedCountThisTurn: nextLandCount,
         };
       }
       return {
@@ -199,19 +218,36 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           ...prev.battlefield,
           { uid: entry.uid, card: entry.card, tapped: false, playedAsLand: asLand },
         ],
-        landPlayedUidsThisTurn: nextLandUids,
+        landPlayedCountThisTurn: nextLandCount,
       };
     });
 
-    queueMicrotask(() => {
-      if (toastPayload) addToast(toastPayload.message, toastPayload.type);
-    });
+    if (toastPayload) {
+      addToast(toastPayload.message, toastPayload.type);
+    }
   };
 
   const castFromCommandZone = (uid: string) => {
+    const cmdSnap = sim.commandZone.find((c) => c.uid === uid);
+    if (!cmdSnap) return;
+    const isSpell =
+      deck.format === 'Oathbreaker' &&
+      (getPrimaryCardTypeLabel(cmdSnap.card.typeLine) === 'Istantanei' ||
+        getPrimaryCardTypeLabel(cmdSnap.card.typeLine) === 'Stregonerie');
+    const prevCasts = sim.commandCastCounts[uid] || 0;
+    const taxNote = prevCasts > 0 ? ` (+${prevCasts * 2} tassa comandante)` : '';
+
     setSim((prev) => {
       const cmd = prev.commandZone.find((c) => c.uid === uid);
       if (!cmd) return prev;
+      const nextCounts = { ...prev.commandCastCounts, [uid]: (prev.commandCastCounts[uid] || 0) + 1 };
+      if (isSpell) {
+        // Oathbreaker Signature Spell resolves and returns directly to Command Zone with +2 tax (CR 906)
+        return {
+          ...prev,
+          commandCastCounts: nextCounts,
+        };
+      }
       return {
         ...prev,
         commandZone: prev.commandZone.filter((c) => c.uid !== uid),
@@ -219,8 +255,15 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           ...prev.battlefield,
           { uid: cmd.uid, card: cmd.card, isCommander: true, tapped: false, playedAsLand: false },
         ],
+        commandCastCounts: nextCounts,
       };
     });
+
+    if (isSpell) {
+      addToast(`Lanciata Signature Spell "${cmdSnap.card.name}"${taxNote} → torna in Zona di Comando`, 'info');
+    } else if (prevCasts > 0) {
+      addToast(`Lanciato "${cmdSnap.card.name}"${taxNote}`, 'info');
+    }
   };
 
   const toggleTap = (uid: string) => {
@@ -235,7 +278,6 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
       const target = prev.battlefield.find((p) => p.uid === uid);
       if (!target) return prev;
       const nextBf = prev.battlefield.filter((p) => p.uid !== uid);
-      const nextLandUids = prev.landPlayedUidsThisTurn.filter((id) => id !== uid);
       if (target.isCommander) {
         return {
           ...prev,
@@ -243,11 +285,11 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
           commandZone: [...prev.commandZone, { uid: target.uid, card: target.card, isCommander: true }],
         };
       }
+      // MTG CR 305.2: returning a land to hand NEVER refunds the land drop played this turn
       return {
         ...prev,
         battlefield: nextBf,
         hand: [...prev.hand, { uid: target.uid, card: target.card }],
-        landPlayedUidsThisTurn: nextLandUids,
       };
     });
   };
@@ -272,12 +314,11 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     });
   };
 
-  const { library, hand, battlefield, graveyard, commandZone, mulligans, turn } = sim;
-  const isCommanderFormat =
-    deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
+  const { library, hand, battlefield, graveyard, commandZone, mulligans, pendingBottomCount, commandCastCounts, turn } = sim;
+  const isCommanderFormat = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
   const landsOnBoard = battlefield.filter((p) => p.playedAsLand).length;
   const nonLandsOnBoard = battlefield.length - landsOnBoard;
-  const landsInHand = hand.filter((h) => isLandCard(h.card.typeLine) || isMdfcLand(h.card)).length;
+  const landsInHand = hand.filter((h) => isLandCard(h.card.typeLine) || isModalDfcLandHeuristic(h.card)).length;
   const spellsInHand = hand.length - landsInHand;
   const totalDeckPool = library.length + hand.length + battlefield.length + graveyard.length;
   const maxMulligans = isCommanderFormat ? 7 : 6;
@@ -342,8 +383,8 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
               className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-40 border border-amber-500/40 text-amber-200 font-semibold cursor-pointer"
             >
               {isCommanderFormat && mulligans === 0
-                ? 'Mulligan Gratis (a 7)'
-                : `Mulligan (a ${nextMullSize})`}
+                ? 'London Mulligan Gratis (7)'
+                : `London Mulligan (tieni ${nextMullSize})`}
             </button>
             <button
               type="button"
@@ -384,6 +425,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                 />
                 <span className="text-[10px] font-semibold text-amber-100 truncate w-full text-center">
                   {card.name}
+                  {(commandCastCounts[uid] || 0) > 0 && ` (+${(commandCastCounts[uid] || 0) * 2})`}
                 </span>
               </button>
             ))}
@@ -398,17 +440,29 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
             🖐️ Mano ({hand.length}) — {landsInHand} terre/MDFC, {spellsInHand} magie
           </h3>
           <span className="text-[11px] text-slate-400">
-            <span className="mobile-tablet:hidden">Clicca una carta per giocarla</span>
-            <span className="hidden mobile-tablet:inline">Tocca una carta per giocarla</span>
+            {pendingBottomCount > 0 ? (
+              <strong className="text-amber-300">
+                London Mulligan: scegli {pendingBottomCount} {pendingBottomCount === 1 ? 'carta' : 'carte'} da mettere in fondo al grimorio
+              </strong>
+            ) : (
+              <>
+                <span className="mobile-tablet:hidden">Clicca una carta per giocarla</span>
+                <span className="hidden mobile-tablet:inline">Tocca una carta per giocarla</span>
+              </>
+            )}
           </span>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 max-lg:md:grid-cols-4 gap-2.5">
           {hand.map(({ uid, card }) => {
-            const mdfc = isMdfcLand(card);
+            const mdfc = !isLandCard(card.typeLine) && isModalDfcLandHeuristic(card);
             return (
               <div
                 key={uid}
-                className="group rounded-xl bg-slate-900/80 border border-slate-800 hover:border-indigo-400 p-1.5 transition flex flex-col gap-1"
+                className={`group rounded-xl bg-slate-900/80 border p-1.5 transition flex flex-col gap-1 ${
+                  pendingBottomCount > 0
+                    ? 'border-amber-400/60 hover:border-amber-300'
+                    : 'border-slate-800 hover:border-indigo-400'
+                }`}
               >
                 <button
                   type="button"
@@ -418,14 +472,16 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                   <img
                     src={getCardImageUrl(card)}
                     alt={card.name}
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
                     className="w-full aspect-[5/7] object-cover rounded-lg group-hover:scale-[1.03] transition"
                   />
                   <span className="text-[10px] font-semibold text-slate-200 truncate w-full text-center">
-                    {card.name}
+                    {pendingBottomCount > 0 ? `↓ In fondo: ${card.name}` : card.name}
                   </span>
                 </button>
-                {mdfc && (
+                {mdfc && pendingBottomCount === 0 && (
                   <button
                     type="button"
                     onClick={() => playFromHand(uid, true)}

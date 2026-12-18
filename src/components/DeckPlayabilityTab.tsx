@@ -4,6 +4,7 @@ import type { DeckRecord } from '../types/mtg';
 import {
   computeDeckPlayabilityReport,
   computeInteractiveFloodScrew,
+  type DeckPlayabilityReport,
 } from '../lib/analytics';
 import { getDeckComboSignature } from '../lib/spellbookCombos';
 import {
@@ -22,11 +23,15 @@ import { FocusTrapDialog } from './FocusTrapDialog';
 
 interface DeckPlayabilityTabProps {
   deck: DeckRecord;
+  precomputedReport?: DeckPlayabilityReport;
 }
 
 type MetricKey = 'power' | 'tipping' | 'efficiency' | 'impact' | 'score' | 'playability';
 
-export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) => {
+export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
+  deck,
+  precomputedReport,
+}) => {
   // In Commander multiplayer every player draws on Turn 1 (7 + T cards seen, matching edhpowerlevel.com)
   const [onTheDraw, setOnTheDraw] = useState(() => deck.format === 'Commander');
   const [includeNonLandRamp, setIncludeNonLandRamp] = useState(true);
@@ -58,8 +63,9 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setHydratingMeta(true);
-    fetchMissingAnalyticsMetadata(deck)
+    fetchMissingAnalyticsMetadata(deck, controller.signal)
       .then((map) => {
         if (active && map.size > 0) {
           setMetaMap((prev) => {
@@ -77,19 +83,28 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({ deck }) 
       });
     return () => {
       active = false;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckSig]);
 
   const enrichedDeck = useMemo(
-    () => applyAnalyticsMetadataToDeck(deck, metaMap),
+    () => (metaMap.size > 0 ? applyAnalyticsMetadataToDeck(deck, metaMap) : deck),
     [deck, metaMap]
   );
 
-  const report = useMemo(
-    () => computeDeckPlayabilityReport(enrichedDeck, { onTheDraw, includeNonLandRamp }),
-    [enrichedDeck, onTheDraw, includeNonLandRamp]
-  );
+  const defaultOnTheDraw = deck.format === 'Commander';
+  const report = useMemo(() => {
+    if (
+      precomputedReport &&
+      metaMap.size === 0 &&
+      onTheDraw === defaultOnTheDraw &&
+      includeNonLandRamp === true
+    ) {
+      return precomputedReport;
+    }
+    return computeDeckPlayabilityReport(enrichedDeck, { onTheDraw, includeNonLandRamp });
+  }, [precomputedReport, metaMap.size, enrichedDeck, onTheDraw, defaultOnTheDraw, includeNonLandRamp]);
 
   // Interactive Flood & Screw simulator controls (aligned with edhpowerlevel.com)
   const defaultTarget = Math.max(2, Math.min(7, Math.ceil(report.avgCmc || 3)));

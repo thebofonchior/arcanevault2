@@ -7,15 +7,17 @@ export function generateId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+const EUR_FORMATTER = new Intl.NumberFormat('it-IT', {
+  style: 'currency',
+  currency: 'EUR',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 export function formatEur(value: number | undefined | null): string {
   const num = Number(value);
   if (!Number.isFinite(num)) return '€ 0,00';
-  return new Intl.NumberFormat('it-IT', {
-    style: 'currency',
-    currency: 'EUR',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(num);
+  return EUR_FORMATTER.format(num);
 }
 
 export function sanitizeExternalUrl(url?: string | null): string | undefined {
@@ -46,13 +48,17 @@ export function sanitizeHttpsUrl(url?: string | null): string | undefined {
   return undefined;
 }
 
+// Matches Firestore RE2 URL path/query/fragment character allowlist (rejects [], {}, ^, \, whitespace, control chars)
+const SAFE_URL_SUFFIX_RE = /^[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]*$/;
+
 export function sanitizeDomainHttpsUrl(
   url: string | null | undefined,
   allowedDomains: readonly string[],
-  exactHostOnly = false
+  exactHostOnly = false,
+  requireNonEmptyPath = false
 ): string | undefined {
   const raw = typeof url === 'string' ? url.trim() : '';
-  if (!raw) return undefined;
+  if (!raw || raw.length > 600) return undefined;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
@@ -63,7 +69,12 @@ export function sanitizeDomainHttpsUrl(
       const domain = d.toLowerCase();
       return exactHostOnly ? host === domain : host === domain || host.endsWith(`.${domain}`);
     });
-    return ok ? parsed.toString() : undefined;
+    if (!ok) return undefined;
+    const suffix = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (requireNonEmptyPath && parsed.pathname.length <= 1) return undefined;
+    if (!SAFE_URL_SUFFIX_RE.test(suffix)) return undefined;
+    const out = parsed.toString();
+    return out.length <= 600 ? out : undefined;
   } catch {
     return undefined;
   }
@@ -77,7 +88,7 @@ export const SCRYFALL_IMAGE_DOMAINS = [
 ] as const;
 
 export function sanitizeScryfallImageUrl(url?: string | null): string | undefined {
-  return sanitizeDomainHttpsUrl(url, SCRYFALL_IMAGE_DOMAINS, true);
+  return sanitizeDomainHttpsUrl(url, SCRYFALL_IMAGE_DOMAINS, true, true);
 }
 
 export function sanitizeCardmarketUrl(url?: string | null): string | undefined {
@@ -146,6 +157,25 @@ export function normalizeCardName(name: string): string {
     .toLowerCase()
     .replace(/\s*\/\/\s*/g, ' // ')
     .replace(/\s+/g, ' ');
+}
+
+/**
+ * Returns a normalized front-face alias ONLY for non-split double-faced / adventure cards.
+ * Split cards (e.g., "Wear // Tear", "Fire // Ice", "Life // Death") are single cards whose
+ * full name must NEVER collapse to the first half (prevents false collisions).
+ */
+export function getFrontFaceLookupKey(name: string, layout?: string): string {
+  const norm = normalizeCardName(name);
+  if (!norm.includes('//')) return norm;
+  if (layout === 'split') return norm;
+  const parts = norm.split('//').map((p) => p.trim()).filter(Boolean);
+  if (parts.length !== 2) return norm;
+  // Heuristic when layout is missing: classic split halves are short single/two-word titles (no commas)
+  // while DFC/adventure names are usually longer or contain commas/articles; keep full key if short 1-word halves!
+  if (!layout && parts[0].split(' ').length === 1 && parts[1].split(' ').length === 1) {
+    return norm;
+  }
+  return parts[0];
 }
 
 /**

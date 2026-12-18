@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeftRight,
@@ -57,7 +57,9 @@ import { ColorIdentityPips } from '../components/ManaSymbol';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { DeckCompareModal } from '../components/DeckCompareModal';
 import { FriendDeckPreviewModal } from '../components/FriendDeckPreviewModal';
-import { PrivacyAccountModal } from '../components/PrivacyAccountModal';
+const PrivacyAccountModal = lazy(() =>
+  import('../components/PrivacyAccountModal').then((m) => ({ default: m.PrivacyAccountModal }))
+);
 import type { DeckFormat } from '../types/mtg';
 import type {
   FriendCodeRecord,
@@ -169,12 +171,18 @@ export const FriendsPage: React.FC = () => {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const initAttemptedUidRef = useRef<string | null>(null);
   const seenProfileUidRef = useRef<string | null>(null);
+  const profileDirtyRef = useRef(false);
+  const lastProfileUidRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const inviteLookupReqRef = useRef(0);
   const previewDeckReqRef = useRef(0);
   const copyCodeTimerRef = useRef<number | null>(null);
   const copyLinkTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyCodeTimerRef.current !== null) window.clearTimeout(copyCodeTimerRef.current);
       if (copyLinkTimerRef.current !== null) window.clearTimeout(copyLinkTimerRef.current);
     };
@@ -191,10 +199,21 @@ export const FriendsPage: React.FC = () => {
     return counts;
   }, [collection]);
 
-  // Sync bio & formats draft when profile loads
+  // Sync bio & formats draft when profile loads, without clobbering unsaved local edits on snapshot ticks
   useEffect(() => {
-    if (myProfile) {
-      seenProfileUidRef.current = myProfile.uid;
+    if (!myProfile) {
+      if (lastProfileUidRef.current !== null) {
+        lastProfileUidRef.current = null;
+        profileDirtyRef.current = false;
+      }
+      return;
+    }
+    seenProfileUidRef.current = myProfile.uid;
+    setInitBusy(false);
+    const uidChanged = lastProfileUidRef.current !== myProfile.uid;
+    if (uidChanged || !profileDirtyRef.current) {
+      lastProfileUidRef.current = myProfile.uid;
+      profileDirtyRef.current = false;
       setBioDraft(myProfile.bio || '');
       setFormatsDraft(myProfile.favoriteFormats || []);
     }
@@ -203,27 +222,27 @@ export const FriendsPage: React.FC = () => {
   // Lazy-initialize friend profile & code when a verified user visits /friends
   // Guards against Firestore transient errors (profileError) and post-deletion auto-recreation (seenProfileUidRef)
   useEffect(() => {
-    if (!isVerified || !user || !profileLoaded || profileError || myProfile) return;
+    if (!isVerified || !user || !profileLoaded || profileError || myProfile) {
+      if (myProfile || profileError || !isVerified) setInitBusy(false);
+      return;
+    }
     if (seenProfileUidRef.current === user.uid) return;
     if (initAttemptedUidRef.current === user.uid) return;
-    let alive = true;
     initAttemptedUidRef.current = user.uid;
     setInitBusy(true);
     void ensureProfile(user.uid, myName)
       .catch(() => {
-        if (!alive) return;
+        if (!mountedRef.current) return;
         initAttemptedUidRef.current = null;
         addToast('Impossibile inizializzare il Codice Amico. Controlla la connessione.', 'error');
       })
       .finally(() => {
-        if (alive) setInitBusy(false);
+        if (mountedRef.current) setInitBusy(false);
       });
-    return () => {
-      alive = false;
-    };
   }, [isVerified, user, profileLoaded, profileError, myProfile, ensureProfile, myName, addToast]);
 
-  // Resolve invite link (?invite=AV-XXXX-XXXX) or pending post-login invite (sessionStorage / localStorage)
+  // Resolve invite link (?invite=AV-XXXX-XXXX) or pending post-login invite (sessionStorage / localStorage).
+  // Uses an incremental request ref + mountedRef so stripping ?invite via setSearchParams never cancels the lookup!
   useEffect(() => {
     if (!isVerified || !user) return;
     let inviteCode = parseInviteCodeFromSearch(searchParams.toString());
@@ -240,30 +259,32 @@ export const FriendsPage: React.FC = () => {
       setSearchParams(next, { replace: true });
     }
 
-    let alive = true;
+    const reqId = ++inviteLookupReqRef.current;
+    const currentUid = user.uid;
     setCodeInput(inviteCode);
     setLookupBusy(true);
     setLookupError(null);
     void lookupCode(inviteCode)
       .then((found) => {
-        if (!alive) return;
+        if (!mountedRef.current || inviteLookupReqRef.current !== reqId) return;
         if (!found) {
           setLookupError(`Codice invito "${inviteCode}" non trovato o scaduto.`);
-        } else if (found.uid === user.uid) {
+        } else if (found.uid === currentUid) {
           setLookupError('Questo è il tuo Codice Amico personale!');
         } else {
           setResolvedTarget(found);
         }
       })
       .catch(() => {
-        if (alive) setLookupError('Errore durante la verifica del link invito.');
+        if (mountedRef.current && inviteLookupReqRef.current === reqId) {
+          setLookupError('Errore durante la verifica del link invito.');
+        }
       })
       .finally(() => {
-        if (alive) setLookupBusy(false);
+        if (mountedRef.current && inviteLookupReqRef.current === reqId) {
+          setLookupBusy(false);
+        }
       });
-    return () => {
-      alive = false;
-    };
   }, [isVerified, user, searchParams, setSearchParams, lookupCode]);
 
   // Partition friendships
@@ -643,6 +664,7 @@ export const FriendsPage: React.FC = () => {
         decks,
         albums: meta.albums,
       });
+      profileDirtyRef.current = false;
       addToast('Profilo amici salvato!', 'success');
     } catch {
       addToast('Errore salvataggio profilo amici.', 'error');
@@ -748,7 +770,11 @@ export const FriendsPage: React.FC = () => {
             </button>
           </div>
         </div>
-        <PrivacyAccountModal open={privacyModalOpen} onClose={() => setPrivacyModalOpen(false)} />
+        {privacyModalOpen && (
+          <Suspense fallback={null}>
+            <PrivacyAccountModal open={privacyModalOpen} onClose={() => setPrivacyModalOpen(false)} />
+          </Suspense>
+        )}
       </div>
     );
   }
@@ -777,7 +803,11 @@ export const FriendsPage: React.FC = () => {
                 Il tuo Codice Amico
               </div>
               <div className="font-mono text-sm sm:text-base font-bold text-indigo-300 tracking-wider">
-                {initBusy || !myProfile?.friendCode ? (
+                {!profileLoaded ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-slate-400 font-sans">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Caricamento...
+                  </span>
+                ) : initBusy || !myProfile?.friendCode ? (
                   <span className="inline-flex items-center gap-1.5 text-xs text-slate-400 font-sans">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" /> Generazione...
                   </span>
@@ -2149,7 +2179,10 @@ export const FriendsPage: React.FC = () => {
                   rows={3}
                   maxLength={160}
                   value={bioDraft}
-                  onChange={(e) => setBioDraft(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setBioDraft(e.target.value);
+                  }}
                   placeholder="Es. Commander Bracket 2-3 a Milano, cerco staple Blu/Nero..."
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500 resize-none"
                 />
@@ -2168,11 +2201,12 @@ export const FriendsPage: React.FC = () => {
                         key={fmt}
                         type="button"
                         aria-pressed={active}
-                        onClick={() =>
+                        onClick={() => {
+                          profileDirtyRef.current = true;
                           setFormatsDraft((cur) =>
                             cur.includes(fmt) ? cur.filter((x) => x !== fmt) : [...cur, fmt]
-                          )
-                        }
+                          );
+                        }}
                         className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
                           active
                             ? 'bg-indigo-600/30 border-indigo-400/60 text-indigo-100'

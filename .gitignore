@@ -5,8 +5,11 @@ node_modules/
 dist/
 *.tsbuildinfo
 
-# Firebase cache & logs
+# Firebase & Cloudflare cache / local secrets
 .firebase/
+.wrangler/
+.dev.vars
+.dev.vars.*
 firebase-debug.log
 firestore-debug.log
 ui-debug.log

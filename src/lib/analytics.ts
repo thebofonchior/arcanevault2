@@ -2,6 +2,7 @@ import type { DeckCard, DeckFormat, DeckRecord } from '../types/mtg';
 import {
   createTimeoutSignal,
   getCardCustomGroups,
+  getFrontFaceLookupKey,
   getPrimaryCardTypeLabel,
   inferCardStrategicRole,
   isBasicLandName,
@@ -11,6 +12,9 @@ import {
   parseColoredManaPips,
   sanitizeDomainHttpsUrl,
 } from './mtgUtils';
+
+/** Latest MTG B&R / Commander Brackets & Game Changers ruleset epoch */
+export const LEGALITY_EPOCH = '2026-12-14';
 
 // ============================================================
 // Hypergeometric Math (memoized O(1) log-factorial lookup)
@@ -95,6 +99,9 @@ export interface FormatRuleSpec {
 
 export const FORMAT_RULES: Record<DeckFormat, FormatRuleSpec> = {
   Commander: { minMain: 100, exactMain: 100, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'commander' },
+  'Historic Brawl': { minMain: 100, exactMain: 100, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'brawl' },
+  'Duel Commander': { minMain: 100, exactMain: 100, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'duel' },
+  'Pauper Commander': { minMain: 100, exactMain: 100, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'paupercommander' },
   Brawl: { minMain: 60, exactMain: 60, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'standardbrawl' },
   Oathbreaker: { minMain: 60, exactMain: 60, maxCopies: 1, maxSideboard: 0, requiresCommander: true, scryfallKey: 'oathbreaker' },
   Standard: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'standard' },
@@ -103,8 +110,13 @@ export const FORMAT_RULES: Record<DeckFormat, FormatRuleSpec> = {
   Pauper: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'pauper' },
   Legacy: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'legacy' },
   Vintage: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'vintage' },
+  Premodern: { minMain: 60, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: 'premodern' },
   Casual: { minMain: 40, maxCopies: 4, maxSideboard: 15, requiresCommander: false, scryfallKey: '' },
 };
+
+export function isCommanderLikeFormat(format: DeckFormat | string): boolean {
+  return getFormatRule(format).requiresCommander;
+}
 
 function extractSingleCardColorIdentity(card: DeckCard): string[] {
   if (card.colorIdentity && card.colorIdentity.length) {
@@ -265,6 +277,22 @@ export interface DeckValidationResult {
   warnings: string[];
 }
 
+/** CR 702.124m: A Doctor's companion can ONLY pair with a card whose ONLY creature types are Time Lord and Doctor (rejects Changelings) */
+function isExactTimeLordDoctor(typeLineFront: string, oracleTextLower: string): boolean {
+  if (/\bchangeling\b/.test(oracleTextLower)) return false;
+  const dashIdx = typeLineFront.indexOf('—');
+  const altDashIdx = dashIdx >= 0 ? dashIdx : typeLineFront.indexOf('-');
+  if (altDashIdx < 0) return false;
+  const subtypeStr = typeLineFront
+    .slice(altDashIdx + 1)
+    .trim()
+    .toLowerCase();
+  // Exact subtype check: only "time lord" and "doctor" (in any order) with no extra creature subtypes
+  const normalized = subtypeStr.replace(/\btime\s+lord\b/, 'time_lord').replace(/\s+/g, ' ').trim();
+  const tokens = normalized.split(' ').filter(Boolean);
+  return tokens.length === 2 && tokens.includes('time_lord') && tokens.includes('doctor');
+}
+
 function validatePartnerPairing(primary: DeckCard, partner: DeckCard, format: DeckFormat): string | null {
   if (format === 'Oathbreaker') return null; // Signature Spell checked separately
   const ot1 = (primary.oracleText || '').toLowerCase();
@@ -274,48 +302,103 @@ function validatePartnerPairing(primary: DeckCard, partner: DeckCard, format: De
   // Unhydrated oracle text: avoid false positives when card text hasn't been synced yet
   if (!ot1 || !ot2) return null;
 
+  // Evaluate ALL valid pairing mechanisms before returning an error
+  // (fixes cards with multiple partner abilities like Amy Pond: "Partner with Rory Williams" + "Doctor's companion")
+
   // 1. Choose a Background + Legendary Enchantment — Background
   const isBg1 = tl1.includes('background');
   const isBg2 = tl2.includes('background');
-  if (isBg1 || isBg2) {
-    const creatureText = isBg2 ? ot1 : ot2;
-    if (creatureText.includes('choose a background')) return null;
-    return `"${primary.name}" non ha "Choose a Background" per essere abbinato a "${partner.name}".`;
-  }
+  if (isBg1 && !isBg2 && ot2.includes('choose a background')) return null;
+  if (isBg2 && !isBg1 && ot1.includes('choose a background')) return null;
 
   // 2. Partner with <Name>
   const norm1 = normalizeCardName(primary.name.split('//')[0]);
   const norm2 = normalizeCardName(partner.name.split('//')[0]);
   const pw1 = ot1.match(/\bpartner with ([^\n(]+)/);
   const pw2 = ot2.match(/\bpartner with ([^\n(]+)/);
-  if (pw1 || pw2) {
-    const target1 = pw1 ? normalizeCardName(pw1[1].trim()) : '';
-    const target2 = pw2 ? normalizeCardName(pw2[1].trim()) : '';
+  if (pw1 && pw2) {
+    const target1 = normalizeCardName(pw1[1].trim());
+    const target2 = normalizeCardName(pw2[1].trim());
     if (target1 === norm2 && target2 === norm1) return null;
-    return `"${primary.name}" e "${partner.name}" non corrispondono come coppia "Partner with".`;
   }
 
   // 3. Generic Partner (Rule 702.124a: bare "Partner" keyword, not "Partner with" or "Partner—<tag>")
   const hasGenericPartner = (t: string) =>
-    /(?:^|\n|, )partner(?:\s*\(|$|\r|\n)/m.test(t) && !/\bpartner with\b/.test(t) && !/\bpartner[—-]/.test(t);
+    /(?:^|\n|, )partner(?:\s*\(|$|\r|\n)/m.test(t);
   if (hasGenericPartner(ot1) && hasGenericPartner(ot2)) return null;
 
   // 4. Friends forever
   if (/\bfriends forever\b/.test(ot1) && /\bfriends forever\b/.test(ot2)) return null;
 
-  // 5. Doctor's companion + Time Lord Doctor
+  // 5. Doctor's companion + exact Time Lord Doctor (CR 702.124m)
   const hasDocComp1 = /doctor['’]s companion/.test(ot1);
   const hasDocComp2 = /doctor['’]s companion/.test(ot2);
-  const isDoctor1 = /\btime lord\b/.test(tl1) && /\bdoctor\b/.test(tl1);
-  const isDoctor2 = /\btime lord\b/.test(tl2) && /\bdoctor\b/.test(tl2);
+  const isDoctor1 = isExactTimeLordDoctor(tl1, ot1);
+  const isDoctor2 = isExactTimeLordDoctor(tl2, ot2);
   if ((hasDocComp1 && isDoctor2) || (hasDocComp2 && isDoctor1)) return null;
 
-  // 6. Variant Partner—<Tag> (e.g., Partner—Character select, Partner—Survivors)
-  const var1 = ot1.match(/\bpartner[—-]([a-z0-9 ]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim();
-  const var2 = ot2.match(/\bpartner[—-]([a-z0-9 ]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim();
+  // 6. Variant Partner—<Tag> (e.g., Partner—Character select, Partner—Survivors, Partner—Father & son)
+  const var1 = ot1.match(/\bpartner[—-]([^\n(]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim().replace(/\s+/g, ' ');
+  const var2 = ot2.match(/\bpartner[—-]([^\n(]+?)(?:\s*\(|\n|$)/m)?.[1]?.trim().replace(/\s+/g, ' ');
   if (var1 && var2 && var1 === var2) return null;
 
+  // Specific actionable error messages after all valid mechanisms failed
+  if (isBg1 || isBg2) {
+    const creatureCard = isBg2 ? primary : partner;
+    const bgCard = isBg2 ? partner : primary;
+    return `"${creatureCard.name}" non ha "Choose a Background" per essere abbinato a "${bgCard.name}".`;
+  }
+  if (pw1 || pw2) {
+    return `"${primary.name}" e "${partner.name}" non corrispondono come coppia "Partner with".`;
+  }
   return `La coppia "${primary.name}" + "${partner.name}" non possiede un'abilità Partner/Background compatibile in ${format}.`;
+}
+
+/**
+ * Shared Commander eligibility check aligned with Edge of Eternities CR 903.3
+ * (Legendary Vehicles & Spacecraft are eligible ONLY with printed power & toughness).
+ */
+export function isCardEligibleAsCommander(
+  cmd: Pick<DeckCard, 'name' | 'typeLine' | 'oracleText' | 'power' | 'toughness' | 'rarity' | 'scryfallId' | 'layout'>,
+  format: DeckFormat,
+  isPartnerSlot = false,
+  hasPrimaryCommander = false
+): boolean {
+  const tl = (cmd.typeLine || '').split('//')[0].toLowerCase();
+  const ot = (cmd.oracleText || '').toLowerCase();
+  if (!tl && !ot) return true; // Unhydrated card metadata: avoid false negatives
+  const isLeg = tl.includes('legendary');
+  const isCreature = tl.includes('creature');
+  const isPw = tl.includes('planeswalker');
+  const isBg = tl.includes('background');
+  const isInstantOrSorcery = tl.includes('instant') || tl.includes('sorcery');
+  const isVehicle = tl.includes('vehicle');
+  const isSpacecraft = tl.includes('spacecraft');
+  const hasPrintedPT = Boolean(cmd.power?.trim() && cmd.toughness?.trim());
+  const hasHydratedStatMeta = Boolean(cmd.scryfallId || cmd.layout || cmd.power !== undefined || cmd.toughness !== undefined);
+  // CR 903.3 (Edge of Eternities, July 2025): Legendary Vehicles & Spacecraft with printed P/T box are legal commanders
+  const isEligibleVehicleOrSpacecraft =
+    (isSpacecraft && hasPrintedPT) ||
+    (isVehicle && (hasPrintedPT || !hasHydratedStatMeta));
+  const canBeCmd =
+    ot.includes('can be your commander') || normalizeCardName(cmd.name) === 'grist, the hunger tide';
+
+  if (format === 'Oathbreaker') {
+    return isPartnerSlot ? isInstantOrSorcery : isPw;
+  }
+  if (format === 'Pauper Commander') {
+    // PDH: Any uncommon creature (legendary or non-legendary) is legal as Commander
+    if (isPartnerSlot && isBg && hasPrimaryCommander) {
+      return !cmd.rarity || cmd.rarity === 'uncommon';
+    }
+    return isCreature && (!cmd.rarity || cmd.rarity === 'uncommon');
+  }
+  if (format === 'Brawl' || format === 'Historic Brawl') {
+    return canBeCmd || (isLeg && (isCreature || isPw || isEligibleVehicleOrSpacecraft));
+  }
+  // Commander & Duel Commander: Legendary Background is ONLY legal in the partner slot paired with a primary commander
+  const bgAllowed = isBg && isPartnerSlot && hasPrimaryCommander;
+  return canBeCmd || (isLeg && (isCreature || bgAllowed || isEligibleVehicleOrSpacecraft));
 }
 
 export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
@@ -341,27 +424,7 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
       isPartnerSlot: boolean
     ) => {
       if (!cmd) return;
-      const tl = (cmd.typeLine || '').split('//')[0].toLowerCase();
-      const ot = (cmd.oracleText || '').toLowerCase();
-      if (!tl && !ot) return; // Unhydrated card metadata: skip strict check
-      const isLeg = tl.includes('legendary');
-      const isCreature = tl.includes('creature');
-      const isPw = tl.includes('planeswalker');
-      const isBg = tl.includes('background');
-      const isInstantOrSorcery = tl.includes('instant') || tl.includes('sorcery');
-      const isVehicleOrSpacecraft = tl.includes('vehicle') || tl.includes('spacecraft');
-      const canBeCmd = ot.includes('can be your commander') || normalizeCardName(cmd.name) === 'grist, the hunger tide';
-      let ok = false;
-      if (deck.format === 'Oathbreaker') {
-        // In Oathbreaker, slot 1 is the Planeswalker and slot 2 (`partnerCommander`) is the Signature Spell (Instant or Sorcery)
-        ok = isPartnerSlot ? isInstantOrSorcery : isPw;
-      } else if (deck.format === 'Brawl') {
-        ok = isLeg && (isCreature || isPw);
-      } else {
-        // In Commander, a Legendary Background is ONLY legal in the partner slot paired with a primary commander
-        const bgAllowed = isBg && isPartnerSlot && Boolean(deck.commander);
-        ok = canBeCmd || (isLeg && (isCreature || bgAllowed || isVehicleOrSpacecraft));
-      }
+      const ok = isCardEligibleAsCommander(cmd, deck.format, isPartnerSlot, Boolean(deck.commander));
       if (!ok) {
         errors.push(
           deck.format === 'Oathbreaker' && isPartnerSlot
@@ -385,12 +448,28 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
     errors.push(`Mainboard ha ${mainCount} carte (minimo ${rule.minMain} in ${deck.format}).`);
   }
   if (sideCount > rule.maxSideboard) {
-    const isSingleCommanderCompanion =
+    const companionCard =
       rule.requiresCommander &&
       sideCount === 1 &&
       (deck.sideboard || []).length === 1 &&
-      /\bcompanion\s*[—-]/i.test(deck.sideboard[0]?.oracleText || '');
-    if (!isSingleCommanderCompanion) {
+      /\bcompanion\s*[—-]/i.test(deck.sideboard[0]?.oracleText || '')
+        ? deck.sideboard[0]
+        : null;
+    if (companionCard) {
+      const compNorm = normalizeCardName(companionCard.name);
+      // Feb 9, 2026 WotC B&R: Lutri, the Spellchaser is legal in the 99 / Command Zone, but BANNED AS COMPANION in Commander
+      if (deck.format === 'Commander' && compNorm === 'lutri, the spellchaser') {
+        errors.push(
+          'Lutri, the Spellchaser è legale nel mainboard o come Comandante (unban 9 Feb 2026), ma è BANDITO come Companion in Commander.'
+        );
+      }
+      // CR 903.5a: Yorion requires 20 extra cards above starting deck size, impossible in exact-size formats (Commander/Brawl/Oathbreaker)
+      if (rule.exactMain && compNorm === 'yorion, sky nomad') {
+        errors.push(
+          `Yorion, Sky Nomad non è legale come Companion in ${deck.format} (CR 903.5a: il mazzo deve avere esattamente ${rule.exactMain} carte).`
+        );
+      }
+    } else {
       if (!rule.requiresCommander && deck.format !== 'Casual') {
         errors.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
       } else {
@@ -1100,9 +1179,19 @@ function parseCastabilityRequirements(manaCost?: string): {
 
 function recommendedSourcesForPips(pips: number, turn: number, deckSize: number): number {
   if (pips <= 0) return 0;
-  // Frank Karsten scaled for 60 or 99-card deck
+  // Extended Frank Karsten table (turns 1–6, 1–4 pips) scaled for 60 or 99-card deck
   const scale = deckSize / 60;
-  const base = pips === 1 ? (turn <= 1 ? 14 : turn === 2 ? 13 : 11) : pips === 2 ? (turn <= 2 ? 20 : 18) : 23;
+  const clampedTurn = Math.max(1, Math.min(6, Math.round(turn)));
+  let base: number;
+  if (pips === 1) {
+    base = [0, 14, 13, 11, 10, 9, 8][clampedTurn];
+  } else if (pips === 2) {
+    base = [0, 22, 20, 18, 16, 15, 13][clampedTurn];
+  } else if (pips === 3) {
+    base = [0, 26, 24, 23, 20, 19, 17][clampedTurn];
+  } else {
+    base = [0, 29, 27, 25, 23, 21, 20][clampedTurn];
+  }
   return Math.round(base * scale);
 }
 
@@ -1182,6 +1271,19 @@ export function computeDeckPlayabilityReport(
     if (land) {
       totalLands += qty;
       landImpact += imp * qty;
+      // MDFC spell//lands also contribute their front spell's pips & strategic roles (parity with deckBalance.ts)
+      if (isModalDfcLandHeuristic(c)) {
+        const mdfcPips = parseFrontFaceManaPips(c.manaCost, c.layout, c.oracleText);
+        for (const k of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
+          pipCounts[k] += mdfcPips[k] * qty;
+        }
+        const mdfcRole = inferCardStrategicRole(c);
+        if (mdfcRole === 'ramp') rampCount += qty;
+        else if (mdfcRole === 'draw') drawCount += qty;
+        else if (mdfcRole === 'removal') removalCount += qty;
+        else if (mdfcRole === 'counter') counterCount += qty;
+        else if (mdfcRole === 'wipe') boardWipeCount += qty;
+      }
     } else {
       totalNonLands += qty;
       const cmc = getEffectiveCmc(c);
@@ -1660,26 +1762,143 @@ export function computeDeckPlayabilityReport(
 }
 
 // ============================================================
-// Official WotC Commander Bracket Analyzer (Brackets 1 – 5 — FULL v1 parity!)
+// Official WotC Commander Bracket Analyzer (Updated Dec 14, 2026 Overhaul!)
 // ============================================================
 
-const FALLBACK_GAME_CHANGERS = new Set(
-  [
-    'ancient tomb', 'ad nauseam', "bolas's citadel", 'chrome mox', 'cyclonic rift', 'demonic tutor',
-    'drannith magistrate', 'enlightened tutor', 'expropriate', 'fierce guardianship', 'force of will',
-    "gaea's cradle", 'glacial chasm', 'grand arbiter augustin iv', 'grim monolith', 'imperial seal',
-    "jeska's will", 'jin-gitaxias, core augur', 'kinnan, bonder prodigy', "lion's eye diamond",
-    'mana vault', 'mox diamond', 'mystical tutor', 'opposition agent', 'rhystic study',
-    "serra's sanctum", 'smothering tithe', 'survival of the fittest', 'tergrid, god of fright',
-    "thassa's oracle", 'the one ring', 'the tabernacle at pendrell vale', 'trinisphere',
-    'trouble in pairs', 'underworld breach', 'urza, lord high artificer', 'vampiric tutor',
-    'vorinclex, voice of hunger', 'winota, joiner of forces', 'worldly tutor', "yawgmoth's will",
-    'deflecting swat', 'crop rotation', 'gamble', 'gifts ungiven', 'intuition', 'necropotence',
-    'notion thief', 'orcish bowmasters', 'panoptic mirror', 'seedborn muse', "teferi's protection",
-    'aura shards', 'coalition victory', 'consecrated sphinx', 'field of the dead', 'food chain',
-    'humility', "mishra's workshop", 'narset, parter of veils', 'natural order',
-  ].map(normalizeCardName)
+export type GameChangerCategory =
+  | 'permanent_fast_mana'
+  | 'tutors'
+  | 'disruption'
+  | 'resource_advantage'
+  | 'combo_pieces';
+
+export const GAME_CHANGER_CATEGORY_LABELS: Record<GameChangerCategory, string> = {
+  permanent_fast_mana: 'Permanent Fast Mana',
+  tutors: 'Tutors',
+  disruption: 'Disruption',
+  resource_advantage: 'Resource Advantage',
+  combo_pieces: 'Combo Pieces',
+};
+
+/**
+ * Load-bearing Dec 14, 2026 Permanent Fast Mana Game Changers (12 cards).
+ * Bracket 1–3 (Clash): 0 allowed. Bracket 4 (High-Power): max 3. Bracket 5 (Unlimited): unlimited.
+ * Note: Sol Ring is explicitly exempt.
+ */
+export const PERMANENT_FAST_MANA_GC_LIST = [
+  'Ancient Tomb',
+  'Chrome Mox',
+  "Gaea's Cradle",
+  'Gemstone Caverns',
+  'Grim Monolith',
+  "Lion's Eye Diamond",
+  'Mana Vault',
+  "Mishra's Workshop",
+  'Mox Amber',
+  'Mox Diamond',
+  'Mox Opal',
+  "Serra's Sanctum",
+] as const;
+
+export const PERMANENT_FAST_MANA_GC = new Set(
+  PERMANENT_FAST_MANA_GC_LIST.map(normalizeCardName)
 );
+
+/** Complete 59 official Game Changers (verified live on Scryfall `is:gamechanger` post-Dec 14, 2026) */
+export const OFFICIAL_GAME_CHANGERS_BY_CATEGORY: Record<GameChangerCategory, readonly string[]> = {
+  permanent_fast_mana: PERMANENT_FAST_MANA_GC_LIST,
+  tutors: [
+    'Crop Rotation',
+    'Demonic Consultation',
+    'Demonic Tutor',
+    'Enlightened Tutor',
+    'Entomb',
+    'Gamble',
+    'Gifts Ungiven',
+    'Imperial Seal',
+    'Intuition',
+    'Mystical Tutor',
+    'Natural Order',
+    'Survival of the Fittest',
+    'Tainted Pact',
+    'Vampiric Tutor',
+    'Worldly Tutor',
+  ],
+  disruption: [
+    'Aura Shards',
+    'Braids, Cabal Minion',
+    'Cyclonic Rift',
+    'Drannith Magistrate',
+    'Farewell',
+    'Fierce Guardianship',
+    'Force of Will',
+    'Glacial Chasm',
+    'Grand Arbiter Augustin IV',
+    'Humility',
+    'Mana Drain',
+    'Narset, Parter of Veils',
+    'Notion Thief',
+    'Opposition Agent',
+    'Orcish Bowmasters',
+    'Sylvan Primordial',
+    "Teferi's Protection",
+    "Tergrid, God of Fright // Tergrid's Lantern",
+    'The Tabernacle at Pendrell Vale',
+  ],
+  resource_advantage: [
+    'Ad Nauseam',
+    "Bolas's Citadel",
+    'Field of the Dead',
+    'Griselbrand',
+    "Jeska's Will",
+    'Necropotence',
+    'Rhystic Study',
+    'Seedborn Muse',
+    'Smothering Tithe',
+    'The One Ring',
+  ],
+  combo_pieces: [
+    'Displacer Kitten',
+    "Thassa's Oracle",
+    'Underworld Breach',
+  ],
+};
+
+export const FALLBACK_GAME_CHANGERS_OFFICIAL_COUNT = Object.values(
+  OFFICIAL_GAME_CHANGERS_BY_CATEGORY
+).reduce((acc, arr) => acc + arr.length, 0);
+
+const GC_CATEGORY_MAP = new Map<string, GameChangerCategory>();
+const FALLBACK_GAME_CHANGERS = new Set<string>();
+for (const [cat, list] of Object.entries(OFFICIAL_GAME_CHANGERS_BY_CATEGORY) as Array<
+  [GameChangerCategory, readonly string[]]
+>) {
+  for (const name of list) {
+    const norm = normalizeCardName(name);
+    FALLBACK_GAME_CHANGERS.add(norm);
+    GC_CATEGORY_MAP.set(norm, cat);
+    if (norm.includes('//')) {
+      const front = norm.split('//')[0].trim();
+      FALLBACK_GAME_CHANGERS.add(front);
+      GC_CATEGORY_MAP.set(front, cat);
+    }
+  }
+}
+
+export function getGameChangerCategory(name: string, layout?: string): GameChangerCategory | null {
+  const norm = normalizeCardName(name);
+  const direct = GC_CATEGORY_MAP.get(norm);
+  if (direct) return direct;
+  const front = getFrontFaceLookupKey(name, layout);
+  return GC_CATEGORY_MAP.get(front) || null;
+}
+
+export function isPermanentFastManaGameChanger(name: string, layout?: string): boolean {
+  const norm = normalizeCardName(name);
+  if (PERMANENT_FAST_MANA_GC.has(norm)) return true;
+  const front = getFrontFaceLookupKey(name, layout);
+  return PERMANENT_FAST_MANA_GC.has(front);
+}
 
 const MASS_LAND_DENIAL = new Set(
   [
@@ -1710,7 +1929,7 @@ const FAST_TUTORS = new Set(
   [
     'demonic tutor', 'vampiric tutor', 'imperial seal', 'mystical tutor', 'enlightened tutor',
     'worldly tutor', 'gamble', 'diabolic intent', 'grim tutor', "eladamri's call", 'chord of calling',
-    'finale of devastation', "green sun's zenith", 'natural order', 'entomb', 'intuition', 'tinker',
+    'finale of devastation', "green sun's zenith", 'natural order', 'entomb', 'intuition',
     'fabricate', 'whir of invention', 'wishclaw talisman', 'beseech the mirror', 'idyllic tutor',
     'academy rector', 'arena rector', 'spellseeker', 'tribute mage', 'trinket mage', 'trophy mage',
     'imperial recruiter', 'recruiter of the guard', 'ranger-captain of eos', 'survival of the fittest',
@@ -1764,6 +1983,7 @@ const KNOWN_TWO_CARD_COMBOS: Array<[string, string, string, 'cedh' | 'early' | '
 ];
 
 let liveGameChangers: Set<string> | null = null;
+let liveGameChangersOfficialCount = 0;
 
 export function getKnownGameChangersSet(): Set<string> {
   return liveGameChangers || FALLBACK_GAME_CHANGERS;
@@ -1778,17 +1998,18 @@ export async function fetchOfficialGameChangers(
   if (liveGameChangers && !forceRefresh) return liveGameChangers;
   if (!gcFetchPromise || forceRefresh) {
     const myGen = ++gcFetchGen;
+    // Never bind the shared module fetch to an individual caller's AbortSignal (prevents Abort Poisoning / partial page-1 cache)
     gcFetchPromise = (async () => {
       try {
         const names = new Set<string>();
+        let cardCount = 0;
         let url: string | null = 'https://api.scryfall.com/cards/search?q=is%3Agamechanger';
-        let fetchedAtLeastOnePage = false;
+        let fetchedAllPages = false;
         let pages = 0;
         while (url && pages < 10) {
-          if (signal?.aborted) break;
           pages++;
           if (!url.startsWith('https://api.scryfall.com/')) break;
-          const timeout = createTimeoutSignal(12000, signal);
+          const timeout = createTimeoutSignal(12000);
           let res: Response;
           try {
             res = await fetch(url, { signal: timeout.signal });
@@ -1798,14 +2019,19 @@ export async function fetchOfficialGameChangers(
           if (!res.ok) {
             throw new Error(`Scryfall GC HTTP ${res.status}`);
           }
-          const json: { data?: Array<{ name?: string }>; has_more?: boolean; next_page?: string } =
-            await res.json();
+          const json: {
+            data?: Array<{ name?: string; layout?: string }>;
+            has_more?: boolean;
+            next_page?: string;
+          } = await res.json();
           if (Array.isArray(json.data)) {
-            fetchedAtLeastOnePage = true;
             for (const c of json.data) {
               if (c.name) {
+                cardCount++;
                 names.add(normalizeCardName(c.name));
-                if (c.name.includes('//')) names.add(normalizeCardName(c.name.split('//')[0]));
+                if (c.name.includes('//') && c.layout !== 'split') {
+                  names.add(normalizeCardName(c.name.split('//')[0]));
+                }
               }
             }
           }
@@ -1813,10 +2039,17 @@ export async function fetchOfficialGameChangers(
             json.has_more && typeof json.next_page === 'string' && json.next_page.startsWith('https://api.scryfall.com/')
               ? json.next_page
               : null;
-          if (url) await new Promise((r) => setTimeout(r, 85));
+          if (!url) {
+            fetchedAllPages = true;
+          } else {
+            await new Promise((r) => setTimeout(r, 85));
+          }
         }
-        if (fetchedAtLeastOnePage && names.size > 0) {
-          if (gcFetchGen === myGen) liveGameChangers = names;
+        if (fetchedAllPages && names.size > 0) {
+          if (gcFetchGen === myGen) {
+            liveGameChangers = names;
+            liveGameChangersOfficialCount = cardCount;
+          }
           return names;
         }
         if (gcFetchGen === myGen) gcFetchPromise = null;
@@ -1827,7 +2060,23 @@ export async function fetchOfficialGameChangers(
       }
     })();
   }
-  return gcFetchPromise;
+  const shared = gcFetchPromise;
+  if (!signal) return shared;
+  if (signal.aborted) return liveGameChangers || FALLBACK_GAME_CHANGERS;
+  return new Promise<Set<string>>((resolve) => {
+    const onAbort = () => resolve(liveGameChangers || FALLBACK_GAME_CHANGERS);
+    signal.addEventListener('abort', onAbort, { once: true });
+    shared.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(liveGameChangers || FALLBACK_GAME_CHANGERS);
+      }
+    );
+  });
 }
 
 export interface LiveBracketComboInput {
@@ -1862,6 +2111,9 @@ export interface CommanderBracketReport {
   reasons: string[];
   downgradeTips: string[];
   gameChangers: string[];
+  permanentFastManaGc: string[];
+  bannedCards: string[];
+  hasBannedCards: boolean;
   mldCards: string[];
   extraTurnCards: string[];
   tutors: string[];
@@ -1888,10 +2140,12 @@ export function evaluateCommanderBracket(
     const norm = normalizeCardName(c.name);
     if (!uniqueCardsByNorm.has(norm)) uniqueCardsByNorm.set(norm, c);
     nameMap.set(norm, c);
-    if (norm.includes('//')) nameMap.set(norm.split('//')[0].trim(), c);
+    const frontKey = getFrontFaceLookupKey(c.name, c.layout);
+    if (frontKey !== norm && !nameMap.has(frontKey)) nameMap.set(frontKey, c);
   }
 
   const gameChangers: string[] = [];
+  const permanentFastManaGc: string[] = [];
   const mldCards: string[] = [];
   const extraTurnCards: string[] = [];
   const tutors: string[] = [];
@@ -1899,10 +2153,15 @@ export function evaluateCommanderBracket(
   const bannedCards: string[] = [];
 
   for (const [norm, card] of uniqueCardsByNorm) {
-    const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+    const frontNorm = getFrontFaceLookupKey(card.name, card.layout);
     const text = (card.oracleText || '').toLowerCase();
     if (card.legalities?.commander === 'banned') bannedCards.push(card.name);
-    if (gcSet.has(norm) || gcSet.has(frontNorm)) gameChangers.push(card.name);
+    if (gcSet.has(norm) || gcSet.has(frontNorm)) {
+      gameChangers.push(card.name);
+      if (isPermanentFastManaGameChanger(card.name, card.layout)) {
+        permanentFastManaGc.push(card.name);
+      }
+    }
 
     // MLD: curated list + oracle regex fallback
     if (
@@ -1922,7 +2181,7 @@ export function evaluateCommanderBracket(
       extraTurnCards.push(card.name);
     }
 
-    // Non-Land Tutors: check per-clause so a modal card with both a land-search mode and a non-land tutor mode isn't falsely skipped
+    // Non-Land Tutors (informational only — WotC removed numeric tutor caps on Oct 21, 2025)
     const hasNonLandTutorClause = text
       .split(/(?:\r?\n|\.(?:\s+|$)|•)/)
       .some(
@@ -1953,12 +2212,13 @@ export function evaluateCommanderBracket(
   for (const [a, b, desc, tier] of KNOWN_TWO_CARD_COMBOS) {
     if (nameMap.has(a) && nameMap.has(b)) {
       const pairKey = [a, b].sort().join('|');
+      // Dec 14, 2026: ALL 2-card combos are Bracket 4+ (High-Power / Unlimited)
       twoCardMap.set(pairKey, {
         cards: [nameMap.get(a)!.name, nameMap.get(b)!.name],
         description: desc,
         tier,
-        bracketLabel: tier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5',
-        bracketTagName: tier === 'late' ? 'Spicy' : 'Ruthless',
+        bracketLabel: 'Bracket 4–5',
+        bracketTagName: tier === 'late' ? 'High-Power' : 'Ruthless',
         source: 'local',
       });
     }
@@ -1974,7 +2234,7 @@ export function evaluateCommanderBracket(
       const code = lc.bracketInfo?.code || String(lc.bracketTag || '').trim().toUpperCase();
       const reqCount = lc.requiresCount ?? 0;
 
-      // Account for Spellbook bracket tags even on 3-card combos or 1-generic-requirement combos (e.g. Underworld Breach + LED + Brain Freeze)
+      // Account for Spellbook bracket tags even on 3-card combos or 1-generic-requirement combos
       if (lc.cards.length > 2 || reqCount > 0) {
         if (code === 'B') hasBannedMultiCardCombo = true;
         else if (code === 'R' && lc.cards.length <= 3 && reqCount <= 1) ruthlessMultiCardCount++;
@@ -2008,12 +2268,9 @@ export function evaluateCommanderBracket(
       const finalBracketLabel =
         finalTier === 'banned'
           ? 'Non legale'
-          : finalTier === 'cedh'
-          ? 'Bracket 4–5'
-          : localOutranksLive
-          ? existing!.bracketLabel || (finalTier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5')
-          : lc.bracketInfo?.allowedLabel ||
-            (finalTier === 'casual' ? 'Bracket 1–5' : finalTier === 'late' ? 'Bracket 3–5' : 'Bracket 4–5');
+          : finalTier === 'casual'
+          ? lc.bracketInfo?.allowedLabel || 'Bracket 1–5'
+          : 'Bracket 4–5';
 
       const finalBracketTagName = localOutranksLive
         ? existing!.bracketTagName
@@ -2041,10 +2298,10 @@ export function evaluateCommanderBracket(
   const hasBannedCards = bannedCards.length > 0;
   const hasCedhCombo = twoCardCombos.some((c) => c.tier === 'cedh');
   const hasRuthlessMultiCardCombo = ruthlessMultiCardCount > 0;
-  const hasEarlyCombo =
-    hasRuthlessMultiCardCombo || twoCardCombos.some((c) => c.tier === 'early' || c.tier === 'cedh');
-  const lateTwoCardCombos = twoCardCombos.filter((c) => c.tier === 'late');
-  const hasLateCombo = lateTwoCardCombos.length > 0 || spicyMultiCardCount > 0;
+  const nonCasualTwoCardCombos = twoCardCombos.filter(
+    (c) => c.tier === 'cedh' || c.tier === 'early' || c.tier === 'late'
+  );
+  const hasTwoCardComboForB4 = nonCasualTwoCardCombos.length > 0 || hasRuthlessMultiCardCombo;
   const nonLands = allCards.filter((c) => !isLandOrMdfcLand(c));
   const nonLandTotalQty = nonLands.reduce((s, c) => s + Math.max(1, c.qty || 1), 0);
   const avgCmc =
@@ -2056,116 +2313,131 @@ export function evaluateCommanderBracket(
   const downgradeTips: string[] = [];
   let bracket: 1 | 2 | 3 | 4 | 5 = 2;
 
+  if (hasBannedCards) {
+    reasons.push(`MAZZO NON LEGALE: contiene carte BANDITE in Commander (${bannedCards.slice(0, 5).join(', ')}).`);
+    downgradeTips.push(`Rimuovi le carte bandite (${bannedCards.slice(0, 5).join(', ')}) per rendere il mazzo legale in qualsiasi Bracket.`);
+  }
+  if (hasBannedCombo) {
+    reasons.push('Contiene almeno una combo con carta BANDITA in Commander (non legale nei Bracket ufficiali).');
+    if (!hasBannedCards) {
+      downgradeTips.push('Rimuovi le carte bandite per rendere il mazzo legale in Commander.');
+    }
+  }
+
+  // Dec 14, 2026 WotC Official Brackets:
+  // B5 Unlimited: >6 GC OR >3 Permanent Fast Mana GC OR MLD OR cEDH-density combo/fast-mana
+  // B4 High-Power: 4–6 GC OR 1–3 Permanent Fast Mana GC OR any 2-card combo OR extra-turn chains (2+)
+  // B3 Clash: 1–3 non-Fast-Mana GC (0 Permanent Fast Mana GC!) OR 3+ card spicy combo OR 1 extra turn OR >=4 fast mana/free spells
+  // B1 Exhibition: 0 GC, 0 MLD, 0 combos, 0 extra turns, relaxed thematic curve (avg CMC >= 3.6, <=1 fast mana/free)
+  // B2 Battlecruiser: 0 GC, 0 MLD, 0 2-card combos, 0 extra turns
   if (
+    gameChangers.length >= 7 ||
+    permanentFastManaGc.length >= 4 ||
+    mldCards.length > 0 ||
     (gameChangers.length >= 6 && tutors.length >= 4 && hasCedhCombo && avgCmc <= 2.4) ||
     (gameChangers.length >= 8 && fastManaAndFree.length >= 6 && avgCmc <= 2.3)
   ) {
     bracket = 5;
-    if (hasBannedCards) {
-      reasons.push(`Contiene carte BANNATE in Commander (${bannedCards.slice(0, 5).join(', ')}).`);
-      downgradeTips.push(`Rimuovi le carte bannate (${bannedCards.slice(0, 5).join(', ')}) per rendere il mazzo legale.`);
+    if (gameChangers.length >= 7) {
+      reasons.push(`${gameChangers.length} Game Changers (limite Bracket 4 High-Power: max 6).`);
+      downgradeTips.push(
+        `Taglia almeno ${gameChangers.length - 6} Game Changer (${gameChangers.slice(6).join(', ')}) per scendere a Bracket 4 (High-Power).`
+      );
     }
-    if (hasBannedCombo) {
-      reasons.push('Contiene almeno una combo con carta BANNATA in Commander (non legale nei Bracket ufficiali).');
-      downgradeTips.push('Rimuovi le carte bannate per rendere il mazzo legale in Commander.');
-    }
-    reasons.push(
-      hasCedhCombo
-        ? `${gameChangers.length} Game Changers + ${fastManaAndFree.length} Fast Mana/Free Spells + combo cEDH e curva ultra-bassa (${avgCmc.toFixed(2)}).`
-        : `${gameChangers.length} Game Changers + ${fastManaAndFree.length} Fast Mana/Free Spells e curva ultra-bassa (${avgCmc.toFixed(2)}).`
-    );
-    downgradeTips.push(
-      hasCedhCombo
-        ? 'Rimuovi le combo di chiusura turno 2–4 (es. Thassa’s Oracle) per scendere a Bracket 4.'
-        : 'Riduci Fast Mana e Game Changers per scendere a Bracket 4.'
-    );
-  } else if (
-    gameChangers.length >= 4 ||
-    mldCards.length > 0 ||
-    extraTurnCards.length >= 2 ||
-    hasEarlyCombo ||
-    hasBannedCombo ||
-    hasBannedCards ||
-    tutors.length >= 5
-  ) {
-    bracket = 4;
-    if (hasBannedCards) {
-      reasons.push(`Contiene carte BANNATE in Commander (${bannedCards.slice(0, 5).join(', ')}).`);
-      downgradeTips.push(`Rimuovi le carte bannate (${bannedCards.slice(0, 5).join(', ')}) per rendere il mazzo legale.`);
-    }
-    if (hasBannedCombo) {
-      reasons.push('Contiene almeno una combo con carta BANNATA in Commander (non legale nei Bracket ufficiali).');
-      downgradeTips.push('Rimuovi le carte bannate per rendere il mazzo legale in Commander.');
-    }
-    if (gameChangers.length >= 4) {
-      reasons.push(`${gameChangers.length} Game Changers (limite Bracket 3: max 3).`);
-      downgradeTips.push(`Taglia almeno ${gameChangers.length - 3} Game Changer (${gameChangers.slice(3).join(', ')}) per rientrare in Bracket 3.`);
+    if (permanentFastManaGc.length >= 4) {
+      reasons.push(
+        `${permanentFastManaGc.length} Permanent Fast Mana Game Changers (${permanentFastManaGc.join(', ')}) — limite Bracket 4: max 3.`
+      );
+      downgradeTips.push(
+        `Riduci i Permanent Fast Mana GC a massimo 3 (taglia ${permanentFastManaGc.slice(3).join(', ')}) per rientrare in Bracket 4.`
+      );
     }
     if (mldCards.length > 0) {
-      reasons.push(`Contiene Mass Land Denial (${mldCards.join(', ')}).`);
-      downgradeTips.push(`Rimuovi le carte MLD (${mldCards.join(', ')}) per giocare in Bracket 3 o 2.`);
+      reasons.push(`Contiene Mass Land Denial (${mldCards.join(', ')}), permessa solo in Bracket 5 (Unlimited).`);
+      downgradeTips.push(`Rimuovi le carte MLD (${mldCards.join(', ')}) per scendere a Bracket 4 o inferiore.`);
     }
-    if (extraTurnCards.length >= 2) {
-      reasons.push(`Catene di turni extra rilevate (${extraTurnCards.length} carte).`);
-      downgradeTips.push('Mantieni al massimo 1 carta di turno extra per scendere a Bracket 3.');
+    if (hasCedhCombo && avgCmc <= 2.4 && gameChangers.length >= 6) {
+      reasons.push(
+        `Profilo Unlimited / cEDH: ${gameChangers.length} Game Changers, combo istantanea e curva ultra-bassa (${avgCmc.toFixed(2)}).`
+      );
+      downgradeTips.push('Rimuovi le combo cEDH di chiusura turno 2–4 (es. Thassa’s Oracle) per scendere a Bracket 4.');
     }
-    if (hasEarlyCombo) {
-      const earlyTwoCardCount = twoCardCombos.filter((c) => c.tier === 'early' || c.tier === 'cedh').length;
-      if (earlyTwoCardCount > 0) {
-        reasons.push(`Contiene ${earlyTwoCardCount} combo a 2 carte veloci (early-game / Ruthless).`);
+  } else if (
+    gameChangers.length >= 4 ||
+    permanentFastManaGc.length >= 1 ||
+    hasTwoCardComboForB4 ||
+    extraTurnCards.length >= 2 ||
+    hasBannedCombo
+  ) {
+    bracket = 4;
+    if (permanentFastManaGc.length >= 1) {
+      reasons.push(
+        `${permanentFastManaGc.length} Permanent Fast Mana Game Changer (${permanentFastManaGc.join(', ')}) — vietati in Bracket 3 (Clash), max 3 in Bracket 4 (High-Power).`
+      );
+      downgradeTips.push(
+        `Rimuovi tutti i Permanent Fast Mana GC (${permanentFastManaGc.join(', ')}) per poter scendere a Bracket 3 (Clash).`
+      );
+    }
+    if (gameChangers.length >= 4) {
+      reasons.push(`${gameChangers.length} Game Changers totali (limite Bracket 3 Clash: max 3; Bracket 4 High-Power: max 6).`);
+      const nonFastGc = gameChangers.filter((n) => !permanentFastManaGc.includes(n));
+      const excessAfterRemovingFast = Math.max(0, nonFastGc.length - 3);
+      if (excessAfterRemovingFast > 0) {
+        downgradeTips.push(
+          `Taglia almeno ${excessAfterRemovingFast} altri Game Changer (${nonFastGc.slice(3).join(', ')}) per rientrare nel tetto di 3 di Bracket 3.`
+        );
+      }
+    }
+    if (hasTwoCardComboForB4) {
+      if (nonCasualTwoCardCombos.length > 0) {
+        reasons.push(
+          `Contiene ${nonCasualTwoCardCombos.length} combo a 2 carte (dal 14/12/2026 consentite solo da Bracket 4 High-Power in su).`
+        );
       }
       if (ruthlessMultiCardCount > 0) {
         reasons.push(`Contiene ${ruthlessMultiCardCount} combo multi-carta veloci (Ruthless, Commander Spellbook).`);
       }
-      downgradeTips.push('Separa almeno un pezzo delle combo veloci (Ruthless) per scendere a Bracket 3.');
+      downgradeTips.push('Separa almeno un pezzo delle combo a 2 carte / Ruthless per scendere a Bracket 3 (Clash).');
     }
-    if (tutors.length >= 5) {
-      reasons.push(`Alta densità di tutori non-terra (${tutors.length}).`);
-      downgradeTips.push('Riduci i tutori non-terra sotto 4 per allinearti a Bracket 3.');
+    if (extraTurnCards.length >= 2) {
+      reasons.push(`Catene di turni extra rilevate (${extraTurnCards.length} carte).`);
+      downgradeTips.push('Mantieni al massimo 1 carta di turno extra per scendere a Bracket 3 (Clash).');
     }
   } else if (
     gameChangers.length >= 1 ||
-    hasLateCombo ||
-    tutors.length >= 2 ||
+    spicyMultiCardCount > 0 ||
     extraTurnCards.length >= 1 ||
     fastManaAndFree.length >= 4
   ) {
     bracket = 3;
     if (gameChangers.length >= 1) {
-      reasons.push(`${gameChangers.length} Game Changer (entro il limite di 3 per Bracket 3).`);
-      downgradeTips.push(`Togli ${gameChangers.join(', ')} per scendere a Bracket 2 (Core/Precon).`);
+      reasons.push(`${gameChangers.length} Game Changer non-Fast-Mana (entro il limite di 3 per Bracket 3 Clash).`);
+      downgradeTips.push(`Togli ${gameChangers.join(', ')} per scendere a Bracket 2 (Battlecruiser).`);
     }
-    if (hasLateCombo) {
-      if (lateTwoCardCombos.length > 0) {
-        reasons.push(`${lateTwoCardCombos.length} combo a 2 carte da late-game (Powerful / Spicy).`);
-      }
-      if (spicyMultiCardCount > 0) {
-        reasons.push(`${spicyMultiCardCount} combo multi-carta da late-game (Powerful / Spicy).`);
-      }
-      downgradeTips.push('Rimuovi le combo da chiusura rapida/late-game per giocare comodamente a tavoli Bracket 2.');
+    if (spicyMultiCardCount > 0) {
+      reasons.push(`${spicyMultiCardCount} combo multi-carta da late-game (Spicy, Commander Spellbook).`);
+      downgradeTips.push('Rimuovi le combo multi-carta da chiusura rapida per giocare a tavoli Bracket 2 (Battlecruiser).');
     }
-    if (tutors.length >= 2) reasons.push(`${tutors.length} tutori non-terra presenti.`);
-    if (extraTurnCards.length >= 1) reasons.push(`${extraTurnCards.length} carta turno extra senza catene.`);
+    if (extraTurnCards.length >= 1) reasons.push(`${extraTurnCards.length} carta turno extra isolata senza catene.`);
     if (fastManaAndFree.length >= 4) reasons.push(`${fastManaAndFree.length} carte Fast Mana / Free Spells.`);
   } else if (
     !hasBracket2LiveCombo &&
     avgCmc >= 3.6 &&
-    tutors.length === 0 &&
     fastManaAndFree.length <= 1 &&
     nonLands.length >= 10
   ) {
     bracket = 1;
     reasons.push(
       twoCardCombos.length > 0
-        ? 'Nessun Game Changer, nessun tutore veloce e curva tematica rilassata (solo interazioni casual).'
-        : 'Nessun Game Changer, nessun tutore veloce, nessuna combo a 2 carte e curva tematica rilassata.'
+        ? '0 Game Changers, 0 Permanent Fast Mana, 0 MLD e curva tematica rilassata (solo interazioni casual).'
+        : '0 Game Changers, 0 Permanent Fast Mana, 0 MLD, 0 combo a 2 carte e curva tematica rilassata.'
     );
   } else {
     bracket = 2;
     reasons.push(
       twoCardCombos.length > 0
-        ? 'Nessun Game Changer né MLD (solo interazioni casual): livello Core / Precon moderno.'
-        : 'Nessun Game Changer, niente MLD né combo a 2 carte: livello Core / Precon moderno.'
+        ? '0 Game Changers, 0 Permanent Fast Mana e 0 MLD (solo interazioni casual): esperienza Battlecruiser.'
+        : '0 Game Changers, 0 Permanent Fast Mana, 0 MLD e 0 combo a 2 carte: esperienza Battlecruiser.'
     );
   }
 
@@ -2175,32 +2447,32 @@ export function evaluateCommanderBracket(
   > = {
     1: {
       title: 'Bracket 1 — Exhibition',
-      subtitle: 'Tematico, ultra-casual, focus sull’espressione creativa',
+      subtitle: 'Tematico, ultra-casual, focus sull’espressione creativa (0 GC, 0 combo 2 carte)',
       pace: '9+ turni',
       accentColor: '#38bdf8',
     },
     2: {
-      title: 'Bracket 2 — Core',
-      subtitle: 'Esperienza Commander classica / livello Precon moderno',
-      pace: '8+ turni',
+      title: 'Bracket 2 — Battlecruiser',
+      subtitle: 'Commander classico incentrato sul board (0 GC, 0 Fast Mana GC, 0 combo 2 carte)',
+      pace: '~8 turni',
       accentColor: '#4ade80',
     },
     3: {
-      title: 'Bracket 3 — Upgraded',
-      subtitle: 'Potenziato (max 3 Game Changers, sinergie forti)',
-      pace: '6–8 turni',
+      title: 'Bracket 3 — Clash',
+      subtitle: 'Sinergico e reattivo (max 3 GC, 0 Permanent Fast Mana GC, 0 combo 2 carte, 0 MLD)',
+      pace: '~7 turni',
       accentColor: '#fbbf24',
     },
     4: {
-      title: 'Bracket 4 — Optimized',
-      subtitle: 'Alta potenza, niente limiti a Game Changers / MLD / combo',
-      pace: '4–6 turni',
+      title: 'Bracket 4 — High-Power',
+      subtitle: 'Alta potenza controllata (max 6 GC, max 3 Permanent Fast Mana GC, combo 2 carte OK, 0 MLD)',
+      pace: '~5 turni',
       accentColor: '#f97316',
     },
     5: {
-      title: 'Bracket 5 — cEDH',
-      subtitle: 'Commander competitivo orientato al metagame torneo',
-      pace: '2–4 turni',
+      title: 'Bracket 5 — Unlimited',
+      subtitle: 'Nessun limite (GC, Permanent Fast Mana, MLD, combo e cEDH tutti consentiti)',
+      pace: 'Qualsiasi turno',
       accentColor: '#f43f5e',
     },
   };
@@ -2211,12 +2483,18 @@ export function evaluateCommanderBracket(
     reasons,
     downgradeTips,
     gameChangers,
+    permanentFastManaGc,
+    bannedCards,
+    hasBannedCards,
     mldCards,
     extraTurnCards,
     tutors,
     fastManaAndFree,
     twoCardCombos,
     isLiveGcSynced: liveGameChangers !== null,
-    gcDatabaseCount: gcSet.size,
+    gcDatabaseCount:
+      liveGameChangers !== null && liveGameChangersOfficialCount > 0
+        ? liveGameChangersOfficialCount
+        : FALLBACK_GAME_CHANGERS_OFFICIAL_COUNT,
   };
 }

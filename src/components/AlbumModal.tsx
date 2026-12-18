@@ -58,13 +58,14 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     return () => window.removeEventListener('keydown', onKey);
   }, [open, saving, onClose]);
 
+  const usdToEurRate = priceSettings?.usdToEurRate;
   const deferredImportText = useDeferredValue(importText);
   const parsedPreview = useMemo(
     () =>
       open && deferredImportText.trim()
-        ? parseImportContentAuto(deferredImportText, importFileName)
+        ? parseImportContentAuto(deferredImportText, importFileName, { usdToEurRate })
         : null,
-    [open, deferredImportText, importFileName]
+    [open, deferredImportText, importFileName, usdToEurRate]
   );
 
   if (!open) return null;
@@ -105,12 +106,16 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
         createdAlbumIdRef.current = created.id;
       }
 
-      if (importMode === 'text' && parsedPreview && parsedPreview.entries.length > 0) {
-        setProgress(`Risoluzione Scryfall (${parsedPreview.entries.length} carte)...`);
-        const lookup = await resolveScryfallEntriesBatch(parsedPreview.entries, (done, total) =>
+      const liveImport =
+        importMode === 'text' && importText.trim()
+          ? parseImportContentAuto(importText, importFileName, { usdToEurRate })
+          : null;
+      if (liveImport && liveImport.entries.length > 0) {
+        setProgress(`Risoluzione Scryfall (${liveImport.entries.length} carte)...`);
+        const lookup = await resolveScryfallEntriesBatch(liveImport.entries, (done, total) =>
           setProgress(`Scryfall ${done}/${total}...`)
         );
-        const records: CardRecord[] = parsedPreview.entries.map((p) => {
+        const records: CardRecord[] = liveImport.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
           if (sc) {
             const base = scryfallToCardBase(sc, Boolean(p.foil), priceSettings);

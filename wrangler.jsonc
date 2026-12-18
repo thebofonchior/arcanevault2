@@ -74,6 +74,14 @@
         "limit": 60,
         "period": 60
       }
+    },
+    {
+      "name": "AI_PREAUTH_LIMITER",
+      "namespace_id": "2004",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
     }
   ],
   // Legacy KV fallback binding retained for zero-downtime migration & local testing

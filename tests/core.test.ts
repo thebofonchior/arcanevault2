@@ -1212,8 +1212,9 @@ describe('9. Deck Balance Engine, Smart Suggestions & AI Worker Routes', () => {
     assert.ok(val.errors.some((e) => e.toLowerCase().includes('non legal')));
 
     const bracket = evaluateCommanderBracket(illegalDeck);
-    assert.ok(bracket.bracket >= 4);
-    assert.ok(bracket.reasons.some((r) => r.toLowerCase().includes('bannate') && r.includes('Black Lotus')));
+    assert.equal(bracket.hasBannedCards, true);
+    assert.ok(bracket.bannedCards.includes('Black Lotus'));
+    assert.ok(bracket.reasons.some((r) => r.toLowerCase().includes('bandit') && r.includes('Black Lotus')));
   });
 
   it('handles Italian custom groups, MDFC lands, {C/W} pips, and strict resolveColorHex in mtgUtils', () => {

@@ -368,7 +368,9 @@ describe('14. Analytics, Bracket, Balance & Suggestions Regressions', () => {
     });
     const repB5 = evaluateCommanderBracket(b5Banned);
     assert.equal(repB5.bracket, 5);
-    assert.equal(repB5.reasons.some((r) => r.toLowerCase().includes('bannat')), true);
+    assert.equal(repB5.hasBannedCards, true);
+    assert.ok(repB5.bannedCards.includes('Mana Crypt'));
+    assert.equal(repB5.reasons.some((r) => r.toLowerCase().includes('bandit')), true);
 
     // Core ('C') live combo must keep deck at >= Bracket 2, not Bracket 1
     const casualDeck = makeDeck({

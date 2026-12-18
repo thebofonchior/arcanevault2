@@ -36,6 +36,7 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     min-height: 100vh;
+    min-height: 100dvh;
     scrollbar-color: #2a3046 #0d0f17;
     scrollbar-width: thin;
   }
@@ -86,6 +87,7 @@ dialog.vault-modal {
   width: min(95vw, 56rem);
   max-width: min(95vw, 56rem);
   max-height: 92vh;
+  max-height: 92dvh;
   overflow: hidden;
 }
 dialog.vault-modal[open] {

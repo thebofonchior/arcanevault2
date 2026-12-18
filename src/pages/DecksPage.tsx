@@ -37,6 +37,7 @@ import {
   evaluateCommanderBracket,
   fetchOfficialGameChangers,
   getDeckColorIdentity,
+  isCommanderLikeFormat,
   type LiveBracketComboInput,
 } from '../lib/analytics';
 import {
@@ -62,12 +63,16 @@ import { useDeviceMode } from '../lib/useDeviceMode';
 
 const FORMATS: DeckFormat[] = [
   'Commander',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
   'Standard',
   'Modern',
   'Pioneer',
   'Pauper',
   'Legacy',
   'Vintage',
+  'Premodern',
   'Brawl',
   'Oathbreaker',
   'Casual',
@@ -244,8 +249,10 @@ export const DecksPage: React.FC = () => {
     const extraFilter =
       format === 'Oathbreaker'
         ? 't:planeswalker game:paper'
-        : format === 'Brawl'
+        : format === 'Brawl' || format === 'Historic Brawl'
         ? 'is:brawler game:paper'
+        : format === 'Pauper Commander'
+        ? 't:creature r:uncommon game:paper'
         : 'is:commander game:paper';
     const t = setTimeout(async () => {
       setCmdLoading(true);
@@ -397,7 +404,12 @@ export const DecksPage: React.FC = () => {
   };
 
   const pickCommanderCard = (dc: DeckCard) => {
-    const maxCmd = format === 'Commander' ? 2 : 1;
+    const supportsPartnerSlot =
+      format === 'Commander' ||
+      format === 'Duel Commander' ||
+      format === 'Pauper Commander' ||
+      format === 'Oathbreaker';
+    const maxCmd = supportsPartnerSlot ? 2 : 1;
     if (pickedCommanders.length >= maxCmd) {
       addToast(
         maxCmd === 2
@@ -427,9 +439,14 @@ export const DecksPage: React.FC = () => {
     if (creating) return;
     setCreating(true);
     try {
-      const supportsCommander = format === 'Commander' || format === 'Brawl' || format === 'Oathbreaker';
+      const supportsCommander = isCommanderLikeFormat(format);
+      const supportsPartnerSlot =
+        format === 'Commander' ||
+        format === 'Duel Commander' ||
+        format === 'Pauper Commander' ||
+        format === 'Oathbreaker';
       let commander: DeckCard | null = supportsCommander ? pickedCommanders[0] || null : null;
-      let partnerCommander: DeckCard | null = format === 'Commander' ? pickedCommanders[1] || null : null;
+      let partnerCommander: DeckCard | null = supportsPartnerSlot ? pickedCommanders[1] || null : null;
       const mainboard: DeckCard[] = [];
       const sideboard: DeckCard[] = [];
       const maybeboard: DeckCard[] = [];
@@ -490,7 +507,7 @@ export const DecksPage: React.FC = () => {
                   // Already picked via modal or duplicate line in list — avoid promoting to Partner
                 } else if (!commander) {
                   commander = { ...item, qty: 1, isCommander: true };
-                } else if (format === 'Commander' && !partnerCommander) {
+                } else if (supportsPartnerSlot && !partnerCommander) {
                   partnerCommander = { ...item, qty: 1, isCommander: true };
                 } else {
                   pushOrMerge(mainboard, item);
@@ -810,6 +827,8 @@ export const DecksPage: React.FC = () => {
                   <img
                     src={sanitizeScryfallImageUrl(cover) || getFallbackCardSvg(d.name)}
                     alt={d.name}
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => handleCardImgError(e, d.commander?.name || d.name, d.commander?.scryfallId)}
                     className="w-full h-full object-cover object-top opacity-75 group-hover:scale-105 transition duration-300"
                   />
@@ -977,9 +996,14 @@ export const DecksPage: React.FC = () => {
                     const nextFmt = e.target.value as DeckFormat;
                     setFormat(nextFmt);
                     let nextCmds = pickedCommanders;
-                    if (!['Commander', 'Brawl', 'Oathbreaker'].includes(nextFmt)) {
+                    const nextSupportsPartner =
+                      nextFmt === 'Commander' ||
+                      nextFmt === 'Duel Commander' ||
+                      nextFmt === 'Pauper Commander' ||
+                      nextFmt === 'Oathbreaker';
+                    if (!isCommanderLikeFormat(nextFmt)) {
                       nextCmds = [];
-                    } else if (nextFmt !== 'Commander' && pickedCommanders.length > 1) {
+                    } else if (!nextSupportsPartner && pickedCommanders.length > 1) {
                       nextCmds = pickedCommanders.slice(0, 1);
                     }
                     if (nextCmds !== pickedCommanders) {
@@ -1017,7 +1041,7 @@ export const DecksPage: React.FC = () => {
             </div>
 
             {/* Commander / Partner Picker (up to 2) */}
-            {(format === 'Commander' || format === 'Brawl' || format === 'Oathbreaker') && (
+            {isCommanderLikeFormat(format) && (
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-amber-500/25 space-y-2.5 text-xs">
                 <div className="font-bold text-amber-300 flex items-center gap-1.5">
                   <Crown className="w-4 h-4" /> Scegli Comandante (+ Partner opzionale)

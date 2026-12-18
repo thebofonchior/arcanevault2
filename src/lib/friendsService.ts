@@ -372,6 +372,15 @@ export async function regenerateUserFriendCode(
       return updatedProfile;
     } catch (err) {
       lastErr = err;
+      // Re-verify oldCodeExists before retrying in case another device rotated/deleted it mid-flight
+      if (normalizedOldCode) {
+        try {
+          const freshOld = await getDocPreferServer(doc(db, 'friend_codes', normalizedOldCode));
+          oldCodeExists = freshOld.exists();
+        } catch {
+          // keep previous state on transient read failure
+        }
+      }
     }
   }
   throw lastErr || new Error('Impossibile rigenerare il Codice Amico.');
@@ -801,11 +810,29 @@ export async function updateFriendPrivacySettings(params: {
     updatedAt: Date.now(),
   });
 
-  // Persist profile toggles FIRST so Firestore rules allow/deny reads immediately
-  await setDoc(
-    doc(db, 'friend_profiles', uid),
-    stripUndefined({ ...merged, updatedAt: serverTimestamp() })
-  );
+  // Persist ONLY the patched privacy fields via updateDoc so concurrent friendCode rotations
+  // or displayName changes from another tab can NEVER be clobbered (fallback to setDoc only if missing).
+  const partialPatch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.shareDecks !== undefined) partialPatch.shareDecks = merged.shareDecks;
+  if (patch.shareTradeBinder !== undefined) partialPatch.shareTradeBinder = merged.shareTradeBinder;
+  if (patch.shareWishlist !== undefined) partialPatch.shareWishlist = merged.shareWishlist;
+  if (patch.tradeBinderAlbumId !== undefined) partialPatch.tradeBinderAlbumId = merged.tradeBinderAlbumId;
+  if (patch.bio !== undefined) partialPatch.bio = merged.bio;
+  if (patch.favoriteFormats !== undefined) partialPatch.favoriteFormats = merged.favoriteFormats;
+
+  const profileRef = doc(db, 'friend_profiles', uid);
+  try {
+    await updateDoc(profileRef, partialPatch);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'not-found') {
+      await setDoc(profileRef, stripUndefined({ ...merged, updatedAt: serverTimestamp() }));
+    } else {
+      throw err;
+    }
+  }
 
   const tradeChanged =
     patch.shareTradeBinder !== undefined ||
@@ -939,6 +966,7 @@ function sanitizeSharedWishlistItem(raw: unknown): FriendSharedWishlistItem | nu
     ...(typeof r.printedName === 'string' && r.printedName ? { printedName: r.printedName.trim().slice(0, 200) } : {}),
     ...(typeof r.setCode === 'string' && r.setCode.trim() ? { setCode: r.setCode.trim().toUpperCase().slice(0, 20) } : {}),
     ...(typeof r.setName === 'string' && r.setName ? { setName: r.setName.trim().slice(0, 150) } : {}),
+    ...(typeof r.collectorNumber === 'string' && r.collectorNumber ? { collectorNumber: r.collectorNumber.trim().slice(0, 30) } : {}),
     ...(typeof r.rarity === 'string' && r.rarity ? { rarity: r.rarity.trim().slice(0, 30) } : {}),
     ...(typeof r.typeLine === 'string' && r.typeLine ? { typeLine: r.typeLine.trim().slice(0, 200) } : {}),
     ...(safeImg ? { image: safeImg.slice(0, 600) } : {}),
@@ -1094,25 +1122,30 @@ export async function fetchFriendFullDeck(
   if (!raw || !raw.deck || typeof raw.deck !== 'object') return null;
   const d = raw.deck;
   const emptyMap = new Map<string, string>();
+  const stripNotesOnRead = (c: unknown) => {
+    const normalized = normalizeV1DeckCard(c, emptyMap);
+    const { notes: _notes, ...rest } = normalized;
+    return rest;
+  };
   const mainboard = Array.isArray(d.mainboard)
     ? d.mainboard
         .slice(0, 300)
         .filter((c: unknown) => Boolean(c && typeof c === 'object'))
-        .map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+        .map(stripNotesOnRead)
     : [];
   const sideboard = Array.isArray(d.sideboard)
     ? d.sideboard
         .slice(0, 100)
         .filter((c: unknown) => Boolean(c && typeof c === 'object'))
-        .map((c: unknown) => normalizeV1DeckCard(c, emptyMap))
+        .map(stripNotesOnRead)
     : [];
   const commander =
     d.commander && typeof d.commander === 'object'
-      ? { ...normalizeV1DeckCard(d.commander, emptyMap), qty: 1, isCommander: true }
+      ? { ...stripNotesOnRead(d.commander), qty: 1, isCommander: true }
       : null;
   const partnerCommander =
     d.partnerCommander && typeof d.partnerCommander === 'object'
-      ? { ...normalizeV1DeckCard(d.partnerCommander, emptyMap), qty: 1, isCommander: true }
+      ? { ...stripNotesOnRead(d.partnerCommander), qty: 1, isCommander: true }
       : null;
 
   const safeDeck: DeckRecord = {

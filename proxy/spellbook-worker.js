@@ -55,10 +55,19 @@ export class AiQuotaLimiter extends DurableObject {
       safeSlot,
       next
     );
+    // Schedule automatic cleanup alarm after the day window expires so idle user DOs reclaim SQLite storage
+    if (typeof this.ctx?.storage?.setAlarm === 'function' && Number.isFinite(slotResetMs) && slotResetMs > now) {
+      try {
+        void Promise.resolve(this.ctx.storage.setAlarm(slotResetMs + 60_000)).catch(() => {});
+      } catch {
+        // non-fatal
+      }
+    }
     return {
       allowed: true,
       remaining: Math.max(0, safeLimit - next),
       retryAfterSec: 0,
+      slot: safeSlot,
     };
   }
 
@@ -74,6 +83,22 @@ export class AiQuotaLimiter extends DurableObject {
     this.ctx.storage.sql.exec('UPDATE quota_slots SET count = ? WHERE slot = ?', next, safeSlot);
     return { refunded: true, count: next };
   }
+
+  async alarm() {
+    const currentSlot = Math.floor(Date.now() / DAY_WINDOW_MS);
+    try {
+      this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', currentSlot);
+      const remaining = this.ctx.storage.sql
+        .exec('SELECT COUNT(*) AS cnt FROM quota_slots WHERE count > 0')
+        .toArray();
+      const activeCount = remaining.length > 0 ? Number(remaining[0].cnt) || 0 : 0;
+      if (activeCount === 0 && typeof this.ctx?.storage?.deleteAll === 'function') {
+        await this.ctx.storage.deleteAll();
+      }
+    } catch {
+      // non-fatal alarm cleanup error
+    }
+  }
 }
 
 const FIREBASE_JWKS_URL =
@@ -88,14 +113,20 @@ const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
 const MAX_BODY_BYTES = 128 * 1024; // 128 KB max payload for Spellbook
 const MAX_AI_BODY_BYTES = 280 * 1024; // 280 KB max payload for rich AI requests
 const UPSTREAM_TIMEOUT_MS = 15000;
-const AI_OVERALL_BUDGET_MS = 70000;
-const AI_PER_ATTEMPT_TIMEOUT_MS = 45000;
+const AI_OVERALL_BUDGET_MS = 68000;
+const AI_PER_ATTEMPT_TIMEOUT_MS = 22000;
 const AI_DEEP_OVERALL_BUDGET_MS = 95000; // Sync non-SSE budget kept strictly under Cloudflare 100s read timeout
-const AI_DEEP_PER_ATTEMPT_TIMEOUT_MS = 62000;
+const AI_DEEP_PER_ATTEMPT_TIMEOUT_MS = 38000;
 const AI_DEEP_SSE_OVERALL_BUDGET_MS = 145000; // SSE-streamed deep/generate budget protected by keepalive heartbeats
-const AI_DEEP_SSE_PER_ATTEMPT_TIMEOUT_MS = 90000;
-const AI_FALLBACK_TIMEOUT_MS = 45000;
-const AI_SSE_CHUNK_IDLE_TIMEOUT_MS = 85000;
+const AI_DEEP_SSE_PER_ATTEMPT_TIMEOUT_MS = 45000;
+const AI_FALLBACK_TIMEOUT_MS = 22000;
+const AI_LAST_FALLBACK_TIMEOUT_MS = 34000;
+const AI_SSE_CHUNK_IDLE_TIMEOUT_MS = 65000;
+// Short isolate-local circuit breaker for degraded/overloaded models (never blocks final fallback)
+const MODEL_COOLDOWN_UNTIL = new Map();
+const MODEL_COOLDOWN_TIMEOUT_MS = 120_000;
+const MODEL_COOLDOWN_OVERLOAD_MS = 90_000;
+const MODEL_COOLDOWN_RATELIMIT_MS = 60_000;
 const SCRYFALL_WORKER_TIMEOUT_MS = 8500;
 const JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
 const DEFAULT_AI_DAILY_LIMIT = 30;
@@ -103,16 +134,46 @@ const DAY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const ALLOWED_FORMATS = new Set([
   'Commander',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
   'Standard',
   'Modern',
   'Pioneer',
   'Pauper',
   'Legacy',
   'Vintage',
+  'Premodern',
   'Brawl',
   'Oathbreaker',
   'Casual',
 ]);
+
+const SINGLETON_FORMATS_WORKER = new Set([
+  'Commander',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
+  'Brawl',
+  'Oathbreaker',
+]);
+
+const HUNDRED_CARD_FORMATS_WORKER = new Set([
+  'Commander',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
+]);
+
+function isSingletonFormatWorker(format) {
+  return SINGLETON_FORMATS_WORKER.has(format);
+}
+
+function getFormatTargetTotalWorker(format) {
+  if (HUNDRED_CARD_FORMATS_WORKER.has(format)) return 100;
+  if (format === 'Casual') return 40;
+  return 60;
+}
 
 const ALLOWED_ARCHETYPES = new Set(['balanced', 'aggro', 'midrange', 'control', 'combo', 'ramp']);
 const ALLOWED_GOALS = new Set([
@@ -144,6 +205,9 @@ const DEFAULT_GEMINI_MODELS_DEEP = [
 
 const FORMAT_TO_SCRYFALL_KEY = {
   Commander: 'commander',
+  'Historic Brawl': 'brawl',
+  'Duel Commander': 'duel',
+  'Pauper Commander': 'paupercommander',
   Brawl: 'standardbrawl',
   Oathbreaker: 'oathbreaker',
   Standard: 'standard',
@@ -152,6 +216,7 @@ const FORMAT_TO_SCRYFALL_KEY = {
   Pauper: 'pauper',
   Legacy: 'legacy',
   Vintage: 'vintage',
+  Premodern: 'premodern',
   Casual: '',
 };
 
@@ -159,9 +224,9 @@ const BASIC_LAND_NAMES_WORKER = new Set([
   'plains', 'island', 'swamp', 'mountain', 'forest', 'wastes',
   'snow-covered plains', 'snow-covered island', 'snow-covered swamp',
   'snow-covered mountain', 'snow-covered forest', 'snow-covered wastes',
-  'pianura', 'isola', 'palude', 'montagna', 'foresta', 'distesa',
+  'pianura', 'isola', 'palude', 'montagna', 'foresta', 'distesa', 'distese', 'lande',
   'pianura innevata', 'isola innevata', 'palude innevata',
-  'montagna innevata', 'foresta innevata', 'distesa innevata',
+  'montagna innevata', 'foresta innevata', 'distesa innevata', 'distese innevate', 'lande innevate',
 ]);
 
 const UNLIMITED_COPIES_WORKER = new Set([
@@ -173,6 +238,7 @@ const UNLIMITED_COPIES_WORKER = new Set([
   'slime against humanity',
   'hare apparent',
   'tempest hawk',
+  'templar knight',
   'cid, timeless artificer',
 ]);
 
@@ -182,7 +248,7 @@ const CUSTOM_COPY_LIMITS_WORKER = {
   'nazgûl': 9,
 };
 
-function getWorkerMaxCopies(normName, frontName, formatDefault) {
+function getWorkerMaxCopies(normName, frontName, formatDefault, oracleText = '') {
   if (
     BASIC_LAND_NAMES_WORKER.has(normName) ||
     BASIC_LAND_NAMES_WORKER.has(frontName) ||
@@ -197,32 +263,65 @@ function getWorkerMaxCopies(normName, frontName, formatDefault) {
   if (Object.prototype.hasOwnProperty.call(CUSTOM_COPY_LIMITS_WORKER, frontName)) {
     return CUSTOM_COPY_LIMITS_WORKER[frontName];
   }
+  if (oracleText) {
+    const low = String(oracleText).toLowerCase();
+    if (/a deck can have any number of cards named/.test(low)) return Infinity;
+    const upTo = low.match(/a deck can have up to (seven|nine|\d+) cards named/);
+    if (upTo) {
+      if (upTo[1] === 'seven') return 7;
+      if (upTo[1] === 'nine') return 9;
+      const n = parseInt(upTo[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
   return formatDefault;
 }
 
-const SERVER_FALLBACK_GAME_CHANGERS = new Set([
-  'ancient tomb', 'ad nauseam', "bolas's citadel", 'chrome mox', 'cyclonic rift', 'demonic tutor',
-  'drannith magistrate', 'enlightened tutor', 'expropriate', 'fierce guardianship', 'force of will',
-  "gaea's cradle", 'glacial chasm', 'grand arbiter augustin iv', 'grim monolith', 'imperial seal',
-  "jeska's will", 'jin-gitaxias, core augur', 'kinnan, bonder prodigy', "lion's eye diamond",
-  'mana vault', 'mox diamond', 'mystical tutor', 'opposition agent', 'rhystic study',
-  "serra's sanctum", 'smothering tithe', 'survival of the fittest', 'tergrid, god of fright',
-  "thassa's oracle", 'the one ring', 'the tabernacle at pendrell vale', 'trinisphere',
-  'trouble in pairs', 'underworld breach', 'urza, lord high artificer', 'vampiric tutor',
-  'vorinclex, voice of hunger', 'winota, joiner of forces', 'worldly tutor', "yawgmoth's will",
-  'deflecting swat', 'crop rotation', 'gamble', 'gifts ungiven', 'intuition', 'necropotence',
-  'notion thief', 'orcish bowmasters', 'panoptic mirror', 'seedborn muse', "teferi's protection",
-  'aura shards', 'coalition victory', 'consecrated sphinx', 'field of the dead', 'food chain',
-  'humility', "mishra's workshop", 'narset, parter of veils', 'natural order',
+// 12 Load-Bearing Permanent Fast Mana Game Changers (Dec 14, 2026 WotC Update — Sol Ring exempt)
+const SERVER_PERMANENT_FAST_MANA_GC = new Set([
+  'ancient tomb',
+  'chrome mox',
+  "gaea's cradle",
+  'gemstone caverns',
+  'grim monolith',
+  "lion's eye diamond",
+  'mana vault',
+  "mishra's workshop",
+  'mox amber',
+  'mox diamond',
+  'mox opal',
+  "serra's sanctum",
 ]);
 
+// 59 Official Game Changers (verified live on Scryfall is:gamechanger post-Dec 14, 2026)
+const SERVER_FALLBACK_GAME_CHANGERS = new Set([
+  'ad nauseam', 'ancient tomb', 'aura shards', "bolas's citadel", 'braids, cabal minion',
+  'chrome mox', 'crop rotation', 'cyclonic rift', 'demonic consultation', 'demonic tutor',
+  'displacer kitten', 'drannith magistrate', 'enlightened tutor', 'entomb', 'farewell',
+  'field of the dead', 'fierce guardianship', 'force of will', "gaea's cradle", 'gamble',
+  'gemstone caverns', 'gifts ungiven', 'glacial chasm', 'grand arbiter augustin iv',
+  'grim monolith', 'griselbrand', 'humility', 'imperial seal', 'intuition', "jeska's will",
+  "lion's eye diamond", 'mana drain', 'mana vault', "mishra's workshop", 'mox amber',
+  'mox diamond', 'mox opal', 'mystical tutor', 'narset, parter of veils', 'natural order',
+  'necropotence', 'notion thief', 'opposition agent', 'orcish bowmasters', 'rhystic study',
+  'seedborn muse', "serra's sanctum", 'smothering tithe', 'survival of the fittest',
+  'sylvan primordial', 'tainted pact', "teferi's protection",
+  "tergrid, god of fright // tergrid's lantern", 'tergrid, god of fright',
+  "thassa's oracle", 'the one ring', 'the tabernacle at pendrell vale',
+  'underworld breach', 'vampiric tutor', 'worldly tutor',
+]);
+
+const MTG_RECENT_UNBANS_NOTE =
+  'AGGIORNAMENTI BANLIST COMMANDER 2025–2026 (AUTORITATIVI): Griselbrand e Sylvan Primordial sono stati SBANNATI il 14/12/2026 (sono legali e Game Changers); Biorhythm (9/02/2026) e Lutri, the Spellchaser (9/02/2026, legale nel mainboard/comandante ma BANDITO solo come Companion) sono legali; Braids, Cabal Minion, Gifts Ungiven, Coalition Victory, Panoptic Mirror e Sway of the Stars sono stati sbannati il 22/04/2025. NON dichiarare MAI bandita una carta che risulta legale nel payload/Scryfall. Restano invece BANDITE in Commander: Mana Crypt, Dockside Extortionist, Jeweled Lotus, Nadu, Golos, Primeval Titan, Hullbreacher, Tinker.';
+
 const WOTC_BRACKET_RULES_TEXT = [
-  'LINEE GUIDA UFFICIALI WOTC COMMANDER BRACKETS:',
-  '- Bracket 1 (Exhibition): 0 Game Changers, 0 Mass Land Denial (MLD), 0 Extra Turns concatenati, 0 combo a 2 carte, pochissimi tutori non-terra, ritmo ultra-tematico.',
-  '- Bracket 2 (Core / Precon): 0 Game Changers, 0 MLD, 0 Extra Turns concatenati, 0 combo a 2 carte, pochi tutori non-terra, livello precon moderno.',
-  '- Bracket 3 (Upgraded): MASSIMO 3 Game Changers in tutto il mazzo, 0 MLD, 0 Extra Turns concatenati, NESSUNA combo a 2 carte early-game (solo eventualmente late-game t7+).',
-  '- Bracket 4 (Optimized): Nessun limite a Game Changers / tutori / combo / MLD, alta efficienza e interazione gratuita.',
-  '- Bracket 5 (cEDH): Ottimizzazione competitiva da torneo, curva bassissima, fast mana, stack interaction e chiusure compatte.',
+  'LINEE GUIDA UFFICIALI WOTC COMMANDER BRACKETS (AGGIORNAMENTO 14 DICEMBRE 2026):',
+  '- Bracket 1 (Exhibition): 0 Game Changers, 0 Permanent Fast Mana GC, 0 Mass Land Denial (MLD), 0 combo a 2 carte, 0 catene di turni extra (~9+ turni, ultra-tematico).',
+  '- Bracket 2 (Battlecruiser): 0 Game Changers, 0 Permanent Fast Mana GC, 0 MLD, 0 combo a 2 carte, 0 catene di turni extra (~8 turni, Commander classico incentrato sul board).',
+  '- Bracket 3 (Clash): MASSIMO 3 Game Changers totali, 0 Permanent Fast Mana GC (VIETATI: Ancient Tomb, Chrome Mox, Gaea’s Cradle, Gemstone Caverns, Grim Monolith, Lion’s Eye Diamond, Mana Vault, Mishra’s Workshop, Mox Amber, Mox Diamond, Mox Opal, Serra’s Sanctum; Sol Ring resta esente), 0 combo a 2 carte, 0 MLD (~7 turni).',
+  '- Bracket 4 (High-Power): MASSIMO 6 Game Changers totali, MASSIMO 3 Permanent Fast Mana GC, combo a 2 carte e turni extra consentiti, 0 MLD (~5 turni).',
+  '- Bracket 5 (Unlimited): Nessun limite a Game Changers, Permanent Fast Mana, MLD, combo e cEDH (qualsiasi turno).',
+  '- Nota: i limiti numerici sui tutori non-terra sono stati rimossi ufficialmente da WotC (ottobre 2025).',
 ].join('\n');
 
 // ============================================================
@@ -370,7 +469,8 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
           ? quotaDo.getByName(bucketKey)
           : quotaDo.get(quotaDo.idFromName(bucketKey));
       if (stub && typeof stub.consumeDailyQuota === 'function') {
-        return await stub.consumeDailyQuota(slot, limit, slotResetMs, now);
+        const res = await stub.consumeDailyQuota(slot, limit, slotResetMs, now);
+        return { ...res, slot: res?.slot ?? slot };
       }
     } catch (err) {
       logWorkerEvent('warn', 'do_quota_fallback', {
@@ -424,7 +524,7 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
       const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
       await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
       localEntry.kvFailures = 0;
-      return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0 };
+      return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0, slot };
     } catch (err) {
       localEntry.kvFailures = (localEntry.kvFailures || 0) + 1;
       logWorkerEvent('warn', 'kv_rate_limit_fallback', {
@@ -438,21 +538,24 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
           allowed: false,
           remaining: 0,
           retryAfterSec: 10,
+          slot,
         };
       }
       return {
         allowed: true,
         remaining: Math.max(0, limit - reservedCount),
         retryAfterSec: 0,
+        slot,
       };
     }
   }
-  return checkInMemoryRateLimit(bucketKey, limit, windowMs);
+  const memRes = checkInMemoryRateLimit(bucketKey, limit, windowMs);
+  return { ...memRes, slot };
 }
 
-async function refundPersistentRateLimit(env, bucketKey, windowMs) {
+async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot) {
   const now = Date.now();
-  const slot = Math.floor(now / windowMs);
+  const slot = Number.isFinite(Number(consumedSlot)) ? Math.floor(Number(consumedSlot)) : Math.floor(now / windowMs);
   const quotaDo = env?.AI_QUOTA_DO;
   if (quotaDo && (typeof quotaDo.getByName === 'function' || typeof quotaDo.idFromName === 'function')) {
     try {
@@ -505,65 +608,153 @@ function decodeBase64UrlJson(segment) {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
+class JwksFetchError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'JwksFetchError';
+  }
+}
+
+async function readJsonResponseWithLimit(res, maxBytes) {
+  const lenHdr = res.headers?.get?.('Content-Length');
+  if (lenHdr !== null && lenHdr !== undefined) {
+    const declared = Number(lenHdr);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Upstream JSON exceeded ${maxBytes} bytes`);
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const txt = await res.text();
+    if (txt.length > maxBytes) throw new Error(`Upstream JSON exceeded ${maxBytes} bytes`);
+    return JSON.parse(txt);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Upstream JSON exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(merged));
+}
+
+function computeJwksTtlSec(res, defaultSec) {
+  const cc = res.headers?.get?.('Cache-Control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const rawMaxAge = maxAgeMatch ? Math.min(21600, parseInt(maxAgeMatch[1], 10)) : defaultSec;
+  const ageSec = Math.max(0, parseInt(res.headers?.get?.('Age') || '0', 10) || 0);
+  return Math.max(60, rawMaxAge - ageSec);
+}
+
 async function getFirebaseJwks(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && cachedJwks && now < cachedJwksExpiresAt) {
+  if (!forceRefresh && cachedJwks && cachedJwks.length > 0 && now < cachedJwksExpiresAt) {
     return cachedJwks;
   }
-  if (forceRefresh && cachedJwks && now - lastJwksForcedRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+  if (
+    forceRefresh &&
+    cachedJwks &&
+    cachedJwks.length > 0 &&
+    now - lastJwksForcedRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS
+  ) {
     return cachedJwks;
   }
-  if (forceRefresh) {
-    lastJwksForcedRefreshAt = now;
+  let res;
+  try {
+    res = await fetch(FIREBASE_JWKS_URL, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    throw new JwksFetchError(`JWKS network error: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const res = await fetch(FIREBASE_JWKS_URL, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8000),
-  });
   if (!res.ok) {
-    throw new Error(`JWKS HTTP ${res.status}`);
+    await res.body?.cancel?.().catch(() => {});
+    throw new JwksFetchError(`JWKS HTTP ${res.status}`);
   }
-  const cc = res.headers.get('Cache-Control') || '';
-  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
-  const json = await res.json();
-  const keys = Array.isArray(json?.keys) ? json.keys : [];
+  let json;
+  try {
+    json = await readJsonResponseWithLimit(res, 64 * 1024);
+  } catch (err) {
+    throw new JwksFetchError(`JWKS parse error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const keys = Array.isArray(json?.keys) ? json.keys.filter((k) => k && typeof k === 'object' && k.kid) : [];
+  if (keys.length === 0) {
+    if (cachedJwks && cachedJwks.length > 0) return cachedJwks;
+    throw new JwksFetchError('JWKS empty key set');
+  }
+  const ttlSec = computeJwksTtlSec(res, 3600);
+  // Only rotate cache & update forced-refresh cooldown AFTER a non-empty valid JWKS payload succeeded
+  const fetchedAt = Date.now();
+  if (forceRefresh) {
+    lastJwksForcedRefreshAt = fetchedAt;
+  }
   cachedJwks = keys;
   cachedFirebaseCryptoKeys.clear();
-  cachedJwksExpiresAt = Date.now() + maxAgeSec * 1000;
+  cachedJwksExpiresAt = fetchedAt + ttlSec * 1000;
   return keys;
 }
 
 async function getAppCheckJwks(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && cachedAppCheckJwks && now < cachedAppCheckJwksExpiresAt) {
+  if (!forceRefresh && cachedAppCheckJwks && cachedAppCheckJwks.length > 0 && now < cachedAppCheckJwksExpiresAt) {
     return cachedAppCheckJwks;
   }
   if (
     forceRefresh &&
     cachedAppCheckJwks &&
+    cachedAppCheckJwks.length > 0 &&
     now - lastAppCheckForcedRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS
   ) {
     return cachedAppCheckJwks;
   }
-  if (forceRefresh) {
-    lastAppCheckForcedRefreshAt = now;
+  let res;
+  try {
+    res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    throw new JwksFetchError(`AppCheck JWKS network error: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8000),
-  });
   if (!res.ok) {
-    throw new Error(`AppCheck JWKS HTTP ${res.status}`);
+    await res.body?.cancel?.().catch(() => {});
+    throw new JwksFetchError(`AppCheck JWKS HTTP ${res.status}`);
   }
-  const cc = res.headers.get('Cache-Control') || '';
-  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 21600;
-  const json = await res.json();
-  const keys = Array.isArray(json?.keys) ? json.keys : [];
+  let json;
+  try {
+    json = await readJsonResponseWithLimit(res, 64 * 1024);
+  } catch (err) {
+    throw new JwksFetchError(`AppCheck JWKS parse error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const keys = Array.isArray(json?.keys) ? json.keys.filter((k) => k && typeof k === 'object' && k.kid) : [];
+  if (keys.length === 0) {
+    if (cachedAppCheckJwks && cachedAppCheckJwks.length > 0) return cachedAppCheckJwks;
+    throw new JwksFetchError('AppCheck JWKS empty key set');
+  }
+  const ttlSec = computeJwksTtlSec(res, 21600);
+  const fetchedAt = Date.now();
+  if (forceRefresh) {
+    lastAppCheckForcedRefreshAt = fetchedAt;
+  }
   cachedAppCheckJwks = keys;
   cachedAppCheckCryptoKeys.clear();
-  cachedAppCheckJwksExpiresAt = Date.now() + maxAgeSec * 1000;
+  cachedAppCheckJwksExpiresAt = fetchedAt + ttlSec * 1000;
   return keys;
 }
 
@@ -574,8 +765,8 @@ async function verifyFirebaseAppCheckToken(request, env) {
   const projectNumber = String(env?.FIREBASE_PROJECT_NUMBER || '').trim();
   const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
   const expectedAppId = String(env?.FIREBASE_APP_ID || '').trim();
-  if (!projectId && !projectNumber) {
-    return { ok: false, status: 503, error: 'Configurazione App Check server mancante.' };
+  if (!projectNumber) {
+    return { ok: false, status: 503, error: 'Configurazione App Check server mancante (FIREBASE_PROJECT_NUMBER).' };
   }
   const token = (request.headers.get('X-Firebase-AppCheck') || '').trim();
   const parts = token.split('.');
@@ -593,27 +784,27 @@ async function verifyFirebaseAppCheckToken(request, env) {
   const nowSec = Math.floor(Date.now() / 1000);
   const audList = Array.isArray(claims?.aud) ? claims.aud : [];
   const validAud =
-    (projectNumber && audList.includes(`projects/${projectNumber}`)) ||
+    audList.includes(`projects/${projectNumber}`) ||
     (projectId && audList.includes(`projects/${projectId}`));
-  const validIss =
-    typeof claims?.iss === 'string' &&
-    claims.iss.startsWith('https://firebaseappcheck.googleapis.com/') &&
-    (!projectNumber || claims.iss === `https://firebaseappcheck.googleapis.com/${projectNumber}`);
+  const validIss = claims?.iss === `https://firebaseappcheck.googleapis.com/${projectNumber}`;
   const validSub =
     typeof claims?.sub === 'string' &&
     claims.sub.length > 0 &&
     claims.sub.length <= 200 &&
     (!expectedAppId || claims.sub === expectedAppId);
   const validIat = typeof claims?.iat === 'number' && claims.iat <= nowSec + 300;
+  const validNbf = claims?.nbf === undefined || (typeof claims.nbf === 'number' && claims.nbf <= nowSec + 300);
 
   if (
     header?.alg !== 'RS256' ||
+    header?.typ !== 'JWT' ||
     typeof header?.kid !== 'string' ||
     !header.kid ||
     !validAud ||
     !validIss ||
     !validSub ||
     !validIat ||
+    !validNbf ||
     typeof claims?.exp !== 'number' ||
     claims.exp <= nowSec
   ) {
@@ -627,7 +818,7 @@ async function verifyFirebaseAppCheckToken(request, env) {
       keys = await getAppCheckJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
     }
-    if (!jwk) {
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) {
       return { ok: false, status: 401, error: 'Chiave App Check non riconosciuta.' };
     }
     let cryptoKey = cachedAppCheckCryptoKeys.get(header.kid);
@@ -645,7 +836,11 @@ async function verifyFirebaseAppCheckToken(request, env) {
     const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
     return valid ? { ok: true } : { ok: false, status: 401, error: 'Firma App Check non valida.' };
-  } catch {
+  } catch (err) {
+    if (err instanceof JwksFetchError) {
+      logWorkerEvent('warn', 'appcheck_jwks_unavailable', { reason: err.message });
+      return { ok: false, status: 503, error: 'Servizio verifica App Check temporaneamente non raggiungibile.' };
+    }
     return { ok: false, status: 401, error: 'Impossibile verificare il token App Check.' };
   }
 }
@@ -687,6 +882,7 @@ async function verifyFirebaseIdToken(request, env) {
 
   if (
     header?.alg !== 'RS256' ||
+    (header?.typ !== undefined && header.typ !== 'JWT') ||
     typeof header?.kid !== 'string' ||
     !header.kid ||
     claims?.aud !== projectId ||
@@ -698,6 +894,7 @@ async function verifyFirebaseIdToken(request, env) {
     claims.exp <= nowSec ||
     typeof claims?.iat !== 'number' ||
     claims.iat > nowSec + 300 ||
+    (claims?.nbf !== undefined && (typeof claims.nbf !== 'number' || claims.nbf > nowSec + 300)) ||
     typeof claims?.auth_time !== 'number' ||
     claims.auth_time > nowSec + 300
   ) {
@@ -711,7 +908,7 @@ async function verifyFirebaseIdToken(request, env) {
       keys = await getFirebaseJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
     }
-    if (!jwk) {
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) {
       return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Chiave firma token non riconosciuta.' };
     }
 
@@ -742,7 +939,16 @@ async function verifyFirebaseIdToken(request, env) {
       };
     }
     return { ok: true, uid: claims.sub };
-  } catch {
+  } catch (err) {
+    if (err instanceof JwksFetchError) {
+      logWorkerEvent('warn', 'firebase_jwks_unavailable', { reason: err.message });
+      return {
+        ok: false,
+        status: 503,
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+        error: 'Servizio di verifica autenticazione temporaneamente non raggiungibile. Riprova tra qualche secondo.',
+      };
+    }
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Impossibile verificare il token di autenticazione.' };
   }
 }
@@ -854,12 +1060,26 @@ function sanitizeBudget(raw) {
 function normalizeCardNameWorker(name) {
   return String(name || '')
     .trim()
+    .replace(/[Ææ]/g, 'ae')
+    .replace(/[Œœ]/g, 'oe')
+    .replace(/[–—]/g, '-')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[’‘`´]/g, "'")
     .toLowerCase()
     .replace(/\s*\/\/\s*/g, ' // ')
     .replace(/\s+/g, ' ');
+}
+
+function getFrontFaceKeyWorker(normName, layout = '') {
+  if (!normName || !normName.includes('//')) return normName;
+  if (layout === 'split') return normName;
+  const parts = normName.split('//').map((p) => p.trim()).filter(Boolean);
+  if (parts.length !== 2) return normName;
+  if (!layout && parts[0].split(' ').length === 1 && parts[1].split(' ').length === 1) {
+    return normName;
+  }
+  return parts[0];
 }
 
 function stripTrailingMetadataParen(str) {
@@ -899,14 +1119,12 @@ function stripCardLineFormatting(raw) {
   return out.replace(/\s*\[[^\]]*\]\s*$/g, '').trim();
 }
 
-function addNormWithFrontFace(set, rawName) {
+function addNormWithFrontFace(set, rawName, layout = '') {
   const n = normalizeCardNameWorker(rawName);
   if (!n) return;
   set.add(n);
-  if (n.includes('//')) {
-    const front = n.split('//')[0].trim();
-    if (front) set.add(front);
-  }
+  const front = getFrontFaceKeyWorker(n, layout);
+  if (front && front !== n) set.add(front);
 }
 
 function parseDeckCardsMeta(cardsRaw) {
@@ -1013,14 +1231,18 @@ function extractScryfallCardCompact(sc) {
       : '');
   const manaCost = sc.mana_cost || sc.card_faces?.[0]?.mana_cost || '';
   const norm = normalizeCardNameWorker(sc.name);
-  const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
+  const layout = typeof sc.layout === 'string' ? sc.layout : '';
+  const front = getFrontFaceKeyWorker(norm, layout);
   const isGameChanger =
     typeof sc.game_changer === 'boolean'
       ? sc.game_changer
       : SERVER_FALLBACK_GAME_CHANGERS.has(norm) || SERVER_FALLBACK_GAME_CHANGERS.has(front);
+  const isPermanentFastManaGc =
+    SERVER_PERMANENT_FAST_MANA_GC.has(norm) || SERVER_PERMANENT_FAST_MANA_GC.has(front);
 
   return {
     name: String(sc.name),
+    layout,
     manaCost: clampStr(manaCost, 32),
     cmc: Number.isFinite(Number(sc.cmc)) ? Number(sc.cmc) : 0,
     typeLine: clampStr(sc.type_line, 80),
@@ -1030,6 +1252,7 @@ function extractScryfallCardCompact(sc) {
     priceEur,
     edhrecRank: Number.isFinite(Number(sc.edhrec_rank)) ? Number(sc.edhrec_rank) : null,
     isGameChanger,
+    isPermanentFastManaGc,
   };
 }
 
@@ -1116,9 +1339,12 @@ function buildSafeScryfallQuery(rawQuery, format, colors, budgetMaxEur, isColorl
   const parts = ['game:paper'];
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[format] || '';
   if (sfFmt) parts.push(`f:${sfFmt}`);
+  // Only Commander-family singleton formats enforce CR 903.4 Color Identity (`id<=`);
+  // 60-card Constructed formats use casting color (`c<=`) so cards like Noble Hierarch / Tasigur stay eligible!
+  const usesColorIdentity = isSingletonFormatWorker(format);
   if (colors.length > 0) {
-    parts.push(`id<=${colors.join('').toLowerCase()}`);
-  } else if (isColorlessCommander) {
+    parts.push(`${usesColorIdentity ? 'id' : 'c'}<=${colors.join('').toLowerCase()}`);
+  } else if (isColorlessCommander && usesColorIdentity) {
     parts.push('id=c');
   }
   if (budgetMaxEur && budgetMaxEur > 0) {
@@ -1140,10 +1366,16 @@ async function fetchScryfallSearchWorker(query, limit = 14, signal) {
       },
       signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return [];
+    }
     const ct = (res.headers.get('Content-Type') || '').toLowerCase();
-    if (!ct.includes('json')) return [];
-    const json = await res.json();
+    if (!ct.includes('json')) {
+      await res.body?.cancel?.().catch(() => {});
+      return [];
+    }
+    const json = await readJsonResponseWithLimit(res, 2 * 1024 * 1024);
     const rows = Array.isArray(json?.data) ? json.data : [];
     const out = [];
     for (const sc of rows) {
@@ -1187,13 +1419,15 @@ async function resolveScryfallBatchWorker(names, signal) {
       signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
     });
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       return { ok: false, byNorm: new Map() };
     }
     const ct = (res.headers.get('Content-Type') || '').toLowerCase();
     if (!ct.includes('json')) {
+      await res.body?.cancel?.().catch(() => {});
       return { ok: false, byNorm: new Map() };
     }
-    const json = await res.json();
+    const json = await readJsonResponseWithLimit(res, 2 * 1024 * 1024);
     if (!json || !Array.isArray(json.data)) {
       return { ok: false, byNorm: new Map() };
     }
@@ -1203,10 +1437,8 @@ async function resolveScryfallBatchWorker(names, signal) {
       if (!compact) continue;
       const norm = normalizeCardNameWorker(compact.name);
       byNorm.set(norm, compact);
-      if (norm.includes('//')) {
-        const front = norm.split('//')[0].trim();
-        if (front && !byNorm.has(front)) byNorm.set(front, compact);
-      }
+      const front = getFrontFaceKeyWorker(norm, compact.layout);
+      if (front && front !== norm && !byNorm.has(front)) byNorm.set(front, compact);
     }
     return { ok: true, byNorm };
   } catch {
@@ -1215,11 +1447,11 @@ async function resolveScryfallBatchWorker(names, signal) {
 }
 
 function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = []) {
-  const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(ctx.format);
+  const isSingleton = isSingletonFormatWorker(ctx.format);
   const defaultMaxCopies = isSingleton ? 1 : 4;
   const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
   const allowedColors = new Set(ctx.colorIdentity);
-  // Strict MTG color-identity enforcement applies ONLY to Commander / Brawl / Oathbreaker (CR 903.4)
+  // Strict MTG color-identity enforcement applies ONLY to Commander / Historic Brawl / Duel / PDH / Brawl / Oathbreaker (CR 903.4)
   const enforceColorIdentity = Boolean(isSingleton && (ctx.hasCommander || ctx.colorIdentity.length > 0));
   const enforceDeckColors = enforceColorIdentity;
   const lockedNorms = new Set();
@@ -1237,15 +1469,38 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
   }
 
   const existingGcSet = new Set((ctx.existingGameChangers || []).map(normalizeCardNameWorker));
+  const existingFastManaGcSet = new Set(
+    Array.from(existingGcSet).filter((n) => SERVER_PERMANENT_FAST_MANA_GC.has(n))
+  );
+  // Dec 14, 2026 WotC Bracket caps: enforce targetBracket on goal='bracket' AND avoid inadvertently pushing a deck above its currentBracket!
+  const effectiveBracketCap =
+    ctx.format === 'Commander'
+      ? ctx.goal === 'bracket' && ctx.targetBracket
+        ? ctx.targetBracket
+        : ctx.currentBracket && ctx.currentBracket <= 4
+          ? ctx.currentBracket
+          : null
+      : null;
   const targetGcCap =
-    ctx.format === 'Commander' && ctx.goal === 'bracket' && ctx.targetBracket
-      ? ctx.targetBracket <= 2
+    effectiveBracketCap === null
+      ? Infinity
+      : effectiveBracketCap <= 2
         ? 0
-        : ctx.targetBracket === 3
+        : effectiveBracketCap === 3
           ? 3
-          : Infinity
-      : Infinity;
+          : effectiveBracketCap === 4
+            ? 6
+            : Infinity;
+  const targetFastManaGcCap =
+    effectiveBracketCap === null
+      ? Infinity
+      : effectiveBracketCap <= 3
+        ? 0
+        : effectiveBracketCap === 4
+          ? 3
+          : Infinity;
   let runningGcCount = existingGcSet.size;
+  let runningFastManaGcCount = existingFastManaGcSet.size;
 
   const usedCutCounts = new Map();
   const usedAddNorms = new Set();
@@ -1260,13 +1515,13 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
     if (!rawAdd) continue;
 
     const addNorm = normalizeCardNameWorker(rawAdd);
-    const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
+    const addFront = getFrontFaceKeyWorker(addNorm);
     const cutNorm = normalizeCardNameWorker(rawCut);
-    const cutFront = cutNorm.includes('//') ? cutNorm.split('//')[0].trim() : cutNorm;
+    const cutFront = getFrontFaceKeyWorker(cutNorm);
     const reasons = [];
 
     // 1. Self-swap check
-    if (cutNorm && (cutNorm === addNorm || cutFront === addFront)) {
+    if (cutNorm && (cutNorm === addNorm || (cutFront !== cutNorm && cutFront === addFront))) {
       reasons.push(`Self-swap inutile ("${rawCut}" -> "${rawAdd}")`);
     }
 
@@ -1322,7 +1577,7 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
         reasons.push(`"${rawAdd}" non esiste su Scryfall (nome inesatto o inventato)`);
       } else {
         const resNorm = normalizeCardNameWorker(resolvedCard.name);
-        const resFront = resNorm.includes('//') ? resNorm.split('//')[0].trim() : resNorm;
+        const resFront = getFrontFaceKeyWorker(resNorm, resolvedCard.layout);
         if (
           (excludedAddNorms.has(resNorm) || excludedAddNorms.has(resFront)) &&
           !excludedAddNorms.has(addNorm) &&
@@ -1334,7 +1589,7 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
           ctx.allDeckQtyByNorm.get(resNorm) || 0,
           ctx.allDeckQtyByNorm.get(resFront) || 0
         );
-        const resMaxCopies = getWorkerMaxCopies(resNorm, resFront, defaultMaxCopies);
+        const resMaxCopies = getWorkerMaxCopies(resNorm, resFront, defaultMaxCopies, resolvedCard.oracleText);
         if (Number.isFinite(resMaxCopies) && resInDeck >= resMaxCopies && inDeckAddQty < resMaxCopies) {
           reasons.push(`"${resolvedCard.name}" è già presente nel mazzo`);
         }
@@ -1374,7 +1629,18 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
           const projectedGc = runningGcCount + (addIsGc ? 1 : 0) - (cutWasGc ? 1 : 0);
           if (addIsGc && projectedGc > targetGcCap) {
             reasons.push(
-              `"${resolvedCard.name}" è un Game Changer ufficiale WotC e supera il limite del Bracket ${ctx.targetBracket} (max ${targetGcCap})`
+              `"${resolvedCard.name}" è un Game Changer ufficiale WotC e supera il limite del Bracket ${effectiveBracketCap} (max ${targetGcCap})`
+            );
+          }
+        }
+        if (Number.isFinite(targetFastManaGcCap)) {
+          const cutWasFastGc =
+            cutNorm && (existingFastManaGcSet.has(cutNorm) || existingFastManaGcSet.has(cutFront));
+          const addIsFastGc = Boolean(resolvedCard.isPermanentFastManaGc);
+          const projectedFast = runningFastManaGcCount + (addIsFastGc ? 1 : 0) - (cutWasFastGc ? 1 : 0);
+          if (addIsFastGc && projectedFast > targetFastManaGcCap) {
+            reasons.push(
+              `"${resolvedCard.name}" è un Permanent Fast Mana Game Changer (limite Bracket ${effectiveBracketCap}: max ${targetFastManaGcCap})`
             );
           }
         }
@@ -1392,11 +1658,14 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
         const cn = normalizeCardNameWorker(finalCutName);
         usedCutCounts.set(cn, (usedCutCounts.get(cn) || 0) + 1);
         if (existingGcSet.has(cn)) runningGcCount = Math.max(0, runningGcCount - 1);
+        if (existingFastManaGcSet.has(cn)) runningFastManaGcCount = Math.max(0, runningFastManaGcCount - 1);
       }
       const finalAddNorm = normalizeCardNameWorker(finalAddName);
       usedAddNorms.add(finalAddNorm);
-      if (finalAddNorm.includes('//')) usedAddNorms.add(finalAddNorm.split('//')[0].trim());
+      const finalAddFront = getFrontFaceKeyWorker(finalAddNorm, resolvedCard?.layout || '');
+      if (finalAddFront && finalAddFront !== finalAddNorm) usedAddNorms.add(finalAddFront);
       if (resolvedCard?.isGameChanger) runningGcCount += 1;
+      if (resolvedCard?.isPermanentFastManaGc) runningFastManaGcCount += 1;
       validSwaps.push({
         ...sw,
         cut: finalCutName,
@@ -1596,8 +1865,8 @@ function sanitizeDeckReviewContext(payload) {
     const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
     return !lockedSet.has(norm) && !lockedSet.has(front);
   });
-  const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(format);
-  const minDeckTarget = format === 'Commander' ? 100 : format === 'Casual' ? 40 : 60;
+  const isSingleton = isSingletonFormatWorker(format);
+  const minDeckTarget = getFormatTargetTotalWorker(format);
   const totalMainCards = Number.isFinite(Number(deckInfo.totalMainCards))
     ? Number(deckInfo.totalMainCards)
     : parsedMain.names.length;
@@ -1784,7 +2053,8 @@ function buildDeckReviewPrompt(payload, retrievedCandidates = [], precomputedCtx
     'D. Verifica il bilancio netto dei ruoli (netRoleDelta): non svuotare un pilastro già carente (es. non tagliare terre se le terre sono sotto soglia).',
     'REGOLE RIGIDE:',
     '1. Usa SEMPRE nomi ESATTI in INGLESE nei campi "cut" e "add" (es. "Swords to Plowshares", MAI traduzioni italiane).',
-    `2. Formato rigoroso: ${ctx.format}. Identità colore rigorosa: ${ctx.colorIdentity.join('') || 'Incolore'}. ZERO carte fuori colore o bandite (es. in Commander: Mana Crypt, Dockside Extortionist, Jeweled Lotus, Nadu sono BANDITE).`,
+    `2. Formato rigoroso: ${ctx.format}. Identità colore rigorosa: ${ctx.colorIdentity.join('') || 'Incolore'}. ZERO carte fuori colore o bandite.`,
+    ctx.format === 'Commander' ? MTG_RECENT_UNBANS_NOTE : '',
     '3. Nel campo "cut" indica SOLO una carta realmente presente nella lista del mazzo (mai una carta bloccata, mai due volte una carta in 1x; usa "" solo se il mazzo è sotto il numero minimo di carte).',
     '4. NON proporre nel campo "add" carte già presenti nel mazzo (salvo terre base o formati 60 carte con <4 copie).',
     '5. Proponi da 6 a 8 swap ad altissimo impatto ordinati per priorità ("alta", "media", "bassa"), compilando cutRole, addRole, synergyWith, solvesIssue, tradeoff e confidence.',
@@ -2043,11 +2313,12 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       if (line.startsWith('event:')) {
         eventName = line.slice(6).trim();
       } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trim());
+        // Per WHATWG SSE spec, strip at most one leading space after "data:"
+        dataLines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5));
       }
     }
     if (dataLines.length === 0) return;
-    const rawData = dataLines.join('\n');
+    const rawData = dataLines.join('\n').trim();
     if (rawData === '[DONE]') return;
     let payload;
     try {
@@ -2056,8 +2327,12 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       return;
     }
     const evType = String(payload?.event_type || eventName || '');
+    const hasValidIndex =
+      payload?.index !== undefined &&
+      payload?.index !== null &&
+      Number.isFinite(Number(payload.index));
     if (evType === 'step.start') {
-      const idx = Number.isFinite(Number(payload?.index)) ? Number(payload.index) : stepOrder.length;
+      const idx = hasValidIndex ? Number(payload.index) : stepOrder.length;
       const stType = String(payload?.step?.type || '');
       recordStep(idx, stType);
       if (stType === 'thought' && !emittedThinking) {
@@ -2068,7 +2343,7 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
         onPhase?.('writing');
       }
     } else if (evType === 'step.delta') {
-      const idx = Number.isFinite(Number(payload?.index))
+      const idx = hasValidIndex
         ? Number(payload.index)
         : stepOrder.length > 0
           ? stepOrder[stepOrder.length - 1]
@@ -2122,17 +2397,24 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       if (done) break;
       armIdleTimer();
       const decodedChunk = decoder.decode(value, { stream: true });
-      buffer += decodedChunk.includes('\r') ? decodedChunk.replace(/\r\n/g, '\n') : decodedChunk;
+      // Normalize \r\n AFTER concatenating so CRLF split across chunk boundaries is framed accurately
+      buffer = buffer + decodedChunk;
+      if (buffer.includes('\r')) {
+        buffer = buffer.replace(/\r\n/g, '\n');
+      }
+      // Keep a trailing solitary '\r' until the next chunk arrives (could be start of '\r\n')
+      let searchLimit = buffer.endsWith('\r') ? buffer.length - 1 : buffer.length;
       let sepIdx = buffer.indexOf('\n\n');
-      while (sepIdx >= 0) {
+      while (sepIdx >= 0 && sepIdx + 2 <= searchLimit) {
         const block = buffer.slice(0, sepIdx).trim();
         buffer = buffer.slice(sepIdx + 2);
+        searchLimit = buffer.endsWith('\r') ? buffer.length - 1 : buffer.length;
         if (block) processBlock(block);
         sepIdx = buffer.indexOf('\n\n');
       }
     }
     const flushed = decoder.decode();
-    buffer += flushed.includes('\r') ? flushed.replace(/\r\n/g, '\n').replace(/\r/g, '\n') : flushed;
+    buffer = (buffer + flushed).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     for (const trailing of buffer.split('\n\n')) {
       const trimmed = trailing.trim();
       if (trimmed) processBlock(trimmed);
@@ -2258,6 +2540,9 @@ async function callGeminiStructured(
   const overallBudgetMs = options.overallBudgetMs || AI_OVERALL_BUDGET_MS;
   const perAttemptTimeoutMs = options.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS;
   const fallbackTimeoutMs = options.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS;
+  const lastFallbackTimeoutMs = options.lastFallbackTimeoutMs || Math.max(AI_LAST_FALLBACK_TIMEOUT_MS, fallbackTimeoutMs);
+  const reserveForLastMs = options.reserveForLastMs ?? (overallBudgetMs >= 90000 ? 28000 : 18000);
+  const requestedMaxOutputTokens = Number(options.maxOutputTokens) || 0;
   const thinkingLevel = options.thinkingLevel || 'medium';
   const externalSignal = options.signal;
   const streamUpstream = Boolean(options.streamUpstream);
@@ -2286,18 +2571,41 @@ async function callGeminiStructured(
     for (let attemptIdx = 0; attemptIdx < models.length; attemptIdx++) {
       const model = models[attemptIdx];
       const isFallback = attemptIdx > 0 || passIdx > 0;
+      const isLastModel = attemptIdx === models.length - 1;
       if (externalSignal?.aborted) {
         return { ok: false, status: 499, code: 'ABORTED', error: 'Richiesta annullata dal client.' };
+      }
+      // Short-circuit models currently on isolate cooldown (NEVER skip the final fallback model)
+      const cooldownUntil = MODEL_COOLDOWN_UNTIL.get(model) || 0;
+      if (!isLastModel && cooldownUntil > Date.now()) {
+        attempts.push(`${model}:cooldown`);
+        continue;
       }
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs < 3500) {
         attempts.push(`${model}:budget`);
         break;
       }
-      const baseCap = isFallback ? Math.min(perAttemptTimeoutMs, fallbackTimeoutMs) : perAttemptTimeoutMs;
-      const attemptTimeoutMs = Math.min(baseCap, remainingMs);
-      // Both Gemini 4 and Gemini 3.x Flash-Lite support up to 65,536 single-segment output tokens
-      const maxOutputTokens = 65536;
+      // Always reserve guaranteed budget for the final fallback model so earlier slow models never starve it
+      let effectiveBudgetForAttempt = remainingMs;
+      if (!isLastModel && models.length > 1) {
+        effectiveBudgetForAttempt = remainingMs - reserveForLastMs;
+        if (effectiveBudgetForAttempt < 5000) {
+          attempts.push(`${model}:reserved`);
+          continue;
+        }
+      }
+      const baseCap = isLastModel
+        ? lastFallbackTimeoutMs
+        : isFallback
+          ? Math.min(perAttemptTimeoutMs, fallbackTimeoutMs)
+          : perAttemptTimeoutMs;
+      const attemptTimeoutMs = Math.min(baseCap, effectiveBudgetForAttempt);
+      // Gemini 4 shares thinking + output within max_output_tokens (must remain >= 32,768);
+      // lighter 3.x flash-lite endpoints can use tighter output caps to avoid runaway generation.
+      const maxOutputTokens = model.startsWith('gemini-4-')
+        ? Math.max(32768, Math.min(65536, requestedMaxOutputTokens || 65536))
+        : Math.max(2048, Math.min(65536, requestedMaxOutputTokens || 32768));
       // On retry pass after transient 503 load spikes, step down to 'low' thinking to reduce server compute pressure
       const requestedForAttempt = passIdx > 0 ? 'low' : thinkingLevel;
       const safeThinking = resolveSafeThinkingLevel(model, requestedForAttempt, isFallback);
@@ -2387,6 +2695,9 @@ async function callGeminiStructured(
               }
             }
             if (upstream.status === 429) {
+              if (!isLastModel) {
+                MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_RATELIMIT_MS);
+              }
               sawRateLimit = true;
               lastStatus = 429;
               lastCode = 'RATE_LIMITED';
@@ -2403,6 +2714,9 @@ async function callGeminiStructured(
               upstream.status === 503 ||
               upstream.status === 504
             ) {
+              if (!isLastModel && (upstream.status === 503 || upstream.status === 504 || upstream.status === 404)) {
+                MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_OVERLOAD_MS);
+              }
               if (upstream.status >= 500) {
                 sawTransientInPass = true;
               }
@@ -2448,7 +2762,7 @@ async function callGeminiStructured(
             responseStatus = sseRes.responseStatus;
             streamError = sseRes.streamError;
           } else {
-            const data = await upstream.json();
+            const data = await readJsonResponseWithLimit(upstream, 2 * 1024 * 1024);
             rawText = extractGeminiJsonText(data);
             responseStatus = typeof data?.status === 'string' ? data.status : '';
           }
@@ -2475,6 +2789,8 @@ async function callGeminiStructured(
           });
           if (!isTimeout) {
             sawTransientInPass = true;
+          } else if (!isLastModel) {
+            MODEL_COOLDOWN_UNTIL.set(model, Date.now() + MODEL_COOLDOWN_TIMEOUT_MS);
           }
           lastStatus = 502;
           lastCode = 'GEMINI_ERROR';
@@ -2570,6 +2886,7 @@ async function callGeminiStructured(
         lastSafeError = 'Risposta AI incompleta o non valida. Riprova tra qualche secondo.';
         continue;
       }
+      MODEL_COOLDOWN_UNTIL.delete(model);
       return { ok: true, model, data: parsed };
     }
 
@@ -2652,7 +2969,11 @@ async function runVerifyAndRepairReview(
   const safeCandidates = (retrievedCandidates || [])
     .filter((c) => {
       const n = normalizeCardNameWorker(c.name);
-      return !alreadyUsedAdds.has(n) && !(ctx.allDeckQtyByNorm.get(n) >= (ctx.isSingleton ? 1 : 4));
+      const front = getFrontFaceKeyWorker(n, c.layout);
+      const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
+      const isRestricted = Boolean(sfFmt && c.legalities?.[sfFmt] === 'restricted');
+      const maxAllowed = isRestricted ? 1 : getWorkerMaxCopies(n, front, ctx.isSingleton ? 1 : 4, c.oracleText);
+      return !alreadyUsedAdds.has(n) && !(Number.isFinite(maxAllowed) && (ctx.allDeckQtyByNorm.get(n) || 0) >= maxAllowed);
     })
     .slice(0, 35)
     .map((c) => ({
@@ -2764,6 +3085,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
 
   let retrievedCandidates = [];
   let plannerQueries = [];
+  let spentUpstreamTokens = false;
 
   if (isDeep) {
     // STAGE 1: Planner (Diagnose + generate targeted Scryfall synergy queries & lookup cards)
@@ -2777,14 +3099,20 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
       plannerSpec.schema,
       {
         thinkingLevel: 'medium',
+        maxOutputTokens: 4096,
         overallBudgetMs: Math.min(32000, Math.max(10000, deadlineMs - Date.now() - 45000)),
-        perAttemptTimeoutMs: 26000,
+        perAttemptTimeoutMs: 16000,
+        fallbackTimeoutMs: 14000,
         signal,
       }
     );
 
+    if (planRes.ok) {
+      spentUpstreamTokens = true;
+    }
+
     if (signal?.aborted) {
-      return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
+      return { ok: false, status: 499, error: 'Richiesta annullata dal client.', spentUpstreamTokens };
     }
 
     // STAGE 2: Execute real Scryfall queries + card lookups (0 Gemini quota!)
@@ -2809,10 +3137,13 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
       const addCandidate = (c) => {
         if (!c || !c.name) return;
         const norm = normalizeCardNameWorker(c.name);
-        const front = norm.includes('//') ? norm.split('//')[0].trim() : norm;
-        const maxAllowed = ctx.isSingleton ? 1 : 4;
+        const front = getFrontFaceKeyWorker(norm, c.layout);
+        const isRestricted = Boolean(sfFmt && c.legalities?.[sfFmt] === 'restricted');
+        const maxAllowed = isRestricted
+          ? 1
+          : getWorkerMaxCopies(norm, front, ctx.isSingleton ? 1 : 4, c.oracleText);
         const inDeck = Math.max(ctx.allDeckQtyByNorm.get(norm) || 0, ctx.allDeckQtyByNorm.get(front) || 0);
-        if (!BASIC_LAND_NAMES_WORKER.has(norm) && inDeck >= maxAllowed) return;
+        if (Number.isFinite(maxAllowed) && inDeck >= maxAllowed) return;
         // Enforce format legality for both search queries and lookupCardNames
         if (sfFmt && c.legalities) {
           const st = c.legalities[sfFmt];
@@ -2836,9 +3167,11 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
         ) {
           return;
         }
-        // Filter out Game Changers when aiming for Bracket 1 or 2
-        if (ctx.format === 'Commander' && ctx.goal === 'bracket' && ctx.targetBracket <= 2 && c.isGameChanger) {
-          return;
+        // Filter out Game Changers / Permanent Fast Mana GC according to Dec 14, 2026 Bracket rules
+        const effectiveBr = ctx.goal === 'bracket' && ctx.targetBracket ? ctx.targetBracket : ctx.currentBracket;
+        if (ctx.format === 'Commander' && effectiveBr) {
+          if (effectiveBr <= 2 && c.isGameChanger) return;
+          if (effectiveBr <= 3 && c.isPermanentFastManaGc) return;
         }
         if (!dedupByNorm.has(norm)) {
           dedupByNorm.set(norm, c);
@@ -2875,7 +3208,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
   }
 
   if (signal?.aborted) {
-    return { ok: false, status: 499, error: 'Richiesta annullata dal client.' };
+    return { ok: false, status: 499, error: 'Richiesta annullata dal client.', spentUpstreamTokens };
   }
 
   // STAGE 3: Synthesis (Fast: thinking=medium, Deep: thinking=high with real Scryfall candidates)
@@ -2908,7 +3241,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal) 
   );
 
   if (!synthRes.ok) {
-    return synthRes;
+    return { ...synthRes, spentUpstreamTokens };
   }
 
   // STAGE 4: Server-side Scryfall Verification + Conditional Auto-Repair
@@ -3188,8 +3521,8 @@ function buildDeckWizardRequest(payload) {
     ? String(payload.budgetTier)
     : 'budget';
   const targetBracket = sanitizeBracket(payload.targetBracket);
-  const isSingleton = ['Commander', 'Brawl', 'Oathbreaker'].includes(format);
-  const targetTotal = format === 'Commander' ? 100 : format === 'Casual' ? 40 : 60;
+  const isSingleton = isSingletonFormatWorker(format);
+  const targetTotal = getFormatTargetTotalWorker(format);
   const commanderName = clampStr(payload.commanderName, 100);
   const partnerName = isSingleton ? clampStr(payload.partnerCommanderName, 100) : '';
   const targetMainWithoutCmd = isSingleton ? targetTotal - (partnerName ? 2 : 1) : targetTotal;
@@ -3216,7 +3549,7 @@ function buildDeckWizardRequest(payload) {
       antiInjectionLine,
       'Proponi esattamente 3 idee distinte di mazzo adatte alla richiesta del giocatore.',
       'REGOLE RIGIDE:',
-      '1. Nel campo "commanderName" metti il nome ESATTO in INGLESE di una creatura/planeswalker leggendaria reale legale come Comandante nel formato scelto (oppure, per formati non-Commander, la carta chiave / build-around principale in INGLESE).',
+      '1. Nel campo "commanderName" metti il nome ESATTO in INGLESE di una carta reale legale come Comandante nel formato scelto (Creatura/Veicolo/Spacecraft con P/T stampato leggendari in Commander/Brawl, Planeswalker in Oathbreaker, qualsiasi creatura Non Comune in Pauper Commander, oppure carta chiave build-around nei formati non-Commander).',
       '2. Nel campo "colors" usa SOLO codici tra ["W","U","B","R","G"] corrispondenti all\'esatta identità colore del Comandante/carta chiave.',
       '3. Nel campo "archetype" usa uno tra: "balanced", "aggro", "midrange", "control", "combo", "ramp".',
       '4. Se sono fornite "vaultLegendaries", proponi almeno 1–2 idee basate su leggendarie già possedute dal giocatore!',
@@ -3231,18 +3564,20 @@ function buildDeckWizardRequest(payload) {
       targetBracket,
       vaultLegendaries: sanitizeStringArray(payload.vaultLegendaries, 30, 100),
     });
-    return {
-      mode,
-      schema: WIZARD_IDEAS_SCHEMA,
-      systemInstruction,
-      userPrompt,
-      thinkingLevel: 'low',
-      modelTier: 'fast',
-      overallBudgetMs: AI_OVERALL_BUDGET_MS,
-      perAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-      syncOverallBudgetMs: AI_OVERALL_BUDGET_MS,
-      syncPerAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-    };
+      return {
+        mode,
+        schema: WIZARD_IDEAS_SCHEMA,
+        systemInstruction,
+        userPrompt,
+        thinkingLevel: 'low',
+        modelTier: 'fast',
+        maxOutputTokens: 3072,
+        overallBudgetMs: 56000,
+        perAttemptTimeoutMs: 14000,
+        fallbackTimeoutMs: 14000,
+        syncOverallBudgetMs: 56000,
+        syncPerAttemptTimeoutMs: 14000,
+      };
   }
 
   if (mode === 'blueprint') {
@@ -3273,18 +3608,20 @@ function buildDeckWizardRequest(payload) {
       mustInclude: sanitizeStringArray(payload.mustInclude, 15, 100),
       notes: clampStr(payload.notes, 400),
     });
-    return {
-      mode,
-      schema: WIZARD_BLUEPRINT_SCHEMA,
-      systemInstruction,
-      userPrompt,
-      thinkingLevel: 'medium',
-      modelTier: 'fast',
-      overallBudgetMs: AI_OVERALL_BUDGET_MS,
-      perAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-      syncOverallBudgetMs: AI_OVERALL_BUDGET_MS,
-      syncPerAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-    };
+      return {
+        mode,
+        schema: WIZARD_BLUEPRINT_SCHEMA,
+        systemInstruction,
+        userPrompt,
+        thinkingLevel: 'medium',
+        modelTier: 'fast',
+        maxOutputTokens: 4096,
+        overallBudgetMs: 62000,
+        perAttemptTimeoutMs: 18000,
+        fallbackTimeoutMs: 16000,
+        syncOverallBudgetMs: 62000,
+        syncPerAttemptTimeoutMs: 18000,
+      };
   }
 
   if (mode === 'generate') {
@@ -3307,7 +3644,8 @@ function buildDeckWizardRequest(payload) {
       isSingleton
         ? '2. Formato Singleton: ogni carta NON-terra base deve avere qty = 1 e NON può apparire duplicata. Solo le terre base (Plains, Island, Swamp, Mountain, Forest, Wastes) possono avere qty > 1.'
         : '2. Massimo 4 copie per carta non-terra base (1x se ristretta in Vintage).',
-      `3. ${colorIdentityRule} e ZERO carte bandite o non legali in ${format} (in Commander: Mana Crypt, Dockside Extortionist, Jeweled Lotus, Nadu, Golos, Primeval Titan, Hullbreacher sono BANDITE).`,
+      `3. ${colorIdentityRule} e ZERO carte bandite o non legali in ${format}.`,
+      format === 'Commander' ? MTG_RECENT_UNBANS_NOTE : '',
       '4. Usa SEMPRE nomi ESATTI in INGLESE di carte MTG reali esistenti su Scryfall (es. "Arcane Signet", "Swords to Plowshares"). NON inventare mai carte e NON tradurre i nomi.',
       '5. In "role" usa esclusivamente uno tra: "Terre", "Ramp", "Pescata", "Rimozioni", "Board Wipe", "Protezione", "Sinergia".',
       '6. Rispetta fedelmente il numero di slot per ogni categoria in "slots" (terre, ramp, pescata, rimozioni, wipe, protezione, core) e includi tutte le carte in "mustInclude".',
@@ -3340,18 +3678,20 @@ function buildDeckWizardRequest(payload) {
       notes: clampStr(payload.notes, 400),
       vaultPool: vaultShortlist.length > 0 ? vaultShortlist : undefined,
     });
-    return {
-      mode,
-      schema: WIZARD_GENERATE_SCHEMA,
-      systemInstruction,
-      userPrompt,
-      thinkingLevel: 'medium',
-      modelTier: 'deep',
-      overallBudgetMs: AI_DEEP_SSE_OVERALL_BUDGET_MS,
-      perAttemptTimeoutMs: AI_DEEP_SSE_PER_ATTEMPT_TIMEOUT_MS,
-      syncOverallBudgetMs: AI_DEEP_OVERALL_BUDGET_MS,
-      syncPerAttemptTimeoutMs: AI_DEEP_PER_ATTEMPT_TIMEOUT_MS,
-    };
+      return {
+        mode,
+        schema: WIZARD_GENERATE_SCHEMA,
+        systemInstruction,
+        userPrompt,
+        thinkingLevel: 'medium',
+        modelTier: 'deep',
+        maxOutputTokens: 65536,
+        overallBudgetMs: AI_DEEP_SSE_OVERALL_BUDGET_MS,
+        perAttemptTimeoutMs: AI_DEEP_SSE_PER_ATTEMPT_TIMEOUT_MS,
+        fallbackTimeoutMs: 32000,
+        syncOverallBudgetMs: AI_DEEP_OVERALL_BUDGET_MS,
+        syncPerAttemptTimeoutMs: AI_DEEP_PER_ATTEMPT_TIMEOUT_MS,
+      };
   }
 
   if (mode === 'refine') {
@@ -3400,18 +3740,20 @@ function buildDeckWizardRequest(payload) {
       currentCards: parsedCurrent.formattedLines,
       vaultPool: sanitizeStringArray(payload.vaultPool, 70, 160),
     });
-    return {
-      mode,
-      schema: buildWizardRefineSchema(parsedCurrent.names),
-      systemInstruction,
-      userPrompt,
-      thinkingLevel: 'medium',
-      modelTier: 'fast',
-      overallBudgetMs: AI_OVERALL_BUDGET_MS,
-      perAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-      syncOverallBudgetMs: AI_OVERALL_BUDGET_MS,
-      syncPerAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
-    };
+      return {
+        mode,
+        schema: buildWizardRefineSchema(parsedCurrent.names),
+        systemInstruction,
+        userPrompt,
+        thinkingLevel: 'medium',
+        modelTier: 'fast',
+        maxOutputTokens: 8192,
+        overallBudgetMs: AI_OVERALL_BUDGET_MS,
+        perAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
+        fallbackTimeoutMs: AI_FALLBACK_TIMEOUT_MS,
+        syncOverallBudgetMs: AI_OVERALL_BUDGET_MS,
+        syncPerAttemptTimeoutMs: AI_PER_ATTEMPT_TIMEOUT_MS,
+      };
   }
 
   return null;
@@ -3475,15 +3817,50 @@ function jsonResponse(body, status, headers = {}) {
   });
 }
 
-function getClientIp(request) {
-  return (
-    request.headers.get('CF-Connecting-IP') ||
-    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    'unknown'
-  );
+const BASE_SECURITY_HEADERS = {
+  'X-Robots-Tag': NOINDEX_ROBOTS_HEADER,
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+};
+
+function applyBaselineSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function getClientIp(request, url, env) {
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (cfIp) return cfIp.trim();
+  const isLocalDev =
+    String(env?.ALLOW_LOCALHOST_ORIGINS || '').toLowerCase() === 'true' ||
+    url?.hostname === 'localhost' ||
+    url?.hostname === '127.0.0.1';
+  if (isLocalDev) {
+    return request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '127.0.0.1';
+  }
+  return 'unknown';
 }
 
 const AUTH_PROXY_ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST']);
+const AUTH_PROXY_HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
 const AUTH_PROXY_ALLOWED_REQ_HEADERS = new Set([
   'accept',
   'accept-language',
@@ -3514,7 +3891,7 @@ async function proxyFirebaseAuthHelper(request, url, env) {
       { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, HEAD, POST' }
     );
   }
-  const authRl = await checkEdgeBurstLimit(env, 'AUTH_PROXY_LIMITER', getClientIp(request), 60, 60_000);
+  const authRl = await checkEdgeBurstLimit(env, 'AUTH_PROXY_LIMITER', getClientIp(request, url, env), 60, 60_000);
   if (!authRl.allowed) {
     return jsonResponse(
       { error: 'Rate limit exceeded' },
@@ -3559,18 +3936,33 @@ async function proxyFirebaseAuthHelper(request, url, env) {
     }
     safeBody = bodyRes.text;
   }
-  const upstream = await fetch(upstreamUrl, {
-    method: request.method,
-    headers: fwdHeaders,
-    body: hasBody ? safeBody : undefined,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
+  let upstream;
+  try {
+    upstream = await fetch(upstreamUrl, {
+      method: request.method,
+      headers: fwdHeaders,
+      body: hasBody ? safeBody : undefined,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+    logWorkerEvent('warn', 'auth_proxy_upstream_error', {
+      path: url.pathname,
+      isTimeout,
+      reason: err instanceof Error ? err.message : String(err),
+    });
+    return jsonResponse(
+      { error: isTimeout ? 'Auth upstream timeout' : 'Auth upstream unavailable' },
+      isTimeout ? 504 : 502,
+      { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+    );
+  }
 
   const respHeaders = new Headers();
   for (const [k, v] of upstream.headers.entries()) {
     const lk = k.toLowerCase();
-    if (lk === 'set-cookie') continue;
+    if (lk === 'set-cookie' || AUTH_PROXY_HOP_BY_HOP_HEADERS.has(lk)) continue;
     if (lk === 'location') {
       try {
         const locUrl = new URL(v, `https://${upstreamHost}`);
@@ -3630,10 +4022,13 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
 
   const onReqAbort = () => {
     stopKeepalive();
+    closed = true;
     streamAbort.abort();
+    void writer.abort().catch(() => {});
   };
   if (requestSignal) {
     if (requestSignal.aborted) {
+      closed = true;
       streamAbort.abort();
     } else {
       requestSignal.addEventListener('abort', onReqAbort, { once: true });
@@ -3641,8 +4036,11 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
   }
 
   let writeChain = Promise.resolve();
-  const enqueueBytes = (bytes) => {
+  let writeInFlight = false;
+  const enqueueBytes = (bytes, isKeepalive = false) => {
     if (closed || streamAbort.signal.aborted) return;
+    if (isKeepalive && writeInFlight) return; // Avoid stacking keepalives behind backpressure
+    writeInFlight = true;
     writeChain = writeChain
       .then(() => {
         if (closed || streamAbort.signal.aborted) return;
@@ -3650,7 +4048,11 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
       })
       .catch(() => {
         stopKeepalive();
+        closed = true;
         streamAbort.abort();
+      })
+      .finally(() => {
+        writeInFlight = false;
       });
   };
 
@@ -3663,7 +4065,7 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
 
   // Periodic SSE comment keepalive prevents idle mobile/proxy drops while awaiting upstream JSON
   keepaliveTimer = setInterval(() => {
-    enqueueBytes(SSE_KEEPALIVE_BYTES);
+    enqueueBytes(SSE_KEEPALIVE_BYTES, true);
   }, 15_000);
 
   const pipelinePromise = (async () => {
@@ -3685,19 +4087,28 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
       if (requestSignal) {
         requestSignal.removeEventListener('abort', onReqAbort);
       }
-      try {
-        await writeChain;
-      } catch {
-        // ignore
-      }
-      closed = true;
-      try {
-        await writer.close();
-      } catch {
+      if (streamAbort.signal.aborted) {
+        closed = true;
         try {
           await writer.abort();
         } catch {
           // ignore
+        }
+      } else {
+        try {
+          await writeChain;
+        } catch {
+          // ignore
+        }
+        closed = true;
+        try {
+          await writer.close();
+        } catch {
+          try {
+            await writer.abort();
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -3720,9 +4131,9 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
   });
 }
 
-async function authenticateAiGate(request, env, corsHeaders) {
-  const clientIp = getClientIp(request);
-  const preRl = checkInMemoryRateLimit(`ai:pre:${clientIp}`, 30, 60_000);
+async function authenticateAiGate(request, url, env, corsHeaders) {
+  const clientIp = getClientIp(request, url, env);
+  const preRl = await checkEdgeBurstLimit(env, 'AI_PREAUTH_LIMITER', `pre:${clientIp}`, 30, 60_000);
   if (!preRl.allowed) {
     return {
       ok: false,
@@ -3812,6 +4223,7 @@ async function consumeAiQuotaGate(env, authRes, clientIp, corsHeaders) {
 
   return {
     ok: true,
+    slot: rlDay.slot,
     aiHeaders: {
       ...corsHeaders,
       'Cache-Control': 'no-store',
@@ -3887,9 +4299,10 @@ export default {
         isAiSwapReroll ||
         isAiDeckFollowup;
 
-      // Serve static SPA assets for non-API routes when ASSETS binding exists
+      // Serve static SPA assets for non-API routes when ASSETS binding exists (with baseline security headers)
       if (!isApiPrefix && env?.ASSETS) {
-        return await env.ASSETS.fetch(request);
+        const assetRes = await env.ASSETS.fetch(request);
+        return applyBaselineSecurityHeaders(assetRes);
       }
 
       if (!isOriginAllowed(origin, url, env, request.method, request)) {
@@ -3944,7 +4357,7 @@ export default {
         if (request.method !== 'GET') {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
-        const statusRl = checkInMemoryRateLimit(`ai:status:${getClientIp(request)}`, 60, 60_000);
+        const statusRl = checkInMemoryRateLimit(`ai:status:${getClientIp(request, url, env)}`, 60, 60_000);
         if (!statusRl.allowed) {
           return jsonResponse(
             { error: 'RATE_LIMITED' },
@@ -3975,7 +4388,7 @@ export default {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
 
-        const gate = await authenticateAiGate(request, env, corsHeaders);
+        const gate = await authenticateAiGate(request, url, env, corsHeaders);
         if (!gate.ok) return gate.response;
 
         // Validate body & wizard mode BEFORE consuming daily quota
@@ -4002,6 +4415,7 @@ export default {
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
         const aiHeaders = quota.aiHeaders;
+        const consumedSlot = quota.slot;
 
         const wantsStream =
           payload.stream === true ||
@@ -4020,72 +4434,85 @@ export default {
           return createSseStreamResponse(
             aiHeaders,
             async (sendEvent, streamSignal) => {
-              sendEvent('stage', {
-                stage: 'reasoning',
-                message: initialMsgByMode[spec.mode] || 'Elaborazione AI in corso...',
-              });
-              const result = await callGeminiStructured(
-                gate.apiKey,
-                getGeminiModelChain(env, spec.modelTier || 'fast'),
-                spec.systemInstruction,
-                spec.userPrompt,
-                spec.schema,
-                {
-                  thinkingLevel: spec.thinkingLevel || 'medium',
-                  overallBudgetMs: spec.overallBudgetMs || AI_OVERALL_BUDGET_MS,
-                  perAttemptTimeoutMs: spec.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
-                  streamUpstream: useUpstreamSse,
-                  onPhase: (phase) => {
-                    if (phase === 'thinking') {
-                      sendEvent('stage', {
-                        stage: 'thinking',
-                        message:
-                          spec.mode === 'generate'
-                            ? 'Ragionamento profondo su sinergie, curva, budget e legalità...'
-                            : 'Ragionamento strategico Gemini in corso...',
-                      });
-                    } else if (phase === 'writing') {
-                      sendEvent('stage', {
-                        stage: 'writing',
-                        message:
-                          spec.mode === 'generate'
-                            ? 'Scrittura della lista completa e ripartizione ruoli in corso...'
-                            : 'Composizione della risposta strutturata...',
-                      });
-                    } else if (phase === 'fallback') {
-                      sendEvent('stage', {
-                        stage: 'fallback',
-                        message: 'Passaggio automatico al modello di riserva per completare la richiesta...',
-                      });
-                    } else if (phase === 'retry') {
-                      sendEvent('stage', {
-                        stage: 'retry',
-                        message: 'Picco di traffico sui server Gemini: nuovo tentativo automatico in corso...',
-                      });
-                    }
-                  },
-                  signal: streamSignal,
-                }
-              );
-              if (streamSignal?.aborted) return;
-              if (!result.ok) {
-                if (result.status >= 500) {
-                  await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
-                }
-                sendEvent('error', {
-                  error:
-                    result.code ||
-                    (result.status === 429
-                      ? 'RATE_LIMITED'
-                      : result.status === 503
-                        ? 'GEMINI_OVERLOADED'
-                        : 'GEMINI_ERROR'),
-                  message: result.error,
-                  status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+              let refunded = false;
+              const refundOnce = async () => {
+                if (refunded) return;
+                refunded = true;
+                await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+              };
+              try {
+                sendEvent('stage', {
+                  stage: 'reasoning',
+                  message: initialMsgByMode[spec.mode] || 'Elaborazione AI in corso...',
                 });
-                return;
+                const result = await callGeminiStructured(
+                  gate.apiKey,
+                  getGeminiModelChain(env, spec.modelTier || 'fast'),
+                  spec.systemInstruction,
+                  spec.userPrompt,
+                  spec.schema,
+                  {
+                    thinkingLevel: spec.thinkingLevel || 'medium',
+                    maxOutputTokens: spec.maxOutputTokens,
+                    overallBudgetMs: spec.overallBudgetMs || AI_OVERALL_BUDGET_MS,
+                    perAttemptTimeoutMs: spec.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
+                    fallbackTimeoutMs: spec.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS,
+                    streamUpstream: useUpstreamSse,
+                    onPhase: (phase) => {
+                      if (phase === 'thinking') {
+                        sendEvent('stage', {
+                          stage: 'thinking',
+                          message:
+                            spec.mode === 'generate'
+                              ? 'Ragionamento profondo su sinergie, curva, budget e legalità...'
+                              : 'Ragionamento strategico Gemini in corso...',
+                        });
+                      } else if (phase === 'writing') {
+                        sendEvent('stage', {
+                          stage: 'writing',
+                          message:
+                            spec.mode === 'generate'
+                              ? 'Scrittura della lista completa e ripartizione ruoli in corso...'
+                              : 'Composizione della risposta strutturata...',
+                        });
+                      } else if (phase === 'fallback') {
+                        sendEvent('stage', {
+                          stage: 'fallback',
+                          message: 'Passaggio automatico al modello di riserva per completare la richiesta...',
+                        });
+                      } else if (phase === 'retry') {
+                        sendEvent('stage', {
+                          stage: 'retry',
+                          message: 'Picco di traffico sui server Gemini: nuovo tentativo automatico in corso...',
+                        });
+                      }
+                    },
+                    signal: streamSignal,
+                  }
+                );
+                if (streamSignal?.aborted) return;
+                if (!result.ok) {
+                  if (result.status >= 500 || result.status === 429) {
+                    await refundOnce();
+                  }
+                  sendEvent('error', {
+                    error:
+                      result.code ||
+                      (result.status === 429
+                        ? 'RATE_LIMITED'
+                        : result.status === 503
+                          ? 'GEMINI_OVERLOADED'
+                          : 'GEMINI_ERROR'),
+                    message: result.error,
+                    status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+                  });
+                  return;
+                }
+                sendEvent('done', { ok: true, model: result.model, result: result.data });
+              } catch (err) {
+                await refundOnce();
+                throw err;
               }
-              sendEvent('done', { ok: true, model: result.model, result: result.data });
             },
             request.signal,
             ctx
@@ -4101,15 +4528,17 @@ export default {
             spec.schema,
             {
               thinkingLevel: spec.thinkingLevel || 'medium',
+              maxOutputTokens: spec.maxOutputTokens,
               overallBudgetMs: spec.syncOverallBudgetMs || AI_OVERALL_BUDGET_MS,
               perAttemptTimeoutMs: spec.syncPerAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS,
+              fallbackTimeoutMs: spec.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS,
               signal: request.signal,
             }
           );
 
           if (!result.ok) {
-            if (result.status >= 500) {
-              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+            if (result.status >= 500 || result.status === 429) {
+              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
               {
@@ -4129,7 +4558,7 @@ export default {
 
           return jsonResponse({ ok: true, model: result.model, result: result.data }, 200, aiHeaders);
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
           logWorkerEvent('error', 'ai_wizard_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4143,7 +4572,7 @@ export default {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
 
-        const gate = await authenticateAiGate(request, env, corsHeaders);
+        const gate = await authenticateAiGate(request, url, env, corsHeaders);
         if (!gate.ok) return gate.response;
 
         // Validate body & payload BEFORE consuming daily quota
@@ -4179,6 +4608,7 @@ export default {
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
         const aiHeaders = quota.aiHeaders;
+        const consumedSlot = quota.slot;
 
         const wantsStream =
           payload.stream === true ||
@@ -4189,39 +4619,50 @@ export default {
           return createSseStreamResponse(
             aiHeaders,
             async (sendEvent, streamSignal) => {
-              const result = await executeDeckReviewPipeline(
-                gate.apiKey,
-                env,
-                payload,
-                (stage, message, detail) => {
-                  sendEvent('stage', { stage, message, detail });
-                },
-                streamSignal
-              );
-              if (streamSignal?.aborted) return;
-              if (!result.ok) {
-                if (result.status >= 500) {
-                  await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+              let refunded = false;
+              const refundOnce = async () => {
+                if (refunded) return;
+                refunded = true;
+                await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
+              };
+              try {
+                const result = await executeDeckReviewPipeline(
+                  gate.apiKey,
+                  env,
+                  payload,
+                  (stage, message, detail) => {
+                    sendEvent('stage', { stage, message, detail });
+                  },
+                  streamSignal
+                );
+                if (streamSignal?.aborted) return;
+                if (!result.ok) {
+                  if (!result.spentUpstreamTokens && (result.status >= 500 || result.status === 429)) {
+                    await refundOnce();
+                  }
+                  sendEvent('error', {
+                    error:
+                      result.code ||
+                      (result.status === 429
+                        ? 'RATE_LIMITED'
+                        : result.status === 503
+                          ? 'GEMINI_OVERLOADED'
+                          : 'GEMINI_ERROR'),
+                    message: result.error,
+                    status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+                  });
+                  return;
                 }
-                sendEvent('error', {
-                  error:
-                    result.code ||
-                    (result.status === 429
-                      ? 'RATE_LIMITED'
-                      : result.status === 503
-                        ? 'GEMINI_OVERLOADED'
-                        : 'GEMINI_ERROR'),
-                  message: result.error,
-                  status: result.status === 429 ? 429 : result.status === 503 ? 503 : 502,
+                sendEvent('done', {
+                  ok: true,
+                  model: result.model,
+                  review: result.review,
+                  meta: result.meta,
                 });
-                return;
+              } catch (err) {
+                await refundOnce();
+                throw err;
               }
-              sendEvent('done', {
-                ok: true,
-                model: result.model,
-                review: result.review,
-                meta: result.meta,
-              });
             },
             request.signal,
             ctx
@@ -4232,8 +4673,8 @@ export default {
           const result = await executeDeckReviewPipeline(gate.apiKey, env, payload, undefined, request.signal);
 
           if (!result.ok) {
-            if (result.status >= 500) {
-              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+            if (!result.spentUpstreamTokens && (result.status >= 500 || result.status === 429)) {
+              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
               {
@@ -4257,7 +4698,7 @@ export default {
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
           logWorkerEvent('error', 'ai_review_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4271,7 +4712,7 @@ export default {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
 
-        const gate = await authenticateAiGate(request, env, corsHeaders);
+        const gate = await authenticateAiGate(request, url, env, corsHeaders);
         if (!gate.ok) return gate.response;
 
         const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
@@ -4306,6 +4747,7 @@ export default {
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
         const aiHeaders = quota.aiHeaders;
+        const consumedSlot = quota.slot;
         const dailyBucketKey = `ai:day:${gate.authRes.uid}`;
 
         try {
@@ -4316,11 +4758,11 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', overallBudgetMs: 36000, perAttemptTimeoutMs: 22000, signal: request.signal }
+            { thinkingLevel: 'medium', maxOutputTokens: 3072, overallBudgetMs: 38000, perAttemptTimeoutMs: 14000, fallbackTimeoutMs: 14000, signal: request.signal }
           );
           if (!result.ok) {
-            if (result.status >= 500) {
-              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+            if (result.status >= 500 || result.status === 429) {
+              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
               {
@@ -4371,7 +4813,7 @@ export default {
                 `${spec.systemInstruction}\nATTENZIONE: il tentativo precedente è stato scartato (vedi campo JSON "previousInvalidAttempt.errors"). Scegli una carta diversa e 100% legale nel rispetto di tutti i vincoli.`,
                 repairUserPrompt,
                 spec.schema,
-                { thinkingLevel: 'medium', overallBudgetMs: 22000, perAttemptTimeoutMs: 20000, signal: request.signal }
+                { thinkingLevel: 'medium', maxOutputTokens: 3072, overallBudgetMs: 22000, perAttemptTimeoutMs: 12000, fallbackTimeoutMs: 12000, signal: request.signal }
               );
               const repairedSwap = repairRes.ok ? repairRes.data?.swap : null;
               if (repairedSwap?.add) {
@@ -4407,7 +4849,7 @@ export default {
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
           logWorkerEvent('error', 'ai_swap_reroll_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4421,7 +4863,7 @@ export default {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
 
-        const gate = await authenticateAiGate(request, env, corsHeaders);
+        const gate = await authenticateAiGate(request, url, env, corsHeaders);
         if (!gate.ok) return gate.response;
 
         const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
@@ -4443,6 +4885,7 @@ export default {
         const quota = await consumeAiQuotaGate(env, gate.authRes, gate.clientIp, corsHeaders);
         if (!quota.ok) return quota.response;
         const aiHeaders = quota.aiHeaders;
+        const consumedSlot = quota.slot;
         const dailyBucketKey = `ai:day:${gate.authRes.uid}`;
 
         try {
@@ -4452,11 +4895,11 @@ export default {
             spec.systemInstruction,
             spec.userPrompt,
             spec.schema,
-            { thinkingLevel: 'medium', overallBudgetMs: 42000, perAttemptTimeoutMs: 28000, signal: request.signal }
+            { thinkingLevel: 'medium', maxOutputTokens: 4096, overallBudgetMs: 42000, perAttemptTimeoutMs: 16000, fallbackTimeoutMs: 14000, signal: request.signal }
           );
           if (!result.ok) {
-            if (result.status >= 500) {
-              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+            if (result.status >= 500 || result.status === 429) {
+              await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
             }
             return jsonResponse(
               {
@@ -4487,7 +4930,7 @@ export default {
             aiHeaders
           );
         } catch (err) {
-          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS);
+          await refundPersistentRateLimit(env, dailyBucketKey, DAY_WINDOW_MS, consumedSlot);
           logWorkerEvent('error', 'ai_followup_exception', {
             reason: err instanceof Error ? err.message : String(err),
           });
@@ -4495,12 +4938,12 @@ export default {
         }
       }
 
-      // Proxy GET /api/spellbook/variants/ for daily popular combos (streamed, zero full-body buffering)
+      // Proxy GET /api/spellbook/variants/ for daily popular combos (CORS-safe edge cache)
       if (isVariants) {
         if (request.method !== 'GET') {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
-        const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request)}`, 20, 60_000);
+        const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request, url, env)}`, 20, 60_000);
         if (!rl.allowed) {
           return jsonResponse(
             { error: 'Rate limit exceeded' },
@@ -4518,6 +4961,8 @@ export default {
             const cached = await edgeCache.match(cacheKey).catch(() => null);
             if (cached) {
               const cachedHeaders = new Headers(cached.headers);
+              // Always scrub any origin-specific CORS header before re-applying current request's corsHeaders
+              cachedHeaders.delete('Access-Control-Allow-Origin');
               for (const [k, v] of Object.entries(corsHeaders)) cachedHeaders.set(k, v);
               return new Response(cached.body, { status: cached.status, headers: cachedHeaders });
             }
@@ -4548,7 +4993,14 @@ export default {
             },
           });
           if (edgeCache && cacheKey && upstream.ok) {
-            const putPromise = edgeCache.put(cacheKey, response.clone()).catch(() => {});
+            const cacheableClone = response.clone();
+            const cacheableHeaders = new Headers(cacheableClone.headers);
+            cacheableHeaders.delete('Access-Control-Allow-Origin');
+            const sanitizedToCache = new Response(cacheableClone.body, {
+              status: cacheableClone.status,
+              headers: cacheableHeaders,
+            });
+            const putPromise = edgeCache.put(cacheKey, sanitizedToCache).catch(() => {});
             if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(putPromise);
           }
           return response;
@@ -4565,7 +5017,7 @@ export default {
         return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
       }
 
-      const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request)}`, 20, 60_000);
+      const rl = await checkEdgeBurstLimit(env, 'SPELLBOOK_LIMITER', `sb:${getClientIp(request, url, env)}`, 20, 60_000);
       if (!rl.allowed) {
         return jsonResponse(
           { error: 'Rate limit exceeded' },
@@ -4600,9 +5052,11 @@ export default {
                 quantity: Math.max(1, Math.min(99, Math.round(Number(x.quantity) || 1))),
               }))
           : [];
+      const sanitizedSideboard = sanitizeCardEntries(parsed.sideboard);
       const safeForwardBody = JSON.stringify({
         main: sanitizeCardEntries(parsed.main),
         commanders: sanitizeCardEntries(parsed.commanders),
+        ...(sanitizedSideboard.length > 0 ? { sideboard: sanitizedSideboard } : {}),
       });
 
       try {

@@ -20,6 +20,7 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { useVaultStore } from '../store/useVaultStore';
+import { FORMAT_RULES } from '../lib/analytics';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ManaCost, OracleText } from './ManaSymbol';
@@ -480,11 +481,18 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                   <option value="mainboard">Mainboard</option>
                   <option value="sideboard">Sideboard</option>
                   <option value="maybeboard">Maybeboard</option>
-                  {(deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker') && (
+                  {FORMAT_RULES[deck.format]?.requiresCommander && (
                     <option value="commander">👑 Imposta come Comandante</option>
                   )}
-                  {deck.format === 'Commander' && (
-                    <option value="partner">🤝 Imposta come Partner</option>
+                  {(deck.format === 'Commander' ||
+                    deck.format === 'Duel Commander' ||
+                    deck.format === 'Pauper Commander' ||
+                    deck.format === 'Oathbreaker') && (
+                    <option value="partner">
+                      {deck.format === 'Oathbreaker'
+                        ? '✨ Imposta come Signature Spell'
+                        : '🤝 Imposta come Partner'}
+                    </option>
                   )}
                 </select>
               </div>

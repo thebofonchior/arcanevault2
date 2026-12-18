@@ -29,6 +29,11 @@ import {
   ChevronDown,
   ChevronUp,
   Users,
+  Sun,
+  Moon,
+  Flame,
+  Radiation,
+  Gauge,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -52,8 +57,9 @@ import {
   type SimpleTablePlayer,
 } from '../components/CompanionToolsModals';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { registerSessionCleanupHook } from '../lib/sessionCleanup';
 
-type FormatPresetKey = 'commander' | 'standard' | 'brawl' | 'thg';
+type FormatPresetKey = 'commander' | 'standard' | 'brawl' | 'thg' | 'oathbreaker' | 'pauper_commander';
 
 interface FormatPreset {
   key: FormatPresetKey;
@@ -61,13 +67,21 @@ interface FormatPreset {
   startingLife: number;
   defaultPlayers: number;
   isCommander: boolean;
+  /** Whether combat damage from a single commander is lethal (false in Brawl CR 903.12 and Oathbreaker) */
+  hasCommanderDamage: boolean;
+  /** Lethal combat damage threshold from a single commander (21 in Commander, 16 in Pauper Commander) */
+  cmdDamageLethal: number;
+  /** Lethal poison counter threshold (10 normally, 15 in Two-Headed Giant CR 810.8d) */
+  poisonLethal: number;
 }
 
 const FORMAT_PRESETS: FormatPreset[] = [
-  { key: 'commander', label: 'Commander', startingLife: 40, defaultPlayers: 4, isCommander: true },
-  { key: 'standard', label: 'Standard / Modern', startingLife: 20, defaultPlayers: 2, isCommander: false },
-  { key: 'brawl', label: 'Brawl', startingLife: 25, defaultPlayers: 2, isCommander: true },
-  { key: 'thg', label: 'Two-Headed Giant', startingLife: 30, defaultPlayers: 2, isCommander: false },
+  { key: 'commander', label: 'Commander', startingLife: 40, defaultPlayers: 4, isCommander: true, hasCommanderDamage: true, cmdDamageLethal: 21, poisonLethal: 10 },
+  { key: 'standard', label: 'Standard / Modern', startingLife: 20, defaultPlayers: 2, isCommander: false, hasCommanderDamage: false, cmdDamageLethal: 21, poisonLethal: 10 },
+  { key: 'brawl', label: 'Brawl', startingLife: 25, defaultPlayers: 2, isCommander: true, hasCommanderDamage: false, cmdDamageLethal: 21, poisonLethal: 10 },
+  { key: 'thg', label: 'Two-Headed Giant', startingLife: 30, defaultPlayers: 2, isCommander: false, hasCommanderDamage: false, cmdDamageLethal: 21, poisonLethal: 15 },
+  { key: 'oathbreaker', label: 'Oathbreaker', startingLife: 20, defaultPlayers: 4, isCommander: true, hasCommanderDamage: false, cmdDamageLethal: 21, poisonLethal: 10 },
+  { key: 'pauper_commander', label: 'Pauper Commander', startingLife: 30, defaultPlayers: 4, isCommander: true, hasCommanderDamage: true, cmdDamageLethal: 16, poisonLethal: 10 },
 ];
 
 const PLAYER_ACCENTS = [
@@ -88,6 +102,32 @@ interface CompanionTokens {
   creature: number;
 }
 
+interface CompanionManaPool {
+  W: number;
+  U: number;
+  B: number;
+  R: number;
+  G: number;
+  C: number;
+}
+
+function createEmptyManaPool(): CompanionManaPool {
+  return { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+}
+
+const DUNGEON_TRACKS = [
+  '',
+  'Undercity: Ingresso Segreto',
+  'Undercity: Fucina / Pozzo Perduto',
+  'Undercity: Trappola / Arena / Scorta',
+  'Undercity: Archivi / Catacombe',
+  'Undercity: Trono del Morto Tre Volte',
+  'Phandelver: Ingresso della Caverna',
+  'Phandelver: Tana dei Goblin / Miniera',
+  'Phandelver: Pozzo / Magazzino / Pozza',
+  'Phandelver: Tempio di Dumathoin',
+] as const;
+
 interface CompanionPlayer {
   id: string;
   name: string;
@@ -99,9 +139,14 @@ interface CompanionPlayer {
   life: number;
   poison: number;
   commanderTax: number;
+  commanderTaxB?: number;
   energy: number;
   experience: number;
   storm: number;
+  rad?: number;
+  ringLevel?: number;
+  speed?: number;
+  dungeonRoom?: string;
   ascend: boolean;
   commanderDamage: Record<string, number>;
   tokens: CompanionTokens;
@@ -117,6 +162,9 @@ interface CompanionSavedState {
   activePlayerIdx: number;
   monarchId: string | null;
   initiativeId: string | null;
+  stormCount?: number;
+  dayNight?: 'day' | 'night' | null;
+  manaPool?: CompanionManaPool;
   timerMode: 'stopwatch' | 'round50';
   timerSeconds: number;
   players: CompanionPlayer[];
@@ -156,9 +204,14 @@ function buildPlayers(
       life: startingLife,
       poison: 0,
       commanderTax: 0,
+      commanderTaxB: 0,
       energy: 0,
       experience: 0,
       storm: 0,
+      rad: 0,
+      ringLevel: 0,
+      speed: 0,
+      dungeonRoom: '',
       ascend: false,
       commanderDamage: {},
       tokens: createEmptyTokens(),
@@ -202,9 +255,14 @@ function sanitizeLoadedPlayer(p: unknown, idx: number, fallbackLife = 40): Compa
     life: Math.max(-9999, Math.min(9999, Math.round(safeNum(rec.life, fallbackLife)))),
     poison: Math.max(0, Math.min(999, Math.round(safeNum(rec.poison, 0)))),
     commanderTax: Math.max(0, Math.min(99, Math.round(safeNum(rec.commanderTax, 0)))),
+    commanderTaxB: Math.max(0, Math.min(99, Math.round(safeNum(rec.commanderTaxB, 0)))),
     energy: Math.max(0, Math.min(999, Math.round(safeNum(rec.energy, 0)))),
     experience: Math.max(0, Math.min(999, Math.round(safeNum(rec.experience, 0)))),
     storm: Math.max(0, Math.min(999, Math.round(safeNum(rec.storm, 0)))),
+    rad: Math.max(0, Math.min(999, Math.round(safeNum(rec.rad, 0)))),
+    ringLevel: Math.max(0, Math.min(4, Math.round(safeNum(rec.ringLevel, 0)))),
+    speed: Math.max(0, Math.min(4, Math.round(safeNum(rec.speed, 0)))),
+    dungeonRoom: typeof rec.dungeonRoom === 'string' ? rec.dungeonRoom.slice(0, 80) : '',
     ascend: Boolean(rec.ascend),
     commanderDamage: cleanCmdDmg,
     tokens: {
@@ -217,6 +275,18 @@ function sanitizeLoadedPlayer(p: unknown, idx: number, fallbackLife = 40): Compa
   };
 }
 
+function sanitizeManaPool(raw: unknown): CompanionManaPool {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  return {
+    W: Math.max(0, Math.min(999, Math.round(safeNum(rec.W, 0)))),
+    U: Math.max(0, Math.min(999, Math.round(safeNum(rec.U, 0)))),
+    B: Math.max(0, Math.min(999, Math.round(safeNum(rec.B, 0)))),
+    R: Math.max(0, Math.min(999, Math.round(safeNum(rec.R, 0)))),
+    G: Math.max(0, Math.min(999, Math.round(safeNum(rec.G, 0)))),
+    C: Math.max(0, Math.min(999, Math.round(safeNum(rec.C, 0)))),
+  };
+}
+
 function hydrateStateFromCloud(
   cloud: CompanionCloudPayload,
   current: CompanionBoardState
@@ -225,11 +295,26 @@ function hydrateStateFromCloud(
     ? cloud.presetKey
     : 'commander') as FormatPresetKey;
   const startingLife = Math.max(1, Math.min(1000, Math.round(safeNum(cloud.startingLife, 40))));
+  const curById = new Map(current.players.map((p) => [p.id, p]));
   const safePlayers = Array.isArray(cloud.players)
-    ? cloud.players.slice(0, 6).map((p, idx) => sanitizeLoadedPlayer(p, idx, startingLife))
+    ? cloud.players.slice(0, 6).map((p, idx) => {
+        const sanitized = sanitizeLoadedPlayer(p, idx, startingLife);
+        const prevLocal = curById.get(sanitized.id);
+        return prevLocal
+          ? {
+              ...sanitized,
+              commanderTaxB: sanitized.commanderTaxB || prevLocal.commanderTaxB || 0,
+              rad: sanitized.rad || prevLocal.rad || 0,
+              ringLevel: sanitized.ringLevel || prevLocal.ringLevel || 0,
+              speed: sanitized.speed || prevLocal.speed || 0,
+              dungeonRoom: sanitized.dungeonRoom || prevLocal.dungeonRoom || '',
+            }
+          : sanitized;
+      })
     : [];
   if (safePlayers.length < 2) return current;
   const validIds = new Set(safePlayers.map((p) => p.id));
+  const cloudStorm = Math.max(0, ...safePlayers.map((p) => p.storm || 0));
   return {
     presetKey: validPreset,
     startingLife,
@@ -248,6 +333,9 @@ function hydrateStateFromCloud(
       typeof cloud.initiativeId === 'string' && validIds.has(cloud.initiativeId)
         ? cloud.initiativeId
         : null,
+    stormCount: cloudStorm,
+    dayNight: current.dayNight ?? null,
+    manaPool: current.manaPool ? sanitizeManaPool(current.manaPool) : createEmptyManaPool(),
     timerMode: current.timerMode,
     players: safePlayers,
     updatedAt: Math.max(1, Math.round(safeNum(cloud.updatedAt, Date.now()))),
@@ -255,10 +343,11 @@ function hydrateStateFromCloud(
 }
 
 function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): CompanionCloudPayload {
+  const globalStorm = Math.max(0, Math.min(999, Math.round(safeNum(s.stormCount, 0))));
   return {
     presetKey: s.presetKey,
     startingLife: s.startingLife,
-    players: s.players.slice(0, 6).map((p) => ({
+    players: s.players.slice(0, 6).map((p, idx) => ({
       id: p.id,
       name: p.name,
       color: p.color,
@@ -267,7 +356,8 @@ function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): Com
       energy: p.energy,
       experience: p.experience,
       commanderTax: p.commanderTax,
-      storm: p.storm,
+      // Sync global turn storm count via active player's `storm` field for full Firestore rules compatibility
+      storm: idx === s.activePlayerIdx ? globalStorm : 0,
       ascend: p.ascend,
       commanderDamage: p.commanderDamage,
       tokens: p.tokens,
@@ -324,6 +414,20 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
             typeof parsed.initiativeId === 'string' && validIds.has(parsed.initiativeId)
               ? parsed.initiativeId
               : null,
+          stormCount: Math.max(
+            0,
+            Math.min(
+              999,
+              Math.round(
+                safeNum(
+                  parsed.stormCount,
+                  Math.max(0, ...safePlayers.map((p) => p.storm || 0))
+                )
+              )
+            )
+          ),
+          dayNight: parsed.dayNight === 'day' || parsed.dayNight === 'night' ? parsed.dayNight : null,
+          manaPool: sanitizeManaPool(parsed.manaPool),
           timerMode: parsed.timerMode === 'round50' ? 'round50' : 'stopwatch',
           timerSeconds: Math.max(0, Math.round(safeNum(parsed.timerSeconds, 0))),
           players: safePlayers,
@@ -344,6 +448,9 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
     activePlayerIdx: 0,
     monarchId: null,
     initiativeId: null,
+    stormCount: 0,
+    dayNight: null,
+    manaPool: createEmptyManaPool(),
     timerMode: 'stopwatch',
     timerSeconds: 0,
     players: buildPlayers(4, 40, ownerName),
@@ -351,12 +458,16 @@ function loadInitialState(ownerName: string, storageKey: string): CompanionSaved
   };
 }
 
-function isPlayerEliminated(p: CompanionPlayer, isCommander: boolean): { eliminated: boolean; reason?: string } {
+function isPlayerEliminated(p: CompanionPlayer, preset: FormatPreset): { eliminated: boolean; reason?: string } {
   if (p.life <= 0) return { eliminated: true, reason: '0 Vite' };
-  if (p.poison >= 10) return { eliminated: true, reason: '10 Veleno' };
-  if (isCommander) {
+  if (p.poison >= preset.poisonLethal) {
+    return { eliminated: true, reason: `${preset.poisonLethal} Veleno` };
+  }
+  if (preset.hasCommanderDamage) {
     const maxCmd = Math.max(0, ...Object.values(p.commanderDamage || {}));
-    if (maxCmd >= 21) return { eliminated: true, reason: '21 Danni Cmd' };
+    if (maxCmd >= preset.cmdDamageLethal) {
+      return { eliminated: true, reason: `${preset.cmdDamageLethal} Danni Cmd` };
+    }
   }
   return { eliminated: false };
 }
@@ -429,16 +540,15 @@ export const CompanionPage: React.FC = () => {
   );
 
   const [sectionTab, setSectionTab] = useState<'table' | 'history'>('table');
-  const initialLoadedRef = useRef<CompanionSavedState | null>(null);
-  if (initialLoadedRef.current === null) {
-    initialLoadedRef.current = loadInitialState(ownerName, storageKey);
-  }
+  const [initialSaved] = useState<CompanionSavedState>(() => loadInitialState(ownerName, storageKey));
   const [state, setState] = useState<CompanionBoardState>(() => {
-    const { timerSeconds: _ts, ...board } = initialLoadedRef.current!;
+    const { timerSeconds: _ts, ...board } = initialSaved;
     return board;
   });
-  const timerSecondsRef = useRef<number>(initialLoadedRef.current.timerSeconds);
-  const [hasTimerElapsed, setHasTimerElapsed] = useState<boolean>(() => initialLoadedRef.current!.timerSeconds > 0);
+  const timerSecondsRef = useRef<number>(initialSaved.timerSeconds);
+  const [hasTimerElapsed, setHasTimerElapsed] = useState<boolean>(() => initialSaved.timerSeconds > 0);
+  const [saveMatchDurationSec, setSaveMatchDurationSec] = useState<number>(0);
+  const sessionClearedRef = useRef(false);
   const timerSubscribersRef = useRef<Set<(sec: number) => void>>(new Set());
   const subscribeTimer = React.useCallback((fn: (sec: number) => void) => {
     timerSubscribersRef.current.add(fn);
@@ -451,7 +561,7 @@ export const CompanionPage: React.FC = () => {
     timerSecondsRef.current = nextSec;
     setHasTimerElapsed((prev) => (prev === (nextSec > 0) ? prev : nextSec > 0));
     timerSubscribersRef.current.forEach((fn) => fn(nextSec));
-    if (persistNow) {
+    if (persistNow && !sessionClearedRef.current) {
       try {
         localStorage.setItem(
           latestKeyRef.current,
@@ -483,9 +593,11 @@ export const CompanionPage: React.FC = () => {
 
   // Per-player expandable drawers
   const [openCmdPanelId, setOpenCmdPanelId] = useState<string | null>(null);
+  const [showExtendedCmdSources, setShowExtendedCmdSources] = useState(false);
   const [openTokensId, setOpenTokensId] = useState<string | null>(null);
   const [openSettingsId, setOpenSettingsId] = useState<string | null>(null);
   const [openExtrasId, setOpenExtrasId] = useState<string | null>(null);
+  const [manaBarOpen, setManaBarOpen] = useState(false);
 
   // Recent life delta pills (e.g. "-4", "+5") auto-clearing after 2.4s
   const [recentDeltas, setRecentDeltas] = useState<Record<string, number>>({});
@@ -511,14 +623,38 @@ export const CompanionPage: React.FC = () => {
   const lastAppliedCloudTsRef = useRef<number>(state.updatedAt || 0);
 
   useEffect(() => {
-    latestStateRef.current = state;
+    latestStateRef.current = {
+      ...state,
+      updatedAt: Math.max(state.updatedAt || 0, latestStateRef.current.updatedAt || 0),
+    };
     timerModeRef.current = state.timerMode;
   }, [state]);
+
+  // Guard against post-logout / GDPR Art. 17 unmount resurrection of player/deck names in localStorage or Cloud
+  useEffect(() => {
+    sessionClearedRef.current = false;
+    return registerSessionCleanupHook(() => {
+      sessionClearedRef.current = true;
+      pendingCloudPushRef.current = null;
+      if (localSaveTimerRef.current !== null) {
+        window.clearTimeout(localSaveTimerRef.current);
+        localSaveTimerRef.current = null;
+      }
+      if (cloudSaveTimerRef.current !== null) {
+        window.clearTimeout(cloudSaveTimerRef.current);
+        cloudSaveTimerRef.current = null;
+      }
+    });
+  }, [storageKey]);
 
   const flushPendingCloudPush = () => {
     if (cloudSaveTimerRef.current !== null) {
       window.clearTimeout(cloudSaveTimerRef.current);
       cloudSaveTimerRef.current = null;
+    }
+    if (sessionClearedRef.current) {
+      pendingCloudPushRef.current = null;
+      return;
     }
     const pending = pendingCloudPushRef.current;
     if (!pending) return;
@@ -570,16 +706,19 @@ export const CompanionPage: React.FC = () => {
         window.clearTimeout(localSaveTimerRef.current);
         localSaveTimerRef.current = null;
       }
-      flushPendingCloudPush();
-      // Flush previous user's state under the previous key before switching
-      try {
-        localStorage.setItem(
-          prevStorageKeyRef.current,
-          JSON.stringify({ ...latestStateRef.current, timerSeconds: timerSecondsRef.current })
-        );
-      } catch {
-        // Ignore storage quota errors
+      if (!sessionClearedRef.current) {
+        flushPendingCloudPush();
+        // Flush previous user's state under the previous key before switching
+        try {
+          localStorage.setItem(
+            prevStorageKeyRef.current,
+            JSON.stringify({ ...latestStateRef.current, timerSeconds: timerSecondsRef.current })
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
       }
+      sessionClearedRef.current = false;
       const next = loadInitialState(ownerName, storageKey);
       const { timerSeconds: nextSec, ...nextBoard } = next;
       prevStorageKeyRef.current = storageKey;
@@ -599,10 +738,12 @@ export const CompanionPage: React.FC = () => {
     const currentCloudSig = serializeCompanionCloudSignature(state);
     const isInitialOrRemote = currentCloudSig === lastSyncedCloudSigRef.current;
 
-    const mutationTs = isInitialOrRemote ? state.updatedAt || 0 : Date.now();
+    const mutationTs = isInitialOrRemote
+      ? Math.max(state.updatedAt || 0, latestStateRef.current.updatedAt || 0, lastAppliedCloudTsRef.current)
+      : Date.now();
     const snapBoard: CompanionBoardState = {
       ...state,
-      updatedAt: Math.max(state.updatedAt || 0, mutationTs),
+      updatedAt: Math.max(state.updatedAt || 0, latestStateRef.current.updatedAt || 0, mutationTs),
     };
     if (!isInitialOrRemote) {
       lastSyncedCloudSigRef.current = currentCloudSig;
@@ -615,7 +756,7 @@ export const CompanionPage: React.FC = () => {
     }
     localSaveTimerRef.current = window.setTimeout(() => {
       localSaveTimerRef.current = null;
-      if (latestKeyRef.current !== targetKey) return;
+      if (sessionClearedRef.current || latestKeyRef.current !== targetKey) return;
       try {
         localStorage.setItem(
           targetKey,
@@ -626,7 +767,7 @@ export const CompanionPage: React.FC = () => {
       }
     }, 800);
 
-    if (!isInitialOrRemote && !isDemo && user?.uid) {
+    if (!isInitialOrRemote && !isDemo && user?.uid && !sessionClearedRef.current) {
       const targetUid = user.uid;
       const payload = toCompanionCloudPayload(snapBoard, snapBoard.updatedAt || Date.now());
       pendingCloudPushRef.current = { uid: targetUid, payload };
@@ -655,7 +796,7 @@ export const CompanionPage: React.FC = () => {
 
   // Persist timer immediately when paused
   useEffect(() => {
-    if (timerRunning) return;
+    if (timerRunning || sessionClearedRef.current) return;
     try {
       localStorage.setItem(
         latestKeyRef.current,
@@ -669,6 +810,7 @@ export const CompanionPage: React.FC = () => {
   // Flush local storage & any pending cloud sync on unmount or pagehide
   useEffect(() => {
     const flush = () => {
+      if (sessionClearedRef.current) return;
       try {
         localStorage.setItem(
           latestKeyRef.current,
@@ -822,6 +964,9 @@ export const CompanionPage: React.FC = () => {
       activePlayerIdx: 0,
       monarchId: null,
       initiativeId: null,
+      stormCount: 0,
+      dayNight: null,
+      manaPool: createEmptyManaPool(),
       players: buildPlayers(target.defaultPlayers, target.startingLife, ownerName, prev.players),
     }));
     setOpenCmdPanelId(null);
@@ -855,7 +1000,8 @@ export const CompanionPage: React.FC = () => {
       const nextPlayers = nextPlayersRaw.map((p) => {
         const prunedCmdDmg: Record<string, number> = {};
         for (const [srcId, dmg] of Object.entries(p.commanderDamage || {})) {
-          if (validIds.has(srcId)) prunedCmdDmg[srcId] = dmg;
+          const baseSrcId = srcId.endsWith('_b') ? srcId.slice(0, -2) : srcId;
+          if (validIds.has(baseSrcId)) prunedCmdDmg[srcId] = dmg;
         }
         return { ...p, commanderDamage: prunedCmdDmg };
       });
@@ -881,14 +1027,22 @@ export const CompanionPage: React.FC = () => {
       activePlayerIdx: 0,
       monarchId: null,
       initiativeId: null,
+      stormCount: 0,
+      dayNight: null,
+      manaPool: createEmptyManaPool(),
       players: prev.players.map((p) => ({
         ...p,
         life: prev.startingLife,
         poison: 0,
         commanderTax: 0,
+        commanderTaxB: 0,
         energy: 0,
         experience: 0,
         storm: 0,
+        rad: 0,
+        ringLevel: 0,
+        speed: 0,
+        dungeonRoom: '',
         ascend: false,
         commanderDamage: {},
         tokens: createEmptyTokens(),
@@ -907,7 +1061,7 @@ export const CompanionPage: React.FC = () => {
       const total = prev.players.length;
       if (total === 0) return prev;
       const curPreset = FORMAT_PRESETS.find((f) => f.key === prev.presetKey) || FORMAT_PRESETS[0];
-      const aliveFlags = prev.players.map((p) => !isPlayerEliminated(p, curPreset.isCommander).eliminated);
+      const aliveFlags = prev.players.map((p) => !isPlayerEliminated(p, curPreset).eliminated);
       if (!aliveFlags.some(Boolean)) return prev;
 
       const startIdx = Math.min(total - 1, Math.max(0, prev.firstPlayerIdx ?? 0));
@@ -924,7 +1078,9 @@ export const CompanionPage: React.FC = () => {
         ...prev,
         activePlayerIdx: nextIdx,
         turnCount: crossedStart ? prev.turnCount + 1 : prev.turnCount,
-        // Reset storm count for new turn
+        // Reset global Storm count (CR 702.40a) and unspent mana pool between turns
+        stormCount: 0,
+        manaPool: createEmptyManaPool(),
         players: prev.players.map((p) => (p.storm > 0 ? { ...p, storm: 0 } : p)),
       };
     });
@@ -1007,7 +1163,7 @@ export const CompanionPage: React.FC = () => {
     deckId: p.deckId,
     deckName: p.deckName,
     life: p.life,
-    eliminated: isPlayerEliminated(p, preset.isCommander).eliminated,
+    eliminated: isPlayerEliminated(p, preset).eliminated,
   }));
 
   // Match History Analytics
@@ -1295,6 +1451,93 @@ export const CompanionPage: React.FC = () => {
                   </button>
                 )}
               </div>
+
+              {/* Global Storm Counter (CR 702.40a: resets on Pass Turn) */}
+              <div
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-xl border ${
+                  (state.stormCount || 0) > 0
+                    ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                    : 'bg-slate-900 border-slate-800 text-slate-300'
+                }`}
+                title="Contatore Storm globale del turno (si azzera passando turno — CR 702.40a)"
+              >
+                <Wind className="w-3.5 h-3.5 text-sky-300" />
+                <span className="hidden sm:inline text-slate-400">Storm</span>
+                <button
+                  type="button"
+                  aria-label="Riduci Storm globale"
+                  onClick={() =>
+                    setState((p) => ({ ...p, stormCount: Math.max(0, (p.stormCount || 0) - 1) }))
+                  }
+                  className="px-1 hover:text-white font-bold cursor-pointer"
+                >
+                  -
+                </button>
+                <strong className="font-mono text-white">{state.stormCount || 0}</strong>
+                <button
+                  type="button"
+                  aria-label="Aumenta Storm globale"
+                  onClick={() =>
+                    setState((p) => ({ ...p, stormCount: Math.min(999, (p.stormCount || 0) + 1) }))
+                  }
+                  className="px-1 hover:text-white font-bold cursor-pointer"
+                >
+                  +
+                </button>
+              </div>
+
+              {/* Day / Night Global Toggle */}
+              <button
+                type="button"
+                onClick={() =>
+                  setState((p) => ({
+                    ...p,
+                    dayNight: p.dayNight === null || p.dayNight === undefined ? 'day' : p.dayNight === 'day' ? 'night' : null,
+                  }))
+                }
+                title="Alterna stato Giorno / Notte (Daybound / Nightbound)"
+                className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                  state.dayNight === 'day'
+                    ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
+                    : state.dayNight === 'night'
+                    ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {state.dayNight === 'night' ? (
+                  <>
+                    <Moon className="w-3.5 h-3.5" /> Notte
+                  </>
+                ) : state.dayNight === 'day' ? (
+                  <>
+                    <Sun className="w-3.5 h-3.5" /> Giorno
+                  </>
+                ) : (
+                  <>
+                    <Sun className="w-3.5 h-3.5 opacity-60" /> G/N
+                  </>
+                )}
+              </button>
+
+              {/* Floating Mana Pool Toggle */}
+              {(() => {
+                const mp = state.manaPool || createEmptyManaPool();
+                const totalMana = mp.W + mp.U + mp.B + mp.R + mp.G + mp.C;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setManaBarOpen((o) => !o)}
+                    title="Mana Pool galleggiante (W/U/B/R/G/C — si svuota passando turno)"
+                    className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                      manaBarOpen || totalMana > 0
+                        ? 'bg-fuchsia-500/20 border-fuchsia-400/45 text-fuchsia-200'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Flame className="w-3.5 h-3.5" /> Mana{totalMana > 0 ? ` (${totalMana})` : ''}
+                  </button>
+                );
+              })()}
             </div>
 
             {/* Right: Tools, Quick Lookup, Rotation, Fullscreen, Save & Reset */}
@@ -1345,7 +1588,10 @@ export const CompanionPage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setSaveMatchOpen(true)}
+                onClick={() => {
+                  setSaveMatchDurationSec(timerSecondsRef.current);
+                  setSaveMatchOpen(true);
+                }}
                 className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Trophy className="w-3.5 h-3.5" /> Salva Partita
@@ -1374,10 +1620,69 @@ export const CompanionPage: React.FC = () => {
           </div>
           )}
 
+          {/* Expandable Global Floating Mana Pool Bar */}
+          {manaBarOpen && (() => {
+            const mp = state.manaPool || createEmptyManaPool();
+            const MANA_DEFS: Array<{ key: keyof CompanionManaPool; label: string; cls: string }> = [
+              { key: 'W', label: 'W', cls: 'border-amber-200/40 bg-amber-100/10 text-amber-100' },
+              { key: 'U', label: 'U', cls: 'border-sky-400/40 bg-sky-500/15 text-sky-200' },
+              { key: 'B', label: 'B', cls: 'border-purple-400/40 bg-purple-900/35 text-purple-200' },
+              { key: 'R', label: 'R', cls: 'border-rose-400/40 bg-rose-500/15 text-rose-200' },
+              { key: 'G', label: 'G', cls: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200' },
+              { key: 'C', label: 'C', cls: 'border-slate-500/40 bg-slate-700/30 text-slate-200' },
+            ];
+            return (
+              <div className="vault-panel rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-fuchsia-200 mr-1">Mana Pool:</span>
+                  {MANA_DEFS.map(({ key, label, cls }) => (
+                    <div key={key} className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${cls}`}>
+                      <span className="font-mono font-bold text-[11px]">{label}</span>
+                      <button
+                        type="button"
+                        aria-label={`Riduci mana ${label}`}
+                        onClick={() =>
+                          setState((prev) => {
+                            const cur = prev.manaPool || createEmptyManaPool();
+                            return { ...prev, manaPool: { ...cur, [key]: Math.max(0, cur[key] - 1) } };
+                          })
+                        }
+                        className="w-5 h-5 rounded bg-black/30 hover:bg-black/50 font-bold cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="w-5 text-center font-mono font-bold">{mp[key]}</span>
+                      <button
+                        type="button"
+                        aria-label={`Aumenta mana ${label}`}
+                        onClick={() =>
+                          setState((prev) => {
+                            const cur = prev.manaPool || createEmptyManaPool();
+                            return { ...prev, manaPool: { ...cur, [key]: Math.min(999, cur[key] + 1) } };
+                          })
+                        }
+                        className="w-5 h-5 rounded bg-black/30 hover:bg-black/50 font-bold cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setState((prev) => ({ ...prev, manaPool: createEmptyManaPool() }))}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                >
+                  Svuota Mana
+                </button>
+              </div>
+            );
+          })()}
+
           {/* Player Tabletop Grid */}
           <div className={`grid ${gridColsClass} gap-4 flex-1`}>
             {state.players.map((p, idx) => {
-              const elim = isPlayerEliminated(p, preset.isCommander);
+              const elim = isPlayerEliminated(p, preset);
               const isActiveTurn = idx === state.activePlayerIdx;
               const isMonarch = state.monarchId === p.id;
               const isInitiative = state.initiativeId === p.id;
@@ -1470,6 +1775,26 @@ export const CompanionPage: React.FC = () => {
                           {p.ascend && (
                             <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 border border-yellow-400/40 text-yellow-200 text-[9px] font-bold">
                               🏛️ Ascend
+                            </span>
+                          )}
+                          {(p.ringLevel || 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[9px] font-bold">
+                              💍 Anello {p.ringLevel}/4
+                            </span>
+                          )}
+                          {(p.rad || 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-lime-500/20 border border-lime-400/40 text-lime-200 text-[9px] font-bold">
+                              ☢️ {p.rad} Rad
+                            </span>
+                          )}
+                          {(p.speed || 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 border border-orange-400/40 text-orange-200 text-[9px] font-bold">
+                              🏁 Speed {p.speed === 4 ? 'MAX' : p.speed}
+                            </span>
+                          )}
+                          {p.dungeonRoom && (
+                            <span className="px-1.5 py-0.5 rounded bg-teal-500/20 border border-teal-400/40 text-teal-200 text-[9px] font-bold truncate max-w-[140px]" title={p.dungeonRoom}>
+                              🏰 {p.dungeonRoom.replace(/^[^:]+:\s*/, '')}
                             </span>
                           )}
                           {elim.eliminated && (
@@ -1718,34 +2043,68 @@ export const CompanionPage: React.FC = () => {
                   </div>
 
                   {/* Expandable Commander Damage Matrix */}
-                  {openCmdPanelId === p.id && (
+                  {preset.hasCommanderDamage && openCmdPanelId === p.id && (() => {
+                    const hasAnyExtended =
+                      showExtendedCmdSources ||
+                      (p.commanderDamage[p.id] || 0) > 0 ||
+                      (p.commanderDamage[`${p.id}_b`] || 0) > 0 ||
+                      opponents.some((o) => (p.commanderDamage[`${o.id}_b`] || 0) > 0);
+                    const cmdSources: Array<{ key: string; label: string; color: string }> = [
+                      ...opponents.map((opp) => ({ key: opp.id, label: opp.name, color: opp.color })),
+                      ...(hasAnyExtended
+                        ? [
+                            ...opponents.map((opp) => ({
+                              key: `${opp.id}_b`,
+                              label: `${opp.name} (Partner B)`,
+                              color: opp.color,
+                            })),
+                            { key: p.id, label: `${p.name} (Proprio Cmd)`, color: p.color },
+                          ]
+                        : []),
+                    ];
+                    return (
                     <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-indigo-500/35 space-y-2 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-indigo-200 text-[11px] flex items-center gap-1">
-                          <Swords className="w-3.5 h-3.5" /> Danni da Comandante subiti (letale: 21)
+                          <Swords className="w-3.5 h-3.5" /> Danni da Comandante subiti (letale: {preset.cmdDamageLethal})
                         </span>
-                        <label className="inline-flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={state.cmdDamageReducesLife}
-                            onChange={(e) =>
-                              setState((prev) => ({
-                                ...prev,
-                                cmdDamageReducesLife: e.target.checked,
-                              }))
-                            }
-                            className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
-                          />
-                          Scala vita
-                        </label>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowExtendedCmdSources((v) => !v)}
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+                              hasAnyExtended
+                                ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
+                                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                            }`}
+                            title="Mostra danni da Partner B e dal proprio Comandante (es. se rubato — CR 903.10a)"
+                          >
+                            {hasAnyExtended ? 'Nascondi Partner/Self' : '+ Partner / Self'}
+                          </button>
+                          <label className="inline-flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={state.cmdDamageReducesLife}
+                              onChange={(e) =>
+                                setState((prev) => ({
+                                  ...prev,
+                                  cmdDamageReducesLife: e.target.checked,
+                                }))
+                              }
+                              className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
+                            />
+                            Scala vita
+                          </label>
+                        </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 max-lg:md:grid-cols-1 gap-1.5">
-                        {opponents.map((opp) => {
-                          const dmg = p.commanderDamage[opp.id] || 0;
-                          const lethal = dmg >= 21;
+                        {cmdSources.map((src) => {
+                          const dmg = p.commanderDamage[src.key] || 0;
+                          const lethal = dmg >= preset.cmdDamageLethal;
+                          const warnThreshold = Math.max(10, preset.cmdDamageLethal - 6);
                           return (
                             <div
-                              key={opp.id}
+                              key={src.key}
                               className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
                                 lethal
                                   ? 'bg-rose-500/20 border-rose-500/50 text-rose-100'
@@ -1755,28 +2114,30 @@ export const CompanionPage: React.FC = () => {
                               <span className="truncate text-[11px] font-medium flex items-center gap-1.5">
                                 <span
                                   className="w-2 h-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: opp.color }}
+                                  style={{ backgroundColor: src.color }}
                                 />
-                                {opp.name}
+                                {src.label}
                               </span>
                               <div className="flex items-center gap-1 shrink-0">
                                 <button
                                   type="button"
-                                  onClick={() => adjustCommanderDamage(p.id, opp.id, -1)}
+                                  aria-label={`Riduci danni comandante da ${src.label}`}
+                                  onClick={() => adjustCommanderDamage(p.id, src.key, -1)}
                                   className="w-6 h-6 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
                                 >
                                   -
                                 </button>
                                 <span
                                   className={`w-8 text-center font-mono font-bold ${
-                                    lethal ? 'text-rose-300' : dmg >= 15 ? 'text-amber-300' : 'text-white'
+                                    lethal ? 'text-rose-300' : dmg >= warnThreshold ? 'text-amber-300' : 'text-white'
                                   }`}
                                 >
                                   {dmg}
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() => adjustCommanderDamage(p.id, opp.id, 1)}
+                                  aria-label={`Aumenta danni comandante da ${src.label}`}
+                                  onClick={() => adjustCommanderDamage(p.id, src.key, 1)}
                                   className="w-6 h-6 av-stepper-btn rounded bg-slate-800 hover:bg-rose-500/40 font-bold cursor-pointer"
                                 >
                                   +
@@ -1787,7 +2148,8 @@ export const CompanionPage: React.FC = () => {
                         })}
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Expandable Quick Tokens Strip */}
                   {openTokensId === p.id && (
@@ -1845,17 +2207,30 @@ export const CompanionPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Expandable Extra Counters (Energy, Experience, Storm, Monarch, Initiative, Ascend) */}
+                  {/* Expandable Extra Counters (Energy, Experience, Rad, Ring, Speed, Partner B Tax, Dungeon, Monarch, Initiative, Ascend) */}
                   {openExtrasId === p.id && (
                     <div className="relative z-10 mx-3 mb-2 p-2.5 rounded-xl bg-slate-950/95 border border-purple-500/35 space-y-2 text-xs">
-                      <div className="grid grid-cols-3 gap-1.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                         {(
                           [
-                            ['energy', '⚡ Energia', p.energy],
-                            ['experience', '✨ Esp.', p.experience],
-                            ['storm', '🌪️ Storm', p.storm],
+                            ['energy', '⚡ Energia', p.energy, 1, 999],
+                            ['experience', '✨ Esp.', p.experience, 1, 999],
+                            ['rad', '☢️ Rad', p.rad || 0, 1, 999],
+                            ['ringLevel', '💍 Anello', p.ringLevel || 0, 1, 4],
+                            ['speed', '🏁 Speed', p.speed || 0, 1, 4],
+                            ...(preset.isCommander
+                              ? ([
+                                  [
+                                    'commanderTaxB',
+                                    preset.key === 'oathbreaker' ? '📜 Tax Sig.' : '👑 Tax B',
+                                    p.commanderTaxB || 0,
+                                    2,
+                                    99,
+                                  ],
+                                ] as const)
+                              : []),
                           ] as const
-                        ).map(([field, label, val]) => (
+                        ).map(([field, label, val, step, maxVal]) => (
                           <div
                             key={field}
                             className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex flex-col items-center gap-1"
@@ -1864,23 +2239,27 @@ export const CompanionPage: React.FC = () => {
                             <div className="flex items-center gap-1">
                               <button
                                 type="button"
+                                aria-label={`Riduci ${label}`}
                                 onClick={() =>
                                   updatePlayer(p.id, (cur) => ({
                                     ...cur,
-                                    [field]: Math.max(0, cur[field] - 1),
+                                    [field]: Math.max(0, (Number(cur[field]) || 0) - step),
                                   }))
                                 }
                                 className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
                               >
                                 -
                               </button>
-                              <span className="w-5 text-center font-mono font-bold text-white">{val}</span>
+                              <span className="w-7 text-center font-mono font-bold text-white">
+                                {field === 'commanderTaxB' ? `+${val}` : field === 'speed' && val === 4 ? 'MAX' : val}
+                              </span>
                               <button
                                 type="button"
+                                aria-label={`Aumenta ${label}`}
                                 onClick={() =>
                                   updatePlayer(p.id, (cur) => ({
                                     ...cur,
-                                    [field]: cur[field] + 1,
+                                    [field]: Math.min(maxVal, (Number(cur[field]) || 0) + step),
                                   }))
                                 }
                                 className="w-5 h-5 av-stepper-btn rounded bg-slate-800 hover:bg-purple-600/40 font-bold cursor-pointer"
@@ -1890,6 +2269,28 @@ export const CompanionPage: React.FC = () => {
                             </div>
                           </div>
                         ))}
+                      </div>
+
+                      {/* Dungeon / Undercity Room Selector */}
+                      <div className="flex items-center gap-2">
+                        <label htmlFor={`dungeon-${p.id}`} className="text-[10px] text-slate-400 shrink-0">
+                          🏰 Dungeon:
+                        </label>
+                        <select
+                          id={`dungeon-${p.id}`}
+                          value={p.dungeonRoom || ''}
+                          onChange={(e) =>
+                            updatePlayer(p.id, (cur) => ({ ...cur, dungeonRoom: e.target.value }))
+                          }
+                          className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-200"
+                        >
+                          <option value="">— Nessuno —</option>
+                          {DUNGEON_TRACKS.filter(Boolean).map((room) => (
+                            <option key={room} value={room}>
+                              {room}
+                            </option>
+                          ))}
+                        </select>
                       </div>
 
                       <div className="flex flex-wrap gap-1.5">
@@ -1942,32 +2343,33 @@ export const CompanionPage: React.FC = () => {
 
                   {/* Bottom Quick Counter Bar */}
                   <div className="relative z-10 px-3 pb-3 pt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                    {/* Commander Damage Toggle */}
-                    {preset.isCommander && (
+                    {/* Commander Damage Toggle (only in formats with lethal Commander Damage: Commander 21, PDH 16) */}
+                    {preset.hasCommanderDamage && (
                       <button
                         type="button"
                         onClick={() => setOpenCmdPanelId((cur) => (cur === p.id ? null : p.id))}
                         className={`px-2 py-1 mobile-tablet:px-2.5 mobile-tablet:py-2 rounded-lg border font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
-                          openCmdPanelId === p.id || maxCmdTaken >= 21
+                          openCmdPanelId === p.id || maxCmdTaken >= preset.cmdDamageLethal
                             ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
                             : totalCmdTaken > 0
                             ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
                             : 'bg-black/40 border-slate-800 text-slate-300 hover:border-slate-600'
                         }`}
                       >
-                        <Swords className="w-3 h-3" /> Cmd {maxCmdTaken > 0 ? `${maxCmdTaken}/21` : '0'}
+                        <Swords className="w-3 h-3" /> Cmd {maxCmdTaken > 0 ? `${maxCmdTaken}/${preset.cmdDamageLethal}` : '0'}
                       </button>
                     )}
 
                     {/* Poison Inline Stepper */}
                     <div
                       className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
-                        p.poison >= 10
+                        p.poison >= preset.poisonLethal
                           ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
                           : p.poison > 0
                           ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                           : 'bg-black/40 border-slate-800 text-slate-300'
                       }`}
+                      title={`Segnalini Veleno (letale a ${preset.poisonLethal})`}
                     >
                       <Skull className="w-3 h-3" />
                       <button
@@ -1980,7 +2382,10 @@ export const CompanionPage: React.FC = () => {
                       >
                         -
                       </button>
-                      <span className="font-mono font-bold">{p.poison}</span>
+                      <span className="font-mono font-bold">
+                        {p.poison}
+                        {preset.poisonLethal !== 10 ? `/${preset.poisonLethal}` : ''}
+                      </span>
                       <button
                         type="button"
                         aria-label={`Aumenta veleno ${p.name}`}
@@ -1995,7 +2400,7 @@ export const CompanionPage: React.FC = () => {
                     {preset.isCommander && (
                       <div
                         className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border ${
-                          p.commanderTax > 0
+                          p.commanderTax > 0 || (p.commanderTaxB || 0) > 0
                             ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
                             : 'bg-black/40 border-slate-800 text-slate-300'
                         }`}
@@ -2015,7 +2420,10 @@ export const CompanionPage: React.FC = () => {
                         >
                           -
                         </button>
-                        <span className="font-mono font-bold">+{p.commanderTax}</span>
+                        <span className="font-mono font-bold">
+                          +{p.commanderTax}
+                          {(p.commanderTaxB || 0) > 0 ? `/+${p.commanderTaxB}` : ''}
+                        </span>
                         <button
                           type="button"
                           aria-label={`Aumenta tassa comandante ${p.name}`}
@@ -2045,7 +2453,7 @@ export const CompanionPage: React.FC = () => {
                       <Coins className="w-3 h-3" /> Pedine{totalTokens > 0 ? ` (${totalTokens})` : ''}
                     </button>
 
-                    {/* Extras Toggle (Energy, Exp, Storm, Monarch, Initiative, Ascend) */}
+                    {/* Extras Toggle (Energy, Exp, Rad, Ring, Speed, Partner Tax, Dungeon, Monarch, Initiative, Ascend) */}
                     <button
                       type="button"
                       onClick={() => setOpenExtrasId((cur) => (cur === p.id ? null : p.id))}
@@ -2053,7 +2461,10 @@ export const CompanionPage: React.FC = () => {
                         openExtrasId === p.id ||
                         p.energy > 0 ||
                         p.experience > 0 ||
-                        p.storm > 0 ||
+                        (p.rad || 0) > 0 ||
+                        (p.ringLevel || 0) > 0 ||
+                        (p.speed || 0) > 0 ||
+                        Boolean(p.dungeonRoom) ||
                         isMonarch ||
                         isInitiative ||
                         p.ascend
@@ -2069,13 +2480,19 @@ export const CompanionPage: React.FC = () => {
                           {p.experience}
                         </span>
                       )}
-                      {p.storm > 0 && (
+                      {(p.rad || 0) > 0 && (
                         <span className="inline-flex items-center gap-0.5 font-mono">
-                          <Wind className="w-2.5 h-2.5" />
-                          {p.storm}
+                          <Radiation className="w-2.5 h-2.5" />
+                          {p.rad}
                         </span>
                       )}
-                      {p.energy === 0 && p.experience === 0 && p.storm === 0 && <span>Stati</span>}
+                      {(p.speed || 0) > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono">
+                          <Gauge className="w-2.5 h-2.5" />
+                          {p.speed}
+                        </span>
+                      )}
+                      {p.energy === 0 && p.experience === 0 && (p.rad || 0) === 0 && (p.speed || 0) === 0 && <span>Stati</span>}
                     </button>
                   </div>
                 </div>
@@ -2174,6 +2591,7 @@ export const CompanionPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setSectionTab('table');
+                  setSaveMatchDurationSec(timerSecondsRef.current);
                   setSaveMatchOpen(true);
                 }}
                 className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
@@ -2280,7 +2698,7 @@ export const CompanionPage: React.FC = () => {
           formatLabel={preset.label}
           players={simplePlayers}
           turns={state.turnCount}
-          durationSeconds={timerSecondsRef.current}
+          durationSeconds={saveMatchDurationSec}
           onClose={() => setSaveMatchOpen(false)}
           onSave={recordMatchHistory}
         />

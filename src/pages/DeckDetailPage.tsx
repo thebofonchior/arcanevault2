@@ -58,11 +58,14 @@ import {
   type StrategicRole,
 } from '../lib/mtgUtils';
 import {
+  FORMAT_RULES,
+  LEGALITY_EPOCH,
   computeDeckPlayabilityReport,
   evaluateCommanderBracket,
   fetchOfficialGameChangers,
   getCardLegalityIssues,
   getDeckColorIdentity,
+  isCommanderLikeFormat,
   validateDeckRules,
 } from '../lib/analytics';
 import {
@@ -196,6 +199,7 @@ const DeckStickyCardPreview: React.FC<{
             key={`${previewTarget.id}-${flipped ? 'b' : 'f'}`}
             src={flipped && safePreviewBack ? safePreviewBack : getCardImageUrl(previewTarget)}
             alt={previewTarget.name}
+            decoding="async"
             onError={(e) => handleCardImgError(e, previewTarget.name, previewTarget.scryfallId)}
             className="w-full max-w-[240px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
           />
@@ -268,8 +272,27 @@ type SortCriterion = 'cmc_asc' | 'cmc_desc' | 'name_asc' | 'price_desc' | 'price
 
 const RARITY_RANK: Record<string, number> = { mythic: 4, rare: 3, uncommon: 2, common: 1 };
 const FORMATS: DeckFormat[] = [
-  'Commander', 'Standard', 'Modern', 'Pioneer', 'Pauper', 'Legacy', 'Vintage', 'Brawl', 'Oathbreaker', 'Casual',
+  'Commander',
+  'Historic Brawl',
+  'Duel Commander',
+  'Pauper Commander',
+  'Standard',
+  'Modern',
+  'Pioneer',
+  'Pauper',
+  'Legacy',
+  'Vintage',
+  'Premodern',
+  'Brawl',
+  'Oathbreaker',
+  'Casual',
 ];
+const FORMATS_WITH_PARTNER_SLOT = new Set<DeckFormat>([
+  'Commander',
+  'Duel Commander',
+  'Pauper Commander',
+  'Oathbreaker',
+]);
 
 export const DeckDetailPage: React.FC = () => {
   const { deckId } = useParams<{ deckId: string }>();
@@ -434,14 +457,20 @@ export const DeckDetailPage: React.FC = () => {
   // Keep addDestZone valid when deck format changes
   useEffect(() => {
     if (!deck) return;
-    const fmtSupportsCmd =
-      deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
-    if (addDestZone === 'partner' && deck.format !== 'Commander') {
+    const fmtSupportsCmd = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
+    if (addDestZone === 'partner' && !FORMATS_WITH_PARTNER_SLOT.has(deck.format)) {
       setAddDestZone('mainboard');
     } else if (addDestZone === 'commander' && !fmtSupportsCmd) {
       setAddDestZone('mainboard');
     }
   }, [deck?.format, addDestZone]);
+
+  // Clear compact-only commander preview overlay when resizing back to desktop
+  useEffect(() => {
+    if (!isCompactViewport && commanderPreview) {
+      setCommanderPreview(null);
+    }
+  }, [isCompactViewport, commanderPreview]);
 
   // Escape handler for inline modals
   useEffect(() => {
@@ -952,8 +981,8 @@ export const DeckDetailPage: React.FC = () => {
     (filterRole !== 'ALL' ? 1 : 0) +
     (filterOwned !== 'all' ? 1 : 0);
 
-  const supportsCommander =
-    deck.format === 'Commander' || deck.format === 'Brawl' || deck.format === 'Oathbreaker';
+  const supportsCommander = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
+  const supportsPartnerSlot = FORMATS_WITH_PARTNER_SLOT.has(deck.format);
 
   const updateZoneCards = async (updater: (cards: DeckCard[]) => DeckCard[]): Promise<boolean> => {
     if (deckBusy) return false;
@@ -986,8 +1015,8 @@ export const DeckDetailPage: React.FC = () => {
     try {
       const latest = useVaultStore.getState().decks.find((d) => d.id === deck.id);
       if (!latest) return;
-      const latestSupportsCmd =
-        latest.format === 'Commander' || latest.format === 'Brawl' || latest.format === 'Oathbreaker';
+      const latestSupportsCmd = Boolean(FORMAT_RULES[latest.format]?.requiresCommander);
+      const latestSupportsPartner = FORMATS_WITH_PARTNER_SLOT.has(latest.format);
       const stripNameFromMain = (cards: DeckCard[], cardName: string) => {
         const targetNorm = normalizeCardName(cardName);
         const targetFront = targetNorm.includes('//') ? targetNorm.split('//')[0].trim() : targetNorm;
@@ -1023,7 +1052,7 @@ export const DeckDetailPage: React.FC = () => {
           coverImage: cmd.image || latest.coverImage,
         });
         addToast(`"${dc.name}" impostato come Comandante!`, 'success');
-      } else if (addDestZone === 'partner' && latest.format === 'Commander') {
+      } else if (addDestZone === 'partner' && latestSupportsPartner) {
         if (latest.commander && normalizeCardName(latest.commander.name) === normalizeCardName(dc.name)) {
           addToast(`"${dc.name}" è già impostato come Comandante principale.`, 'warning');
           return;
@@ -1039,7 +1068,12 @@ export const DeckDetailPage: React.FC = () => {
           ]);
         }
         await saveDeck({ ...latest, partnerCommander: pCmd, mainboard: nextMain });
-        addToast(`"${dc.name}" impostato come Partner!`, 'success');
+        addToast(
+          latest.format === 'Oathbreaker'
+            ? `"${dc.name}" impostata come Signature Spell!`
+            : `"${dc.name}" impostato come Partner!`,
+          'success'
+        );
       } else {
         const zone: DeckZone =
           addDestZone === 'sideboard' || addDestZone === 'maybeboard' ? addDestZone : 'mainboard';
@@ -1088,6 +1122,8 @@ export const DeckDetailPage: React.FC = () => {
           colors: base.colors,
           colorIdentity: base.colorIdentity,
           oracleText: base.oracleText || c.oracleText,
+          power: base.power ?? c.power,
+          toughness: base.toughness ?? c.toughness,
           image: c.image || base.image,
           imageBack: c.imageBack || base.imageBack,
           legalities: base.legalities,
@@ -1108,6 +1144,7 @@ export const DeckDetailPage: React.FC = () => {
         mainboard: latestDeck.mainboard.map(hydrate),
         sideboard: latestDeck.sideboard.map(hydrate),
         maybeboard: latestDeck.maybeboard.map(hydrate),
+        legalityEpoch: LEGALITY_EPOCH,
       });
       addToast('Legalità, costi mana e identità colore aggiornati da Scryfall!', 'success');
     } catch (err) {
@@ -1291,10 +1328,7 @@ export const DeckDetailPage: React.FC = () => {
       const lookup = await resolveScryfallEntriesBatch(parsed.entries);
       const latestDeck = useVaultStore.getState().decks.find((d) => d.id === targetDeckId);
       if (!latestDeck) return;
-      const latestSupportsCmd =
-        latestDeck.format === 'Commander' ||
-        latestDeck.format === 'Brawl' ||
-        latestDeck.format === 'Oathbreaker';
+      const latestSupportsCmd = isCommanderLikeFormat(latestDeck.format);
       let nextCmd = importReplace ? null : latestDeck.commander;
       let nextPartner = importReplace ? null : latestDeck.partnerCommander;
       const nextMain = importReplace ? [] : [...latestDeck.mainboard];
@@ -1363,7 +1397,7 @@ export const DeckDetailPage: React.FC = () => {
               // Avoid promoting an existing commander into partner
             } else if (!nextCmd) {
               nextCmd = { ...item, qty: 1, isCommander: true };
-            } else if (latestDeck.format === 'Commander' && !nextPartner) {
+            } else if (FORMATS_WITH_PARTNER_SLOT.has(latestDeck.format) && !nextPartner) {
               nextPartner = { ...item, qty: 1, isCommander: true };
             } else {
               pushOrMerge(nextMain, item);
@@ -1406,7 +1440,12 @@ export const DeckDetailPage: React.FC = () => {
 
   const handleDownloadProxyHtml = () => {
     const escHtml = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const pages: string[] = [];
     for (let i = 0; i < proxyCards.length; i += 9) {
       const slice = proxyCards.slice(i, i + 9);
@@ -1433,7 +1472,11 @@ export const DeckDetailPage: React.FC = () => {
     setSettingsOpen(true);
   };
 
-  const shareUrl = deck.shareId ? `${window.location.origin}/share/${deck.shareId}` : '';
+  const shareUrl = deck.shareId ? `${window.location.origin}/share/${encodeURIComponent(deck.shareId)}` : '';
+  const needsLegalityEpochRefresh =
+    Boolean(FORMAT_RULES[deck.format]?.scryfallKey) &&
+    totalMain > 0 &&
+    deck.legalityEpoch !== LEGALITY_EPOCH;
 
   return (
     <div className="space-y-5">
@@ -1722,6 +1765,21 @@ export const DeckDetailPage: React.FC = () => {
                 • {w}
               </div>
             ))}
+            {needsLegalityEpochRefresh && (
+              <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px] text-sky-200">
+                <span>
+                  ℹ️ Banlist &amp; Commander Brackets aggiornati al <strong>{LEGALITY_EPOCH}</strong>: aggiorna le legalità del mazzo da Scryfall.
+                </span>
+                <button
+                  type="button"
+                  disabled={verifyingLegality}
+                  onClick={handleVerifyLegalityHydrate}
+                  className="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-sky-100 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {verifyingLegality ? 'Aggiornamento...' : 'Aggiorna Legalità'}
+                </button>
+              </div>
+            )}
           </div>
           {deck.isPublic && shareUrl && (
             <div className="flex flex-wrap items-center gap-2 text-[11px] min-w-0 max-w-full">
@@ -1819,7 +1877,11 @@ export const DeckDetailPage: React.FC = () => {
                   <option value="sideboard">→ Sideboard</option>
                   <option value="maybeboard">→ Maybeboard</option>
                   {supportsCommander && <option value="commander">→ 👑 Comandante</option>}
-                  {deck.format === 'Commander' && <option value="partner">→ 🤝 Partner</option>}
+                  {supportsPartnerSlot && (
+                    <option value="partner">
+                      {deck.format === 'Oathbreaker' ? '→ ✨ Signature Spell' : '→ 🤝 Partner'}
+                    </option>
+                  )}
                 </select>
 
                 <div className="relative flex-1 min-w-[200px] phone:min-w-0 phone:w-full">
@@ -2500,6 +2562,8 @@ export const DeckDetailPage: React.FC = () => {
                         <img
                           src={getCardImageUrl(card!)}
                           alt={card!.name}
+                          loading="lazy"
+                          decoding="async"
                           onError={(e) => handleCardImgError(e, card!.name, card!.scryfallId)}
                           className="w-12 h-17 rounded-lg object-cover shadow shrink-0"
                         />
@@ -2578,6 +2642,7 @@ export const DeckDetailPage: React.FC = () => {
                                   alt={c.name}
                                   onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                                   loading="lazy"
+                                  decoding="async"
                                   className="w-full aspect-[5/7] object-cover"
                                 />
                                 <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/85 text-[10px] font-bold text-white">
@@ -2615,6 +2680,7 @@ export const DeckDetailPage: React.FC = () => {
                                 alt={c.name}
                                 onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                                 loading="lazy"
+                                decoding="async"
                                 className="w-full aspect-[5/7] object-cover"
                               />
                               <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white">
@@ -3086,7 +3152,7 @@ export const DeckDetailPage: React.FC = () => {
       {/* ================= TAB 3: GIOCABILITÀ & POWER (EDHPowerLevel) ================= */}
       {tab === 'playability' && (
         <Suspense fallback={<TabChunkFallback />}>
-          <DeckPlayabilityTab deck={deck} />
+          <DeckPlayabilityTab deck={deck} precomputedReport={report} />
         </Suspense>
       )}
 
@@ -3192,9 +3258,8 @@ export const DeckDetailPage: React.FC = () => {
               setSavingSettings(true);
               try {
                 const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
-                const nextSupportsCmd =
-                  sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker';
-                const nextSupportsPartner = sFormat === 'Commander';
+                const nextSupportsCmd = isCommanderLikeFormat(sFormat);
+                const nextSupportsPartner = FORMATS_WITH_PARTNER_SLOT.has(sFormat);
                 const nextCommander = nextSupportsCmd ? liveDeck.commander : null;
                 const nextPartner = nextSupportsPartner ? liveDeck.partnerCommander : null;
 
@@ -3311,8 +3376,8 @@ export const DeckDetailPage: React.FC = () => {
                 Identità Colore
                 {(() => {
                   const willKeepCommander =
-                    (sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker') &&
-                    Boolean(deck.commander || (sFormat === 'Commander' && deck.partnerCommander));
+                    isCommanderLikeFormat(sFormat) &&
+                    Boolean(deck.commander || (FORMATS_WITH_PARTNER_SLOT.has(sFormat) && deck.partnerCommander));
                   return willKeepCommander ? (
                     <span className="text-[10px] text-amber-300 ml-1.5">
                       (determinata automaticamente dal Comandante)
@@ -3324,8 +3389,8 @@ export const DeckDetailPage: React.FC = () => {
                 {(['W', 'U', 'B', 'R', 'G'] as const).map((col) => {
                   const on = sCi.includes(col);
                   const willKeepCommander =
-                    (sFormat === 'Commander' || sFormat === 'Brawl' || sFormat === 'Oathbreaker') &&
-                    Boolean(deck.commander || (sFormat === 'Commander' && deck.partnerCommander));
+                    isCommanderLikeFormat(sFormat) &&
+                    Boolean(deck.commander || (FORMATS_WITH_PARTNER_SLOT.has(sFormat) && deck.partnerCommander));
                   return (
                     <button
                       key={col}
@@ -3694,8 +3759,10 @@ export const DeckDetailPage: React.FC = () => {
                 </button>
               </div>
               <img
+                key={`${commanderPreview.id}-${commanderPreviewFlipped && backUrl ? 'b' : 'f'}`}
                 src={commanderPreviewFlipped && backUrl ? backUrl : getCardImageUrl(commanderPreview)}
                 alt={commanderPreview.name}
+                decoding="async"
                 onError={(e) => handleCardImgError(e, commanderPreview.name, commanderPreview.scryfallId)}
                 className="w-full max-w-[260px] mx-auto aspect-[5/7] object-cover rounded-xl shadow-2xl"
               />
