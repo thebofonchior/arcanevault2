@@ -14,6 +14,8 @@ export interface DeckAssemblyMoveItem {
   condition: CardRecord['condition'];
   moveQty: number;
   sourceOriginalQty: number;
+  /** Remaining copies left on the source record immediately after this move */
+  remainingAfterMove: number;
   /** True when only part of a stacked CardRecord is taken (requires splitting into 2 rows) */
   isSplit: boolean;
   /** True when the copy matched exact scryfallId or set+collectorNumber */
@@ -28,6 +30,16 @@ export interface DeckAssemblyMissingItem {
   missingQty: number;
 }
 
+/**
+ * Atomic mutation unit: every card ID inside a connected component (split source + target copy,
+ * or merged target + absorbed source deletion) MUST commit inside the same Firestore WriteBatch
+ * so partial network failure can never duplicate or lose copies.
+ */
+export interface AtomicCardOpGroup {
+  upserts: CardRecord[];
+  deleteIds: string[];
+}
+
 export interface DeckAssemblyPlan {
   requestedTotalCopies: number;
   alreadyInTargetCopies: number;
@@ -35,8 +47,21 @@ export interface DeckAssemblyPlan {
   missingTotalCopies: number;
   moves: DeckAssemblyMoveItem[];
   missing: DeckAssemblyMissingItem[];
-  /** Records to upsert (modified source records + moved whole records + newly split records) */
+  /** Final records to upsert (modified source records + moved whole records + merged/split target records) */
   cardsToUpsert: CardRecord[];
+  /** Source record IDs absorbed into an identical existing stack in targetAlbumId */
+  cardIdsToDelete: string[];
+  /** Connected atomic groups safe to pass directly to `commitAtomicVaultOps` */
+  atomicGroups: AtomicCardOpGroup[];
+}
+
+export interface DisassembleMergePlan {
+  movedCopies: number;
+  movedRecords: number;
+  mergedStacksCount: number;
+  cardsToUpsert: CardRecord[];
+  cardIdsToDelete: string[];
+  atomicGroups: AtomicCardOpGroup[];
 }
 
 export interface PlanDeckAssemblyOptions {
@@ -143,8 +168,67 @@ function sameStackKey(c: CardRecord, albumId: string): string {
 }
 
 /**
- * Computes an exact, deterministic plan to assemble a deck from the user's collection into `targetAlbumId`,
- * splitting stacked CardRecords when only partial copies are needed and reporting any missing copies.
+ * Partitions coupled card mutations into connected atomic components via union-find so every
+ * split pair (decremented source + split copy) and merge pair (incremented target + deleted source)
+ * commits in the same Firestore WriteBatch.
+ */
+function buildConnectedAtomicGroups(
+  mutatedById: Map<string, CardRecord>,
+  deletedIds: Set<string>,
+  edges: Array<[string, string]>
+): AtomicCardOpGroup[] {
+  const parent = new Map<string, string>();
+  const ensure = (id: string) => {
+    if (!parent.has(id)) parent.set(id, id);
+  };
+  const find = (id: string): string => {
+    let root = id;
+    while (parent.get(root) !== root) root = parent.get(root)!;
+    let cur = id;
+    while (parent.get(cur) !== root) {
+      const next = parent.get(cur)!;
+      parent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const union = (a: string, b: string) => {
+    ensure(a);
+    ensure(b);
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+
+  for (const id of mutatedById.keys()) ensure(id);
+  for (const id of deletedIds) ensure(id);
+  for (const [a, b] of edges) union(a, b);
+
+  const buckets = new Map<string, AtomicCardOpGroup>();
+  for (const id of parent.keys()) {
+    const r = find(id);
+    let grp = buckets.get(r);
+    if (!grp) {
+      grp = { upserts: [], deleteIds: [] };
+      buckets.set(r, grp);
+    }
+    if (deletedIds.has(id)) {
+      grp.deleteIds.push(id);
+    } else {
+      const rec = mutatedById.get(id);
+      if (rec) grp.upserts.push(rec);
+    }
+  }
+  return Array.from(buckets.values()).filter((g) => g.upserts.length > 0 || g.deleteIds.length > 0);
+}
+
+/**
+ * Computes an exact, deterministic, atomic plan to assemble a deck from the user's collection into `targetAlbumId`:
+ * - consumes copies already in `targetAlbumId` first;
+ * - moves copies from loose binders before other deck albums;
+ * - splits stacked CardRecords cleanly when only partial copies are needed;
+ * - merges into identical target stacks (avoiding duplicate rows);
+ * - returns connected `atomicGroups` for `commitAtomicVaultOps`.
  */
 export function planDeckAssemblyFromCollection(
   options: PlanDeckAssemblyOptions
@@ -161,16 +245,13 @@ export function planDeckAssemblyFromCollection(
   const resolvedTargetId = targetAlbumId || '__NEW_DECK_ALBUM__';
   const requested = buildRequestedDeckEntries(deck, includeSideboard);
 
-  // Track remaining available qty per collection card record
   const remainingById = new Map<string, number>();
-  const cardById = new Map<string, CardRecord>();
   const candidatesByNameKey = new Map<string, CardRecord[]>();
 
   for (const c of collection) {
     const q = Math.max(0, Math.round(Number(c.qty) || 0));
     if (q <= 0) continue;
     remainingById.set(c.id, q);
-    cardById.set(c.id, c);
     for (const k of getCardNameKeys(c.name)) {
       const list = candidatesByNameKey.get(k);
       if (list) list.push(c);
@@ -178,12 +259,15 @@ export function planDeckAssemblyFromCollection(
     }
   }
 
-  // Track existing stacks already in target album so split copies merge neatly when identical
+  // Track existing stacks in target album so both whole-record moves and split copies merge cleanly
   const targetStackByKey = new Map<string, CardRecord>();
   if (targetAlbumId) {
     for (const c of collection) {
       if (c.albumId === targetAlbumId) {
-        targetStackByKey.set(sameStackKey(c, targetAlbumId), { ...c });
+        const sk = sameStackKey(c, targetAlbumId);
+        if (!targetStackByKey.has(sk)) {
+          targetStackByKey.set(sk, { ...c });
+        }
       }
     }
   }
@@ -195,26 +279,26 @@ export function planDeckAssemblyFromCollection(
   const moves: DeckAssemblyMoveItem[] = [];
   const missing: DeckAssemblyMissingItem[] = [];
 
-  // Map of cardId -> mutated CardRecord to upsert
   const mutatedById = new Map<string, CardRecord>();
+  const deletedIds = new Set<string>();
+  const atomicEdges: Array<[string, string]> = [];
   const now = Date.now();
 
   for (const { card: wanted, qty: neededQty } of requested) {
     requestedTotalCopies += neededQty;
     let remainingNeeded = neededQty;
 
-    // Gather unique candidate cards matching full name or front-face
     const candidateMap = new Map<string, CardRecord>();
     for (const k of getCardNameKeys(wanted.name)) {
       for (const c of candidatesByNameKey.get(k) || []) {
-        if ((remainingById.get(c.id) || 0) > 0) {
+        if ((remainingById.get(c.id) || 0) > 0 && !deletedIds.has(c.id)) {
           candidateMap.set(c.id, c);
         }
       }
     }
     const candidates = Array.from(candidateMap.values());
 
-    // 1. First consume copies already sitting inside targetAlbumId (no move required!)
+    // 1. First consume copies already sitting inside targetAlbumId (no move required)
     if (targetAlbumId && remainingNeeded > 0) {
       const inTarget = candidates
         .filter((c) => c.albumId === targetAlbumId)
@@ -237,22 +321,25 @@ export function planDeckAssemblyFromCollection(
     // 2. Then move copies from other albums in priority order
     if (remainingNeeded > 0) {
       const movable = candidates
-        .filter((c) => c.albumId !== targetAlbumId && (remainingById.get(c.id) || 0) > 0)
+        .filter((c) => c.albumId !== targetAlbumId && (remainingById.get(c.id) || 0) > 0 && !deletedIds.has(c.id))
         .map((c) => ({ card: c, meta: printingMatchScore(c, wanted, otherDeckAlbumIds) }))
         .sort((a, b) => b.meta.score - a.meta.score || (a.card.addedAt || 0) - (b.card.addedAt || 0));
 
       for (const { card: owned, meta } of movable) {
         if (remainingNeeded <= 0) break;
         const avail = remainingById.get(owned.id) || 0;
-        if (avail <= 0) continue;
+        if (avail <= 0 || deletedIds.has(owned.id)) continue;
         const take = Math.min(avail, remainingNeeded);
-        remainingById.set(owned.id, avail - take);
+        const remainingAfter = avail - take;
+        remainingById.set(owned.id, remainingAfter);
         remainingNeeded -= take;
         moveTotalCopies += take;
 
         const originalRecord = mutatedById.get(owned.id) || owned;
         const currentQtyOnRecord = originalRecord.qty || 1;
         const isWholeRecordMove = take >= currentQtyOnRecord && originalRecord.albumId !== resolvedTargetId;
+        const sk = sameStackKey(owned, resolvedTargetId);
+        const existingTargetStack = targetStackByKey.get(sk);
 
         moves.push({
           sourceCardId: owned.id,
@@ -265,25 +352,38 @@ export function planDeckAssemblyFromCollection(
           condition: owned.condition,
           moveQty: take,
           sourceOriginalQty: owned.qty || 1,
-          isSplit: !isWholeRecordMove,
+          remainingAfterMove: remainingAfter,
+          isSplit: remainingAfter > 0 || (owned.qty || 1) > take,
           exactPrinting: meta.exactPrinting,
           fromOtherDeckAlbum: meta.fromOtherDeckAlbum,
         });
 
         if (isWholeRecordMove) {
-          // Move the entire record to target album cleanly (preserving card ID & history)
-          const movedRecord: CardRecord = {
-            ...originalRecord,
-            albumId: resolvedTargetId,
-            updatedAt: now,
-          };
-          mutatedById.set(movedRecord.id, movedRecord);
-          const sk = sameStackKey(movedRecord, resolvedTargetId);
-          if (!targetStackByKey.has(sk)) {
+          if (existingTargetStack && existingTargetStack.id !== owned.id) {
+            // Merge whole moved row into the identical stack already in target album & delete absorbed source row atomically
+            const latestTarget = mutatedById.get(existingTargetStack.id) || existingTargetStack;
+            const mergedTarget: CardRecord = {
+              ...latestTarget,
+              qty: Math.min(9999, (latestTarget.qty || 1) + take),
+              updatedAt: now,
+            };
+            mutatedById.delete(owned.id);
+            deletedIds.add(owned.id);
+            mutatedById.set(mergedTarget.id, mergedTarget);
+            targetStackByKey.set(sk, mergedTarget);
+            atomicEdges.push([owned.id, mergedTarget.id]);
+          } else {
+            // Move the entire record to target album cleanly (preserving card ID & history)
+            const movedRecord: CardRecord = {
+              ...originalRecord,
+              albumId: resolvedTargetId,
+              updatedAt: now,
+            };
+            mutatedById.set(movedRecord.id, movedRecord);
             targetStackByKey.set(sk, movedRecord);
           }
         } else {
-          // Split stack: decrement source record and add/merge `take` copies in target album
+          // Split stack: decrement source record and add/merge `take` copies in target album atomically
           const decrementedSource: CardRecord = {
             ...originalRecord,
             qty: Math.max(1, currentQtyOnRecord - take),
@@ -291,8 +391,6 @@ export function planDeckAssemblyFromCollection(
           };
           mutatedById.set(decrementedSource.id, decrementedSource);
 
-          const sk = sameStackKey(owned, resolvedTargetId);
-          const existingTargetStack = targetStackByKey.get(sk);
           if (existingTargetStack) {
             const latestTarget = mutatedById.get(existingTargetStack.id) || existingTargetStack;
             const mergedTarget: CardRecord = {
@@ -302,6 +400,7 @@ export function planDeckAssemblyFromCollection(
             };
             mutatedById.set(mergedTarget.id, mergedTarget);
             targetStackByKey.set(sk, mergedTarget);
+            atomicEdges.push([decrementedSource.id, mergedTarget.id]);
           } else {
             const splitCopy: CardRecord = {
               ...owned,
@@ -313,6 +412,7 @@ export function planDeckAssemblyFromCollection(
             };
             mutatedById.set(splitCopy.id, splitCopy);
             targetStackByKey.set(sk, splitCopy);
+            atomicEdges.push([decrementedSource.id, splitCopy.id]);
           }
         }
       }
@@ -328,6 +428,8 @@ export function planDeckAssemblyFromCollection(
     }
   }
 
+  const atomicGroups = buildConnectedAtomicGroups(mutatedById, deletedIds, atomicEdges);
+
   return {
     requestedTotalCopies,
     alreadyInTargetCopies,
@@ -336,6 +438,8 @@ export function planDeckAssemblyFromCollection(
     moves,
     missing,
     cardsToUpsert: Array.from(mutatedById.values()),
+    cardIdsToDelete: Array.from(deletedIds),
+    atomicGroups,
   };
 }
 
@@ -352,8 +456,86 @@ export function bindAssemblyPlanTargetAlbum(
 }
 
 /**
- * Builds WishlistRecord entries for missing deck cards, skipping cards already present in the target wishlist
- * with sufficient quantity (only adding the delta if partially present).
+ * Rebinds placeholder target album ID inside connected atomic op groups.
+ */
+export function bindAtomicGroupsTargetAlbum(
+  groups: AtomicCardOpGroup[],
+  finalTargetAlbumId: string
+): AtomicCardOpGroup[] {
+  return groups.map((g) => ({
+    upserts: bindAssemblyPlanTargetAlbum(g.upserts, finalTargetAlbumId),
+    deleteIds: g.deleteIds.slice(),
+  }));
+}
+
+/**
+ * Plans an atomic disassemble transfer from `sourceCards` into `destinationAlbumId`,
+ * automatically merging identical stacks already present in `destinationCards` (or among `sourceCards`)
+ * so assemble/disassemble roundtrips never fragment or duplicate collection rows.
+ */
+export function planDisassembleMerge(
+  sourceCards: CardRecord[],
+  destinationCards: CardRecord[],
+  destinationAlbumId: string
+): DisassembleMergePlan {
+  const now = Date.now();
+  const destStackByKey = new Map<string, CardRecord>();
+  for (const c of destinationCards) {
+    if (c.albumId !== destinationAlbumId) continue;
+    const sk = sameStackKey(c, destinationAlbumId);
+    if (!destStackByKey.has(sk)) {
+      destStackByKey.set(sk, { ...c });
+    }
+  }
+
+  const mutatedById = new Map<string, CardRecord>();
+  const deletedIds = new Set<string>();
+  const edges: Array<[string, string]> = [];
+  let movedCopies = 0;
+  let mergedStacksCount = 0;
+
+  for (const src of sourceCards) {
+    const qty = Math.max(1, Math.round(Number(src.qty) || 1));
+    movedCopies += qty;
+    const sk = sameStackKey(src, destinationAlbumId);
+    const existingDest = destStackByKey.get(sk);
+    if (existingDest && existingDest.id !== src.id) {
+      const latestDest = mutatedById.get(existingDest.id) || existingDest;
+      const merged: CardRecord = {
+        ...latestDest,
+        qty: Math.min(9999, (latestDest.qty || 1) + qty),
+        updatedAt: now,
+      };
+      mutatedById.set(merged.id, merged);
+      destStackByKey.set(sk, merged);
+      deletedIds.add(src.id);
+      edges.push([src.id, merged.id]);
+      mergedStacksCount += 1;
+    } else {
+      const moved: CardRecord = {
+        ...src,
+        albumId: destinationAlbumId,
+        updatedAt: now,
+      };
+      mutatedById.set(moved.id, moved);
+      destStackByKey.set(sk, moved);
+    }
+  }
+
+  const atomicGroups = buildConnectedAtomicGroups(mutatedById, deletedIds, edges);
+  return {
+    movedCopies,
+    movedRecords: sourceCards.length,
+    mergedStacksCount,
+    cardsToUpsert: Array.from(mutatedById.values()),
+    cardIdsToDelete: Array.from(deletedIds),
+    atomicGroups,
+  };
+}
+
+/**
+ * Builds WishlistRecord entries for missing deck cards, consuming existing wishlist quantities
+ * as a decremental credit pool (supporting both multi-printing missing entries and DFC front-face matches).
  */
 export function buildMissingWishlistRecords(
   missing: DeckAssemblyMissingItem[],
@@ -361,13 +543,20 @@ export function buildMissingWishlistRecords(
   existingWishlist: WishlistRecord[],
   idFactory: () => string = () => generateId('wish')
 ): { records: WishlistRecord[]; skippedAlreadyInWishlist: number } {
-  const existingQtyByKey = new Map<string, number>();
+  // Build consumable pool keyed by canonical front-face / normalized name so DFCs & multi-printings align accurately
+  const canonicalKey = (name: string): string => {
+    const keys = getCardNameKeys(name);
+    // Front face (last key when split/DFC) unifies "Valki" with "Valki // Tibalt"
+    return keys.length > 1 ? keys[keys.length - 1] : keys[0] || '';
+  };
+
+  const remainingCreditByCanon = new Map<string, number>();
   for (const w of existingWishlist) {
     if ((w.wishlistId || 'wish_main') !== targetWishlistId) continue;
+    const ck = canonicalKey(w.name);
+    if (!ck) continue;
     const q = Math.max(0, Math.round(Number(w.qty) || 1));
-    for (const k of getCardNameKeys(w.name)) {
-      existingQtyByKey.set(k, (existingQtyByKey.get(k) || 0) + q);
-    }
+    remainingCreditByCanon.set(ck, (remainingCreditByCanon.get(ck) || 0) + q);
   }
 
   const now = Date.now();
@@ -375,14 +564,17 @@ export function buildMissingWishlistRecords(
   let skippedAlreadyInWishlist = 0;
 
   for (const m of missing) {
-    const norm = normalizeCardName(m.card.name);
-    const alreadyInWl = existingQtyByKey.get(norm) || 0;
-    const qtyToAdd = Math.max(0, m.missingQty - alreadyInWl);
+    const ck = canonicalKey(m.card.name);
+    const credit = ck ? remainingCreditByCanon.get(ck) || 0 : 0;
+    const consumed = Math.min(credit, m.missingQty);
+    if (ck && consumed > 0) {
+      remainingCreditByCanon.set(ck, credit - consumed);
+    }
+    const qtyToAdd = Math.max(0, m.missingQty - consumed);
     if (qtyToAdd <= 0) {
       skippedAlreadyInWishlist += 1;
       continue;
     }
-    existingQtyByKey.set(norm, alreadyInWl + qtyToAdd);
     records.push({
       id: idFactory(),
       scryfallId: m.card.scryfallId,

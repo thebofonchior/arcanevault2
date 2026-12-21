@@ -1,5 +1,6 @@
 import type { Album, CardCondition, CardRecord, DeckRecord, DeckZone } from '../types/mtg';
 import { formatEur, getPrimaryCardTypeLabel } from './mtgUtils';
+import { getFolderPathLabel } from './folderTree';
 
 export interface ParsedCardEntry {
   name: string;
@@ -986,7 +987,7 @@ export function exportDeckToChatSummary(
 }
 
 export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = []): string {
-  const albumById = new Map(albums.map((a) => [a.id, a.name]));
+  const albumById = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
   const esc = (v: unknown) => {
     let s = String(v ?? '');
     // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, Unicode bidi & control char bypasses)

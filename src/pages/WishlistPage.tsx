@@ -15,7 +15,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { flattenFolderTreeOptions } from '../lib/folderTree';
+import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
 import type { WishlistMeta, WishlistRecord } from '../types/mtg';
 import {
   ACCENT_COLORS,
@@ -52,6 +52,7 @@ export const WishlistPage: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
   const albums = useVaultStore((s) => s.meta.albums);
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const addWishlistMeta = useVaultStore((s) => s.addWishlistMeta);
@@ -426,7 +427,7 @@ export const WishlistPage: React.FC = () => {
                   onChange={(e) => setBulkDestAlbumId(e.target.value)}
                   className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white disabled:opacity-50"
                 >
-                  {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
+                  {albumTreeOptions.map(({ item: a, pathLabel }) => (
                     <option key={a.id} value={a.id}>
                       {a.icon || '📚'} {pathLabel}
                     </option>
@@ -441,7 +442,9 @@ export const WishlistPage: React.FC = () => {
                       : filtered.map((w) => w.id);
                     if (!targetIds.length) return;
                     const destAlbumName =
-                      albums.find((a) => a.id === bulkDestAlbumId)?.name || 'Collezione';
+                      getFolderPathLabel(albums, bulkDestAlbumId) ||
+                      albums.find((a) => a.id === bulkDestAlbumId)?.name ||
+                      'Collezione';
                     setConfirmState({
                       title: 'Sposta nel Vault in Massa',
                       message: `Spostare ${targetIds.length} cart${targetIds.length === 1 ? 'a' : 'e'} nella Collezione (album "${destAlbumName}") e rimuoverle dalla Wishlist?`,

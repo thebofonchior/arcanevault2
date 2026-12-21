@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions, getSubtreeIds } from '../lib/folderTree';
 import type { Album, CardRecord, PriceSettings } from '../types/mtg';
 import {
   computePriceDelta,
@@ -69,6 +70,7 @@ const TradeCalculatorPanel = React.memo<TradeCalculatorPanelProps>(
     const [recvError, setRecvError] = useState<string | null>(null);
     const [receivedRows, setReceivedRows] = useState<TradeReceivedRow[]>([]);
     const [recvTargetAlbum, setRecvTargetAlbum] = useState(albums[0]?.id || 'album_main');
+    const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
     const [applyingTrade, setApplyingTrade] = useState(false);
     const [confirmTradeOpen, setConfirmTradeOpen] = useState(false);
     const mountedRef = useRef(true);
@@ -484,9 +486,9 @@ const TradeCalculatorPanel = React.memo<TradeCalculatorPanelProps>(
                 onChange={(e) => setRecvTargetAlbum(e.target.value)}
                 className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white min-w-0 max-w-full"
               >
-                {albums.map((a) => (
+                {albumTreeOptions.map(({ item: a, pathLabel }) => (
                   <option key={a.id} value={a.id}>
-                    {a.icon || '📚'} {a.name}
+                    {a.icon || '📚'} {pathLabel}
                   </option>
                 ))}
               </select>
@@ -644,13 +646,24 @@ export const StatsPage: React.FC = () => {
       .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0))
       .slice(0, 5);
 
-    const albumBreakdown = albums.map((a) => {
-      const st = albumStatsMap.get(a.id);
+    const albumBreakdown = flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => {
+      const subtree = getSubtreeIds(albums, a.id);
+      let unique = 0;
+      let copies = 0;
+      let value = 0;
+      for (const id of subtree) {
+        const st = albumStatsMap.get(id);
+        if (st) {
+          unique += st.unique;
+          copies += st.totalQty;
+          value += st.value;
+        }
+      }
       return {
-        album: a,
-        unique: st?.unique || 0,
-        copies: st?.totalQty || 0,
-        value: st?.value || 0,
+        album: { ...a, name: pathLabel },
+        unique,
+        copies,
+        value,
       };
     });
     if (orphanStats.unique > 0) {

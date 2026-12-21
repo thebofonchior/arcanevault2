@@ -461,7 +461,7 @@ export const Layout: React.FC = () => {
               <Sparkles className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" />
             </NavLink>
             <div className="leading-tight min-w-0">
-              <NavLink to="/" className="font-display font-bold text-sm sm:text-base md:text-lg tracking-wide text-white hover:text-indigo-100 transition block truncate">
+              <NavLink to="/" className="font-display font-bold text-sm sm:text-base xl:text-lg tracking-wide text-white hover:text-indigo-100 transition block truncate">
                 Arcane Vault <span className="hidden min-[420px]:inline text-indigo-400 text-xs font-sans align-top">2.0</span>
               </NavLink>
               {isDemo ? (
@@ -506,13 +506,13 @@ export const Layout: React.FC = () => {
                 <Icon className="w-3.5 h-3.5 shrink-0" />
                 {to === '/import-export' ? (
                   <>
-                    <span className="xl:hidden">Import</span>
-                    <span className="hidden xl:inline">{label}</span>
+                    <span className="2xl:hidden">Import</span>
+                    <span className="hidden 2xl:inline">{label}</span>
                   </>
                 ) : to === '/stats' ? (
                   <>
-                    <span className="xl:hidden">Stats</span>
-                    <span className="hidden xl:inline">{label}</span>
+                    <span className="2xl:hidden">Stats</span>
+                    <span className="hidden 2xl:inline">{label}</span>
                   </>
                 ) : (
                   label
@@ -582,7 +582,7 @@ export const Layout: React.FC = () => {
               ) : (
                 <Cloud className="w-3.5 h-3.5 sm:w-3 sm:h-3 shrink-0" />
               )}
-              <span className="hidden md:inline">
+              <span className="hidden md:inline lg:hidden xl:inline">
                 {syncStatus === 'demo'
                   ? 'Demo'
                   : syncStatus === 'synced'
@@ -767,7 +767,7 @@ export const Layout: React.FC = () => {
               className="px-2.5 md:px-3 py-2 av-touch-btn av-header-btn rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow shadow-indigo-600/25 cursor-pointer"
             >
               <Plus className="w-4 h-4 shrink-0" />
-              <span className="hidden md:inline">
+              <span className="hidden md:inline lg:hidden xl:inline">
                 {defaultAddTarget === 'wishlist' ? 'Wishlist' : 'Carta'}
               </span>
             </button>

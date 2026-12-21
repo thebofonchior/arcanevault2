@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   X,
@@ -76,6 +76,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   positionLabel,
 }) => {
   const albums = useVaultStore((s) => s.meta.albums);
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
   const decks = useVaultStore((s) => s.decks);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -1101,7 +1102,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       onChange={(e) => setContainerId(e.target.value)}
                       className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                     >
-                      {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
+                      {albumTreeOptions.map(({ item: a, pathLabel }) => (
                         <option key={a.id} value={a.id}>
                           {a.icon || '📚'} {pathLabel}
                         </option>

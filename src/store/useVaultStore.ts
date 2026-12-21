@@ -74,9 +74,10 @@ import {
 } from '../lib/folderTree';
 import {
   DEFAULT_UNSORTED_ALBUM_NAME,
-  bindAssemblyPlanTargetAlbum,
+  bindAtomicGroupsTargetAlbum,
   buildMissingWishlistRecords,
   planDeckAssemblyFromCollection,
+  planDisassembleMerge,
 } from '../lib/deckCollectionSync';
 import {
   deleteOwnActivityLogs,
@@ -786,7 +787,7 @@ export interface VaultState {
   addWishlistMeta: (wl: Omit<WishlistMeta, 'id'>) => Promise<WishlistMeta>;
   updateWishlistMeta: (wl: WishlistMeta) => Promise<void>;
   deleteWishlistMeta: (wishlistId: string) => Promise<void>;
-  addDeckFolder: (folder: Omit<DeckFolder, 'id'>) => Promise<DeckFolder>;
+  addDeckFolder: (folder: Omit<DeckFolder, 'id'>, assignDeckIds?: string[]) => Promise<DeckFolder>;
   updateDeckFolder: (folder: DeckFolder, assignDeckIds?: string[]) => Promise<void>;
   deleteDeckFolder: (folderId: string) => Promise<void>;
   recordValueSnapshot: () => Promise<void>;
@@ -915,6 +916,7 @@ export function shouldDeferRemoteSnapshot(
 export const useVaultStore = create<VaultState>((set, get) => {
   type VaultStreamKey = 'meta' | 'cards' | 'wishlist' | 'decks';
   const inFlightMoveIds = new Set<string>();
+  const inFlightDisassembleAlbumIds = new Set<string>();
   const deckSaveLogTimestamps = new Map<string, number>();
   const deckSaveRevisions = new Map<string, number>();
   const entityMutationRevisions = new Map<string, number>();
@@ -1095,8 +1097,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
     deferredSnapshots[stream] = null;
   };
 
-  const endStreamWrite = (stream: VaultStreamKey, extendGrace = true) => {
-    inFlightStreamWrites[stream] = Math.max(0, inFlightStreamWrites[stream] - 1);
+  const endStreamWrite = (stream: VaultStreamKey, sessionId?: number, extendGrace = true) => {
+    if (sessionId !== undefined && sessionId !== activeVaultSessionId) return;
+    if (inFlightStreamWrites[stream] <= 0) return;
+    inFlightStreamWrites[stream] -= 1;
     if (extendGrace) {
       streamGraceUntil[stream] = Math.max(
         streamGraceUntil[stream],
@@ -1414,6 +1418,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevUnsub = cur._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       activeVaultSessionId++;
+      clearAllSyncGuards();
       resetStreamSyncState();
       cleanupClientSessionCaches();
       useFriendsStore.getState().stopListening();
@@ -1671,6 +1676,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevUnsub = get()._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       activeVaultSessionId++;
+      clearAllSyncGuards();
       resetStreamSyncState();
       entityMutationRevisions.clear();
       deckSaveRevisions.clear();
@@ -1703,6 +1709,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       resetDemoPersistenceOnExit();
       listenerAttachPendingUid = null;
       activeVaultSessionId++;
+      clearAllSyncGuards();
       resetStreamSyncState();
       cleanupClientSessionCaches();
       set({
@@ -2932,6 +2939,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const prevUnsub = s._unsubscribeVault;
       if (prevUnsub) prevUnsub();
       activeVaultSessionId++;
+      clearAllSyncGuards();
       resetStreamSyncState();
       cancelPendingSnapshotTimer();
       set({ _unsubscribeVault: null });
@@ -3110,12 +3118,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (activeVaultSessionId !== sessionId) return;
       }
       const curState = get();
-      const { remaining: latestRemaining, fallbackParentId: latestFallbackParentId } =
+      const { remaining: preMoveRemaining, fallbackParentId: latestFallbackParentId } =
         removeFolderAndReparentChildren(curState.meta.albums, albumId);
       const fallbackId =
         latestFallbackParentId ||
         fallbackParentId ||
-        latestRemaining[0]?.id ||
+        preMoveRemaining[0]?.id ||
         DEFAULT_ALBUMS[0].id;
       const affectedIds = curState.collection.filter((c) => c.albumId === albumId).map((c) => c.id);
       if (affectedIds.length) {
@@ -3131,6 +3139,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
           updatedAt: Date.now(),
         }));
         const unlinkedById = new Map(unlinked.map((d) => [d.id, d]));
+        for (const d of unlinked) {
+          deckSaveRevisions.set(d.id, (deckSaveRevisions.get(d.id) || 0) + 1);
+        }
         bumpMutationEpoch();
         set((st) => ({
           decks: st.decks.map((d) => unlinkedById.get(d.id) || d),
@@ -3142,14 +3153,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
           } catch {
             // Non-blocking: album removal still proceeds safely
           } finally {
-            endStreamWrite('decks');
+            endStreamWrite('decks', sessionId);
           }
         } else {
           syncDemoIfNeeded();
         }
         if (activeVaultSessionId !== sessionId) return;
       }
-      await get().saveMeta({ albums: latestRemaining });
+      // Recompute fresh remaining albums right before saveMeta so concurrent album additions aren't clobbered
+      const { remaining: freshRemaining } = removeFolderAndReparentChildren(
+        get().meta.albums,
+        albumId
+      );
+      await get().saveMeta({ albums: freshRemaining });
     },
 
     addWishlistMeta: async (wl) => {
@@ -3197,6 +3213,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         ),
       }));
       if (s.user && affected.length) {
+        beginStreamWrite('wishlist');
         try {
           await upsertWishlistBatch(s.user.uid, affected, undefined, { alreadySanitized: true });
         } catch (err) {
@@ -3210,14 +3227,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore spostamento carte della wishlist su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('wishlist', sessionId);
         }
       }
       if (activeVaultSessionId !== sessionId) return;
       await get().saveMeta({ wishlists: get().meta.wishlists.filter((w) => w.id !== wishlistId) });
     },
 
-    addDeckFolder: async (folder) => {
+    addDeckFolder: async (folder, assignDeckIds) => {
       const s = get();
+      const sessionId = activeVaultSessionId;
       if (s.meta.deckFolders.length >= 100) {
         s.addToast('Hai raggiunto il limite massimo di 100 cartelle mazzi.', 'warning');
         throw new Error('Limite massimo di 100 cartelle raggiunto.');
@@ -3234,6 +3254,53 @@ export const useVaultStore = create<VaultState>((set, get) => {
       };
       if (!created.parentId) delete created.parentId;
       await s.saveMeta({ deckFolders: sanitizeParentLinks([...s.meta.deckFolders, created]) });
+      if (activeVaultSessionId !== sessionId) return created;
+      if (assignDeckIds && assignDeckIds.length > 0) {
+        const latest = get();
+        const prevDecks = latest.decks;
+        const assignSet = new Set(assignDeckIds);
+        const changedDecks: DeckRecord[] = [];
+        const nextDecks = latest.decks.map((d) => {
+          if (!assignSet.has(d.id) || d.folderId === created.id) return d;
+          const u = { ...d, folderId: created.id, updatedAt: Date.now() };
+          changedDecks.push(u);
+          return u;
+        });
+        if (changedDecks.length) {
+          const deckRevs = new Map<string, number>();
+          for (const d of changedDecks) {
+            const r = (deckSaveRevisions.get(d.id) || 0) + 1;
+            deckSaveRevisions.set(d.id, r);
+            deckRevs.set(d.id, r);
+          }
+          bumpMutationEpoch();
+          set({ decks: nextDecks });
+          if (latest.user) {
+            beginStreamWrite('decks');
+            try {
+              await upsertDecksBatch(latest.user.uid, changedDecks);
+            } catch (err) {
+              if (activeVaultSessionId === sessionId) {
+                const rollbackIds = new Set<string>();
+                for (const [id, r] of deckRevs) {
+                  if (deckSaveRevisions.get(id) === r) rollbackIds.add(id);
+                }
+                if (rollbackIds.size > 0) {
+                  set((st) => ({
+                    decks: rollbackByIds(st.decks, rollbackIds, prevDecks),
+                  }));
+                }
+              }
+              get().addToast('Errore assegnazione mazzi alla nuova cartella su Cloud.', 'error');
+              throw err;
+            } finally {
+              endStreamWrite('decks', sessionId);
+            }
+          } else {
+            syncDemoIfNeeded();
+          }
+        }
+      }
       return created;
     },
 
@@ -3282,7 +3349,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
           return d;
         });
         if (changedDecks.length) {
-          const changedIds = new Set(changedDecks.map((d) => d.id));
+          const deckRevs = new Map<string, number>();
+          for (const d of changedDecks) {
+            const r = (deckSaveRevisions.get(d.id) || 0) + 1;
+            deckSaveRevisions.set(d.id, r);
+            deckRevs.set(d.id, r);
+          }
           bumpMutationEpoch();
           set({ decks: nextDecks });
           if (latest.user) {
@@ -3291,14 +3363,20 @@ export const useVaultStore = create<VaultState>((set, get) => {
               await upsertDecksBatch(latest.user.uid, changedDecks);
             } catch (err) {
               if (activeVaultSessionId === sessionId) {
-                set((st) => ({
-                  decks: rollbackByIds(st.decks, changedIds, prevDecks),
-                }));
+                const rollbackIds = new Set<string>();
+                for (const [id, r] of deckRevs) {
+                  if (deckSaveRevisions.get(id) === r) rollbackIds.add(id);
+                }
+                if (rollbackIds.size > 0) {
+                  set((st) => ({
+                    decks: rollbackByIds(st.decks, rollbackIds, prevDecks),
+                  }));
+                }
               }
               get().addToast('Errore aggiornamento cartella mazzi su Cloud.', 'error');
               throw err;
             } finally {
-              endStreamWrite('decks');
+              endStreamWrite('decks', sessionId);
             }
           } else {
             syncDemoIfNeeded();
@@ -3309,10 +3387,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     deleteDeckFolder: async (folderId) => {
       const s = get();
-      const { remaining: remainingFolders, fallbackParentId } = removeFolderAndReparentChildren(
-        s.meta.deckFolders,
-        folderId
-      );
+      const { fallbackParentId } = removeFolderAndReparentChildren(s.meta.deckFolders, folderId);
       const prevDecks = s.decks;
       const changed: DeckRecord[] = [];
       const nextDecks = s.decks.map((d) => {
@@ -3323,7 +3398,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
       });
       const sessionId = activeVaultSessionId;
       if (changed.length) {
-        const changedIds = new Set(changed.map((d) => d.id));
+        const deckRevs = new Map<string, number>();
+        for (const d of changed) {
+          const r = (deckSaveRevisions.get(d.id) || 0) + 1;
+          deckSaveRevisions.set(d.id, r);
+          deckRevs.set(d.id, r);
+        }
         bumpMutationEpoch();
         set({ decks: nextDecks });
         if (s.user) {
@@ -3332,19 +3412,29 @@ export const useVaultStore = create<VaultState>((set, get) => {
             await upsertDecksBatch(s.user.uid, changed);
           } catch (err) {
             if (activeVaultSessionId === sessionId) {
-              set((st) => ({
-                decks: rollbackByIds(st.decks, changedIds, prevDecks),
-              }));
+              const rollbackIds = new Set<string>();
+              for (const [id, r] of deckRevs) {
+                if (deckSaveRevisions.get(id) === r) rollbackIds.add(id);
+              }
+              if (rollbackIds.size > 0) {
+                set((st) => ({
+                  decks: rollbackByIds(st.decks, rollbackIds, prevDecks),
+                }));
+              }
             }
             get().addToast('Errore rimozione cartella mazzi su Cloud.', 'error');
             throw err;
           } finally {
-            endStreamWrite('decks');
+            endStreamWrite('decks', sessionId);
           }
         }
       }
       if (activeVaultSessionId !== sessionId) return;
-      await get().saveMeta({ deckFolders: remainingFolders });
+      const { remaining: freshRemaining } = removeFolderAndReparentChildren(
+        get().meta.deckFolders,
+        folderId
+      );
+      await get().saveMeta({ deckFolders: freshRemaining });
       syncDemoIfNeeded();
     },
 
@@ -4329,7 +4419,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const sessionId = activeVaultSessionId;
       bumpMutationEpoch();
-      const shareId = await publishDeckShare(s.user.uid, s.meta.displayName, deck);
+      beginStreamWrite('decks');
+      let shareId: string;
+      try {
+        shareId = await publishDeckShare(s.user.uid, s.meta.displayName, deck);
+      } finally {
+        endStreamWrite('decks', sessionId);
+      }
       if (activeVaultSessionId !== sessionId) return shareId;
       const publishedAt = Date.now();
       set((st) => ({
@@ -4348,7 +4444,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (!deck || !s.user) return;
       const sessionId = activeVaultSessionId;
       bumpMutationEpoch();
-      await unpublishDeckShare(s.user.uid, deck);
+      beginStreamWrite('decks');
+      try {
+        await unpublishDeckShare(s.user.uid, deck);
+      } finally {
+        endStreamWrite('decks', sessionId);
+      }
       if (activeVaultSessionId !== sessionId) return;
       const unpublishedAt = Date.now();
       set((st) => ({
@@ -4480,13 +4581,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
         throw new Error('Mazzo non trovato.');
       }
 
-      // 1. Resolve or create target collection album
-      let targetAlbum: Album | undefined = options.targetAlbumId
-        ? initial.meta.albums.find((a) => a.id === options.targetAlbumId)
-        : undefined;
+      // 1. Resolve or create target collection album (fail explicitly if an existing targetAlbumId was deleted remotely)
+      let targetAlbum: Album | undefined;
       let createdNewAlbum = false;
 
-      if (!targetAlbum) {
+      if (options.targetAlbumId) {
+        targetAlbum = initial.meta.albums.find((a) => a.id === options.targetAlbumId);
+        if (!targetAlbum) {
+          throw new Error('La cartella di destinazione selezionata non esiste più. Scegline un’altra.');
+        }
+      } else {
         const albumName =
           (options.newAlbum?.name || deck.name || 'Mazzo').trim().slice(0, 80) || 'Mazzo';
         targetAlbum = await initial.addAlbum({
@@ -4512,7 +4616,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
-      // 2. Compute exact assembly plan (move whole rows or split stacked rows cleanly)
+      // 2. Compute exact atomic assembly plan (splits & merges coupled inside connected atomicGroups)
       const latest = get();
       const freshDeck = latest.decks.find((d) => d.id === options.deckId) || deck;
       const otherDeckAlbumIds = new Set(
@@ -4534,40 +4638,55 @@ export const useVaultStore = create<VaultState>((set, get) => {
         includeSideboard: options.includeSideboard !== false,
       });
 
-      const boundCards = bindAssemblyPlanTargetAlbum(plan.cardsToUpsert, targetAlbum.id).map((c) =>
-        sanitizeCardForFirestore(c)
-      );
+      const boundGroups = bindAtomicGroupsTargetAlbum(plan.atomicGroups, targetAlbum.id);
+      const opGroups: AtomicVaultOpUnit[] = boundGroups.map((g) => ({
+        upsertCards: g.upserts.map((c) => sanitizeCardForFirestore(c)),
+        deleteCardIds: g.deleteIds,
+      }));
+      const boundCards = opGroups.flatMap((g) => g.upsertCards || []);
+      const deleteIdSet = new Set(opGroups.flatMap((g) => g.deleteCardIds || []));
 
-      // 3. Persist collection mutations atomically with anti-rubber-banding & rollback
-      if (boundCards.length > 0) {
+      // 3. Persist collection mutations atomically via commitAtomicVaultOps (never splits a pair across batches!)
+      if (boundCards.length > 0 || deleteIdSet.size > 0) {
         const prevCollection = latest.collection;
         const boundById = new Map(boundCards.map((c) => [c.id, c]));
         const existingIds = new Set(prevCollection.map((c) => c.id));
-        const nextCollection = prevCollection.map((c) => boundById.get(c.id) || c);
+        const nextCollection = prevCollection
+          .filter((c) => !deleteIdSet.has(c.id))
+          .map((c) => boundById.get(c.id) || c);
         for (const c of boundCards) {
-          if (!existingIds.has(c.id)) nextCollection.push(c);
+          if (!existingIds.has(c.id) && !deleteIdSet.has(c.id)) nextCollection.push(c);
         }
+        const touchedIds = Array.from(new Set([...boundCards.map((c) => c.id), ...deleteIdSet]));
         bumpMutationEpoch();
-        const revs = bumpEntityRevisions(boundCards.map((c) => `card:${c.id}`));
+        const revs = bumpEntityRevisions(touchedIds.map((id) => `card:${id}`));
         set({ collection: nextCollection });
 
         if (latest.user) {
           beginStreamWrite('cards');
           try {
-            await upsertCardsBatch(latest.user.uid, boundCards, undefined, { alreadySanitized: true });
+            await commitAtomicVaultOps(latest.user.uid, {
+              opGroups,
+              alreadySanitized: true,
+            });
           } catch (err) {
             if (activeVaultSessionId === sessionId) {
-              const rollbackIds = filterUnchangedRevisionIds('card:', revs);
-              if (rollbackIds.size > 0) {
-                set((st) => ({
-                  collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
-                }));
+              const partialCommit = Boolean((err as { partialCommit?: boolean })?.partialCommit);
+              if (partialCommit) {
+                void get().forceCloudSync({ silent: true });
+              } else {
+                const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+                if (rollbackIds.size > 0) {
+                  set((st) => ({
+                    collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+                  }));
+                }
               }
             }
             get().addToast('Errore spostamento carte nella cartella del mazzo su Cloud.', 'error');
             throw err;
           } finally {
-            endStreamWrite('cards');
+            endStreamWrite('cards', sessionId);
           }
         } else {
           syncDemoIfNeeded();
@@ -4586,10 +4705,40 @@ export const useVaultStore = create<VaultState>((set, get) => {
         scheduleTodaySnapshot();
       }
 
-      // 4. Link deck to its physical album
-      const deckToLink = get().decks.find((d) => d.id === freshDeck.id);
+      // 4. Link deck privately (avoiding unnecessary public_decks rewrite when only linkedAlbumId changes)
+      const deckStateBeforeLink = get();
+      const deckToLink = deckStateBeforeLink.decks.find((d) => d.id === freshDeck.id);
       if (deckToLink && deckToLink.linkedAlbumId !== targetAlbum.id) {
-        await get().saveDeck({ ...deckToLink, linkedAlbumId: targetAlbum.id });
+        const prevDecks = deckStateBeforeLink.decks;
+        const linkedDeck = sanitizeDeckForFirestore({
+          ...deckToLink,
+          linkedAlbumId: targetAlbum.id,
+          updatedAt: Date.now(),
+        });
+        const rev = (deckSaveRevisions.get(linkedDeck.id) || 0) + 1;
+        deckSaveRevisions.set(linkedDeck.id, rev);
+        bumpMutationEpoch();
+        set((st) => ({
+          decks: st.decks.map((d) => (d.id === linkedDeck.id ? linkedDeck : d)),
+        }));
+        if (deckStateBeforeLink.user) {
+          beginStreamWrite('decks');
+          try {
+            await upsertDeck(deckStateBeforeLink.user.uid, linkedDeck, { alreadySanitized: true });
+          } catch (err) {
+            if (activeVaultSessionId === sessionId && deckSaveRevisions.get(linkedDeck.id) === rev) {
+              set((st) => ({
+                decks: rollbackByIds(st.decks, new Set([linkedDeck.id]), prevDecks),
+              }));
+            }
+            get().addToast('Errore collegamento cartella mazzo su Cloud.', 'error');
+            throw err;
+          } finally {
+            endStreamWrite('decks', sessionId);
+          }
+        } else {
+          syncDemoIfNeeded();
+        }
         if (activeVaultSessionId !== sessionId) {
           return {
             albumId: targetAlbum.id,
@@ -4639,81 +4788,165 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     disassembleDeckAlbum: async (options) => {
-      const sessionId = activeVaultSessionId;
-      const initial = get();
-      const sourceAlbum = initial.meta.albums.find((a) => a.id === options.sourceAlbumId);
-      if (!sourceAlbum) {
-        throw new Error('Cartella del mazzo non trovata.');
+      if (inFlightDisassembleAlbumIds.has(options.sourceAlbumId)) {
+        throw new Error('Smontaggio già in corso per questa cartella.');
       }
+      inFlightDisassembleAlbumIds.add(options.sourceAlbumId);
+      const sessionId = activeVaultSessionId;
 
-      // 1. Resolve or create destination album (defaults to "Da smistare")
-      let destAlbum: Album | undefined =
-        options.destinationAlbumId && options.destinationAlbumId !== sourceAlbum.id
-          ? initial.meta.albums.find((a) => a.id === options.destinationAlbumId)
-          : undefined;
+      try {
+        const initial = get();
+        const sourceAlbum = initial.meta.albums.find((a) => a.id === options.sourceAlbumId);
+        if (!sourceAlbum) {
+          throw new Error('Cartella del mazzo non trovata.');
+        }
 
-      if (!destAlbum && options.createDefaultUnsortedAlbum !== false) {
-        const unsortedNorm = DEFAULT_UNSORTED_ALBUM_NAME.toLowerCase();
-        destAlbum = initial.meta.albums.find(
-          (a) => a.id !== sourceAlbum.id && a.name.trim().toLowerCase() === unsortedNorm
-        );
-        if (!destAlbum) {
-          destAlbum = await initial.addAlbum({
-            name: DEFAULT_UNSORTED_ALBUM_NAME,
-            description: 'Carte rimosse da mazzi smontati, pronte da riorganizzare',
-            icon: '📥',
-            color: '#f59e0b',
-          });
-          if (activeVaultSessionId !== sessionId) {
-            return {
-              movedCopies: 0,
-              movedRecords: 0,
-              destinationAlbumId: destAlbum.id,
-              destinationAlbumName: destAlbum.name,
-              deletedSourceAlbum: false,
-            };
+        const willDeleteSource = Boolean(options.deleteEmptyDeckAlbum);
+
+        // 0. Privacy guard FIRST (before creating "Da smistare" or moving any cards!)
+        // If sourceAlbum is the active Friends Trade Binder and will be deleted, disable sharing upfront.
+        if (willDeleteSource && initial.user?.emailVerified) {
+          const fState = useFriendsStore.getState();
+          if (fState.myProfile?.tradeBinderAlbumId === sourceAlbum.id) {
+            const wasSharing = Boolean(fState.myProfile.shareTradeBinder);
+            const { remaining: remAlbums } = removeFolderAndReparentChildren(
+              initial.meta.albums,
+              sourceAlbum.id
+            );
+            const nextTradeAlbumId = remAlbums[0]?.id || 'album_trades';
+            try {
+              await fState.updatePrivacy({
+                uid: initial.user.uid,
+                displayName: initial.meta.displayName,
+                patch: {
+                  tradeBinderAlbumId: nextTradeAlbumId,
+                  ...(wasSharing ? { shareTradeBinder: false } : {}),
+                },
+                collection: initial.collection,
+                wishlist: initial.wishlist,
+                decks: initial.decks,
+                albums: remAlbums,
+              });
+              if (wasSharing && activeVaultSessionId === sessionId) {
+                get().addToast(
+                  'Condivisione Trade Binder disattivata per privacy prima dello smontaggio dell’album.',
+                  'warning'
+                );
+              }
+            } catch {
+              if (wasSharing) {
+                throw new Error(
+                  'Impossibile disattivare la condivisione del Trade Binder online. Riprova quando sei connesso per proteggere la privacy.'
+                );
+              }
+            }
+            if (activeVaultSessionId !== sessionId) {
+              return {
+                movedCopies: 0,
+                movedRecords: 0,
+                destinationAlbumId: '',
+                destinationAlbumName: '',
+                deletedSourceAlbum: false,
+              };
+            }
           }
         }
-      }
 
-      if (!destAlbum) {
-        destAlbum = get().meta.albums.find((a) => a.id !== sourceAlbum.id);
-      }
-      if (!destAlbum) {
-        throw new Error('Impossibile smontare: crea prima un altro album di destinazione.');
-      }
+        // 1. Resolve or create destination album (defaults to "Da smistare")
+        const freshInitial = get();
+        let destAlbum: Album | undefined =
+          options.destinationAlbumId && options.destinationAlbumId !== sourceAlbum.id
+            ? freshInitial.meta.albums.find((a) => a.id === options.destinationAlbumId)
+            : undefined;
 
-      // 2. Move all cards currently sitting in the deck's collection folder to destination album
-      const latest = get();
-      const cardsInDeckAlbum = latest.collection.filter((c) => c.albumId === sourceAlbum.id);
-      const movedCopies = cardsInDeckAlbum.reduce((sum, c) => sum + (c.qty || 1), 0);
-      const movedRecords = cardsInDeckAlbum.length;
-      if (movedRecords > 0) {
-        await latest.moveCardsToAlbum(
-          cardsInDeckAlbum.map((c) => c.id),
-          destAlbum.id
-        );
-        if (activeVaultSessionId !== sessionId) {
-          return {
-            movedCopies,
-            movedRecords,
-            destinationAlbumId: destAlbum.id,
-            destinationAlbumName: destAlbum.name,
-            deletedSourceAlbum: false,
-          };
+        if (!destAlbum && options.createDefaultUnsortedAlbum !== false) {
+          const unsortedNorm = DEFAULT_UNSORTED_ALBUM_NAME.toLowerCase();
+          destAlbum = freshInitial.meta.albums.find(
+            (a) => a.id !== sourceAlbum.id && a.name.trim().toLowerCase() === unsortedNorm
+          );
+          if (!destAlbum) {
+            if (sourceAlbum.name.trim().toLowerCase() === unsortedNorm) {
+              destAlbum = freshInitial.meta.albums.find((a) => a.id !== sourceAlbum.id);
+            } else {
+              destAlbum = await freshInitial.addAlbum({
+                name: DEFAULT_UNSORTED_ALBUM_NAME,
+                description: 'Carte rimosse da mazzi smontati, pronte da riorganizzare',
+                icon: '📥',
+                color: '#f59e0b',
+              });
+              if (activeVaultSessionId !== sessionId) {
+                return {
+                  movedCopies: 0,
+                  movedRecords: 0,
+                  destinationAlbumId: destAlbum.id,
+                  destinationAlbumName: destAlbum.name,
+                  deletedSourceAlbum: false,
+                };
+              }
+            }
+          }
         }
-      }
 
-      // 3. Unlink deck(s) referencing this album
-      const decksAfterMove = get().decks;
-      const toUnlink = decksAfterMove.filter(
-        (d) =>
-          (options.deckId && d.id === options.deckId && d.linkedAlbumId === sourceAlbum.id) ||
-          (options.deleteEmptyDeckAlbum && d.linkedAlbumId === sourceAlbum.id)
-      );
-      if (toUnlink.length > 0) {
-        for (const d of toUnlink) {
-          await get().saveDeck({ ...d, linkedAlbumId: undefined });
+        if (!destAlbum) {
+          destAlbum = get().meta.albums.find((a) => a.id !== sourceAlbum.id);
+        }
+        if (!destAlbum) {
+          throw new Error('Impossibile smontare: crea prima un altro album di destinazione.');
+        }
+
+        // 2. Move & merge all cards currently in sourceAlbum into destAlbum atomically (zero duplicate stacks!)
+        const latest = get();
+        const cardsInDeckAlbum = latest.collection.filter((c) => c.albumId === sourceAlbum.id);
+        const destExistingCards = latest.collection.filter((c) => c.albumId === destAlbum!.id);
+        const mergePlan = planDisassembleMerge(cardsInDeckAlbum, destExistingCards, destAlbum.id);
+        const { movedCopies, movedRecords } = mergePlan;
+
+        if (movedRecords > 0) {
+          const opGroups: AtomicVaultOpUnit[] = mergePlan.atomicGroups.map((g) => ({
+            upsertCards: g.upserts.map((c) => sanitizeCardForFirestore(c)),
+            deleteCardIds: g.deleteIds,
+          }));
+          const upsertedCards = opGroups.flatMap((g) => g.upsertCards || []);
+          const deleteIdSet = new Set(opGroups.flatMap((g) => g.deleteCardIds || []));
+          const upsertedById = new Map(upsertedCards.map((c) => [c.id, c]));
+          const prevCollection = latest.collection;
+          const nextCollection = prevCollection
+            .filter((c) => !deleteIdSet.has(c.id))
+            .map((c) => upsertedById.get(c.id) || c);
+          const touchedIds = Array.from(new Set([...upsertedCards.map((c) => c.id), ...deleteIdSet]));
+          bumpMutationEpoch();
+          const revs = bumpEntityRevisions(touchedIds.map((id) => `card:${id}`));
+          set({ collection: nextCollection });
+
+          if (latest.user) {
+            beginStreamWrite('cards');
+            try {
+              await commitAtomicVaultOps(latest.user.uid, {
+                opGroups,
+                alreadySanitized: true,
+              });
+            } catch (err) {
+              if (activeVaultSessionId === sessionId) {
+                const partialCommit = Boolean((err as { partialCommit?: boolean })?.partialCommit);
+                if (partialCommit) {
+                  void get().forceCloudSync({ silent: true });
+                } else {
+                  const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+                  if (rollbackIds.size > 0) {
+                    set((st) => ({
+                      collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+                    }));
+                  }
+                }
+              }
+              get().addToast('Errore spostamento carte durante lo smontaggio su Cloud.', 'error');
+              throw err;
+            } finally {
+              endStreamWrite('cards', sessionId);
+            }
+          } else {
+            syncDemoIfNeeded();
+          }
           if (activeVaultSessionId !== sessionId) {
             return {
               movedCopies,
@@ -4724,32 +4957,36 @@ export const useVaultStore = create<VaultState>((set, get) => {
             };
           }
         }
-      }
 
-      // 4. Optionally delete the now-empty deck album
-      let deletedSourceAlbum = false;
-      if (options.deleteEmptyDeckAlbum) {
-        const afterUnlink = get();
-        const stillHasCards = afterUnlink.collection.some((c) => c.albumId === sourceAlbum.id);
-        if (!stillHasCards && afterUnlink.meta.albums.length > 1) {
-          await afterUnlink.deleteAlbum(sourceAlbum.id);
-          deletedSourceAlbum = true;
+        // 3. Delete empty source album if requested (deleteAlbum ALSO unlinks all decks pointing to sourceAlbumId
+        //    in one single batch!). When deleteEmptyDeckAlbum is false, keep the empty album linked to the deck
+        //    so the user can re-assemble into it with 1 click.
+        let deletedSourceAlbum = false;
+        if (willDeleteSource) {
+          const afterMove = get();
+          const stillHasCards = afterMove.collection.some((c) => c.albumId === sourceAlbum.id);
+          if (!stillHasCards && afterMove.meta.albums.length > 1) {
+            await afterMove.deleteAlbum(sourceAlbum.id);
+            deletedSourceAlbum = true;
+          }
         }
+
+        trackActivity(
+          'deck',
+          'deck_disassemble',
+          `Smontato mazzo (${movedCopies} copie spostate in ${destAlbum.name})`
+        );
+
+        return {
+          movedCopies,
+          movedRecords,
+          destinationAlbumId: destAlbum.id,
+          destinationAlbumName: destAlbum.name,
+          deletedSourceAlbum,
+        };
+      } finally {
+        inFlightDisassembleAlbumIds.delete(options.sourceAlbumId);
       }
-
-      trackActivity(
-        'deck',
-        'deck_disassemble',
-        `Smontato mazzo (${movedCopies} copie spostate in ${destAlbum.name})`
-      );
-
-      return {
-        movedCopies,
-        movedRecords,
-        destinationAlbumId: destAlbum.id,
-        destinationAlbumName: destAlbum.name,
-        deletedSourceAlbum,
-      };
     },
 
     restoreJsonBackup: async (rawJson, onProgress) => {
@@ -4940,11 +5177,39 @@ export const useVaultStore = create<VaultState>((set, get) => {
         for (const [k, v] of deckSaveRevisions) {
           deckSaveRevisions.set(k, v + 1);
         }
+        // On partial backup restoring meta without decks, prune dangling folderId/linkedAlbumId references
+        let cleanedExistingDecks: DeckRecord[] | null = null;
+        if (hasMeta && !hasDecks) {
+          const validRestoredAlbumIds = new Set(cleanMeta.albums.map((a) => a.id));
+          const validRestoredFolderIds = new Set(cleanMeta.deckFolders.map((f) => f.id));
+          const currentDecks = get().decks;
+          const mutatedExisting: DeckRecord[] = [];
+          cleanedExistingDecks = currentDecks.map((d) => {
+            const badFolder = Boolean(d.folderId && !validRestoredFolderIds.has(d.folderId));
+            const badLinked = Boolean(d.linkedAlbumId && !validRestoredAlbumIds.has(d.linkedAlbumId));
+            if (!badFolder && !badLinked) return d;
+            const fixed = {
+              ...d,
+              ...(badFolder ? { folderId: undefined } : {}),
+              ...(badLinked ? { linkedAlbumId: undefined } : {}),
+              updatedAt: Date.now(),
+            };
+            mutatedExisting.push(fixed);
+            return fixed;
+          });
+          if (mutatedExisting.length > 0 && s.user) {
+            void upsertDecksBatch(s.user.uid, mutatedExisting).catch(() => {});
+          }
+        }
         set({
           ...(hasMeta ? { meta: cleanMeta } : {}),
           ...(hasCollection ? { collection: cleanCards } : {}),
           ...(hasWishlist ? { wishlist: cleanWishlist } : {}),
-          ...(hasDecks ? { decks: cleanDecks } : {}),
+          ...(hasDecks
+            ? { decks: cleanDecks }
+            : cleanedExistingDecks
+              ? { decks: cleanedExistingDecks }
+              : {}),
         });
         if (!s.user) {
           syncDemoIfNeeded();
@@ -5035,6 +5300,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set({ collection: [] });
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await clearUserSubcollection(s.user.uid, 'cards');
         } catch (err) {
@@ -5048,6 +5314,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore svuotamento collezione su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards', sessionId);
         }
       } else {
         syncDemoIfNeeded();

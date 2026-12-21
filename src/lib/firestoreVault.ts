@@ -984,12 +984,14 @@ function parseProfileMetaDoc(
   displayName: string,
   email: string
 ): UserProfileMeta {
+  const safeAlbums = data.albums?.length ? sanitizeParentLinks(data.albums) : DEFAULT_ALBUMS;
+  const safeFolders = Array.isArray(data.deckFolders) ? sanitizeParentLinks(data.deckFolders) : [];
   return {
     ...DEFAULT_PROFILE_META(displayName, email),
     ...data,
-    albums: data.albums?.length ? data.albums : DEFAULT_ALBUMS,
+    albums: safeAlbums,
     wishlists: data.wishlists?.length ? data.wishlists : DEFAULT_WISHLISTS,
-    deckFolders: Array.isArray(data.deckFolders) ? data.deckFolders : [],
+    deckFolders: safeFolders,
     valueHistory: Array.isArray(data.valueHistory) ? data.valueHistory : [],
     matchHistory: Array.isArray(data.matchHistory) ? data.matchHistory : [],
     priceSettings: {
@@ -2203,9 +2205,9 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
             const parentId = typeof a.parentId === 'string' && a.parentId.trim() ? a.parentId.trim().slice(0, 128) : undefined;
             return {
               id: dedupId(seenAlbumIds, a.id, 'album'),
-              name: String(a.name || 'Album').slice(0, 80),
-              description: a.description ? String(a.description).slice(0, 300) : undefined,
-              icon: a.icon ? String(a.icon).slice(0, 12) : '📚',
+              name: String(a.name || '').trim().slice(0, 80) || 'Album',
+              description: a.description ? String(a.description).trim().slice(0, 300) || undefined : undefined,
+              icon: a.icon ? String(a.icon).trim().slice(0, 12) || '📚' : '📚',
               color: resolveColorHex(a.color ? String(a.color) : undefined),
               ...(parentId ? { parentId } : {}),
               ...(createdAt !== undefined ? { createdAt } : {}),
@@ -2224,9 +2226,9 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
             const createdAt = clampOptionalFiniteNonNeg(w.createdAt, MAX_EPOCH_MS);
             return {
               id: dedupId(seenWishMetaIds, w.id, 'wish'),
-              name: String(w.name || 'Wishlist').slice(0, 80),
-              description: w.description ? String(w.description).slice(0, 300) : undefined,
-              icon: w.icon ? String(w.icon).slice(0, 12) : '⭐',
+              name: String(w.name || '').trim().slice(0, 80) || 'Wishlist',
+              description: w.description ? String(w.description).trim().slice(0, 300) || undefined : undefined,
+              icon: w.icon ? String(w.icon).trim().slice(0, 12) || '⭐' : '⭐',
               color: resolveColorHex(w.color ? String(w.color) : '#f59e0b'),
               ...(createdAt !== undefined ? { createdAt } : {}),
             };
@@ -2240,10 +2242,12 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
         .slice(0, 100)
         .map((f: Record<string, unknown>) => {
           const parentId = typeof f.parentId === 'string' && f.parentId.trim() ? f.parentId.trim().slice(0, 128) : undefined;
+          const icon = typeof f.icon === 'string' && f.icon.trim() ? f.icon.trim().slice(0, 12) : undefined;
           return {
             id: dedupId(seenFolderIds, f.id, 'folder'),
-            name: String(f.name || 'Cartella').slice(0, 80),
-            description: f.description ? String(f.description).slice(0, 300) : undefined,
+            name: String(f.name || '').trim().slice(0, 80) || 'Cartella',
+            description: f.description ? String(f.description).trim().slice(0, 300) || undefined : undefined,
+            ...(icon ? { icon } : {}),
             color: resolveColorHex(f.color ? String(f.color) : '#a855f7'),
             ...(parentId ? { parentId } : {}),
           };

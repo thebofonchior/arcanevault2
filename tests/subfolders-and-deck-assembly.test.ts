@@ -18,7 +18,9 @@ import {
   bindAssemblyPlanTargetAlbum,
   buildMissingWishlistRecords,
   planDeckAssemblyFromCollection,
+  planDisassembleMerge,
 } from '../src/lib/deckCollectionSync';
+import { exportCollectionToCsv } from '../src/lib/parsers';
 import {
   sanitizeDeckForFirestore,
   sanitizeDeckForPublicShare,
@@ -360,5 +362,135 @@ describe('32. Subfolders (Collection & Decks), Assemble Deck to Collection & Dis
       false,
       'linkedAlbumId must remain private and forbidden on public_decks/friend_shares'
     );
+    // P2-5: Verify [last] validation for albums/deckFolders/wishlists and no parentId on wishlists
+    assert.ok(rules.includes('function isValidAlbumList('));
+    assert.ok(rules.includes('function isValidDeckFolderList('));
+    assert.ok(rules.includes('function isValidWishlistMetaList('));
+    assert.ok(rules.includes('xs[xs.size() - 1]'), 'firestore.rules must validate [last] item on profile lists');
+    const wishlistValidator = rules.slice(
+      rules.indexOf('function isValidWishlistMetaItem'),
+      rules.indexOf('function isValidAlbumList')
+    );
+    assert.equal(
+      wishlistValidator.includes("'parentId'"),
+      false,
+      'wishlists do not support parentId and must reject it in firestore.rules'
+    );
+  });
+
+  it('merges identical stacks atomically during assembly & disassemble, preserves DFC/multi-printing missing wishlist counts, and keeps empty album linked when deleteEmptyDeckAlbum=false', async () => {
+    // 1. P1-1: buildMissingWishlistRecords handles 2 missing printings of same card + DFC front-face dedup
+    const missingEntries = [
+      { card: makeDeckCard({ id: 'm1', name: 'Lightning Bolt', setCode: 'M11' }), neededQty: 1, missingQty: 1 },
+      { card: makeDeckCard({ id: 'm2', name: 'Lightning Bolt', setCode: 'STA' }), neededQty: 1, missingQty: 1 },
+      {
+        card: makeDeckCard({ id: 'm3', name: 'Valki, God of Lies // Tibalt, Cosmic Impostor' }),
+        neededQty: 1,
+        missingQty: 1,
+      },
+    ];
+    const existingWl: WishlistRecord[] = [
+      { id: 'w_valki', name: 'Valki, God of Lies', qty: 1, priceEur: 5, wishlistId: 'wish_main', addedAt: 1 },
+      { id: 'w_bolt', name: 'Lightning Bolt', qty: 1, priceEur: 1, wishlistId: 'wish_main', addedAt: 1 },
+    ];
+    let wSeq = 0;
+    const wlRes = buildMissingWishlistRecords(missingEntries, 'wish_main', existingWl, () => `w_${++wSeq}`);
+    assert.equal(wlRes.skippedAlreadyInWishlist, 2, '1 Bolt + 1 Valki (DFC front-face) already covered');
+    assert.equal(wlRes.records.length, 1, 'Second missing Lightning Bolt must still be added!');
+    assert.equal(wlRes.records[0].name, 'Lightning Bolt');
+    assert.equal(wlRes.records[0].qty, 1);
+
+    // 2. P0-3 & P1-2: Whole-record move into an album with an identical stack merges & deletes source in 1 atomicGroup
+    const deckMerge = makeDeck({
+      mainboard: [makeDeckCard({ id: 'dc_isl', name: 'Island', setCode: 'DMU', collectorNumber: '278', qty: 2 })],
+    });
+    const colMerge: CardRecord[] = [
+      makeCard({ id: 'c_isl_target', name: 'Island', setCode: 'DMU', collectorNumber: '278', qty: 1, albumId: 'album_deck' }),
+      makeCard({ id: 'c_isl_main', name: 'Island', setCode: 'DMU', collectorNumber: '278', qty: 1, albumId: 'album_main' }),
+    ];
+    const mergePlan = planDeckAssemblyFromCollection({
+      deck: deckMerge,
+      collection: colMerge,
+      targetAlbumId: 'album_deck',
+    });
+    assert.equal(mergePlan.alreadyInTargetCopies, 1);
+    assert.equal(mergePlan.moveTotalCopies, 1);
+    assert.deepEqual(mergePlan.cardIdsToDelete, ['c_isl_main']);
+    assert.equal(mergePlan.cardsToUpsert.find((c) => c.id === 'c_isl_target')?.qty, 2);
+    assert.equal(mergePlan.atomicGroups.length, 1);
+    assert.deepEqual(mergePlan.atomicGroups[0].deleteIds, ['c_isl_main']);
+    assert.equal(mergePlan.atomicGroups[0].upserts.length, 1);
+
+    // 3. P1-2: planDisassembleMerge merges identical stacks back cleanly with zero duplicate rows
+    const disMerge = planDisassembleMerge(
+      [makeCard({ id: 'c_deck_sol', name: 'Sol Ring', setCode: 'CMM', collectorNumber: '410', qty: 1, albumId: 'album_deck' })],
+      [makeCard({ id: 'c_main_sol', name: 'Sol Ring', setCode: 'CMM', collectorNumber: '410', qty: 3, albumId: 'album_main' })],
+      'album_main'
+    );
+    assert.equal(disMerge.movedCopies, 1);
+    assert.equal(disMerge.mergedStacksCount, 1);
+    assert.deepEqual(disMerge.cardIdsToDelete, ['c_deck_sol']);
+    assert.equal(disMerge.cardsToUpsert.find((c) => c.id === 'c_main_sol')?.qty, 4);
+
+    // 4. P1-8 & P2-10: getDirectChildren handles cyclic arrays without losing root items, and CSV exports hierarchical album path
+    const cyclic = [
+      { id: 'x1', name: 'X1', parentId: 'x2' },
+      { id: 'x2', name: 'X2', parentId: 'x1' },
+    ];
+    assert.equal(getDirectChildren(cyclic, null).length, 2);
+    const csvOut = exportCollectionToCsv(
+      [makeCard({ id: 'c_csv', name: 'Sol Ring', albumId: 'a_child' })],
+      [
+        { id: 'a_root', name: 'Mazzi Montati' },
+        { id: 'a_child', name: 'Atraxa', parentId: 'a_root' },
+      ]
+    );
+    assert.ok(csvOut.includes('Mazzi Montati / Atraxa'), `Expected hierarchical path in CSV, got: ${csvOut}`);
+
+    // 5. Demo store: disassemble with deleteEmptyDeckAlbum=false keeps empty album linked & merges stacks back!
+    const store = useVaultStore.getState();
+    store.enterDemoMode();
+    try {
+      const demoDeck = useVaultStore.getState().decks[0];
+      const assembled = await useVaultStore.getState().assembleDeckToAlbum({
+        deckId: demoDeck.id,
+        newAlbum: { name: 'Deck Reuse Test', color: '#6366f1' },
+        includeSideboard: true,
+        addMissingToWishlist: false,
+      });
+      const beforeRows = useVaultStore.getState().collection.length;
+      const disKeep = await useVaultStore.getState().disassembleDeckAlbum({
+        deckId: demoDeck.id,
+        sourceAlbumId: assembled.albumId,
+        destinationAlbumId: 'album_main',
+        createDefaultUnsortedAlbum: false,
+        deleteEmptyDeckAlbum: false,
+      });
+      assert.equal(disKeep.deletedSourceAlbum, false);
+      // Empty album must remain linked to the deck per user preference #2
+      assert.equal(
+        useVaultStore.getState().decks.find((d) => d.id === demoDeck.id)?.linkedAlbumId,
+        assembled.albumId
+      );
+      // Album still exists and is empty
+      assert.equal(
+        useVaultStore.getState().collection.filter((c) => c.albumId === assembled.albumId).length,
+        0
+      );
+      // Merging split copies back into album_main should not grow row count
+      assert.ok(useVaultStore.getState().collection.length <= beforeRows);
+
+      // P2-4: Explicit non-existent targetAlbumId must throw instead of silently creating a duplicate album
+      await assert.rejects(
+        () =>
+          useVaultStore.getState().assembleDeckToAlbum({
+            deckId: demoDeck.id,
+            targetAlbumId: 'album_does_not_exist',
+          }),
+        /non esiste più/
+      );
+    } finally {
+      useVaultStore.getState().exitDemoMode();
+    }
   });
 });

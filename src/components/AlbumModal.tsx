@@ -97,8 +97,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   }, [open, editAlbum?.id, defaultParentId]);
 
   const parentOptions = useMemo(
-    () => flattenFolderTreeOptions(albums, editAlbum?.id || null),
-    [albums, editAlbum?.id]
+    () => flattenFolderTreeOptions(albums, editAlbum?.id || createdAlbumIdRef.current || null),
+    [albums, editAlbum?.id, saving]
   );
 
   const usdToEurRate = priceSettings?.usdToEurRate;

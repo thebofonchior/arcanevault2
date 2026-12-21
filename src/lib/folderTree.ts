@@ -82,12 +82,19 @@ export function getDirectChildren<T extends HierarchicalFolderNode>(
   items: T[],
   parentId?: string | null
 ): T[] {
-  const validIds = new Set(items.map((x) => x.id));
+  const clean = sanitizeParentLinks(items);
+  const validIds = new Set(clean.map((x) => x.id));
   const target = typeof parentId === 'string' && parentId.trim() ? parentId.trim() : null;
   if (target === null) {
-    return items.filter((x) => !x.parentId || !validIds.has(x.parentId) || x.parentId === x.id);
+    return clean.filter((x) => {
+      const p = typeof x.parentId === 'string' ? x.parentId.trim() : '';
+      return !p || !validIds.has(p) || p === x.id;
+    });
   }
-  return items.filter((x) => x.parentId === target && x.id !== target);
+  return clean.filter((x) => {
+    const p = typeof x.parentId === 'string' ? x.parentId.trim() : '';
+    return p === target && x.id !== target;
+  });
 }
 
 /**

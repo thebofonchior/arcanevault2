@@ -239,6 +239,7 @@ export const AiDeckBuilderPage: React.FC = () => {
   const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
   const collection = useVaultStore((s) => s.collection);
   const folders = useVaultStore((s) => s.meta.deckFolders);
+  const folderTreeOptions = useMemo(() => flattenFolderTreeOptions(folders), [folders]);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const createDeck = useVaultStore((s) => s.createDeck);
@@ -1655,7 +1656,7 @@ export const AiDeckBuilderPage: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
                 >
                   <option value="">Nessuna cartella</option>
-                  {flattenFolderTreeOptions(folders).map(({ item: f, pathLabel }) => (
+                  {folderTreeOptions.map(({ item: f, pathLabel }) => (
                     <option key={f.id} value={f.id}>
                       📁 {pathLabel}
                     </option>

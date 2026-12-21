@@ -15,7 +15,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { flattenFolderTreeOptions } from '../lib/folderTree';
+import { flattenFolderTreeOptions, getSubtreeIds } from '../lib/folderTree';
 import {
   buildCardmarketSearchUrl,
   buildEdhrecUrl,
@@ -247,18 +247,34 @@ export const HomePage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCombo, ownedQtyByName]);
 
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
+
   const albumStatsMap = useMemo(() => {
-    const map = new Map<string, { copies: number; val: number }>();
+    const directMap = new Map<string, { copies: number; val: number }>();
     for (const c of collection) {
       const aid = c.albumId || 'album_main';
-      const prev = map.get(aid) || { copies: 0, val: 0 };
+      const prev = directMap.get(aid) || { copies: 0, val: 0 };
       const q = c.qty || 1;
       prev.copies += q;
       prev.val += (c.priceEur || 0) * q;
-      map.set(aid, prev);
+      directMap.set(aid, prev);
     }
-    return map;
-  }, [collection]);
+    const aggMap = new Map<string, { copies: number; val: number }>();
+    for (const a of albums) {
+      const subtree = getSubtreeIds(albums, a.id);
+      let copies = 0;
+      let val = 0;
+      for (const id of subtree) {
+        const d = directMap.get(id);
+        if (d) {
+          copies += d.copies;
+          val += d.val;
+        }
+      }
+      aggMap.set(a.id, { copies, val });
+    }
+    return aggMap;
+  }, [collection, albums]);
 
   const recentDeckSummaries = useMemo(
     () =>
@@ -586,7 +602,7 @@ export const HomePage: React.FC = () => {
                 </Link>
               </div>
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1 av-untrap-scroll">
-                {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => {
+                {albumTreeOptions.map(({ item: a, pathLabel }) => {
                   const st = albumStatsMap.get(a.id) || { copies: 0, val: 0 };
                   const copies = st.copies;
                   const val = st.val;

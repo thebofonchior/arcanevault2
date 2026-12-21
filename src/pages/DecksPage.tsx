@@ -25,6 +25,7 @@ import {
   flattenFolderTreeOptions,
   getDirectChildren,
   getFolderBreadcrumbs,
+  getFolderPathLabel,
   getSubtreeIds,
 } from '../lib/folderTree';
 import type { DeckCard, DeckFolder, DeckFormat } from '../types/mtg';
@@ -362,17 +363,22 @@ export const DecksPage: React.FC = () => {
   );
 
   const validAlbumIds = useMemo(() => new Set(albums.map((a) => a.id)), [albums]);
+  const validFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+  const folderPathById = useMemo(
+    () => new Map(folders.map((f) => [f.id, getFolderPathLabel(folders, f.id) || f.name])),
+    [folders]
+  );
 
   const filteredDecks = useMemo(() => {
     return decks.filter((d) => {
       if (activeFolder === 'ALL') return true;
-      if (activeFolder === 'UNFILED') return !d.folderId;
+      if (activeFolder === 'UNFILED') return !d.folderId || !validFolderIds.has(d.folderId);
       if (includeSubfolders && activeFolderSubtreeIds) {
         return Boolean(d.folderId && activeFolderSubtreeIds.has(d.folderId));
       }
       return d.folderId === activeFolder;
     });
-  }, [decks, activeFolder, includeSubfolders, activeFolderSubtreeIds]);
+  }, [decks, activeFolder, includeSubfolders, activeFolderSubtreeIds, validFolderIds]);
 
   const deckSummaries = useMemo(() => {
     const map = new Map<
@@ -437,7 +443,10 @@ export const DecksPage: React.FC = () => {
     return treeMap;
   }, [decks, deckSummaries, folders]);
 
-  const unfiledCount = useMemo(() => decks.filter((d) => !d.folderId).length, [decks]);
+  const unfiledCount = useMemo(
+    () => decks.filter((d) => !d.folderId || !validFolderIds.has(d.folderId)).length,
+    [decks, validFolderIds]
+  );
   const activeFolderObj = folders.find((f) => f.id === activeFolder) || null;
 
   const openNewDeckModal = (defaultFolderId = '') => {
@@ -488,16 +497,16 @@ export const DecksPage: React.FC = () => {
           'success'
         );
       } else {
-        const created = await addDeckFolder({
-          name: fName.trim().slice(0, 80),
-          description: fDesc.trim().slice(0, 300),
-          color: fColor,
-          parentId: fParentId || undefined,
-        });
+        const created = await addDeckFolder(
+          {
+            name: fName.trim().slice(0, 80),
+            description: fDesc.trim().slice(0, 300),
+            color: fColor,
+            parentId: fParentId || undefined,
+          },
+          fDeckIds.length ? fDeckIds : undefined
+        );
         createdFolderRef.current = created;
-        if (fDeckIds.length) {
-          await updateDeckFolder(created, fDeckIds);
-        }
         addToast(`Cartella "${created.name}" creata!`, 'success');
       }
       createdFolderRef.current = null;
@@ -765,8 +774,13 @@ export const DecksPage: React.FC = () => {
               e.preventDefault();
               setDragOverFolderId('UNFILED');
             }}
-            onDragLeave={() => setDragOverFolderId(null)}
-            onDrop={() => handleDropOnFolder(undefined)}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverFolderId(null);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              void handleDropOnFolder(undefined);
+            }}
             onClick={() => setActiveFolder('UNFILED')}
             className={`px-3 py-1.5 rounded-xl font-semibold border cursor-pointer ${
               activeFolder === 'UNFILED' || dragOverFolderId === 'UNFILED'
@@ -791,8 +805,13 @@ export const DecksPage: React.FC = () => {
                     e.preventDefault();
                     setDragOverFolderId(f.id);
                   }}
-                  onDragLeave={() => setDragOverFolderId(null)}
-                  onDrop={() => handleDropOnFolder(f.id)}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverFolderId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    void handleDropOnFolder(f.id);
+                  }}
                   className={`rounded-2xl bg-slate-900/85 border overflow-hidden transition ${
                     isOver
                       ? 'border-indigo-400 ring-2 ring-indigo-500/50 scale-[1.01]'
@@ -861,8 +880,21 @@ export const DecksPage: React.FC = () => {
                       <span className="text-slate-600">/</span>
                       <button
                         type="button"
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverFolderId(crumb.id);
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverFolderId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          void handleDropOnFolder(crumb.id);
+                        }}
                         onClick={() => setActiveFolder(crumb.id)}
-                        className="text-indigo-300 hover:underline cursor-pointer truncate max-w-[160px]"
+                        className={`text-indigo-300 hover:underline cursor-pointer truncate max-w-[160px] rounded px-1 ${
+                          dragOverFolderId === crumb.id ? 'bg-indigo-600/35 ring-1 ring-indigo-400' : ''
+                        }`}
                       >
                         {crumb.name}
                       </button>
@@ -917,12 +949,14 @@ export const DecksPage: React.FC = () => {
                       title: 'Elimina Cartella',
                       message: `Eliminare la cartella "${activeFolderObj.name}"? I mazzi e le eventuali sottocartelle al suo interno resteranno intatti (spostati nella cartella padre o senza cartella).`,
                       onConfirm: async () => {
+                        const deletingId = activeFolderObj.id;
                         const parentAfter = activeFolderObj.parentId || 'ALL';
+                        setActiveFolder(parentAfter);
                         try {
-                          await deleteDeckFolder(activeFolderObj.id);
-                          setActiveFolder(parentAfter);
-                        } catch (err) {
-                          addToast((err as Error).message || 'Errore eliminazione cartella.', 'error');
+                          await deleteDeckFolder(deletingId);
+                        } catch {
+                          // Error toast already emitted by useVaultStore; restore folder selection
+                          setActiveFolder(deletingId);
                         } finally {
                           setConfirmState(null);
                         }
@@ -949,8 +983,13 @@ export const DecksPage: React.FC = () => {
                         e.preventDefault();
                         setDragOverFolderId(sub.id);
                       }}
-                      onDragLeave={() => setDragOverFolderId(null)}
-                      onDrop={() => handleDropOnFolder(sub.id)}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverFolderId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        void handleDropOnFolder(sub.id);
+                      }}
                       className={`rounded-xl bg-slate-900/75 border overflow-hidden transition ${
                         isOver
                           ? 'border-indigo-400 ring-2 ring-indigo-500/50 scale-[1.01]'
@@ -1516,11 +1555,12 @@ export const DecksPage: React.FC = () => {
                 aria-label="Nome Cartella"
                 required
                 maxLength={80}
+                disabled={savingFolder}
                 autoFocus={!isTouchDevice}
                 value={fName}
                 onChange={(e) => setFName(e.target.value)}
                 placeholder="Es. Commander Bracket 3"
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white disabled:opacity-50"
               />
             </div>
 
@@ -1530,9 +1570,10 @@ export const DecksPage: React.FC = () => {
                 type="text"
                 aria-label="Descrizione Cartella"
                 maxLength={300}
+                disabled={savingFolder}
                 value={fDesc}
                 onChange={(e) => setFDesc(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
               />
             </div>
 
@@ -1541,9 +1582,10 @@ export const DecksPage: React.FC = () => {
                 <label className="block text-slate-400 mb-1">Cartella Padre (opzionale)</label>
                 <select
                   aria-label="Cartella padre"
+                  disabled={savingFolder}
                   value={fParentId}
                   onChange={(e) => setFParentId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
                   <option value="">Nessuna (livello principale)</option>
                   {folderModalParentOptions.map(({ item: f, pathLabel }) => (
@@ -1565,8 +1607,9 @@ export const DecksPage: React.FC = () => {
                   <button
                     key={c.id}
                     type="button"
+                    disabled={savingFolder}
                     onClick={() => setFColor(c.hex)}
-                    className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg border flex items-center gap-1 cursor-pointer ${
+                    className={`px-2.5 py-1 mobile-tablet:py-2 rounded-lg border flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
                       fColor === c.hex ? 'border-white text-white bg-white/10' : 'border-slate-700 text-slate-400'
                     }`}
                   >
@@ -1583,19 +1626,31 @@ export const DecksPage: React.FC = () => {
                 <div className="max-h-40 overflow-y-auto space-y-1 p-2 rounded-xl bg-slate-900 border border-slate-800">
                   {decks.map((d) => {
                     const checked = fDeckIds.includes(d.id);
+                    const currentFolderPath =
+                      d.folderId && d.folderId !== editingFolder?.id
+                        ? folderPathById.get(d.folderId)
+                        : undefined;
                     return (
-                      <label key={d.id} className="flex items-center gap-2 p-1 mobile-tablet:p-2 rounded hover:bg-white/5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          className="mobile-tablet:w-4 mobile-tablet:h-4"
-                          onChange={() =>
-                            setFDeckIds((prev) =>
-                              prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
-                            )
-                          }
-                        />
-                        <span className="text-slate-200 truncate">{d.name}</span>
+                      <label key={d.id} className="flex items-center justify-between gap-2 p-1 mobile-tablet:p-2 rounded hover:bg-white/5 cursor-pointer">
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            disabled={savingFolder}
+                            checked={checked}
+                            className="mobile-tablet:w-4 mobile-tablet:h-4 shrink-0"
+                            onChange={() =>
+                              setFDeckIds((prev) =>
+                                prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
+                              )
+                            }
+                          />
+                          <span className="text-slate-200 truncate">{d.name}</span>
+                        </span>
+                        {currentFolderPath && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 truncate max-w-[140px] shrink-0">
+                            📁 {currentFolderPath}
+                          </span>
+                        )}
                       </label>
                     );
                   })}

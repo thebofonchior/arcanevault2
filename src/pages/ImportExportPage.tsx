@@ -57,6 +57,7 @@ export const ImportExportPage: React.FC = () => {
   // Bulk CSV/TXT Import (Destination: Collection OR Wishlist + Drag & Drop + Visual Progress!)
   const [importDest, setImportDest] = useState<'collection' | 'wishlist'>('collection');
   const [targetAlbum, setTargetAlbum] = useState(meta.albums[0]?.id || 'album_main');
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(meta.albums), [meta.albums]);
   const [targetWishlist, setTargetWishlist] = useState(meta.wishlists[0]?.id || 'wish_main');
   const [autoCreateAlbums, setAutoCreateAlbums] = useState(true);
   const [importReport, setImportReport] = useState<{
@@ -639,7 +640,7 @@ export const ImportExportPage: React.FC = () => {
                   onChange={(e) => setTargetAlbum(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
-                  {flattenFolderTreeOptions(meta.albums).map(({ item: a, pathLabel }) => (
+                  {albumTreeOptions.map(({ item: a, pathLabel }) => (
                     <option key={a.id} value={a.id}>
                       {a.icon || '📚'} {pathLabel}
                     </option>

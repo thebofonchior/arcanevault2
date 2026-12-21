@@ -25,9 +25,9 @@
 //   - displayName: string (optional, <= 100 chars)
 //   - nicknameConfirmed: bool (optional)
 //   - email: string (optional, <= 254 chars)
-//   - albums: list (optional, <= 100 items; elem 0 validated via isValidAlbumItem incl. icon <= 16, color <= 32, null-safe parentId <= 128, createdAt)
-//   - wishlists: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/parentId/createdAt)
-//   - deckFolders: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/parentId/createdAt)
+//   - albums: list (optional, <= 100 items; elem [last] full check via isValidAlbumItem incl. icon <= 16, color <= 32, null-safe parentId <= 128, createdAt; elem [0] strict 7-key allowlist)
+//   - wishlists: list (optional, <= 100 items; elem [last] validated via isValidWishlistMetaItem with strict 6-key allowlist omitting parentId, incl. null-safe description <= 300, icon <= 16, color <= 32, createdAt)
+//   - deckFolders: list (optional, <= 100 items; elem [last] full check via isValidDeckFolderItem with strict 6-key allowlist incl. null-safe description <= 300, icon <= 16, color <= 32, parentId <= 128; elem [0] strict 6-key allowlist)
 //   - valueHistory: list (optional, <= 365 items; elem 0 validated via isValidValueHistoryPoint)
 //   - matchHistory: list (optional, <= 250 items; elem 0 validated via isValidMatchHistoryEntry)
 //   - priceSettings: map (optional, strict 6-key hasOnly allowlist via isValidPriceSettings)
@@ -343,6 +343,11 @@ service cloud.firestore {
     // Finite epoch ms validator (rejects NaN, -Infinity, +Infinity, and negative values)
     function isEpochMillis(v) {
       return v is number && v >= 0 && v <= 8640000000000000;
+    }
+
+    // Null-safe optional finite epoch ms validator
+    function isOptEpochMillis(v) {
+      return v == null || (v is number && v >= 0 && v <= 8640000000000000);
     }
 
     function isStrMax(v, maxLen) {
@@ -743,23 +748,59 @@ service cloud.firestore {
         && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
         && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
         && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128))
-        && (item.get('createdAt', null) == null || isEpochMillis(item.createdAt));
+        && isOptEpochMillis(item.get('createdAt', null));
     }
 
-    function isValidMetaCollectionItem(item, itemKeys) {
+    function isValidDeckFolderItem(item, itemKeys) {
       return item is map
         && item.keys().hasOnly(itemKeys)
         && item.id is string && item.id != '' && item.id.size() <= 128
         && item.name is string && item.name != '' && item.name.size() <= 100
         && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
-        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128))
-        && (item.get('createdAt', null) == null || isEpochMillis(item.createdAt));
+        && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
+        && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
+        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128));
     }
 
-    function isValidMetaCollectionList(xs, itemKeys) {
+    function isValidWishlistMetaItem(item) {
+      return item is map
+        && item.keys().hasOnly(['id', 'name', 'description', 'icon', 'color', 'createdAt'])
+        && item.id is string && item.id != '' && item.id.size() <= 128
+        && item.name is string && item.name != '' && item.name.size() <= 100
+        && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
+        && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
+        && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
+        && isOptEpochMillis(item.get('createdAt', null));
+    }
+
+    // Validate both [last] (full check for newly appended subfolders/items) and [0] (strict key allowlist)
+    // within Firestore's 1,000-expression static CEL AST ceiling.
+    function isValidAlbumList(xs) {
+      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'];
       return xs is list
         && xs.size() <= 100
-        && (xs.size() == 0 || isValidMetaCollectionItem(xs[0], itemKeys));
+        && (xs.size() == 0 || (
+          isValidAlbumItem(xs[xs.size() - 1], itemKeys)
+          && xs[0] is map
+          && xs[0].keys().hasOnly(itemKeys)
+        ));
+    }
+
+    function isValidDeckFolderList(xs) {
+      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId'];
+      return xs is list
+        && xs.size() <= 100
+        && (xs.size() == 0 || (
+          isValidDeckFolderItem(xs[xs.size() - 1], itemKeys)
+          && xs[0] is map
+          && xs[0].keys().hasOnly(itemKeys)
+        ));
+    }
+
+    function isValidWishlistMetaList(xs) {
+      return xs is list
+        && xs.size() <= 100
+        && (xs.size() == 0 || isValidWishlistMetaItem(xs[xs.size() - 1]));
     }
 
     function isValidValueHistoryPoint(p) {
@@ -768,6 +809,12 @@ service cloud.firestore {
         && p.date is string && p.date != '' && p.date.size() <= 32
         && isValidPrice(p.totalValue)
         && isValidPrice(p.totalCards);
+    }
+
+    function isValidValueHistoryList(xs) {
+      return xs is list
+        && xs.size() <= 365
+        && (xs.size() == 0 || isValidValueHistoryPoint(xs[0]));
     }
 
     function isValidMatchHistoryEntry(m) {
@@ -792,7 +839,14 @@ service cloud.firestore {
         && (m.get('notes', null) == null || (m.notes is string && m.notes.size() <= 1000));
     }
 
+    function isValidMatchHistoryList(xs) {
+      return xs is list
+        && xs.size() <= 250
+        && (xs.size() == 0 || isValidMatchHistoryEntry(xs[0]));
+    }
+
     function isValidPriceSettings(ps) {
+      let r = ps.get('usdToEurRate', 1);
       return ps is map
         && ps.keys().hasOnly([
           'priceSource',
@@ -803,10 +857,10 @@ service cloud.firestore {
           'currency'
         ])
         && ps.get('priceSource', 'hybrid') in ['cardmarket_live', 'hybrid', 'tcgplayer']
-        && (!('usdToEurRate' in ps) || (ps.usdToEurRate is number && ps.usdToEurRate > 0 && ps.usdToEurRate <= 100))
+        && r is number && r > 0 && r <= 100
         && ps.get('autoSyncEnabled', false) is bool
-        && (ps.get('autoSyncOnLoad', null) == null || ps.autoSyncOnLoad is bool)
-        && (ps.get('lastSyncedAt', null) == null || isEpochMillis(ps.lastSyncedAt))
+        && ps.get('autoSyncOnLoad', null) in [null, true, false]
+        && isOptEpochMillis(ps.get('lastSyncedAt', null))
         && ps.get('currency', 'EUR') == 'EUR';
     }
 
@@ -816,20 +870,19 @@ service cloud.firestore {
 
     function isValidProfileMeta(changedKeys) {
       let data = request.resource.data;
-      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'];
       return (data.get('displayName', null) == null || (data.displayName is string && data.displayName.size() <= 100))
-        && (!('nicknameConfirmed' in data) || data.nicknameConfirmed is bool)
+        && data.get('nicknameConfirmed', false) is bool
         && (data.get('email', null) == null || (data.email is string && data.email.size() <= 254))
-        && (!('albums' in changedKeys) || !('albums' in data) || (data.albums is list && data.albums.size() <= 100 && (data.albums.size() == 0 || isValidAlbumItem(data.albums[0], itemKeys))))
-        && (!('wishlists' in changedKeys) || !('wishlists' in data) || isValidMetaCollectionList(data.wishlists, itemKeys))
-        && (!('deckFolders' in changedKeys) || !('deckFolders' in data) || isValidMetaCollectionList(data.deckFolders, itemKeys))
-        && (!('valueHistory' in changedKeys) || !('valueHistory' in data) || (data.valueHistory is list && data.valueHistory.size() <= 365 && (data.valueHistory.size() == 0 || isValidValueHistoryPoint(data.valueHistory[0]))))
-        && (!('matchHistory' in changedKeys) || !('matchHistory' in data) || (data.matchHistory is list && data.matchHistory.size() <= 250 && (data.matchHistory.size() == 0 || isValidMatchHistoryEntry(data.matchHistory[0]))))
-        && (!('priceSettings' in changedKeys) || !('priceSettings' in data) || isValidPriceSettings(data.priceSettings))
-        && (!('telemetryConsent' in data) || data.telemetryConsent is bool)
-        && (data.get('telemetryConsentUpdatedAt', null) == null || isEpochMillis(data.telemetryConsentUpdatedAt))
-        && (!('migratedFromV1' in data) || data.migratedFromV1 is bool)
-        && (!('updatedAt' in data) || isEpochMillis(data.updatedAt));
+        && (!('albums' in changedKeys && 'albums' in data) || isValidAlbumList(data.albums))
+        && (!('wishlists' in changedKeys && 'wishlists' in data) || isValidWishlistMetaList(data.wishlists))
+        && (!('deckFolders' in changedKeys && 'deckFolders' in data) || isValidDeckFolderList(data.deckFolders))
+        && (!('valueHistory' in changedKeys && 'valueHistory' in data) || isValidValueHistoryList(data.valueHistory))
+        && (!('matchHistory' in changedKeys && 'matchHistory' in data) || isValidMatchHistoryList(data.matchHistory))
+        && (!('priceSettings' in changedKeys && 'priceSettings' in data) || isValidPriceSettings(data.priceSettings))
+        && data.get('telemetryConsent', false) is bool
+        && isOptEpochMillis(data.get('telemetryConsentUpdatedAt', null))
+        && data.get('migratedFromV1', false) is bool
+        && isEpochMillis(data.get('updatedAt', 0));
     }
 
     function isValidCompanionState() {

@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import { useFriendsStore } from '../store/useFriendsStore';
 import { fetchFriendFullDeck } from '../lib/friendsService';
 import {
@@ -96,6 +97,7 @@ export const FriendsPage: React.FC = () => {
   const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
   const metaAlbums = useVaultStore((s) => s.meta.albums);
+  const metaAlbumTreeOptions = useMemo(() => flattenFolderTreeOptions(metaAlbums), [metaAlbums]);
   const metaDisplayName = useVaultStore((s) => s.meta.displayName);
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
@@ -2205,10 +2207,10 @@ export const FriendsPage: React.FC = () => {
                     onChange={(e) => void handleTradeAlbumChange(e.target.value)}
                     className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
                   >
-                    {metaAlbums.map((a) => (
+                    {metaAlbumTreeOptions.map(({ item: a, pathLabel }) => (
                       <option key={a.id} value={a.id}>
                         {a.icon ? `${a.icon} ` : ''}
-                        {a.name} ({albumCardCounts.get(a.id) || 0})
+                        {pathLabel} ({albumCardCounts.get(a.id) || 0})
                       </option>
                     ))}
                   </select>

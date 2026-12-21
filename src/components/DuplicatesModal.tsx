@@ -3,6 +3,7 @@ import { X, Copy, Sparkles, BookMarked } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { CardRecord } from '../types/mtg';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
+import { getFolderPathLabel } from '../lib/folderTree';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -37,7 +38,10 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
     return () => window.removeEventListener('keydown', onKey);
   }, [open, merging, onClose]);
 
-  const albumNameById = useMemo(() => new Map(albums.map((a) => [a.id, a.name])), [albums]);
+  const albumNameById = useMemo(
+    () => new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name])),
+    [albums]
+  );
 
   const { exactGroups, spreadCards } = useMemo(() => {
     if (!open) return { exactGroups: [] as CardRecord[][], spreadCards: [] };

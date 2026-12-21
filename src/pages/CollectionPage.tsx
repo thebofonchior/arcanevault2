@@ -160,7 +160,7 @@ export const CollectionPage: React.FC = () => {
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
   const [newAlbumDefaultParentId, setNewAlbumDefaultParentId] = useState<string>('');
   const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
-  const [disassembleOpen, setDisassembleOpen] = useState<boolean>(false);
+  const [disassembleTargetAlbum, setDisassembleTargetAlbum] = useState<Album | null>(null);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
@@ -206,11 +206,11 @@ export const CollectionPage: React.FC = () => {
     setSearchParams(next, { replace: true });
   };
 
-  const updateAlbumParam = (albumId: string | null) => {
+  const updateAlbumParam = (albumId: string | null, replace = false) => {
     const next = new URLSearchParams(searchParams);
     if (!albumId || albumId === 'ALL') next.delete('album');
     else next.set('album', albumId);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next, { replace });
   };
 
   useEffect(() => {
@@ -655,6 +655,7 @@ export const CollectionPage: React.FC = () => {
   }, [
     deferredSearch,
     activeAlbum,
+    includeSubfolders,
     colorFilter,
     setFilter,
     priceRange,
@@ -1142,17 +1143,16 @@ export const CollectionPage: React.FC = () => {
                 >
                   <FolderPlus className="w-3.5 h-3.5" /> + Sottocartella
                 </button>
-                {(deckByLinkedAlbumId.has(activeAlbumObj.id) || (albumStatsById.get(activeAlbumObj.id)?.copies || 0) > 0) &&
-                  deckByLinkedAlbumId.has(activeAlbumObj.id) && (
-                    <button
-                      type="button"
-                      disabled={bulkBusy}
-                      onClick={() => setDisassembleOpen(true)}
-                      className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      <PackageOpen className="w-3.5 h-3.5" /> Smonta Mazzo
-                    </button>
-                  )}
+                {deckByLinkedAlbumId.has(activeAlbumObj.id) && (
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => setDisassembleTargetAlbum(activeAlbumObj)}
+                    className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <PackageOpen className="w-3.5 h-3.5" /> Smonta Mazzo
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1164,31 +1164,44 @@ export const CollectionPage: React.FC = () => {
                 >
                   <Edit3 className="w-3.5 h-3.5" /> Modifica
                 </button>
-                <button
-                  type="button"
-                  disabled={bulkBusy}
-                  onClick={() =>
-                    setConfirmState({
-                      title: 'Svuota Carte Album',
-                      message: `Vuoi eliminare tutte le carte presenti direttamente in "${activeAlbumObj.name}"? L'album rimarrà vuoto.`,
-                      onConfirm: async () => {
-                        setConfirmState(null);
-                        setBulkBusy(true);
-                        try {
-                          await clearAlbumCards(activeAlbumObj.id);
-                          addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
-                        } catch {
-                          // Error toast already emitted by store
-                        } finally {
-                          setBulkBusy(false);
-                        }
-                      },
-                    })
-                  }
-                  className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Svuota Carte
-                </button>
+                {(() => {
+                  const directCopies = albumStatsById.get(activeAlbumObj.id)?.copies || 0;
+                  return (
+                    <button
+                      type="button"
+                      disabled={bulkBusy || directCopies === 0}
+                      title={
+                        directCopies === 0
+                          ? 'Nessuna carta diretta in questo album (le sottocartelle si svuotano singolarmente)'
+                          : `Elimina le ${directCopies} copie presenti direttamente in "${activeAlbumObj.name}"`
+                      }
+                      onClick={() =>
+                        setConfirmState({
+                          title: 'Svuota Carte Album',
+                          message:
+                            activeAlbumChildren.length > 0
+                              ? `Vuoi eliminare le ${directCopies} copie presenti direttamente in "${activeAlbumObj.name}"? Le carte nelle sottocartelle non verranno toccate.`
+                              : `Vuoi eliminare tutte le ${directCopies} copie presenti in "${activeAlbumObj.name}"? L'album rimarrà vuoto.`,
+                          onConfirm: async () => {
+                            setConfirmState(null);
+                            setBulkBusy(true);
+                            try {
+                              await clearAlbumCards(activeAlbumObj.id);
+                              addToast(`Carte dirette di "${activeAlbumObj.name}" svuotate.`, 'info');
+                            } catch {
+                              // Error toast already emitted by store
+                            } finally {
+                              setBulkBusy(false);
+                            }
+                          },
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Svuota Carte
+                    </button>
+                  );
+                })()}
                 {albums.length > 1 && (
                   <button
                     type="button"
@@ -1198,15 +1211,18 @@ export const CollectionPage: React.FC = () => {
                         title: 'Elimina Album',
                         message: `Eliminare l'album "${activeAlbumObj.name}"? Le sue carte verranno spostate automaticamente nell'album padre o principale, e le eventuali sottocartelle verranno mantenute.`,
                         onConfirm: async () => {
+                          const deletingId = activeAlbumObj.id;
                           const parentAfterDelete = activeAlbumObj.parentId || null;
                           setConfirmState(null);
                           setBulkBusy(true);
+                          setActiveAlbum(parentAfterDelete || 'ALL');
+                          updateAlbumParam(parentAfterDelete, true);
                           try {
-                            await deleteAlbum(activeAlbumObj.id);
-                            setActiveAlbum(parentAfterDelete || 'ALL');
-                            updateAlbumParam(parentAfterDelete);
+                            await deleteAlbum(deletingId);
                           } catch {
-                            // Error toast already emitted by store
+                            // Error toast already emitted by store; restore album selection
+                            setActiveAlbum(deletingId);
+                            updateAlbumParam(deletingId, true);
                           } finally {
                             setBulkBusy(false);
                           }
@@ -2587,16 +2603,17 @@ export const CollectionPage: React.FC = () => {
           }}
         />
       )}
-      {disassembleOpen && activeAlbumObj && (
+      {disassembleTargetAlbum && (
         <DeckDisassembleModal
           open={true}
-          deck={deckByLinkedAlbumId.get(activeAlbumObj.id) || null}
-          sourceAlbum={activeAlbumObj}
-          onClose={() => setDisassembleOpen(false)}
+          deck={deckByLinkedAlbumId.get(disassembleTargetAlbum.id) || null}
+          sourceAlbum={disassembleTargetAlbum}
+          onClose={() => setDisassembleTargetAlbum(null)}
           onCompleted={(res) => {
+            setDisassembleTargetAlbum(null);
             if (res.deletedSourceAlbum) {
               setActiveAlbum(res.destinationAlbumId);
-              updateAlbumParam(res.destinationAlbumId);
+              updateAlbumParam(res.destinationAlbumId, true);
             }
           }}
         />

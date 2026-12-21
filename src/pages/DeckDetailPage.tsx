@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
-import type { DeckCard, DeckFormat, DeckZone } from '../types/mtg';
+import type { Album, DeckCard, DeckFormat, DeckZone } from '../types/mtg';
 import {
   ROLE_LABELS,
   downloadTextFile,
@@ -484,7 +484,7 @@ export const DeckDetailPage: React.FC = () => {
   const [importing, setImporting] = useState(false);
   const [wantsOpen, setWantsOpen] = useState(false);
   const [assemblyOpen, setAssemblyOpen] = useState(false);
-  const [disassembleOpen, setDisassembleOpen] = useState(false);
+  const [disassembleTargetAlbum, setDisassembleTargetAlbum] = useState<Album | null>(null);
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyScope, setProxyScope] = useState<'missing' | 'main' | 'all'>('missing');
   const [proxyIncludeBasics, setProxyIncludeBasics] = useState(false);
@@ -538,7 +538,7 @@ export const DeckDetailPage: React.FC = () => {
     setImportReplace(false);
     setWantsOpen(false);
     setAssemblyOpen(false);
-    setDisassembleOpen(false);
+    setDisassembleTargetAlbum(null);
     setProxyOpen(false);
     setExportOpen(false);
     setHyperInfoOpen(false);
@@ -1120,6 +1120,8 @@ export const DeckDetailPage: React.FC = () => {
     }
     return map;
   }, [deck, zoneCards]);
+
+  const folderTreeOptions = useMemo(() => flattenFolderTreeOptions(folders), [folders]);
 
   if (!deck || !report || !bracketReport || !validation || !balanceReport) {
     return (
@@ -1818,8 +1820,30 @@ export const DeckDetailPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1.5 text-xs mobile-tablet:w-full av-scroll-tabs">
             <button
               type="button"
+              disabled={deckBusy}
+              onClick={() => setAssemblyOpen(true)}
+              title="Crea o aggiorna una cartella in Collezione per questo mazzo spostando le carte possedute e opzionalmente mettendo le mancanti in Wishlist"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 border border-emerald-500/40 text-emerald-100 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+              {linkedAlbum ? 'Aggiorna Cartella Mazzo' : 'Sposta da Collezione'}
+            </button>
+            {linkedAlbum && (
+              <button
+                type="button"
+                disabled={deckBusy}
+                onClick={() => setDisassembleTargetAlbum(linkedAlbum)}
+                title="Sposta tutte le carte della cartella fisica del mazzo in 'Da smistare' (o altro album) mantenendo la lista salvata"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 disabled:opacity-50 border border-amber-500/40 text-amber-100 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <PackageOpen className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                Smonta Mazzo
+              </button>
+            )}
+            <button
+              type="button"
               onClick={openDeckSettingsModal}
-              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
             >
               <Settings className="w-3.5 h-3.5" /> Impostazioni
             </button>
@@ -1827,7 +1851,7 @@ export const DeckDetailPage: React.FC = () => {
               type="button"
               disabled={verifyingLegality}
               onClick={handleVerifyLegalityHydrate}
-              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
             >
               {verifyingLegality ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1841,31 +1865,9 @@ export const DeckDetailPage: React.FC = () => {
                 type="button"
                 disabled={wishlistBusy}
                 onClick={handleAddMissingToWishlist}
-                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/35 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/35 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Star className="w-3.5 h-3.5" /> + Mancanti ({economy.missingList.length})
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={deckBusy}
-              onClick={() => setAssemblyOpen(true)}
-              title="Crea o aggiorna una cartella in Collezione per questo mazzo spostando le carte possedute e opzionalmente mettendo le mancanti in Wishlist"
-              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 border border-emerald-500/40 text-emerald-100 font-semibold flex items-center gap-1 cursor-pointer"
-            >
-              <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
-              {linkedAlbum ? 'Aggiorna Cartella Mazzo' : 'Sposta da Collezione'}
-            </button>
-            {linkedAlbum && (
-              <button
-                type="button"
-                disabled={deckBusy}
-                onClick={() => setDisassembleOpen(true)}
-                title="Sposta tutte le carte della cartella fisica del mazzo in 'Da smistare' (o altro album) mantenendo la lista salvata"
-                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 disabled:opacity-50 border border-amber-500/40 text-amber-100 font-semibold flex items-center gap-1 cursor-pointer"
-              >
-                <PackageOpen className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
-                Smonta Mazzo
               </button>
             )}
             <button
@@ -2188,7 +2190,7 @@ export const DeckDetailPage: React.FC = () => {
                   )}
                 </select>
 
-                <div className="relative flex-1 min-w-[200px] phone:min-w-0 phone:w-full">
+                <div className="relative flex-1 min-w-[200px] phone:basis-full phone:min-w-full">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                   <input
                     type="text"
@@ -3772,7 +3774,7 @@ export const DeckDetailPage: React.FC = () => {
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
                   >
                     <option value="">Nessuna</option>
-                    {flattenFolderTreeOptions(folders).map(({ item: f, pathLabel }) => (
+                    {folderTreeOptions.map(({ item: f, pathLabel }) => (
                       <option key={f.id} value={f.id}>
                         📁 {pathLabel}
                       </option>
@@ -4240,12 +4242,13 @@ export const DeckDetailPage: React.FC = () => {
         />
       )}
 
-      {disassembleOpen && linkedAlbum && (
+      {disassembleTargetAlbum && (
         <DeckDisassembleModal
           open={true}
           deck={deck}
-          sourceAlbum={linkedAlbum}
-          onClose={() => setDisassembleOpen(false)}
+          sourceAlbum={disassembleTargetAlbum}
+          onClose={() => setDisassembleTargetAlbum(null)}
+          onCompleted={() => setDisassembleTargetAlbum(null)}
         />
       )}
 

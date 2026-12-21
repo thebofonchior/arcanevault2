@@ -191,6 +191,7 @@ const SORT_MAP: Record<string, { order: string; dir: string; label: string }> = 
 export const SearchPage: React.FC = () => {
   const collection = useVaultStore((s) => s.collection);
   const albums = useVaultStore((s) => s.meta.albums);
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
   const decks = useVaultStore((s) => s.decks);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -1023,7 +1024,7 @@ export const SearchPage: React.FC = () => {
                 onChange={(e) => setTargetAlbumId(e.target.value)}
                 className="min-w-0 max-w-full sm:max-w-[220px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-indigo-200"
               >
-                {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
+                {albumTreeOptions.map(({ item: a, pathLabel }) => (
                   <option key={a.id} value={a.id}>
                     📚 Album: {pathLabel}
                   </option>
