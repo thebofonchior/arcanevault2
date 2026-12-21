@@ -484,7 +484,9 @@ export const DeckDetailPage: React.FC = () => {
   const [importing, setImporting] = useState(false);
   const [wantsOpen, setWantsOpen] = useState(false);
   const [assemblyOpen, setAssemblyOpen] = useState(false);
-  const [disassembleTargetAlbum, setDisassembleTargetAlbum] = useState<Album | null>(null);
+  const [disassembleModalState, setDisassembleModalState] = useState<{
+    sourceAlbum: Album | null;
+  } | null>(null);
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyScope, setProxyScope] = useState<'missing' | 'main' | 'all'>('missing');
   const [proxyIncludeBasics, setProxyIncludeBasics] = useState(false);
@@ -538,7 +540,7 @@ export const DeckDetailPage: React.FC = () => {
     setImportReplace(false);
     setWantsOpen(false);
     setAssemblyOpen(false);
-    setDisassembleTargetAlbum(null);
+    setDisassembleModalState(null);
     setProxyOpen(false);
     setExportOpen(false);
     setHyperInfoOpen(false);
@@ -1828,18 +1830,20 @@ export const DeckDetailPage: React.FC = () => {
               <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
               {linkedAlbum ? 'Aggiorna Cartella Mazzo' : 'Sposta da Collezione'}
             </button>
-            {linkedAlbum && (
-              <button
-                type="button"
-                disabled={deckBusy}
-                onClick={() => setDisassembleTargetAlbum(linkedAlbum)}
-                title="Sposta tutte le carte della cartella fisica del mazzo in 'Da smistare' (o altro album) mantenendo la lista salvata"
-                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 disabled:opacity-50 border border-amber-500/40 text-amber-100 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
-              >
-                <PackageOpen className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
-                Smonta Mazzo
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={deckBusy}
+              onClick={() => setDisassembleModalState({ sourceAlbum: linkedAlbum || null })}
+              title={
+                linkedAlbum
+                  ? "Sposta tutte le carte della cartella fisica del mazzo in 'Da smistare' (o altro album) mantenendo la lista salvata"
+                  : "Scegli una cartella della Collezione da smontare in 'Da smistare' mantenendo la lista del mazzo salvata"
+              }
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 disabled:opacity-50 border border-amber-500/40 text-amber-100 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <PackageOpen className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+              Smonta Mazzo
+            </button>
             <button
               type="button"
               onClick={openDeckSettingsModal}
@@ -4242,13 +4246,17 @@ export const DeckDetailPage: React.FC = () => {
         />
       )}
 
-      {disassembleTargetAlbum && (
+      {disassembleModalState && (
         <DeckDisassembleModal
           open={true}
           deck={deck}
-          sourceAlbum={disassembleTargetAlbum}
-          onClose={() => setDisassembleTargetAlbum(null)}
-          onCompleted={() => setDisassembleTargetAlbum(null)}
+          sourceAlbum={disassembleModalState.sourceAlbum}
+          onClose={() => setDisassembleModalState(null)}
+          onRequestAssembly={() => {
+            setDisassembleModalState(null);
+            setAssemblyOpen(true);
+          }}
+          onCompleted={() => setDisassembleModalState(null)}
         />
       )}
 

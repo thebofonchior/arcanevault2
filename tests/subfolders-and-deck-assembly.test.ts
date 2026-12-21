@@ -489,6 +489,35 @@ describe('32. Subfolders (Collection & Decks), Assemble Deck to Collection & Dis
           }),
         /non esiste più/
       );
+
+      // Unlinked custom album disassemble (deckId omitted) moves cards into "Da smistare" and deletes empty album
+      const legacyAlbum = await useVaultStore.getState().addAlbum({ name: 'Vecchio Mazzo Fisico' });
+      await useVaultStore.getState().addCard({
+        id: 'c_legacy_1',
+        name: 'Arcane Signet',
+        setCode: 'cmr',
+        collectorNumber: '297',
+        qty: 1,
+        foil: false,
+        condition: 'NM',
+        language: 'EN',
+        priceEur: 0.7,
+        albumId: legacyAlbum.id,
+        addedAt: 1,
+        updatedAt: 1,
+      });
+      const legacyRes = await useVaultStore.getState().disassembleDeckAlbum({
+        sourceAlbumId: legacyAlbum.id,
+        createDefaultUnsortedAlbum: true,
+        deleteEmptyDeckAlbum: true,
+      });
+      assert.equal(legacyRes.movedCopies, 1);
+      assert.equal(legacyRes.destinationAlbumName, 'Da smistare');
+      assert.equal(legacyRes.deletedSourceAlbum, true);
+      assert.equal(
+        useVaultStore.getState().meta.albums.some((a) => a.id === legacyAlbum.id),
+        false
+      );
     } finally {
       useVaultStore.getState().exitDemoMode();
     }

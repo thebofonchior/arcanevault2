@@ -28,6 +28,7 @@ import {
   PackageOpen,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { DEFAULT_UNSORTED_ALBUM_NAME } from '../lib/deckCollectionSync';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import type { Album, CardRecord, DeckCard } from '../types/mtg';
 import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
@@ -1143,16 +1144,35 @@ export const CollectionPage: React.FC = () => {
                 >
                   <FolderPlus className="w-3.5 h-3.5" /> + Sottocartella
                 </button>
-                {deckByLinkedAlbumId.has(activeAlbumObj.id) && (
-                  <button
-                    type="button"
-                    disabled={bulkBusy}
-                    onClick={() => setDisassembleTargetAlbum(activeAlbumObj)}
-                    className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                  >
-                    <PackageOpen className="w-3.5 h-3.5" /> Smonta Mazzo
-                  </button>
-                )}
+                {(() => {
+                  const linkedDeck = deckByLinkedAlbumId.get(activeAlbumObj.id) || null;
+                  const directCopies = albumStatsById.get(activeAlbumObj.id)?.copies || 0;
+                  const isSystemOrUnsorted =
+                    activeAlbumObj.id === 'album_main' ||
+                    activeAlbumObj.id === 'album_trades' ||
+                    activeAlbumObj.name.trim().toLowerCase() ===
+                      DEFAULT_UNSORTED_ALBUM_NAME.toLowerCase();
+                  if (!linkedDeck && isSystemOrUnsorted) return null;
+                  const disabledBtn = bulkBusy || (!linkedDeck && directCopies === 0);
+                  return (
+                    <button
+                      type="button"
+                      disabled={disabledBtn}
+                      title={
+                        !linkedDeck && directCopies === 0
+                          ? 'Nessuna carta diretta in questa cartella da spostare in "Da smistare"'
+                          : linkedDeck
+                            ? `Sposta tutte le carte della cartella del mazzo "${linkedDeck.name}" in "Da smistare" (o altro album)`
+                            : `Sposta tutte le ${directCopies} copie dirette di "${activeAlbumObj.name}" in "Da smistare" (o altro album)`
+                      }
+                      onClick={() => setDisassembleTargetAlbum(activeAlbumObj)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <PackageOpen className="w-3.5 h-3.5" />
+                      {linkedDeck ? 'Smonta Mazzo' : 'Smonta in Da smistare'}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
