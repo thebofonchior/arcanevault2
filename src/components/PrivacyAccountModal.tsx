@@ -181,6 +181,9 @@ export const PrivacyAccountModal: React.FC<PrivacyAccountModalProps> = ({ open, 
         );
       } else if (code.startsWith('auth/')) {
         setErrorMsg(translateFirebaseAuthError(err));
+      } else if (rawMsg && /impossibile|parzial|eliminaz|riprova|dati/i.test(rawMsg)) {
+        // Preserve detailed Art. 17 partial-wipe recovery instructions emitted by deleteUserAccount
+        setErrorMsg(rawMsg);
       } else {
         setErrorMsg(translateFirestoreSyncError(err));
       }

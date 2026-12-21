@@ -414,7 +414,10 @@ export async function lookupFriendCode(rawCode: string): Promise<FriendCodeRecor
   return {
     code: typeof raw.code === 'string' ? raw.code : code,
     uid: raw.uid,
-    displayName: clampDisplayName(typeof raw.displayName === 'string' ? raw.displayName : undefined),
+    displayName:
+      typeof raw.displayName === 'string' && raw.displayName.length > 0 && raw.displayName.length <= 100
+        ? raw.displayName
+        : clampDisplayName(typeof raw.displayName === 'string' ? raw.displayName : undefined),
     updatedAt: parseTimestampMs(raw.updatedAt),
   };
 }
@@ -945,8 +948,8 @@ export async function syncFriendDisplayName(
     }
     await batch.commit();
 
-    // Best-effort per-doc partial update of own cached name inside non-blocked friendships
-    // (Promise.allSettled prevents one concurrently-blocked friendship from aborting the rest)
+    // Best-effort per-doc partial update of own cached name inside accepted friendships
+    // (matches firestore.rules branch (c) which restricts display-name sync to status == 'accepted')
     try {
       const fsSnap = await getDocsPreferServer(
         query(collection(db, 'friendships'), where('users', 'array-contains', uid))
@@ -954,7 +957,7 @@ export async function syncFriendDisplayName(
       const targets: Array<{ id: string; field: 'requesterName' | 'recipientName' }> = [];
       for (const d of fsSnap.docs) {
         const parsed = parseFriendshipDoc(d.id, d.data() as Record<string, unknown>);
-        if (!parsed || parsed.status === 'blocked') continue;
+        if (!parsed || parsed.status !== 'accepted') continue;
         targets.push({
           id: d.id,
           field: parsed.requesterUid === uid ? 'requesterName' : 'recipientName',

@@ -9,6 +9,7 @@ import type {
 import {
   LEGALITY_EPOCH,
   createTimeoutSignal,
+  isNonEnglishVintagePricingMismatch,
   normalizeCardName,
   normalizeSearchText,
   sanitizeExternalUrl,
@@ -507,7 +508,11 @@ export function stripDecklistDecorations(raw: string): string {
   s = s.replace(/\s+\*[FE]\*\s*$/i, '');
   // Strip trailing set code + optional collector number: (CMM) 410 or [MH3] 123☆
   s = s.replace(/\s+[\[(][A-Za-z0-9]{2,6}[\])](?:\s+[A-Za-z0-9★☆†‡φ+-]+)?\s*$/, '');
-  // Strip trailing marketplace finish/frame suffixes after " - "
+  // Strip trailing marketplace finish/frame suffixes in parentheses OR after " - "
+  s = s.replace(
+    /\s+\((?:borderless|showcase|extended\s*art|full\s*art|retro\s*frame|foil(?:\s*etched)?|etched|promo|prerelease(?:\s*promo)?|surge\s*foil|textured\s*foil|serialized|alt(?:ernate)?\s*art|jp\s*alt|anime|halo\s*foil|confetti\s*foil|galaxy\s*foil|rainbow\s*foil|gilded\s*foil|step-and-compleat|oil\s*slick|double\s*rainbow|fracture\s*foil|mana\s*foil|raised\s*foil|first-place\s*foil|buy-a-box|bundle|box\s*topper|store\s*championship|planeswalker\s*stamp|the\s*list|oversized)\)\s*$/i,
+    ''
+  );
   s = s.replace(
     /\s+-\s+(?:borderless|showcase|extended\s*art|full\s*art|retro\s*frame|foil(?:\s*etched)?|etched|promo|prerelease|prerelease\s*promo|surge\s*foil|textured\s*foil|serialized|alt\s*art|alternate\s*art|jp\s*alt|anime|halo\s*foil|confetti\s*foil|galaxy\s*foil|rainbow\s*foil|gilded\s*foil|step-and-compleat|oil\s*slick)\b.*$/i,
     ''
@@ -1192,6 +1197,13 @@ export interface ResolvedCardLookup {
   byFrontName?: Map<string, ScryfallCard>;
 }
 
+export function normalizeCollectorNumberForLookup(raw?: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  // Strip leading zeros on numeric/alphanumeric collector numbers ("0117" -> "117", "0025a" -> "25a"), preserving "0"
+  return trimmed.replace(/^0+(?=\d)/, '');
+}
+
 function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup): ResolvedCardLookup {
   const lookup: ResolvedCardLookup = target || {
     byId: new Map(),
@@ -1204,7 +1216,13 @@ function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup):
   for (const sc of cards) {
     lookup.byId.set(sc.id, sc);
     if (sc.set && sc.collector_number) {
-      lookup.bySetNum.set(`${sc.set.toLowerCase()}|${sc.collector_number.toLowerCase()}`, sc);
+      const setLow = sc.set.toLowerCase();
+      const cnLow = sc.collector_number.toLowerCase();
+      const cnNorm = normalizeCollectorNumberForLookup(cnLow);
+      lookup.bySetNum.set(`${setLow}|${cnLow}`, sc);
+      if (cnNorm && cnNorm !== cnLow && !lookup.bySetNum.has(`${setLow}|${cnNorm}`)) {
+        lookup.bySetNum.set(`${setLow}|${cnNorm}`, sc);
+      }
     }
     const normFull = normalizeCardName(sc.name);
     const normFront = sc.name.includes('//') ? normalizeCardName(sc.name.split('//')[0]) : normFull;
@@ -1234,27 +1252,98 @@ function indexResolvedCards(cards: ScryfallCard[], target?: ResolvedCardLookup):
   return lookup;
 }
 
-export function findResolvedCard(entry: ResolvableEntry, lookup: ResolvedCardLookup): ScryfallCard | undefined {
+export type ResolvedCardMatchQuality =
+  | 'exact_id'
+  | 'exact_set_cn'
+  | 'set_name_fallback'
+  | 'name_fallback'
+  | 'unmatched';
+
+export interface ResolvedCardDetail {
+  card?: ScryfallCard;
+  matchQuality: ResolvedCardMatchQuality;
+  cnNameMismatch?: boolean;
+}
+
+/**
+ * Verifies that a Scryfall printing resolved by UUID or `{set, collector_number}` actually matches
+ * the card name requested by the user/CSV, preventing silent corruption (e.g. wrong CSV collector
+ * number turning "Sol Ring" into "Myriad Landscape").
+ */
+function cardMatchesEntryNameIfProvided(card: ScryfallCard, entryName?: string): boolean {
+  const raw = (entryName || '').trim();
+  if (!raw) return true;
+  if (cardMatchesRequestedNameStrict(card, raw)) return true;
+  const cleaned = stripDecklistDecorations(raw);
+  if (cleaned && cleaned !== raw && cardMatchesRequestedNameStrict(card, cleaned)) return true;
+  return false;
+}
+
+export function findResolvedCardDetailed(
+  entry: ResolvableEntry,
+  lookup: ResolvedCardLookup
+): ResolvedCardDetail {
+  let cnNameMismatch = false;
+  const cleanName = stripDecklistDecorations(entry.name || '') || (entry.name || '').trim();
+
   if (entry.scryfallId && lookup.byId.has(entry.scryfallId)) {
-    return lookup.byId.get(entry.scryfallId);
+    const byIdCard = lookup.byId.get(entry.scryfallId)!;
+    if (cardMatchesEntryNameIfProvided(byIdCard, cleanName)) {
+      return { card: byIdCard, matchQuality: 'exact_id' };
+    }
+    cnNameMismatch = true;
   }
-  const setLow = entry.setCode && entry.setCode !== '???' ? entry.setCode.toLowerCase() : '';
+
+  const setLow = entry.setCode && entry.setCode !== '???' ? entry.setCode.trim().toLowerCase() : '';
   if (setLow && entry.collectorNumber) {
-    const m = lookup.bySetNum.get(`${setLow}|${entry.collectorNumber.toLowerCase()}`);
-    if (m) return m;
+    const rawCn = entry.collectorNumber.trim().toLowerCase();
+    const normCn = normalizeCollectorNumberForLookup(rawCn);
+    const bareCn = normCn.replace(/[★☆†‡]+$/u, '');
+    const m =
+      lookup.bySetNum.get(`${setLow}|${rawCn}`) ||
+      (normCn ? lookup.bySetNum.get(`${setLow}|${normCn}`) : undefined) ||
+      (bareCn ? lookup.bySetNum.get(`${setLow}|${bareCn}`) : undefined);
+    if (m) {
+      if (cardMatchesEntryNameIfProvided(m, cleanName)) {
+        return { card: m, matchQuality: 'exact_set_cn' };
+      }
+      cnNameMismatch = true;
+    }
   }
-  const normFull = normalizeCardName(entry.name);
-  const normFront = entry.name.includes('//') ? normalizeCardName(entry.name.split('//')[0]) : normFull;
+
+  const normFull = normalizeCardName(cleanName || entry.name);
+  const normFront = normFull.includes('//') ? normalizeCardName(normFull.split('//')[0]) : normFull;
+  const rawNormFull = normalizeCardName(entry.name);
+  const rawNormFront = rawNormFull.includes('//') ? normalizeCardName(rawNormFull.split('//')[0]) : rawNormFull;
+
   if (setLow) {
-    const m = lookup.byNameSet.get(`${normFull}|${setLow}`) || lookup.byNameSet.get(`${normFront}|${setLow}`);
-    if (m) return m;
+    const m =
+      lookup.byNameSet.get(`${normFull}|${setLow}`) ||
+      lookup.byNameSet.get(`${normFront}|${setLow}`) ||
+      lookup.byNameSet.get(`${rawNormFull}|${setLow}`) ||
+      lookup.byNameSet.get(`${rawNormFront}|${setLow}`);
+    if (m) {
+      return { card: m, matchQuality: 'set_name_fallback', cnNameMismatch };
+    }
   }
-  return (
+
+  const fallback =
     lookup.byName.get(normFull) ||
     lookup.byName.get(normFront) ||
+    lookup.byName.get(rawNormFull) ||
+    lookup.byName.get(rawNormFront) ||
     lookup.byFrontName?.get(normFull) ||
-    lookup.byFrontName?.get(normFront)
-  );
+    lookup.byFrontName?.get(normFront) ||
+    lookup.byFrontName?.get(rawNormFull) ||
+    lookup.byFrontName?.get(rawNormFront);
+  if (fallback) {
+    return { card: fallback, matchQuality: 'name_fallback', cnNameMismatch };
+  }
+  return { card: undefined, matchQuality: 'unmatched', cnNameMismatch };
+}
+
+export function findResolvedCard(entry: ResolvableEntry, lookup: ResolvedCardLookup): ScryfallCard | undefined {
+  return findResolvedCardDetailed(entry, lookup).card;
 }
 
 const VALID_SCRYFALL_SET_RE = /^[a-z0-9]{2,6}$/;
@@ -1398,16 +1487,33 @@ function cardMatchesRequestedNameStrict(card: ScryfallCard, requestedName: strin
   });
 }
 
+export interface ScryfallBatchProgressDetail {
+  phase: 'pass1' | 'pass15' | 'pass2' | 'pass3';
+  done: number;
+  total: number;
+  overallPct: number;
+}
+
+export interface ResolveScryfallEntriesOptions {
+  strict?: boolean;
+  signal?: AbortSignal;
+  /** Optional detailed progress callback spanning Pass 1, Pass 1.5, Pass 2, and Pass 3 (never freezes at 80%). */
+  onPhaseProgress?: (detail: ScryfallBatchProgressDetail) => void;
+  /** Allow partial batch recovery when a single Scryfall chunk fails after retries instead of aborting the whole import. */
+  allowPartialFailure?: boolean;
+}
+
 /**
- * Full 3-pass v1-grade batch resolver:
- * Pass 1: exact printing (id -> set+cn -> name+set -> name) with strict setCode validation
- * Pass 2: name-only retry for missed promos/variants
+ * Full 3-pass resilient batch resolver:
+ * Pass 1: exact printing (id -> set+normalized-cn -> name+set -> name) with strict setCode & name-consistency checks
+ * Pass 1.5: `{ name, set }` retry whenever exact printing missed OR returned a different card name (prevents CN corruption!)
+ * Pass 2: name-only retry (full + front face) for missed promos/variants
  * Pass 3: multilingual fallback (skipped when `options.strict === true`, e.g. AI Coach/Wizard verification)
  */
 export async function resolveScryfallEntriesBatch(
   entries: ResolvableEntry[],
-  onProgressOrOptions?: ((done: number, total: number) => void) | { strict?: boolean; signal?: AbortSignal },
-  options?: { strict?: boolean; signal?: AbortSignal }
+  onProgressOrOptions?: ((done: number, total: number) => void) | ResolveScryfallEntriesOptions,
+  options?: ResolveScryfallEntriesOptions
 ): Promise<ResolvedCardLookup> {
   const onProgress = typeof onProgressOrOptions === 'function' ? onProgressOrOptions : undefined;
   const effectiveOptions =
@@ -1415,15 +1521,69 @@ export async function resolveScryfallEntriesBatch(
       ? onProgressOrOptions
       : options;
   const signal = effectiveOptions?.signal;
+  const onPhaseProgress = effectiveOptions?.onPhaseProgress;
+  const allowPartialFailure = Boolean(effectiveOptions?.allowPartialFailure);
+
+  const emitProgress = (
+    phase: ScryfallBatchProgressDetail['phase'],
+    done: number,
+    total: number,
+    rangeStart: number,
+    rangeEnd: number
+  ) => {
+    const safeTotal = Math.max(1, total);
+    const ratio = Math.min(1, Math.max(0, done / safeTotal));
+    const overallPct = Math.round(rangeStart + ratio * (rangeEnd - rangeStart));
+    onPhaseProgress?.({ phase, done, total: safeTotal, overallPct });
+    if (onProgress) {
+      onProgress(overallPct, 100);
+    }
+  };
+
+  const runBatchSafe = async (
+    ids: BatchIdentifier[],
+    phase: ScryfallBatchProgressDetail['phase'],
+    rangeStart: number,
+    rangeEnd: number
+  ): Promise<ScryfallCard[]> => {
+    if (ids.length === 0) return [];
+    const CHUNK = 75;
+    const results: ScryfallCard[] = [];
+    let failedChunks = 0;
+    const totalChunks = Math.ceil(ids.length / CHUNK);
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      if (signal?.aborted) {
+        throw signal.reason || new DOMException('Aborted', 'AbortError');
+      }
+      const chunk = ids.slice(i, i + CHUNK);
+      let outcome = await fetchCollectionChunkWithBisect(chunk, 0, signal);
+      if (!outcome.ok) {
+        await delayWithAbort(500, signal);
+        outcome = await fetchCollectionChunkWithBisect(chunk, 0, signal);
+      }
+      if (outcome.cards.length) results.push(...outcome.cards);
+      if (!outcome.ok) failedChunks++;
+      emitProgress(phase, Math.min(i + CHUNK, ids.length), ids.length, rangeStart, rangeEnd);
+      if (i + CHUNK < ids.length) await delayWithAbort(110, signal);
+    }
+    if (ids.length > 0 && failedChunks > 0) {
+      if (!allowPartialFailure || (failedChunks === totalChunks && results.length === 0)) {
+        throw new Error('Scryfall non raggiungibile o temporaneamente sovraccarico. Riprova tra poco.');
+      }
+    }
+    return results;
+  };
+
   const identifiers: BatchIdentifier[] = [];
   const seen = new Set<string>();
 
   for (const e of entries) {
-    // Keep full card name (including "Wear // Tear", "Fire // Ice") so Scryfall resolves Split cards accurately!
-    const fullName = e.name.trim();
+    // Strip marketplace decorations ("Sol Ring (Borderless)") while keeping Split/DFC "//" intact
+    const fullName = stripDecklistDecorations(e.name || '') || (e.name || '').trim();
     const rawSetLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
     const setLow = VALID_SCRYFALL_SET_RE.test(rawSetLow) ? rawSetLow : '';
-    const cleanCn = typeof e.collectorNumber === 'string' ? e.collectorNumber.trim() : '';
+    const rawCn = typeof e.collectorNumber === 'string' ? e.collectorNumber.trim() : '';
+    const cleanCn = normalizeCollectorNumberForLookup(rawCn);
     const validUuid = e.scryfallId && UUID_REGEX.test(e.scryfallId) ? e.scryfallId : undefined;
     if (validUuid) {
       const k = `id:${validUuid}`;
@@ -1452,31 +1612,40 @@ export async function resolveScryfallEntriesBatch(
     }
   }
 
-  const pass1Cards = await resolveScryfallBatch(identifiers, onProgress, signal);
+  const pass1Cards = await runBatchSafe(identifiers, 'pass1', 0, 65);
   const lookup = indexResolvedCards(pass1Cards);
 
   // Pass 1.5: preserve set printing via `{ name, set }` for entries whose exact printing missed Pass 1
-  // (never skip just because a DIFFERENT printing of the same card name exists in `lookup.byName`!)
-  const hasExactPrintingMatch = (e: ResolvableEntry): boolean => {
-    if (e.scryfallId && lookup.byId.has(e.scryfallId)) return true;
+  // OR whose collector_number matched a DIFFERENT card name (e.g. Dragon Shield / Sorted CN mismatch).
+  const hasVerifiedExactPrintingMatch = (e: ResolvableEntry): boolean => {
+    const cleanName = stripDecklistDecorations(e.name || '') || (e.name || '').trim();
+    if (e.scryfallId && lookup.byId.has(e.scryfallId)) {
+      if (cardMatchesEntryNameIfProvided(lookup.byId.get(e.scryfallId)!, cleanName)) return true;
+    }
     const setLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
     if (setLow && e.collectorNumber) {
-      if (lookup.bySetNum.has(`${setLow}|${e.collectorNumber.trim().toLowerCase()}`)) return true;
+      const normCn = normalizeCollectorNumberForLookup(e.collectorNumber).toLowerCase();
+      const rawCn = e.collectorNumber.trim().toLowerCase();
+      const matched =
+        lookup.bySetNum.get(`${setLow}|${rawCn}`) ||
+        (normCn ? lookup.bySetNum.get(`${setLow}|${normCn}`) : undefined);
+      if (matched && cardMatchesEntryNameIfProvided(matched, cleanName)) return true;
     }
     if (setLow) {
-      const normFull = normalizeCardName(e.name);
-      const normFront = e.name.includes('//') ? normalizeCardName(e.name.split('//')[0]) : normFull;
+      const normFull = normalizeCardName(cleanName || e.name);
+      const normFront = normFull.includes('//') ? normalizeCardName(normFull.split('//')[0]) : normFull;
       if (lookup.byNameSet.has(`${normFull}|${setLow}`) || lookup.byNameSet.has(`${normFront}|${setLow}`)) {
         return true;
       }
     }
     return false;
   };
+
   const pass15Ids: BatchIdentifier[] = [];
   const pass15Seen = new Set<string>();
   for (const e of entries) {
-    if (hasExactPrintingMatch(e)) continue;
-    const fullName = e.name.trim();
+    if (hasVerifiedExactPrintingMatch(e)) continue;
+    const fullName = stripDecklistDecorations(e.name || '') || (e.name || '').trim();
     const rawSetLow = e.setCode && e.setCode !== '???' ? e.setCode.trim().toLowerCase() : '';
     const setLow = VALID_SCRYFALL_SET_RE.test(rawSetLow) ? rawSetLow : '';
     if (!fullName || !setLow) continue;
@@ -1486,48 +1655,63 @@ export async function resolveScryfallEntriesBatch(
     pass15Ids.push({ name: fullName, set: setLow });
   }
   if (pass15Ids.length > 0) {
-    const pass15Cards = await resolveScryfallBatch(pass15Ids, undefined, signal);
+    const pass15Cards = await runBatchSafe(pass15Ids, 'pass15', 65, 78);
     indexResolvedCards(pass15Cards, lookup);
+  } else {
+    emitProgress('pass15', 1, 1, 65, 78);
   }
 
   // Pass 2: retry missed printings by full name AND front-face name (for DFCs where only front face is accepted)
   const missedNames = new Set<string>();
   for (const e of entries) {
-    if (!findResolvedCard(e, lookup) && e.name.trim()) {
-      const full = e.name.trim();
-      missedNames.add(full);
-      if (full.includes('//')) {
-        missedNames.add(full.split('//')[0].trim());
+    const cleanName = stripDecklistDecorations(e.name || '') || (e.name || '').trim();
+    if (!findResolvedCard(e, lookup) && cleanName) {
+      missedNames.add(cleanName);
+      if (cleanName.includes('//')) {
+        missedNames.add(cleanName.split('//')[0].trim());
       }
     }
   }
   if (missedNames.size > 0) {
     const pass2Ids = Array.from(missedNames).map((name) => ({ name }));
-    const pass2Cards = await resolveScryfallBatch(pass2Ids, undefined, signal);
+    const pass2Cards = await runBatchSafe(pass2Ids, 'pass2', 78, 88);
     indexResolvedCards(pass2Cards, lookup);
+  } else {
+    emitProgress('pass2', 1, 1, 78, 88);
   }
 
   // Pass 3: multilingual fallback for localized (e.g. Italian) card names.
   // Disabled when `strict: true` (AI verification) to prevent hallucinated names from matching unrelated cards!
   if (effectiveOptions?.strict) {
+    emitProgress('pass3', 1, 1, 88, 100);
     return lookup;
   }
-  const stillMissedSet = new Set<string>();
+
+  const stillMissedByNorm = new Map<string, string>();
   for (const e of entries) {
     if (!findResolvedCard(e, lookup) && e.name.trim()) {
-      stillMissedSet.add(e.name.trim());
+      const cleanName = stripDecklistDecorations(e.name) || e.name.trim();
+      const normKey = normalizeCardName(cleanName);
+      if (normKey && !stillMissedByNorm.has(normKey)) {
+        stillMissedByNorm.set(normKey, cleanName);
+      }
     }
   }
-  const stillMissed = Array.from(stillMissedSet).slice(0, 100);
+  const MAX_PASS3_ITEMS = 400;
+  const stillMissed = Array.from(stillMissedByNorm.values()).slice(0, MAX_PASS3_ITEMS);
   if (stillMissed.length > 0) {
-    for (const localName of stillMissed) {
+    let consecutiveNetworkErrors = 0;
+    for (let idx = 0; idx < stillMissed.length; idx++) {
+      const localName = stillMissed[idx];
       if (signal?.aborted) throw makeAbortError();
+      emitProgress('pass3', idx, stillMissed.length, 88, 100);
       try {
         const res = await searchScryfall(`!"${escapeScryfallQuoted(localName)}"`, {
           unique: 'cards',
           includeMultilingual: true,
           signal,
         });
+        consecutiveNetworkErrors = 0;
         const best = res.data.find((c) => cardMatchesRequestedNameStrict(c, localName)) || res.data[0];
         if (best && cardMatchesRequestedNameStrict(best, localName)) {
           indexResolvedCards([best], lookup);
@@ -1545,13 +1729,18 @@ export async function resolveScryfallEntriesBatch(
             lookup.byName.set(normalizeCardName(localName), verifiedLoose);
           }
         }
-        await delayWithAbort(100, signal);
+        await delayWithAbort(95, signal);
       } catch (err) {
         if (signal?.aborted || isAbortError(err)) throw makeAbortError();
-        // ignore individual miss
+        consecutiveNetworkErrors++;
+        if (consecutiveNetworkErrors >= 5) {
+          // Scryfall is unreachable/throttling heavily: stop Pass 3 gracefully rather than freezing the UI
+          break;
+        }
       }
     }
   }
+  emitProgress('pass3', Math.max(1, stillMissed.length), Math.max(1, stillMissed.length), 88, 100);
 
   return lookup;
 }
@@ -1626,7 +1815,11 @@ export async function syncAllVaultPrices(
     const exactPrinting = isPrintingMatch(c, match);
     const snap = extractPricesSnapshot(match);
     const hasSnap = Object.keys(snap).length > 0;
-    const newPrice = exactPrinting ? extractScryfallPriceEur(match, c.foil, priceSettings) : 0;
+    // Never overwrite user-locked manual prices or Italian Legends / vintage non-EN custom valuations with English Scryfall prices
+    const keepExistingPrice =
+      Boolean(c.priceLocked) ||
+      (isNonEnglishVintagePricingMismatch(c.setCode, c.language) && c.priceEur > 0);
+    const newPrice = !keepExistingPrice && exactPrinting ? extractScryfallPriceEur(match, c.foil, priceSettings) : 0;
     const priceActuallyChanged = newPrice > 0 && Math.abs(newPrice - c.priceEur) >= 0.01;
     const nextScryfallId = exactPrinting ? match.id : c.scryfallId;
     const nextOracleId = extractScryfallOracleId(match) || c.oracleId;
@@ -1716,7 +1909,10 @@ export async function syncAllVaultPrices(
     const exactPrinting = isPrintingMatch(w, match);
     const snap = extractPricesSnapshot(match);
     const hasSnap = Object.keys(snap).length > 0;
-    const newPrice = exactPrinting ? extractScryfallPriceEur(match, Boolean(w.foil), priceSettings) : 0;
+    const keepExistingPrice =
+      Boolean(w.priceLocked) ||
+      (isNonEnglishVintagePricingMismatch(w.setCode, w.language) && w.priceEur > 0);
+    const newPrice = !keepExistingPrice && exactPrinting ? extractScryfallPriceEur(match, Boolean(w.foil), priceSettings) : 0;
     return {
       ...w,
       scryfallId: exactPrinting ? match.id : w.scryfallId,

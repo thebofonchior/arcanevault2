@@ -101,7 +101,8 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (isSafeCacheableResponse(response, true)) {
+          // Only update the '/' shell cache from the root shell route (avoid caching dynamic /share/* HTML as '/')
+          if (url.pathname === '/' && isSafeCacheableResponse(response, true)) {
             const copy = response.clone();
             event.waitUntil(
               caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {})
@@ -110,65 +111,74 @@ self.addEventListener('fetch', (event) => {
           return response;
         })
         .catch(() =>
-          caches.match('/').then(
-            (cached) =>
-              cached ||
-              new Response('Arcane Vault non è raggiungibile offline. Riconnetti e riprova.', {
-                status: 503,
-                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-              })
-          )
+          caches
+            .open(CACHE_NAME)
+            .then((cache) => cache.match('/'))
+            .then(
+              (cached) =>
+                cached ||
+                new Response('Arcane Vault non è raggiungibile offline. Riconnetti e riprova.', {
+                  status: 503,
+                  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                })
+            )
         )
     );
     return;
   }
 
-  // Content-hashed immutable Vite bundles: pure cache-first with strict MIME/status/type guard
+  // Content-hashed immutable Vite bundles: pure cache-first scoped to current CACHE_NAME
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
-      caches.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request)
-          .then((response) => {
-            if (isSafeCacheableResponse(response, false)) {
-              const copy = response.clone();
-              event.waitUntil(
-                caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
-              );
-            }
-            return response;
-          })
-          .catch(() => new Response('', { status: 503, statusText: 'Offline' }));
-      })
+      caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.match(request))
+        .then((cached) => {
+          if (cached) return cached;
+          return fetch(request)
+            .then((response) => {
+              if (isSafeCacheableResponse(response, false)) {
+                const copy = response.clone();
+                event.waitUntil(
+                  caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
+                );
+              }
+              return response;
+            })
+            .catch(() => new Response('', { status: 503, statusText: 'Offline' }));
+        })
     );
     return;
   }
 
-  // Non-hashed static icons & manifest: stale-while-revalidate (event.waitUntil keeps SW alive for background update)
+  // Non-hashed static icons & manifest: stale-while-revalidate scoped to current CACHE_NAME
   if (
     url.pathname.endsWith('.png') ||
     url.pathname.endsWith('.svg') ||
     url.pathname === '/manifest.webmanifest'
   ) {
     event.respondWith(
-      caches.match(request).then((cached) => {
-        const networkFetch = fetch(request)
-          .then((response) => {
-            if (isSafeCacheableResponse(response, false)) {
-              const copy = response.clone();
-              event.waitUntil(
-                caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
-              );
-            }
-            return response;
-          })
-          .catch(() => cached || new Response('', { status: 504 }));
-        if (cached) {
-          event.waitUntil(networkFetch.catch(() => {}));
-          return cached;
-        }
-        return networkFetch;
-      })
+      caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.match(request))
+        .then((cached) => {
+          const networkFetch = fetch(request)
+            .then((response) => {
+              if (isSafeCacheableResponse(response, false)) {
+                const copy = response.clone();
+                event.waitUntil(
+                  caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {})
+                );
+              }
+              return response;
+            })
+            .catch(() => cached || new Response('', { status: 504 }));
+          if (cached) {
+            event.waitUntil(networkFetch.catch(() => {}));
+            return cached;
+          }
+          return networkFetch;
+        })
     );
   }
 });

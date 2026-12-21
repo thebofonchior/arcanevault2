@@ -12,6 +12,7 @@ import {
   serverTimestamp,
   setDoc,
   deleteDoc,
+  where,
   writeBatch,
   type DocumentData,
   type Unsubscribe,
@@ -96,7 +97,7 @@ const utf8Encoder = new TextEncoder();
 
 export const MAX_JSON_BACKUP_MB = 200;
 export const MAX_JSON_BACKUP_BYTES = MAX_JSON_BACKUP_MB * 1024 * 1024;
-export const FIRESTORE_MAX_CARD_BATCH_OPS = 400;
+export const FIRESTORE_MAX_CARD_BATCH_OPS = 150;
 export const FIRESTORE_MAX_DECK_BATCH_OPS = 25;
 export const FIRESTORE_MAX_BATCH_BYTES = Math.floor(3.5 * 1024 * 1024);
 
@@ -139,9 +140,51 @@ export function chunkItemsByBatchLimits<T>(
 
 function estimateFirestorePayloadBytes(payload: unknown): number {
   try {
-    return utf8Encoder.encode(JSON.stringify(payload)).byteLength + 256;
+    // Account for Firestore Protobuf map/field-name wire overhead (~1.5x JSON UTF-8 + 512B document path/index envelope)
+    return Math.ceil(utf8Encoder.encode(JSON.stringify(payload)).byteLength * 1.5) + 512;
   } catch {
     return 16 * 1024;
+  }
+}
+
+interface PreparedSubcolDoc {
+  id: string;
+  payload: DocumentData;
+}
+
+async function commitPreparedChunkWithBisect(
+  uid: string,
+  subcol: 'cards' | 'wishlist' | 'decks',
+  chunk: PreparedSubcolDoc[],
+  depth = 0
+): Promise<{ committed: number; failedIds: string[]; lastError: unknown }> {
+  if (chunk.length === 0) return { committed: 0, failedIds: [], lastError: null };
+  const batch = writeBatch(db);
+  for (const entry of chunk) {
+    batch.set(doc(db, 'users', uid, subcol, entry.id), entry.payload);
+  }
+  try {
+    await batch.commit();
+    return { committed: chunk.length, failedIds: [], lastError: null };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const isPerDocRejection =
+      code === 'permission-denied' || code === 'invalid-argument' || code === 'failed-precondition';
+    // Only bisect single-document rule/payload errors; never bisect network/quota outages across hundreds of writes
+    if (isPerDocRejection && chunk.length > 1 && depth < 8) {
+      const mid = Math.floor(chunk.length / 2);
+      const left = await commitPreparedChunkWithBisect(uid, subcol, chunk.slice(0, mid), depth + 1);
+      const right = await commitPreparedChunkWithBisect(uid, subcol, chunk.slice(mid), depth + 1);
+      return {
+        committed: left.committed + right.committed,
+        failedIds: [...left.failedIds, ...right.failedIds],
+        lastError: right.lastError ?? left.lastError ?? err,
+      };
+    }
+    if (isPerDocRejection && chunk.length === 1) {
+      return { committed: 0, failedIds: [chunk[0].id], lastError: err };
+    }
+    throw err;
   }
 }
 
@@ -155,31 +198,41 @@ async function commitSanitizedSubcollectionBatches<T>(
 ): Promise<void> {
   if (items.length === 0) return;
 
-  let batch = writeBatch(db);
-  let batchOps = 0;
-  let batchBytes = 0;
-  let committed = 0;
+  const chunks: PreparedSubcolDoc[][] = [];
+  let current: PreparedSubcolDoc[] = [];
+  let currentBytes = 0;
 
   for (const item of items) {
-    const { id, payload } = prepare(item);
-    const itemBytes = estimateFirestorePayloadBytes(payload);
-    if (shouldFlushFirestoreBatch(batchOps, batchBytes, itemBytes, maxOps, FIRESTORE_MAX_BATCH_BYTES)) {
-      await batch.commit();
-      committed += batchOps;
-      onProgress?.(committed, items.length);
-      batch = writeBatch(db);
-      batchOps = 0;
-      batchBytes = 0;
+    const prepared = prepare(item);
+    const itemBytes = estimateFirestorePayloadBytes(prepared.payload);
+    if (shouldFlushFirestoreBatch(current.length, currentBytes, itemBytes, maxOps, FIRESTORE_MAX_BATCH_BYTES)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
     }
-    batch.set(doc(db, 'users', uid, subcol, id), payload);
-    batchOps++;
-    batchBytes += itemBytes;
+    current.push(prepared);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+
+  let committed = 0;
+  const failedIds: string[] = [];
+  let lastBisectError: unknown = null;
+
+  for (const chunk of chunks) {
+    const res = await commitPreparedChunkWithBisect(uid, subcol, chunk, 0);
+    committed += res.committed;
+    if (res.failedIds.length > 0) {
+      failedIds.push(...res.failedIds);
+      lastBisectError = res.lastError;
+    }
+    onProgress?.(Math.min(items.length, committed + failedIds.length), items.length);
   }
 
-  if (batchOps > 0) {
-    await batch.commit();
-    committed += batchOps;
-    onProgress?.(committed, items.length);
+  if (failedIds.length > 0 && committed === 0) {
+    throw lastBisectError instanceof Error
+      ? lastBisectError
+      : new Error('Errore salvataggio batch su Cloud Firestore.');
   }
 }
 
@@ -308,11 +361,12 @@ export function sanitizeCardForFirestore(card: CardRecord): CardRecord {
     imageBack: clampScryfallUrl(card.imageBack, 600),
     foil: Boolean(card.foil),
     condition: clampCondition(card.condition),
-    language: (clampOptionalString(card.language, 16) || 'IT').toUpperCase(),
+    language: (clampOptionalString(card.language, 24) || 'IT').toUpperCase().slice(0, 16),
     qty: safeQty,
     priceEur: safePrice,
     initialPrice: clampOptionalFiniteNonNeg(card.initialPrice ?? safePrice, MAX_PRICE_EUR),
     previousPriceEur: clampOptionalFiniteNonNeg(card.previousPriceEur, MAX_PRICE_EUR),
+    ...(card.priceLocked === true ? { priceLocked: true } : {}),
     pricesSnapshot: safePricesSnap,
     cardmarketUrl: clampCardmarketUrl(card.cardmarketUrl, 600),
     edhrecUrl: clampEdhrecUrl(card.edhrecUrl, 600),
@@ -337,6 +391,7 @@ export function sanitizeWishlistForFirestore(item: WishlistRecord): WishlistReco
       ? item.priority
       : 'media';
   const safePricesSnap = clampPricesSnapshotForFirestore(item.pricesSnapshot);
+  const safeLayout = clampOptionalString(item.layout, 40);
   return {
     id: sanitizeFirestoreDocId(item.id, 'wish'),
     scryfallId: clampOptionalString(item.scryfallId, 64),
@@ -352,15 +407,19 @@ export function sanitizeWishlistForFirestore(item: WishlistRecord): WishlistReco
     colors: clampStringList(item.colors, 10, 10),
     colorIdentity: clampStringList(item.colorIdentity, 10, 10),
     oracleText: typeof item.oracleText === 'string' ? item.oracleText.slice(0, 4000) : undefined,
+    power: clampOptionalString(item.power, 20),
+    toughness: clampOptionalString(item.toughness, 20),
+    ...(safeLayout ? { layout: safeLayout } : {}),
     image: clampScryfallUrl(item.image, 600),
     imageBack: clampScryfallUrl(item.imageBack, 600),
     foil: item.foil !== undefined ? Boolean(item.foil) : undefined,
     condition: clampCondition(item.condition),
-    language: (clampOptionalString(item.language, 16) || 'IT').toUpperCase(),
+    language: (clampOptionalString(item.language, 24) || 'IT').toUpperCase().slice(0, 16),
     qty: safeQty,
     priceEur: safePrice,
     initialPrice: clampOptionalFiniteNonNeg(item.initialPrice ?? safePrice, MAX_PRICE_EUR),
     targetPriceEur: clampOptionalFiniteNonNeg(item.targetPriceEur, MAX_PRICE_EUR),
+    ...(item.priceLocked === true ? { priceLocked: true } : {}),
     pricesSnapshot: safePricesSnap,
     cardmarketUrl: clampCardmarketUrl(item.cardmarketUrl, 600),
     edhrecUrl: clampEdhrecUrl(item.edhrecUrl, 600),
@@ -1327,12 +1386,24 @@ export async function upsertCardsBatch(
 }
 
 export async function deleteCardsBatch(uid: string, cardIds: string[]): Promise<void> {
-  const CHUNK_SIZE = 400;
+  const CHUNK_SIZE = FIRESTORE_MAX_CARD_BATCH_OPS;
   for (let i = 0; i < cardIds.length; i += CHUNK_SIZE) {
     const slice = cardIds.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(db);
     for (const id of slice) {
       batch.delete(doc(db, 'users', uid, 'cards', id));
+    }
+    await batch.commit();
+  }
+}
+
+export async function deleteWishlistBatch(uid: string, itemIds: string[]): Promise<void> {
+  const CHUNK_SIZE = FIRESTORE_MAX_CARD_BATCH_OPS;
+  for (let i = 0; i < itemIds.length; i += CHUNK_SIZE) {
+    const slice = itemIds.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const id of slice) {
+      batch.delete(doc(db, 'users', uid, 'wishlist', id));
     }
     await batch.commit();
   }
@@ -2118,7 +2189,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
           .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
           .slice(0, 100)
           .map((a: Record<string, unknown>) => {
-            const createdAt = clampOptionalFiniteNonNeg(a.createdAt, Number.MAX_SAFE_INTEGER);
+            const createdAt = clampOptionalFiniteNonNeg(a.createdAt, MAX_EPOCH_MS);
             return {
               id: dedupId(seenAlbumIds, a.id, 'album'),
               name: String(a.name || 'Album').slice(0, 80),
@@ -2137,7 +2208,7 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
           .filter((w: unknown): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
           .slice(0, 100)
           .map((w: Record<string, unknown>) => {
-            const createdAt = clampOptionalFiniteNonNeg(w.createdAt, Number.MAX_SAFE_INTEGER);
+            const createdAt = clampOptionalFiniteNonNeg(w.createdAt, MAX_EPOCH_MS);
             return {
               id: dedupId(seenWishMetaIds, w.id, 'wish'),
               name: String(w.name || 'Wishlist').slice(0, 80),
@@ -2479,6 +2550,21 @@ export async function deleteUserProfileAndAccountData(
     if (code !== 'not-found') throw err;
   }
 
+  // Also query `public_decks` owned by this user directly so orphaned shares (e.g. after a previous partial Art. 17 retry)
+  // are always discovered and deleted even when `users/{uid}/decks` was already cleared.
+  if (typeof where === 'function' && typeof query === 'function') {
+    try {
+      const ownedPublicSnap = await fetchDocs(
+        query(collection(db, 'public_decks'), where('ownerUid', '==', uid), limit(500))
+      );
+      for (const pubDoc of ownedPublicSnap.docs) {
+        if (pubDoc.id) shareIds.add(pubDoc.id);
+      }
+    } catch {
+      // Best-effort discovery (e.g. rules or index unavailable); deck-derived shareIds still processed below
+    }
+  }
+
   for (const sid of shareIds) {
     await deletePublicDeckShareDoc(sid, true);
   }
@@ -2537,6 +2623,11 @@ export interface CompanionCloudPlayerPayload {
     clue: number;
     food: number;
     blood: number;
+    map?: number;
+    junk?: number;
+    powerstone?: number;
+    lander?: number;
+    heartwood?: number;
     creature: number;
   };
   deckId?: string;
@@ -2576,10 +2667,10 @@ function sanitizeCompanionManaPool(raw: unknown): CompanionManaPoolPayload | und
   };
 }
 
-function sanitizeCompanionPlayerPayload(
+export function sanitizeCompanionPlayerPayload(
   raw: Record<string, unknown>,
   idx: number,
-  fallbackLife: number
+  fallbackLife: number = 40
 ): CompanionCloudPlayerPayload {
   const rawCmdDmg =
     raw.commanderDamage && typeof raw.commanderDamage === 'object' && !Array.isArray(raw.commanderDamage)
@@ -2601,6 +2692,11 @@ function sanitizeCompanionPlayerPayload(
     clue: Math.max(0, Math.min(999, Math.round(Number(rawTokens.clue) || 0))),
     food: Math.max(0, Math.min(999, Math.round(Number(rawTokens.food) || 0))),
     blood: Math.max(0, Math.min(999, Math.round(Number(rawTokens.blood) || 0))),
+    map: Math.max(0, Math.min(999, Math.round(Number(rawTokens.map) || 0))),
+    junk: Math.max(0, Math.min(999, Math.round(Number(rawTokens.junk) || 0))),
+    powerstone: Math.max(0, Math.min(999, Math.round(Number(rawTokens.powerstone) || 0))),
+    lander: Math.max(0, Math.min(999, Math.round(Number(rawTokens.lander) || 0))),
+    heartwood: Math.max(0, Math.min(999, Math.round(Number(rawTokens.heartwood) || 0))),
     creature: Math.max(0, Math.min(999, Math.round(Number(rawTokens.creature) || 0))),
   };
   const clampOptInt = (val: unknown, min: number, max: number): number | undefined => {

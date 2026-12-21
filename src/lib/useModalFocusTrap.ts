@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -6,6 +6,7 @@ const FOCUSABLE_SELECTOR = [
   'input:not([disabled]):not([type="hidden"])',
   'select:not([disabled])',
   'textarea:not([disabled])',
+  'summary',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
@@ -112,7 +113,9 @@ export function useModalFocusTrap(
   options?: UseModalFocusTrapOptions
 ): void {
   const onEscapeRef = useRef<(() => void) | undefined>(options?.onEscape);
-  onEscapeRef.current = options?.onEscape;
+  useLayoutEffect(() => {
+    onEscapeRef.current = options?.onEscape;
+  }, [options?.onEscape]);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined' || typeof document === 'undefined') return;

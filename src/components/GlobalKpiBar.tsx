@@ -1,7 +1,12 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Settings2, ExternalLink, TrendingUp, Library, Layers, Tag, ChevronDown, ChevronUp } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { buildCardmarketSearchUrl, formatEur, normalizeCardName, sanitizeExternalUrl } from '../lib/mtgUtils';
+import {
+  buildCardmarketSearchUrl,
+  formatEur,
+  normalizeCardName,
+  sanitizeDomainHttpsUrl,
+} from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
 const PriceSourceModal = lazy(() =>
@@ -265,7 +270,10 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
                     metrics.topDeals.map((d) => (
                       <a
                         key={d.id}
-                        href={sanitizeExternalUrl(d.cardmarketUrl) || buildCardmarketSearchUrl(d.name, d.setName)}
+                        href={
+                          sanitizeDomainHttpsUrl(d.cardmarketUrl, ['cardmarket.com']) ||
+                          buildCardmarketSearchUrl(d.name, d.setName, d.layout, d.language, d.setCode)
+                        }
                         target="_blank"
                         rel="noopener noreferrer"
                         className="flex items-center justify-between gap-1.5 py-1 text-[11px] rounded hover:bg-white/5"
@@ -389,7 +397,10 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
                       </span>
                     )}
                     <a
-                      href={sanitizeExternalUrl(d.cardmarketUrl) || buildCardmarketSearchUrl(d.name, d.setName)}
+                      href={
+                        sanitizeDomainHttpsUrl(d.cardmarketUrl, ['cardmarket.com']) ||
+                        buildCardmarketSearchUrl(d.name, d.setName, d.layout, d.language, d.setCode)
+                      }
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`Apri ${d.name} su Cardmarket`}

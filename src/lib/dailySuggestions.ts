@@ -120,7 +120,7 @@ const FALLBACK_CARDS: DailyCardItem[] = [
     strategyTag: 'Motore di Pescata',
     reasonIt: CURATED_IT_COMMENTARY['rhystic study'].reason,
     priceEur: 42.9,
-    image: 'https://cards.scryfall.io/normal/front/d/6/d6914dba-0d27-4055-ac34-b3ebf5802221.jpg',
+    image: 'https://api.scryfall.com/cards/d6914dba-0d27-4055-ac34-b3ebf5802221?format=image&version=grid',
     edhrecRank: 6,
   },
   {
@@ -135,7 +135,7 @@ const FALLBACK_CARDS: DailyCardItem[] = [
     strategyTag: 'Motore di Tesori',
     reasonIt: CURATED_IT_COMMENTARY['smothering tithe'].reason,
     priceEur: 24.5,
-    image: 'https://cards.scryfall.io/normal/front/8/6/861b5889-0183-4bee-afeb-a4b2aa700a8e.jpg',
+    image: 'https://api.scryfall.com/cards/861b5889-0183-4bee-afeb-a4b2aa700a8e?format=image&version=grid',
     edhrecRank: 11,
   },
   {
@@ -150,7 +150,7 @@ const FALLBACK_CARDS: DailyCardItem[] = [
     strategyTag: 'Protezione Globale',
     reasonIt: CURATED_IT_COMMENTARY['heroic intervention'].reason,
     priceEur: 10.2,
-    image: 'https://cards.scryfall.io/normal/front/e/3/e32c67d1-187f-40df-b3b3-6036f5c92834.jpg',
+    image: 'https://api.scryfall.com/cards/e32c67d1-187f-40df-b3b3-6036f5c92834?format=image&version=grid',
     edhrecRank: 19,
   },
   {
@@ -165,7 +165,7 @@ const FALLBACK_CARDS: DailyCardItem[] = [
     strategyTag: 'Esplosione di Mana',
     reasonIt: CURATED_IT_COMMENTARY["jeska's will"].reason,
     priceEur: 18.8,
-    image: 'https://cards.scryfall.io/normal/front/9/9/99e0c371-1024-4432-9fd9-3bc29c8d38e4.jpg',
+    image: 'https://api.scryfall.com/cards/99e0c371-1024-4432-9fd9-3bc29c8d38e4?format=image&version=grid',
     edhrecRank: 24,
   },
   {
@@ -179,7 +179,7 @@ const FALLBACK_CARDS: DailyCardItem[] = [
     strategyTag: 'Valore Multi-Modale',
     reasonIt: CURATED_IT_COMMENTARY['black market connections'].reason,
     priceEur: 14.5,
-    image: 'https://cards.scryfall.io/normal/front/b/8/b8c66fab-7494-42b1-bc4e-dae85a48fa41.jpg',
+    image: 'https://api.scryfall.com/cards/b8c66fab-7494-42b1-bc4e-dae85a48fa41?format=image&version=grid',
     edhrecRank: 31,
   },
 ];
@@ -188,8 +188,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_1',
     cards: [
-      { name: 'Heliod, Sun-Crowned', image: 'https://cards.scryfall.io/normal/front/3/2/3245ff74-1f9c-4518-a23f-1579f338f232.jpg', priceEur: 12.5 },
-      { name: 'Walking Ballista', image: 'https://cards.scryfall.io/normal/front/5/2/5272436e-74f0-44c4-a291-ea8ebc3f1525.jpg', priceEur: 14.0 },
+      { name: 'Heliod, Sun-Crowned', image: 'https://api.scryfall.com/cards/3245ff74-1f9c-4518-a23f-1579f338f232?format=image&version=grid', priceEur: 12.5 },
+      { name: 'Walking Ballista', image: 'https://api.scryfall.com/cards/5272436e-74f0-44c4-a291-ea8ebc3f1525?format=image&version=grid', priceEur: 14.0 },
     ],
     identity: ['W'],
     manaNeeded: '{1}{W}',
@@ -201,8 +201,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_2',
     cards: [
-      { name: 'Exquisite Blood', image: 'https://cards.scryfall.io/normal/front/0/e/0e8ccfa7-4178-476a-a155-0ca1c98556c9.jpg', priceEur: 22.0 },
-      { name: 'Sanguine Bond', image: 'https://cards.scryfall.io/normal/front/a/d/ad4de9f1-7a39-45af-828e-c59234d9e9b9.jpg', priceEur: 2.5 },
+      { name: 'Exquisite Blood', image: 'https://api.scryfall.com/cards/0e8ccfa7-4178-476a-a155-0ca1c98556c9?format=image&version=grid', priceEur: 22.0 },
+      { name: 'Sanguine Bond', image: 'https://api.scryfall.com/cards/ad4de9f1-7a39-45af-828e-c59234d9e9b9?format=image&version=grid', priceEur: 2.5 },
     ],
     identity: ['B'],
     prerequisites: 'Entrambi gli incantesimi in gioco + un qualsiasi danno o guadagno vita.',
@@ -213,8 +213,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_3',
     cards: [
-      { name: 'Isochron Scepter', image: 'https://cards.scryfall.io/normal/front/2/a/2aa24fe0-e275-4307-b26c-2a656068a451.jpg', priceEur: 11.0 },
-      { name: 'Dramatic Reversal', image: 'https://cards.scryfall.io/normal/front/3/0/30de9083-8702-471c-92e7-5cf89936a208.jpg', priceEur: 0.8 },
+      { name: 'Isochron Scepter', image: 'https://api.scryfall.com/cards/2aa24fe0-e275-4307-b26c-2a656068a451?format=image&version=grid', priceEur: 11.0 },
+      { name: 'Dramatic Reversal', image: 'https://api.scryfall.com/cards/30de9083-8702-471c-92e7-5cf89936a208?format=image&version=grid', priceEur: 0.8 },
     ],
     identity: ['U'],
     manaNeeded: '{2}',
@@ -226,8 +226,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_4',
     cards: [
-      { name: 'Niv-Mizzet, Parun', image: 'https://cards.scryfall.io/normal/front/8/6/86c5c337-d25f-4c3e-9762-09ed0c2d36d7.jpg', priceEur: 1.8 },
-      { name: 'Curiosity', image: 'https://cards.scryfall.io/normal/front/c/5/c5a0be10-c20f-4ac0-89a5-1770ecf48aad.jpg', priceEur: 0.5 },
+      { name: 'Niv-Mizzet, Parun', image: 'https://api.scryfall.com/cards/86c5c337-d25f-4c3e-9762-09ed0c2d36d7?format=image&version=grid', priceEur: 1.8 },
+      { name: 'Curiosity', image: 'https://api.scryfall.com/cards/c5a0be10-c20f-4ac0-89a5-1770ecf48aad?format=image&version=grid', priceEur: 0.5 },
     ],
     identity: ['U', 'R'],
     prerequisites: 'Niv-Mizzet incantato da Curiosity + almeno 1 pescata o istantaneo/stregoneria.',
@@ -238,8 +238,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_5',
     cards: [
-      { name: "Thassa's Oracle", image: 'https://cards.scryfall.io/normal/front/7/2/726e8b29-13e9-4138-b6a9-d2a0d8188d1c.jpg', priceEur: 14.5 },
-      { name: 'Demonic Consultation', image: 'https://cards.scryfall.io/normal/front/1/d/1d779f19-3068-4976-b96b-8f93d156900b.jpg', priceEur: 9.5 },
+      { name: "Thassa's Oracle", image: 'https://api.scryfall.com/cards/726e8b29-13e9-4138-b6a9-d2a0d8188d1c?format=image&version=grid', priceEur: 14.5 },
+      { name: 'Demonic Consultation', image: 'https://api.scryfall.com/cards/1d779f19-3068-4976-b96b-8f93d156900b?format=image&version=grid', priceEur: 9.5 },
     ],
     identity: ['U', 'B'],
     manaNeeded: '{U}{U}{B}',
@@ -251,8 +251,8 @@ const FALLBACK_COMBOS: DailyComboItem[] = [
   {
     id: 'fb_combo_6',
     cards: [
-      { name: 'Kiki-Jiki, Mirror Breaker', image: 'https://cards.scryfall.io/normal/front/a/2/a2ff0ee3-9600-4c7d-acec-6ec90595384e.jpg', priceEur: 7.5 },
-      { name: 'Zealous Conscripts', image: 'https://cards.scryfall.io/normal/front/d/f/df3784d4-80cd-4f78-afb3-d61f3bab5b2c.jpg', priceEur: 0.6 },
+      { name: 'Kiki-Jiki, Mirror Breaker', image: 'https://api.scryfall.com/cards/a2ff0ee3-9600-4c7d-acec-6ec90595384e?format=image&version=grid', priceEur: 7.5 },
+      { name: 'Zealous Conscripts', image: 'https://api.scryfall.com/cards/df3784d4-80cd-4f78-afb3-d61f3bab5b2c?format=image&version=grid', priceEur: 0.6 },
     ],
     identity: ['R'],
     prerequisites: 'Kiki-Jiki stappato in campo, Zealous Conscripts in campo.',

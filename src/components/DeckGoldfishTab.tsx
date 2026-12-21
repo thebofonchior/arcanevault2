@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, SkipForward, RotateCcw, Undo2, Crown, Skull } from 'lucide-react';
-import type { DeckCard, DeckRecord } from '../types/mtg';
+import type { DeckCard, DeckFormat, DeckRecord } from '../types/mtg';
 import {
   getCardImageUrl,
   getPrimaryCardTypeLabel,
@@ -8,8 +8,21 @@ import {
   isLandCard,
   isModalDfcLandHeuristic,
 } from '../lib/mtgUtils';
-import { FORMAT_RULES } from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
+
+/**
+ * CR 103.5c + Arena Brawl Bo1: Multiplayer formats (Commander, Pauper Commander, Oathbreaker)
+ * and Arena Brawl grant 1 free London Mulligan. 1v1 Duel Commander does NOT grant a free mulligan.
+ */
+function hasFreeFirstMulligan(format: DeckFormat): boolean {
+  return (
+    format === 'Commander' ||
+    format === 'Pauper Commander' ||
+    format === 'Oathbreaker' ||
+    format === 'Brawl' ||
+    format === 'Historic Brawl'
+  );
+}
 
 interface GoldfishCardInstance {
   uid: string;
@@ -53,11 +66,11 @@ function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
     [expanded[i], expanded[j]] = [expanded[j], expanded[i]];
   }
 
-  const isCommander = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
-  const safeMull = Math.min(isCommander ? 7 : 6, Math.max(0, mullCount));
+  const freeFirstMull = hasFreeFirstMulligan(deck.format);
+  const safeMull = Math.min(freeFirstMull ? 7 : 6, Math.max(0, mullCount));
   // London Mulligan (CR 103.5): ALWAYS draw 7 cards, then place `effectivePenalty` cards on bottom of library!
-  // Commander / multiplayer grants 1 free mulligan back to 7 (effectivePenalty = 0 on 1st mulligan).
-  const effectivePenalty = isCommander ? Math.max(0, safeMull - 1) : safeMull;
+  // Multiplayer Commander/PDH/Oathbreaker & Brawl grant 1 free mulligan back to 7; 1v1 Duel Commander does NOT.
+  const effectivePenalty = freeFirstMull ? Math.max(0, safeMull - 1) : safeMull;
   const drawSize = Math.min(expanded.length, 7);
   const pendingBottomCount = Math.min(Math.max(0, drawSize - 1), effectivePenalty);
 
@@ -350,14 +363,14 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   };
 
   const { library, hand, battlefield, graveyard, commandZone, mulligans, pendingBottomCount, commandCastCounts, turn } = sim;
-  const isCommanderFormat = Boolean(FORMAT_RULES[deck.format]?.requiresCommander);
+  const freeFirstMull = hasFreeFirstMulligan(deck.format);
   const landsOnBoard = battlefield.filter((p) => p.playedAsLand).length;
   const nonLandsOnBoard = battlefield.length - landsOnBoard;
   const landsInHand = hand.filter((h) => isLandCard(h.card.typeLine) || isModalDfcLandHeuristic(h.card)).length;
   const spellsInHand = hand.length - landsInHand;
   const totalDeckPool = library.length + hand.length + battlefield.length + graveyard.length;
-  const maxMulligans = isCommanderFormat ? 7 : 6;
-  const nextPenalty = isCommanderFormat ? Math.max(0, mulligans) : mulligans + 1;
+  const maxMulligans = freeFirstMull ? 7 : 6;
+  const nextPenalty = freeFirstMull ? Math.max(0, mulligans) : mulligans + 1;
   const nextMullSize = Math.min(totalDeckPool, Math.max(1, 7 - nextPenalty));
   const canMulligan = totalDeckPool > 0 && mulligans < maxMulligans;
 
@@ -423,7 +436,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
               onClick={() => dealHand(mulligans + 1)}
               className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-40 border border-amber-500/40 text-amber-200 font-semibold cursor-pointer"
             >
-              {isCommanderFormat && mulligans === 0
+              {freeFirstMull && mulligans === 0
                 ? 'London Mulligan Gratis (7)'
                 : `London Mulligan (tieni ${nextMullSize})`}
             </button>

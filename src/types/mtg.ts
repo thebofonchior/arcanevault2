@@ -56,6 +56,7 @@ export interface CardRecord {
   priceEur: number;
   initialPrice?: number;
   previousPriceEur?: number;
+  priceLocked?: boolean;
   pricesSnapshot?: PricesSnapshot;
   cardmarketUrl?: string;
   edhrecUrl?: string;
@@ -84,6 +85,7 @@ export interface WishlistRecord {
   oracleText?: string;
   power?: string;
   toughness?: string;
+  layout?: string;
   image?: string;
   imageBack?: string;
   foil?: boolean;
@@ -93,6 +95,7 @@ export interface WishlistRecord {
   priceEur: number;
   initialPrice?: number;
   targetPriceEur?: number;
+  priceLocked?: boolean;
   pricesSnapshot?: PricesSnapshot;
   cardmarketUrl?: string;
   edhrecUrl?: string;

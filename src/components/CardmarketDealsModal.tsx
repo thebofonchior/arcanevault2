@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Tag, ExternalLink, Search } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import {
@@ -6,7 +6,7 @@ import {
   formatEur,
   getCardImageUrl,
   handleCardImgError,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
@@ -22,7 +22,9 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
 
   const [selectedWl, setSelectedWl] = useState('ALL');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [sortBy, setSortBy] = useState<'pct' | 'eur' | 'price'>('pct');
+  const [visibleCount, setVisibleCount] = useState(60);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, panelRef);
@@ -47,9 +49,13 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
     [wishlists]
   );
 
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [selectedWl, deferredSearch, sortBy, open]);
+
   const rows = useMemo(() => {
     if (!open) return [];
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return wishlist
       .filter((w) => {
         if (selectedWl !== 'ALL' && w.wishlistId !== selectedWl) return false;
@@ -80,7 +86,9 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
         if (pa === pb) return a.name.localeCompare(b.name);
         return pa - pb;
       });
-  }, [open, wishlist, selectedWl, search, sortBy]);
+  }, [open, wishlist, selectedWl, deferredSearch, sortBy]);
+
+  const visibleRows = useMemo(() => rows.slice(0, visibleCount), [rows, visibleCount]);
 
   const summary = useMemo(() => {
     const totalCost = rows.reduce((s, r) => s + (r.priceEur || 0) * (r.qty || 1), 0);
@@ -169,7 +177,7 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
         </div>
 
         <div className="p-4 phone:p-3 phone:pb-[max(1rem,env(safe-area-inset-bottom,0px))] overflow-y-auto divide-y divide-slate-800/70">
-          {rows.map((r) => (
+          {visibleRows.map((r) => (
             <div key={r.id} className="py-2.5 flex items-center justify-between gap-3 phone:flex-wrap">
               <div className="flex items-center gap-3 min-w-0 phone:flex-1">
                 <img
@@ -211,7 +219,10 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
                   )}
                 </div>
                 <a
-                  href={sanitizeExternalUrl(r.cardmarketUrl) || buildCardmarketSearchUrl(r.name, r.setName)}
+                  href={
+                    sanitizeDomainHttpsUrl(r.cardmarketUrl, ['cardmarket.com']) ||
+                    buildCardmarketSearchUrl(r.name, r.setName, r.layout, r.language, r.setCode)
+                  }
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 border border-blue-400/30 text-blue-200 text-[11px] font-semibold flex items-center gap-1"
@@ -221,6 +232,17 @@ export const CardmarketDealsModal: React.FC<CardmarketDealsModalProps> = ({ open
               </div>
             </div>
           ))}
+          {rows.length > visibleCount && (
+            <div className="pt-3 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((n) => n + 60)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+              >
+                + Mostra altre 60 ({rows.length - visibleCount} rimanenti)
+              </button>
+            </div>
+          )}
           {rows.length === 0 && (
             <div className="py-10 text-center text-xs text-slate-500">
               Nessuna carta nella Wishlist corrisponde ai filtri.

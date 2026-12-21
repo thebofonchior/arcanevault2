@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { X, RotateCw, Trash2, Save, Crown, Tag, ChevronLeft, ChevronRight, Scale, SlidersHorizontal } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { X, RotateCw, Trash2, Save, Crown, Tag, ChevronLeft, ChevronRight, Scale, SlidersHorizontal, PackageCheck } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckZone } from '../types/mtg';
 import {
   formatEur,
@@ -56,6 +56,8 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
   positionLabel,
 }) => {
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
+  const collection = useVaultStore((s) => s.collection);
+  const albums = useVaultStore((s) => s.meta.albums);
   const addToast = useVaultStore((s) => s.addToast);
 
   const [flipped, setFlipped] = useState(false);
@@ -99,8 +101,9 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     setPrintings([]);
 
     let alive = true;
+    const controller = new AbortController();
     setLoadingPrints(true);
-    fetchCardPrintings(card.name)
+    fetchCardPrintings(card.name, controller.signal)
       .then((list) => {
         if (alive) setPrintings(list);
       })
@@ -113,6 +116,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
 
     return () => {
       alive = false;
+      controller.abort();
     };
     // Reset edits only when switching to a different card ID or zone (not on background price sync!)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -139,6 +143,36 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [card, saving, hasPrev, hasNext, onPrev, onNext, onClose]);
+
+  const ownedCopiesInVault = useMemo(() => {
+    if (!activeCard) return [];
+    const targetNorm = normalizeCardName(activeCard.name);
+    const targetFront = targetNorm.includes('//') ? targetNorm.split('//')[0].trim() : targetNorm;
+    const albumById = new Map(albums.map((a) => [a.id, a.name]));
+    const activeSetUp = (activeCard.setCode || '').trim().toUpperCase();
+    const activeCnNorm = (activeCard.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '');
+    return collection
+      .filter((c) => {
+        const cn = normalizeCardName(c.name);
+        const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
+        return cn === targetNorm || (Boolean(targetFront) && cf === targetFront);
+      })
+      .map((c) => {
+        const cSet = (c.setCode || '???').trim().toUpperCase();
+        const cCn = (c.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '');
+        const isExactPrinting =
+          (Boolean(activeCard.scryfallId) && Boolean(c.scryfallId) && activeCard.scryfallId === c.scryfallId) ||
+          (Boolean(activeSetUp) &&
+            activeSetUp !== '???' &&
+            cSet === activeSetUp &&
+            (!activeCnNorm || !cCn || activeCnNorm === cCn));
+        return {
+          card: c,
+          albumName: albumById.get(c.albumId) || 'Collezione',
+          isExactPrinting,
+        };
+      });
+  }, [activeCard, collection, albums]);
 
   if (!card || !activeCard) return null;
 
@@ -459,6 +493,68 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
                     <OracleText text={activeCard.oracleText} size="xs" />
                   </div>
                 )}
+
+                {/* Collection Availability with Album + Version/Foil Details */}
+                <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                  <div className="font-semibold text-emerald-200 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <PackageCheck className="w-3.5 h-3.5" />
+                      Disponibilità in Collezione (
+                      {ownedCopiesInVault.reduce((sum, x) => sum + (x.card.qty || 1), 0)}x)
+                    </span>
+                  </div>
+                  {ownedCopiesInVault.length === 0 ? (
+                    <div className="text-[11px] text-amber-300">
+                      Non ancora presente nella tua collezione.
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {ownedCopiesInVault.map(({ card: ownedCard, albumName, isExactPrinting }) => (
+                        <div
+                          key={ownedCard.id}
+                          className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-950/75 border border-slate-800 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="font-bold text-white">{ownedCard.qty}x</span>
+                            <span className="text-emerald-200 font-semibold">{albumName}</span>
+                            <span className="font-mono text-slate-300">
+                              [{ownedCard.setCode}
+                              {ownedCard.collectorNumber ? ` #${ownedCard.collectorNumber}` : ''}
+                              {ownedCard.foil ? ' ✨' : ''}] · {ownedCard.language || 'IT'} · {ownedCard.condition}
+                            </span>
+                            {isExactPrinting && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[9px] font-bold">
+                                ✓ Stessa versione
+                              </span>
+                            )}
+                          </div>
+                          {!isExactPrinting && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFlipped(false);
+                                setActiveCard({
+                                  ...activeCard,
+                                  scryfallId: ownedCard.scryfallId || activeCard.scryfallId,
+                                  setCode: ownedCard.setCode,
+                                  setName: ownedCard.setName || activeCard.setName,
+                                  collectorNumber: ownedCard.collectorNumber,
+                                  foil: Boolean(ownedCard.foil),
+                                  image: sanitizeScryfallImageUrl(ownedCard.image) || activeCard.image,
+                                  imageBack: sanitizeScryfallImageUrl(ownedCard.imageBack) || activeCard.imageBack,
+                                  priceEur: ownedCard.priceEur > 0 ? ownedCard.priceEur : activeCard.priceEur,
+                                });
+                              }}
+                              className="px-2 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-400/40 text-indigo-100 text-[10px] font-semibold cursor-pointer"
+                            >
+                              Usa questa versione
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 {/* Qty & Zone Move */}
             <div className="grid grid-cols-2 gap-3">

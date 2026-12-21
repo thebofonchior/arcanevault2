@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Star,
   Plus,
@@ -9,19 +9,33 @@ import {
   Tag,
   Edit3,
   ArrowLeft,
+  ListPlus,
+  CheckSquare,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import type { WishlistMeta } from '../types/mtg';
+import type { WishlistMeta, WishlistRecord } from '../types/mtg';
 import {
   ACCENT_COLORS,
   buildCardmarketSearchUrl,
   computePriceDelta,
   formatEur,
+  generateId,
   getCardImageUrl,
   handleCardImgError,
+  isNonEnglishVintagePricingMismatch,
+  mapScryfallLangToCardLanguage,
   resolveColorHex,
-  sanitizeExternalUrl,
+  sanitizeCardmarketUrl,
 } from '../lib/mtgUtils';
+import { parseImportContentAuto } from '../lib/parsers';
+import {
+  findResolvedCardDetailed,
+  isAbortError,
+  resolveScryfallEntriesBatch,
+  scryfallToWishlistBase,
+} from '../lib/scryfall';
 import { CardAddModal } from '../components/CardAddModal';
 import { CardDetailModal } from '../components/CardDetailModal';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -36,13 +50,19 @@ const CardmarketDealsModal = lazy(() =>
 export const WishlistPage: React.FC = () => {
   const wishlist = useVaultStore((s) => s.wishlist);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
+  const albums = useVaultStore((s) => s.meta.albums);
+  const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const addWishlistMeta = useVaultStore((s) => s.addWishlistMeta);
   const updateWishlistMeta = useVaultStore((s) => s.updateWishlistMeta);
   const deleteWishlistMeta = useVaultStore((s) => s.deleteWishlistMeta);
+  const addWishlistBulk = useVaultStore((s) => s.addWishlistBulk);
   const updateWishlistItem = useVaultStore((s) => s.updateWishlistItem);
   const deleteWishlistItem = useVaultStore((s) => s.deleteWishlistItem);
+  const deleteWishlistBatch = useVaultStore((s) => s.deleteWishlistBatch);
+  const clearWishlist = useVaultStore((s) => s.clearWishlist);
   const moveWishlistToCollection = useVaultStore((s) => s.moveWishlistToCollection);
+  const moveWishlistItemsToCollectionBulk = useVaultStore((s) => s.moveWishlistItemsToCollectionBulk);
   const addToast = useVaultStore((s) => s.addToast);
 
   const [activeList, setActiveList] = useState<string>('ALL');
@@ -50,13 +70,44 @@ export const WishlistPage: React.FC = () => {
   const [movingIds, setMovingIds] = useState<Set<string>>(() => new Set());
   const [savingWl, setSavingWl] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [bulkAddOpen, setBulkAddOpen] = useState(false);
+  const [bulkText, setBulkText] = useState('');
+  const [bulkTargetWlId, setBulkTargetWlId] = useState(wishlists[0]?.id || 'wish_main');
+  const [bulkPriority, setBulkPriority] = useState<'alta' | 'media' | 'bassa'>('media');
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState('');
+  const bulkAbortRef = useRef<AbortController | null>(null);
+
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDestAlbumId, setBulkDestAlbumId] = useState(albums[0]?.id || 'album_main');
+  const [bulkBusy, setBulkBusy] = useState(false);
   const wlNameId = useId();
   const wlDescId = useId();
   const wlColorLabelId = useId();
 
   useEffect(() => {
     setVisibleCount(60);
+    setSelectedIds(new Set());
   }, [activeList]);
+
+  useEffect(() => {
+    if (!albums.some((a) => a.id === bulkDestAlbumId) && albums[0]) {
+      setBulkDestAlbumId(albums[0].id);
+    }
+  }, [albums, bulkDestAlbumId]);
+
+  useEffect(() => {
+    if (!wishlists.some((w) => w.id === bulkTargetWlId) && wishlists[0]) {
+      setBulkTargetWlId(wishlists[0].id);
+    }
+  }, [wishlists, bulkTargetWlId]);
+
+  useEffect(() => {
+    return () => {
+      bulkAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (metaHydrated && activeList !== 'ALL' && !wishlists.some((w) => w.id === activeList)) {
@@ -90,6 +141,8 @@ export const WishlistPage: React.FC = () => {
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
+    confirmLabel?: string;
+    danger?: boolean;
     onConfirm: () => void;
   } | null>(null);
 
@@ -123,6 +176,109 @@ export const WishlistPage: React.FC = () => {
   );
 
   const activeWlObj = wishlists.find((w) => w.id === activeList) || null;
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleBulkImportWishlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (bulkImporting || !bulkText.trim()) return;
+    const parsed = parseImportContentAuto(bulkText, '', {
+      usdToEurRate: priceSettings?.usdToEurRate,
+    });
+    if (!parsed.entries.length) {
+      addToast('Nessuna carta riconosciuta nella lista incollata.', 'warning');
+      return;
+    }
+    bulkAbortRef.current?.abort();
+    const controller = new AbortController();
+    bulkAbortRef.current = controller;
+    setBulkImporting(true);
+    setBulkProgress(`Risoluzione Scryfall (${parsed.entries.length} carte)...`);
+    try {
+      const lookup = await resolveScryfallEntriesBatch(parsed.entries, {
+        signal: controller.signal,
+        allowPartialFailure: true,
+        onPhaseProgress: ({ done, total, overallPct }) => {
+          setBulkProgress(`Risoluzione Scryfall (${done}/${total}) · ${overallPct}%`);
+        },
+      });
+      if (controller.signal.aborted) return;
+      const wlId =
+        activeList !== 'ALL'
+          ? activeList
+          : bulkTargetWlId || wishlists[0]?.id || 'wish_main';
+      const now = Date.now();
+      const items: WishlistRecord[] = parsed.entries.map((p) => {
+        const detail = findResolvedCardDetailed(p, lookup);
+        const sc = detail.card;
+        const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
+        if (sc) {
+          const resolvedLang = p.language || mapScryfallLangToCardLanguage(sc.lang);
+          const resolvedSet = (sc.set || p.setCode || '').toUpperCase();
+          const lockVintagePrice =
+            isNonEnglishVintagePricingMismatch(resolvedSet, resolvedLang) &&
+            typeof p.priceEur === 'number' &&
+            p.priceEur > 0;
+          const base = scryfallToWishlistBase(sc, wlId, safeQty, priceSettings, Boolean(p.foil));
+          const finalPrice = lockVintagePrice
+            ? p.priceEur!
+            : base.priceEur > 0
+            ? base.priceEur
+            : p.priceEur || 0;
+          return {
+            ...base,
+            id: generateId('wish'),
+            foil: Boolean(p.foil),
+            condition: p.condition || 'NM',
+            language: resolvedLang,
+            priceEur: finalPrice,
+            initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+            ...(lockVintagePrice ? { priceLocked: true } : {}),
+            priority: bulkPriority,
+            notes: p.notes?.trim().slice(0, 2000) || undefined,
+            addedAt: now,
+          };
+        }
+        return {
+          id: generateId('wish'),
+          scryfallId: p.scryfallId,
+          name: (p.name || 'Carta').trim().slice(0, 200) || 'Carta',
+          setCode: p.setCode?.slice(0, 20),
+          collectorNumber: p.collectorNumber,
+          foil: Boolean(p.foil),
+          condition: p.condition || 'NM',
+          language: p.language || 'EN',
+          qty: safeQty,
+          priceEur: p.priceEur || 0,
+          initialPrice: p.priceEur || 0,
+          wishlistId: wlId,
+          priority: bulkPriority,
+          notes: p.notes?.trim().slice(0, 2000) || undefined,
+          addedAt: now,
+        };
+      });
+      setBulkProgress('Salvataggio su Cloud...');
+      await addWishlistBulk(items);
+      addToast(`Aggiunte ${items.length} carte alla Wishlist!`, 'success');
+      setBulkText('');
+      setBulkAddOpen(false);
+    } catch (err) {
+      if (!isAbortError(err)) {
+        addToast((err as Error).message || 'Errore importazione multipla in Wishlist.', 'error');
+      }
+    } finally {
+      if (bulkAbortRef.current === controller) bulkAbortRef.current = null;
+      setBulkImporting(false);
+      setBulkProgress('');
+    }
+  };
 
   const openWlModal = (wl: WishlistMeta | null) => {
     setEditingWl(wl);
@@ -193,6 +349,32 @@ export const WishlistPage: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={() => {
+                setBulkTargetWlId(activeList !== 'ALL' ? activeList : wishlists[0]?.id || 'wish_main');
+                setBulkAddOpen(true);
+              }}
+              className="px-3 py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 text-indigo-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <ListPlus className="w-3.5 h-3.5" /> Aggiungi Lista
+            </button>
+            {filtered.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectMode((v) => !v);
+                  setSelectedIds(new Set());
+                }}
+                className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  selectMode
+                    ? 'bg-indigo-600 border-indigo-400 text-white'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" /> Seleziona
+              </button>
+            )}
+            <button
+              type="button"
               onClick={() => setAddOpen(true)}
               className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
@@ -200,6 +382,139 @@ export const WishlistPage: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {/* Bulk Actions Bar (Multi-select OR Quick Whole-Wishlist Actions) */}
+        {filtered.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {selectMode ? (
+                <>
+                  <span className="font-bold text-indigo-200">{selectedIds.size} selezionate</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set(filtered.map((w) => w.id)))}
+                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  >
+                    Seleziona tutte ({filtered.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                  >
+                    Deseleziona
+                  </button>
+                </>
+              ) : (
+                <span className="text-slate-400">
+                  Azioni rapide su{' '}
+                  <strong className="text-slate-200">
+                    {activeWlObj ? activeWlObj.name : 'tutte le wishlist'} ({filtered.length})
+                  </strong>
+                  :
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1.5">
+                <select
+                  aria-label="Album del Vault di destinazione"
+                  disabled={bulkBusy}
+                  value={bulkDestAlbumId}
+                  onChange={(e) => setBulkDestAlbumId(e.target.value)}
+                  className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white disabled:opacity-50"
+                >
+                  {albums.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.icon || '📚'} {a.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={bulkBusy || (selectMode && selectedIds.size === 0)}
+                  onClick={() => {
+                    const targetIds = selectMode
+                      ? Array.from(selectedIds)
+                      : filtered.map((w) => w.id);
+                    if (!targetIds.length) return;
+                    const destAlbumName =
+                      albums.find((a) => a.id === bulkDestAlbumId)?.name || 'Collezione';
+                    setConfirmState({
+                      title: 'Sposta nel Vault in Massa',
+                      message: `Spostare ${targetIds.length} cart${targetIds.length === 1 ? 'a' : 'e'} nella Collezione (album "${destAlbumName}") e rimuoverle dalla Wishlist?`,
+                      confirmLabel: 'Sposta nel Vault',
+                      danger: false,
+                      onConfirm: async () => {
+                        setConfirmState(null);
+                        setBulkBusy(true);
+                        try {
+                          const moved = await moveWishlistItemsToCollectionBulk(
+                            targetIds,
+                            bulkDestAlbumId,
+                            { removeFromWishlist: true }
+                          );
+                          setSelectedIds(new Set());
+                          setSelectMode(false);
+                          addToast(`${moved} carte spostate in "${destAlbumName}"!`, 'success');
+                        } catch (err) {
+                          addToast((err as Error).message || 'Errore spostamento in massa.', 'error');
+                        } finally {
+                          setBulkBusy(false);
+                        }
+                      },
+                    });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <ArrowRightCircle className="w-3.5 h-3.5" />
+                  {selectMode ? `Sposta nel Vault (${selectedIds.size})` : 'Sposta tutte nel Vault'}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={bulkBusy || (selectMode && selectedIds.size === 0)}
+                onClick={() => {
+                  const targetIds = selectMode ? Array.from(selectedIds) : filtered.map((w) => w.id);
+                  if (!targetIds.length) return;
+                  setConfirmState({
+                    title: selectMode ? 'Elimina Selezionate' : 'Svuota Wishlist',
+                    message: selectMode
+                      ? `Eliminare definitivamente ${targetIds.length} carte selezionate dalla Wishlist?`
+                      : `Svuotare definitivamente ${activeWlObj ? `"${activeWlObj.name}"` : 'tutte le Wishlist'} (${targetIds.length} carte)?`,
+                    confirmLabel: selectMode ? 'Elimina' : 'Svuota',
+                    danger: true,
+                    onConfirm: async () => {
+                      setConfirmState(null);
+                      setBulkBusy(true);
+                      try {
+                        if (selectMode) {
+                          await deleteWishlistBatch(targetIds);
+                          addToast(`${targetIds.length} carte eliminate dalla Wishlist.`, 'info');
+                        } else {
+                          const removed = await clearWishlist(activeList);
+                          addToast(`Wishlist svuotata (${removed} carte rimosse).`, 'info');
+                        }
+                        setSelectedIds(new Set());
+                        setSelectMode(false);
+                      } catch (err) {
+                        addToast((err as Error).message || 'Errore svuotamento wishlist.', 'error');
+                      } finally {
+                        setBulkBusy(false);
+                      }
+                    },
+                  });
+                }}
+                className="px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 disabled:opacity-40 text-rose-200 font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {selectMode ? `Elimina (${selectedIds.size})` : 'Svuota Wishlist'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Visual Wishlists Shelf when ALL, or Active Wishlist Banner */}
         {activeList === 'ALL' ? (
@@ -331,21 +646,31 @@ export const WishlistPage: React.FC = () => {
           {visibleItems.map((item) => {
             const dealAlert = Boolean(item.priceEur > 0 && item.targetPriceEur && item.targetPriceEur > 0 && item.priceEur <= item.targetPriceEur);
             const delta = computePriceDelta(item.priceEur, item.initialPrice, 1);
+            const isSel = selectedIds.has(item.id);
+            const isVintageMismatch = isNonEnglishVintagePricingMismatch(item.setCode, item.language);
+            const cmUrl = isVintageMismatch
+              ? buildCardmarketSearchUrl(item.name, item.setName, item.layout, item.language, item.setCode)
+              : sanitizeCardmarketUrl(item.cardmarketUrl) ||
+                buildCardmarketSearchUrl(item.name, item.setName, item.layout, item.language, item.setCode);
             return (
               <article
                 key={item.id}
                 style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 180px' }}
                 className={`vault-panel rounded-2xl p-3 flex flex-col gap-2.5 hover:border-amber-500/50 transition ${
-                  dealAlert ? 'border-emerald-500/60' : ''
+                  isSel
+                    ? 'border-indigo-400 ring-2 ring-indigo-500/40'
+                    : dealAlert
+                    ? 'border-emerald-500/60'
+                    : ''
                 }`}
               >
                 <button
                   type="button"
-                  aria-label={`Dettagli ${item.printedName || item.name}`}
-                  onClick={() => setInspectItemId(item.id)}
+                  aria-label={selectMode ? `Seleziona ${item.printedName || item.name}` : `Dettagli ${item.printedName || item.name}`}
+                  onClick={() => (selectMode ? toggleSelect(item.id) : setInspectItemId(item.id))}
                   className="flex gap-3 text-left w-full cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                 >
-                  <div className={`w-20 h-28 rounded-xl overflow-hidden shrink-0 ${item.foil ? 'foil-shimmer' : ''}`}>
+                  <div className={`relative w-20 h-28 rounded-xl overflow-hidden shrink-0 ${item.foil ? 'foil-shimmer' : ''}`}>
                     <img
                       src={getCardImageUrl(item)}
                       alt={item.name}
@@ -354,6 +679,17 @@ export const WishlistPage: React.FC = () => {
                       decoding="async"
                       className="w-full h-full object-cover shadow"
                     />
+                    {selectMode && (
+                      <span
+                        className={`absolute bottom-1 right-1 w-5 h-5 rounded-full border flex items-center justify-center text-[10px] font-bold ${
+                          isSel
+                            ? 'bg-indigo-600 border-white text-white'
+                            : 'bg-black/75 border-slate-500 text-slate-300'
+                        }`}
+                      >
+                        ✓
+                      </span>
+                    )}
                   </div>
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="font-semibold text-sm text-white truncate" title={item.name}>
@@ -365,6 +701,9 @@ export const WishlistPage: React.FC = () => {
                     </div>
                     <div className="flex items-baseline gap-2">
                       <span className="text-sm font-bold text-emerald-300">{formatEur(item.priceEur)}</span>
+                      {item.priceLocked && (
+                        <span title="Prezzo manuale bloccato" className="text-[10px] text-sky-300">🔒</span>
+                      )}
                       {delta.hasDelta && (
                         <span
                           className={`text-[10px] font-bold ${
@@ -376,6 +715,11 @@ export const WishlistPage: React.FC = () => {
                         </span>
                       )}
                     </div>
+                    {isVintageMismatch && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[9px] font-semibold">
+                        <AlertTriangle className="w-2.5 h-2.5" /> Vintage {item.language} (verifica CM)
+                      </span>
+                    )}
                     {dealAlert && (
                       <span className="inline-block px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
                         🔥 Sotto target ({formatEur(item.targetPriceEur)})
@@ -408,7 +752,7 @@ export const WishlistPage: React.FC = () => {
 
                   <div className="flex items-center gap-1.5 mobile-tablet:gap-2">
                     <a
-                      href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
+                      href={cmUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`Cerca ${item.name} su Cardmarket`}
@@ -430,7 +774,7 @@ export const WishlistPage: React.FC = () => {
                           return next;
                         });
                         try {
-                          await moveWishlistToCollection(item.id);
+                          await moveWishlistToCollection(item.id, bulkDestAlbumId);
                         } catch (err) {
                           addToast((err as Error).message || 'Errore spostamento in Collezione.', 'error');
                         } finally {
@@ -599,6 +943,116 @@ export const WishlistPage: React.FC = () => {
           defaultWishlistId={activeList !== 'ALL' ? activeList : undefined}
         />
       )}
+
+      {/* Bulk Add List / CSV directly to Wishlist */}
+      {bulkAddOpen && (
+        <FocusTrapDialog
+          aria-label="Aggiunta Multipla in Wishlist"
+          onEscape={() => !bulkImporting && setBulkAddOpen(false)}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !bulkImporting) setBulkAddOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 av-modal-backdrop"
+        >
+          <form
+            onSubmit={handleBulkImportWishlist}
+            className="vault-panel max-w-xl w-full rounded-2xl p-5 space-y-4 text-xs av-modal-panel"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="font-display text-lg font-bold text-white flex items-center gap-2">
+                <ListPlus className="w-5 h-5 text-indigo-400" /> Aggiunta Multipla in Wishlist
+              </h3>
+              <button
+                type="button"
+                aria-label="Chiudi"
+                disabled={bulkImporting}
+                onClick={() => setBulkAddOpen(false)}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer av-modal-close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="wl-bulk-dest" className="block text-slate-400 mb-1">
+                  Wishlist di destinazione
+                </label>
+                <select
+                  id="wl-bulk-dest"
+                  disabled={bulkImporting}
+                  value={activeList !== 'ALL' ? activeList : bulkTargetWlId}
+                  onChange={(e) => setBulkTargetWlId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                >
+                  {wishlists.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.icon || '⭐'} {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="wl-bulk-priority" className="block text-slate-400 mb-1">
+                  Priorità predefinita
+                </label>
+                <select
+                  id="wl-bulk-priority"
+                  disabled={bulkImporting}
+                  value={bulkPriority}
+                  onChange={(e) => setBulkPriority(e.target.value as 'alta' | 'media' | 'bassa')}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                >
+                  <option value="alta">🔴 Alta</option>
+                  <option value="media">🟡 Media</option>
+                  <option value="bassa">🟢 Bassa</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="wl-bulk-textarea" className="block text-slate-400 mb-1">
+                Incolla una lista (1 carta per riga) oppure CSV (ManaBox, Moxfield, Sorted, Cardmarket)
+              </label>
+              <textarea
+                id="wl-bulk-textarea"
+                rows={7}
+                required
+                disabled={bulkImporting}
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                placeholder={`Es:\n1 Cyclonic Rift (RVR)\n1 Rhystic Study (WOT) *F*\n2 Smothering Tithe`}
+                className="w-full p-3 rounded-xl bg-slate-900 border border-slate-700 font-mono text-slate-100 disabled:opacity-50"
+              />
+            </div>
+
+            {bulkImporting && bulkProgress && (
+              <div className="text-[11px] text-indigo-200 flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" /> {bulkProgress}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800 av-modal-footer">
+              <button
+                type="button"
+                disabled={bulkImporting}
+                onClick={() => setBulkAddOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"
+              >
+                Annulla
+              </button>
+              <button
+                type="submit"
+                disabled={bulkImporting || !bulkText.trim()}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                {bulkImporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ListPlus className="w-3.5 h-3.5" />}
+                {bulkImporting ? 'Risoluzione...' : 'Aggiungi tutte alla Wishlist'}
+              </button>
+            </div>
+          </form>
+        </FocusTrapDialog>
+      )}
       {inspectItem && (() => {
         const idx = filtered.findIndex((w) => w.id === inspectItem.id);
         return (
@@ -626,7 +1080,8 @@ export const WishlistPage: React.FC = () => {
           open={true}
           title={confirmState.title}
           message={confirmState.message}
-          confirmLabel="Elimina"
+          confirmLabel={confirmState.confirmLabel || 'Elimina'}
+          danger={confirmState.danger ?? true}
           onConfirm={() => confirmState.onConfirm()}
           onCancel={() => setConfirmState(null)}
         />

@@ -39,6 +39,7 @@ import {
   deleteObsoleteSubcollectionDocs,
   deletePublicDeckShareDoc,
   deleteUserProfileAndAccountData,
+  deleteWishlistBatch,
   deleteWishlistItem,
   fetchUserVaultFromServer,
   normalizeBackupOrV1Data,
@@ -65,7 +66,7 @@ import {
   type AtomicVaultOpUnit,
   type VaultSnapshotMeta,
 } from '../lib/firestoreVault';
-import { generateId, normalizeCardName } from '../lib/mtgUtils';
+import { generateId, isNonEnglishVintagePricingMismatch, normalizeCardName } from '../lib/mtgUtils';
 import {
   deleteOwnActivityLogs,
   deleteOwnUserPresence,
@@ -106,7 +107,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: [],
       colorIdentity: [],
       oracleText: '{T}: Add {C}{C}.',
-      image: 'https://cards.scryfall.io/normal/front/2/d/2d47121d-8b90-4d8a-9dd4-2d374f0af0c5.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Sol+Ring&set=cmm&format=image&version=grid',
       foil: false,
       condition: 'NM',
       language: 'IT',
@@ -132,7 +133,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: ['U'],
       colorIdentity: ['U'],
       oracleText: 'Whenever an opponent casts a spell, you may draw a card unless that player pays {1}.',
-      image: 'https://cards.scryfall.io/normal/front/d/6/d6914dba-0d27-4055-ac34-b3ebf5802221.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Rhystic+Study&set=wot&format=image&version=grid',
       foil: true,
       condition: 'NM',
       language: 'EN',
@@ -157,7 +158,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: ['W', 'U', 'B', 'G'],
       colorIdentity: ['W', 'U', 'B', 'G'],
       oracleText: 'Flying, vigilance, deathtouch, lifelink. At the beginning of your end step, proliferate.',
-      image: 'https://cards.scryfall.io/normal/front/d/0/d0d33d52-3d28-4635-b985-51e126289259.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Atraxa,+Praetors%27+Voice&set=2xm&format=image&version=grid',
       foil: true,
       condition: 'NM',
       language: 'EN',
@@ -183,7 +184,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: ['W'],
       colorIdentity: ['W'],
       oracleText: 'Exile target creature. Its controller gains life equal to its power.',
-      image: 'https://cards.scryfall.io/normal/front/b/1/b16321b6-3e28-424b-ac72-9f8cc4ed6459.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Swords+to+Plowshares&set=cmr&format=image&version=grid',
       foil: false,
       condition: 'EX',
       language: 'IT',
@@ -209,7 +210,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: [],
       colorIdentity: [],
       oracleText: "{T}: Add one mana of any color in your commander's color identity.",
-      image: 'https://api.scryfall.com/cards/named?exact=Arcane+Signet&set=eld&format=image&version=normal',
+      image: 'https://api.scryfall.com/cards/named?exact=Arcane+Signet&set=eld&format=image&version=grid',
       foil: false,
       condition: 'NM',
       language: 'IT',
@@ -235,7 +236,7 @@ export function createDemoSeed(): DemoSeedPayload {
       colors: [],
       colorIdentity: [],
       oracleText: "{T}: Add one mana of any color in your commander's color identity.",
-      image: 'https://cards.scryfall.io/normal/front/1/2/129d1bbd-83ad-4953-bf6d-b55989b2529c.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Command+Tower&set=cmm&format=image&version=grid',
       foil: false,
       condition: 'NM',
       language: 'IT',
@@ -260,7 +261,7 @@ export function createDemoSeed(): DemoSeedPayload {
       cmc: 2,
       colors: ['U'],
       colorIdentity: ['U'],
-      image: 'https://cards.scryfall.io/normal/front/d/f/dfb7c4b9-f2f4-4d4e-baf2-86551c8150fe.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Cyclonic+Rift&set=rvr&format=image&version=grid',
       condition: 'NM',
       language: 'EN',
       qty: 1,
@@ -282,7 +283,7 @@ export function createDemoSeed(): DemoSeedPayload {
       cmc: 4,
       colors: ['W'],
       colorIdentity: ['W'],
-      image: 'https://cards.scryfall.io/normal/front/8/6/861b5889-0183-4bee-afeb-a4b2aa700a8e.jpg',
+      image: 'https://api.scryfall.com/cards/named?exact=Smothering+Tithe&set=cmm&format=image&version=grid',
       condition: 'NM',
       language: 'EN',
       qty: 1,
@@ -748,10 +749,14 @@ export interface VaultState {
 
   // Collection CRUD
   addCard: (card: Omit<CardRecord, 'id' | 'addedAt'> & { id?: string }) => Promise<void>;
-  addCardsBulk: (cards: CardRecord[]) => Promise<void>;
+  addCardsBulk: (
+    cards: CardRecord[],
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<void>;
   updateCard: (card: CardRecord) => Promise<void>;
   deleteCards: (cardIds: string[]) => Promise<void>;
   moveCardsToAlbum: (cardIds: string[], albumId: string) => Promise<void>;
+  addCardsToWishlistBulk: (cardIds: string[], wishlistId?: string) => Promise<number>;
   mergeDuplicateGroups: (groups: CardRecord[][]) => Promise<number>;
   applyTradeToCollection: (
     given: Array<{ cardId: string; qty: number }>,
@@ -779,10 +784,20 @@ export interface VaultState {
 
   // Wishlist CRUD
   addWishlistItem: (item: Omit<WishlistRecord, 'id' | 'addedAt'>) => Promise<void>;
-  addWishlistBulk: (items: WishlistRecord[]) => Promise<void>;
+  addWishlistBulk: (
+    items: WishlistRecord[],
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<void>;
   updateWishlistItem: (item: WishlistRecord) => Promise<void>;
   deleteWishlistItem: (itemId: string) => Promise<void>;
+  deleteWishlistBatch: (itemIds: string[]) => Promise<void>;
+  clearWishlist: (wishlistId?: string) => Promise<number>;
   moveWishlistToCollection: (itemId: string, albumId?: string) => Promise<void>;
+  moveWishlistItemsToCollectionBulk: (
+    itemIds: string[],
+    albumId?: string,
+    options?: { removeFromWishlist?: boolean }
+  ) => Promise<number>;
   moveCollectionCardToWishlist: (cardId: string, wishlistId?: string) => Promise<void>;
 
   // Decks CRUD
@@ -836,12 +851,57 @@ function rollbackByIds<T extends { id: string }>(
   return result;
 }
 
+export const SYNC_RUBBER_BAND_GRACE_MS = 2500;
+
+/**
+ * Pure anti-rubber-banding predicate: returns true when an incoming Firestore `onSnapshot`
+ * should be deferred instead of immediately overwriting optimistic Zustand state.
+ */
+export function shouldDeferRemoteSnapshot(
+  inFlightWrites: number,
+  hasPendingWrites: boolean,
+  nowMs: number,
+  graceUntilMs: number
+): boolean {
+  return inFlightWrites > 0 || hasPendingWrites || nowMs < graceUntilMs;
+}
+
 export const useVaultStore = create<VaultState>((set, get) => {
+  type VaultStreamKey = 'meta' | 'cards' | 'wishlist' | 'decks';
   const inFlightMoveIds = new Set<string>();
   const deckSaveLogTimestamps = new Map<string, number>();
   const deckSaveRevisions = new Map<string, number>();
   const entityMutationRevisions = new Map<string, number>();
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const inFlightStreamWrites: Record<VaultStreamKey, number> = {
+    meta: 0,
+    cards: 0,
+    wishlist: 0,
+    decks: 0,
+  };
+  const streamGraceUntil: Record<VaultStreamKey, number> = {
+    meta: 0,
+    cards: 0,
+    wishlist: 0,
+    decks: 0,
+  };
+  const streamGraceTimers: Record<VaultStreamKey, ReturnType<typeof setTimeout> | null> = {
+    meta: null,
+    cards: null,
+    wishlist: null,
+    decks: null,
+  };
+  const deferredSnapshots: {
+    meta: { data: UserProfileMeta; info?: VaultSnapshotMeta; sessionId: number } | null;
+    cards: { data: CardRecord[]; info?: VaultSnapshotMeta; sessionId: number } | null;
+    wishlist: { data: WishlistRecord[]; info?: VaultSnapshotMeta; sessionId: number } | null;
+    decks: { data: DeckRecord[]; info?: VaultSnapshotMeta; sessionId: number } | null;
+  } = {
+    meta: null,
+    cards: null,
+    wishlist: null,
+    decks: null,
+  };
   let activeVaultSessionId = 0;
   let activeCriticalOpsCount = 0;
   let listenersPausedForRestore = false;
@@ -932,6 +992,88 @@ export const useVaultStore = create<VaultState>((set, get) => {
     };
   };
 
+  const flushDeferredSnapshot = (stream: VaultStreamKey) => {
+    const timer = streamGraceTimers[stream];
+    if (timer !== null) {
+      clearTimeout(timer);
+      streamGraceTimers[stream] = null;
+    }
+    const now = Date.now();
+    if (inFlightStreamWrites[stream] > 0) return;
+    if (now < streamGraceUntil[stream]) {
+      const waitMs = Math.max(50, streamGraceUntil[stream] - now + 40);
+      streamGraceTimers[stream] = setTimeout(() => flushDeferredSnapshot(stream), waitMs);
+      return;
+    }
+    const pending = deferredSnapshots[stream];
+    deferredSnapshots[stream] = null;
+    if (!pending || pending.sessionId !== activeVaultSessionId) return;
+    if (stream === 'cards') {
+      set({
+        collection: pending.data as CardRecord[],
+        ...applyStreamMetadata('cards', pending.info),
+      });
+    } else if (stream === 'wishlist') {
+      set({
+        wishlist: pending.data as WishlistRecord[],
+        ...applyStreamMetadata('wishlist', pending.info),
+      });
+    } else if (stream === 'decks') {
+      set({
+        decks: pending.data as DeckRecord[],
+        ...applyStreamMetadata('decks', pending.info),
+      });
+    } else if (stream === 'meta') {
+      const syncPatch = applyStreamMetadata('meta', pending.info);
+      const confirmedMeta =
+        pending.info === undefined || pending.info.exists !== false || !pending.info.fromCache;
+      set((st) => ({
+        meta: stabilizeProfileMetaRefs(st.meta, pending.data as UserProfileMeta),
+        metaHydrated: confirmedMeta ? true : st.metaHydrated,
+        ...syncPatch,
+      }));
+    }
+  };
+
+  const scheduleDeferredFlush = (stream: VaultStreamKey) => {
+    if (streamGraceTimers[stream] !== null) {
+      clearTimeout(streamGraceTimers[stream]!);
+    }
+    const waitMs = Math.max(80, streamGraceUntil[stream] - Date.now() + 40);
+    streamGraceTimers[stream] = setTimeout(() => flushDeferredSnapshot(stream), waitMs);
+  };
+
+  const beginStreamWrite = (stream: VaultStreamKey) => {
+    inFlightStreamWrites[stream] += 1;
+    streamGraceUntil[stream] = Date.now() + SYNC_RUBBER_BAND_GRACE_MS;
+    deferredSnapshots[stream] = null;
+  };
+
+  const endStreamWrite = (stream: VaultStreamKey, extendGrace = true) => {
+    inFlightStreamWrites[stream] = Math.max(0, inFlightStreamWrites[stream] - 1);
+    if (extendGrace) {
+      streamGraceUntil[stream] = Math.max(
+        streamGraceUntil[stream],
+        Date.now() + SYNC_RUBBER_BAND_GRACE_MS
+      );
+    }
+    if (inFlightStreamWrites[stream] === 0 && deferredSnapshots[stream] !== null) {
+      scheduleDeferredFlush(stream);
+    }
+  };
+
+  const clearAllSyncGuards = () => {
+    for (const k of ['meta', 'cards', 'wishlist', 'decks'] as const) {
+      inFlightStreamWrites[k] = 0;
+      streamGraceUntil[k] = 0;
+      deferredSnapshots[k] = null;
+      if (streamGraceTimers[k] !== null) {
+        clearTimeout(streamGraceTimers[k]!);
+        streamGraceTimers[k] = null;
+      }
+    }
+  };
+
   const attachVaultListeners = (
     uid: string,
     fallbackName: string,
@@ -946,6 +1088,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const syncPatch = applyStreamMetadata('meta', info);
         // Only mark metaHydrated when doc exists or server confirmed non-existence (never from empty offline cache)
         const confirmedMeta = info === undefined || info.exists !== false || !info.fromCache;
+        if (
+          shouldDeferRemoteSnapshot(
+            inFlightStreamWrites.meta,
+            Boolean(info?.hasPendingWrites),
+            Date.now(),
+            streamGraceUntil.meta
+          )
+        ) {
+          if (!info?.hasPendingWrites) {
+            deferredSnapshots.meta = { data: meta, info, sessionId };
+            if (inFlightStreamWrites.meta === 0) scheduleDeferredFlush('meta');
+          }
+          set((st) => ({
+            metaHydrated: confirmedMeta ? true : st.metaHydrated,
+            ...syncPatch,
+          }));
+          return;
+        }
         set((st) => ({
           meta: stabilizeProfileMetaRefs(st.meta, meta),
           metaHydrated: confirmedMeta ? true : st.metaHydrated,
@@ -954,23 +1114,71 @@ export const useVaultStore = create<VaultState>((set, get) => {
       },
       onCards: (collection, info) => {
         if (activeVaultSessionId !== sessionId) return;
+        const syncPatch = applyStreamMetadata('cards', info);
+        if (
+          shouldDeferRemoteSnapshot(
+            inFlightStreamWrites.cards,
+            Boolean(info?.hasPendingWrites),
+            Date.now(),
+            streamGraceUntil.cards
+          )
+        ) {
+          if (!info?.hasPendingWrites) {
+            deferredSnapshots.cards = { data: collection, info, sessionId };
+            if (inFlightStreamWrites.cards === 0) scheduleDeferredFlush('cards');
+          }
+          set(syncPatch);
+          return;
+        }
         set({
           collection,
-          ...applyStreamMetadata('cards', info),
+          ...syncPatch,
         });
       },
       onWishlist: (wishlist, info) => {
         if (activeVaultSessionId !== sessionId) return;
+        const syncPatch = applyStreamMetadata('wishlist', info);
+        if (
+          shouldDeferRemoteSnapshot(
+            inFlightStreamWrites.wishlist,
+            Boolean(info?.hasPendingWrites),
+            Date.now(),
+            streamGraceUntil.wishlist
+          )
+        ) {
+          if (!info?.hasPendingWrites) {
+            deferredSnapshots.wishlist = { data: wishlist, info, sessionId };
+            if (inFlightStreamWrites.wishlist === 0) scheduleDeferredFlush('wishlist');
+          }
+          set(syncPatch);
+          return;
+        }
         set({
           wishlist,
-          ...applyStreamMetadata('wishlist', info),
+          ...syncPatch,
         });
       },
       onDecks: (decks, info) => {
         if (activeVaultSessionId !== sessionId) return;
+        const syncPatch = applyStreamMetadata('decks', info);
+        if (
+          shouldDeferRemoteSnapshot(
+            inFlightStreamWrites.decks,
+            Boolean(info?.hasPendingWrites),
+            Date.now(),
+            streamGraceUntil.decks
+          )
+        ) {
+          if (!info?.hasPendingWrites) {
+            deferredSnapshots.decks = { data: decks, info, sessionId };
+            if (inFlightStreamWrites.decks === 0) scheduleDeferredFlush('decks');
+          }
+          set(syncPatch);
+          return;
+        }
         set({
           decks,
-          ...applyStreamMetadata('decks', info),
+          ...syncPatch,
         });
       },
       onStreamMeta: (stream, info) => {
@@ -997,6 +1205,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
   const cleanupClientSessionCaches = () => {
     cancelPendingSnapshotTimer();
     clearAllToastTimers();
+    clearAllSyncGuards();
     clearAllClientSessionStorage();
     resetTabSession();
     setTelemetryConsentRuntime(false);
@@ -1522,6 +1731,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             cur.foil === upd.foil &&
             cur.setCode === upd.setCode &&
             (!cur.scryfallId || cur.scryfallId === upd.scryfallId);
+          const preserveLockedPrice =
+            Boolean(cur.priceLocked) ||
+            (isNonEnglishVintagePricingMismatch(cur.setCode, cur.language) && cur.priceEur > 0);
           const candidate: CardRecord = {
             ...cur,
             scryfallId: cur.scryfallId || upd.scryfallId,
@@ -1538,7 +1750,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             legalities: upd.legalities || cur.legalities,
             cardmarketUrl: upd.cardmarketUrl || cur.cardmarketUrl,
             edhrecUrl: upd.edhrecUrl || cur.edhrecUrl,
-            ...(identityUnchanged
+            ...(identityUnchanged && !preserveLockedPrice
               ? {
                   pricesSnapshot: upd.pricesSnapshot || cur.pricesSnapshot,
                   previousPriceEur: upd.previousPriceEur ?? cur.previousPriceEur,
@@ -1773,6 +1985,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         };
 
         if (latest.user) {
+          if (changedCards.length) beginStreamWrite('cards');
+          if (changedWishlist.length) beginStreamWrite('wishlist');
+          if (changedDecks.length) beginStreamWrite('decks');
           try {
             if (changedCards.length) await upsertCardsBatch(latest.user.uid, changedCards);
             if (changedWishlist.length) await upsertWishlistBatch(latest.user.uid, changedWishlist);
@@ -1798,6 +2013,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
               }));
             }
             throw writeErr;
+          } finally {
+            if (changedCards.length) endStreamWrite('cards');
+            if (changedWishlist.length) endStreamWrite('wishlist');
+            if (changedDecks.length) endStreamWrite('decks');
           }
           // Also keep public deck shares aligned with updated prices (without rewriting private deck doc)
           for (const d of changedDecks) {
@@ -1935,6 +2154,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const revs = bumpEntityRevisions([`card:${target.id}`]);
       const sessionId = activeVaultSessionId;
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await upsertCard(s.user.uid, target, { alreadySanitized: true });
         } catch (err) {
@@ -1949,6 +2169,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
@@ -1962,7 +2184,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       );
     },
 
-    addCardsBulk: async (cards) => {
+    addCardsBulk: async (cards, onProgress) => {
       const s = get();
       if (!cards.length) return;
       const now = Date.now();
@@ -2049,8 +2271,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set({ collection: nextCollection });
       if (s.user) {
+        beginStreamWrite('cards');
         try {
-          await upsertCardsBatch(s.user.uid, Array.from(changedById.values()), undefined, {
+          await upsertCardsBatch(s.user.uid, Array.from(changedById.values()), onProgress, {
             alreadySanitized: true,
           });
         } catch (err) {
@@ -2065,8 +2288,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
+        onProgress?.(changedById.size, changedById.size);
         syncDemoIfNeeded();
       }
       scheduleTodaySnapshot();
@@ -2088,6 +2314,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         collection: st.collection.map((c) => (c.id === updated.id ? updated : c)),
       }));
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await upsertCard(s.user.uid, updated, { alreadySanitized: true });
         } catch (err) {
@@ -2101,6 +2328,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore aggiornamento carta su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
@@ -2124,6 +2353,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set((st) => ({ collection: st.collection.filter((c) => !idSet.has(c.id)) }));
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await deleteCardsBatch(s.user.uid, cardIds);
         } catch (err) {
@@ -2137,6 +2367,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore eliminazione carte su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
@@ -2167,6 +2399,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set({ collection: next });
       if (s.user && changed.length) {
+        beginStreamWrite('cards');
         try {
           await upsertCardsBatch(s.user.uid, changed, undefined, { alreadySanitized: true });
         } catch (err) {
@@ -2180,10 +2413,61 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore spostamento carte su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
       }
+    },
+
+    addCardsToWishlistBulk: async (cardIds, wishlistId) => {
+      const s = get();
+      if (!cardIds.length) return 0;
+      const idSet = new Set(cardIds);
+      const selected = s.collection.filter((c) => idSet.has(c.id));
+      if (!selected.length) return 0;
+      const wlId = wishlistId || s.meta.wishlists[0]?.id || 'wish_main';
+      const now = Date.now();
+      const toAdd: WishlistRecord[] = selected.map((c) => ({
+        id: generateId('wish'),
+        scryfallId: c.scryfallId,
+        name: c.name,
+        printedName: c.printedName,
+        setCode: c.setCode,
+        setName: c.setName,
+        collectorNumber: c.collectorNumber,
+        rarity: c.rarity,
+        typeLine: c.typeLine,
+        manaCost: c.manaCost,
+        cmc: c.cmc,
+        colors: c.colors,
+        colorIdentity: c.colorIdentity,
+        oracleText: c.oracleText,
+        power: c.power,
+        toughness: c.toughness,
+        layout: c.layout,
+        image: c.image,
+        imageBack: c.imageBack,
+        foil: Boolean(c.foil),
+        condition: c.condition || 'NM',
+        language: c.language || 'EN',
+        qty: Math.max(1, Math.min(9999, Math.round(Number(c.qty) || 1))),
+        priceEur: c.priceEur || 0,
+        initialPrice: c.priceEur || 0,
+        priceLocked: c.priceLocked,
+        pricesSnapshot: c.pricesSnapshot,
+        cardmarketUrl: c.cardmarketUrl,
+        edhrecUrl: c.edhrecUrl,
+        legalities: c.legalities,
+        tags: c.tags,
+        notes: c.notes,
+        wishlistId: wlId,
+        priority: 'media',
+        addedAt: now,
+      }));
+      await get().addWishlistBulk(toAdd);
+      return toAdd.length;
     },
 
     mergeDuplicateGroups: async (groups) => {
@@ -2291,6 +2575,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }));
 
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await commitAtomicVaultOps(s.user.uid, { opGroups, alreadySanitized: true });
         } catch (err) {
@@ -2309,6 +2594,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore unione duplicati su Cloud. Riprova.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
@@ -2410,6 +2697,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set({ collection: workingCollection });
       if (s.user) {
+        beginStreamWrite('cards');
         try {
           await commitAtomicVaultOps(s.user.uid, {
             upsertCards: Array.from(changedById.values()),
@@ -2436,6 +2724,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }
           }
           throw err;
+        } finally {
+          endStreamWrite('cards');
         }
       } else {
         syncDemoIfNeeded();
@@ -2469,6 +2759,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       };
       set({ meta: nextMeta });
       if (s.user) {
+        beginStreamWrite('meta');
         try {
           await saveProfileMetaPatch(s.user.uid, safePatch);
         } catch (err) {
@@ -2488,6 +2779,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore salvataggio profilo su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('meta');
         }
       } else {
         syncDemoIfNeeded();
@@ -3000,6 +3293,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const revs = bumpEntityRevisions([`wish:${target.id}`]);
       const sessionId = activeVaultSessionId;
       if (s.user) {
+        beginStreamWrite('wishlist');
         try {
           await upsertWishlistItem(s.user.uid, target, { alreadySanitized: true });
         } catch (err) {
@@ -3013,6 +3307,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('wishlist');
         }
       } else {
         syncDemoIfNeeded();
@@ -3024,7 +3320,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       );
     },
 
-    addWishlistBulk: async (items) => {
+    addWishlistBulk: async (items, onProgress) => {
       const s = get();
       if (!items.length) return;
       const now = Date.now();
@@ -3075,8 +3371,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set({ wishlist: nextWishlist });
       if (s.user) {
+        beginStreamWrite('wishlist');
         try {
-          await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()), undefined, {
+          await upsertWishlistBatch(s.user.uid, Array.from(changedById.values()), onProgress, {
             alreadySanitized: true,
           });
         } catch (err) {
@@ -3090,8 +3387,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore salvataggio wishlist su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('wishlist');
         }
       } else {
+        onProgress?.(changedById.size, changedById.size);
         syncDemoIfNeeded();
       }
     },
@@ -3107,6 +3407,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         wishlist: st.wishlist.map((w) => (w.id === safeItem.id ? safeItem : w)),
       }));
       if (s.user) {
+        beginStreamWrite('wishlist');
         try {
           await upsertWishlistItem(s.user.uid, safeItem, { alreadySanitized: true });
         } catch (err) {
@@ -3120,6 +3421,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore aggiornamento wishlist su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('wishlist');
         }
       } else {
         syncDemoIfNeeded();
@@ -3134,6 +3437,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set((st) => ({ wishlist: st.wishlist.filter((w) => w.id !== itemId) }));
       if (s.user) {
+        beginStreamWrite('wishlist');
         try {
           await deleteWishlistItem(s.user.uid, itemId);
         } catch (err) {
@@ -3147,11 +3451,119 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore eliminazione carta dalla wishlist.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('wishlist');
         }
       } else {
         syncDemoIfNeeded();
       }
       trackActivity('wishlist', 'wishlist_delete', 'Rimossa carta dalla Wishlist');
+    },
+
+    deleteWishlistBatch: async (itemIds) => {
+      const s = get();
+      if (!itemIds.length) return;
+      const prevWishlist = s.wishlist;
+      const idSet = new Set(itemIds);
+      bumpMutationEpoch();
+      const revs = bumpEntityRevisions(Array.from(idSet, (id) => `wish:${id}`));
+      const sessionId = activeVaultSessionId;
+      set((st) => ({ wishlist: st.wishlist.filter((w) => !idSet.has(w.id)) }));
+      if (s.user) {
+        beginStreamWrite('wishlist');
+        try {
+          await deleteWishlistBatch(s.user.uid, Array.from(idSet));
+        } catch (err) {
+          if (activeVaultSessionId === sessionId) {
+            const rollbackIds = filterUnchangedRevisionIds('wish:', revs);
+            if (rollbackIds.size > 0) {
+              set((st) => ({
+                wishlist: rollbackByIds(st.wishlist, rollbackIds, prevWishlist),
+              }));
+            }
+          }
+          get().addToast('Errore eliminazione massiva dalla wishlist.', 'error');
+          throw err;
+        } finally {
+          endStreamWrite('wishlist');
+        }
+      } else {
+        syncDemoIfNeeded();
+      }
+      trackActivity(
+        'wishlist',
+        'wishlist_bulk_delete',
+        `Rimosse ${idSet.size} carte dalla Wishlist`
+      );
+    },
+
+    clearWishlist: async (wishlistId) => {
+      const s = get();
+      const ids =
+        !wishlistId || wishlistId === 'ALL'
+          ? s.wishlist.map((w) => w.id)
+          : s.wishlist.filter((w) => w.wishlistId === wishlistId).map((w) => w.id);
+      if (!ids.length) return 0;
+      await get().deleteWishlistBatch(ids);
+      return ids.length;
+    },
+
+    moveWishlistItemsToCollectionBulk: async (itemIds, albumId, options) => {
+      const s = get();
+      if (!itemIds.length) return 0;
+      const idSet = new Set(itemIds);
+      const selected = s.wishlist.filter((w) => idSet.has(w.id));
+      if (!selected.length) return 0;
+      const removeFromWishlist = options?.removeFromWishlist !== false;
+      const targetAlbumId = albumId || s.meta.albums[0]?.id || 'album_main';
+      const now = Date.now();
+      const cardsToAdd: CardRecord[] = selected.map((item) => ({
+        id: generateId('card'),
+        scryfallId: item.scryfallId,
+        name: item.name,
+        printedName: item.printedName,
+        setCode: (item.setCode || '???').toUpperCase(),
+        setName: item.setName,
+        collectorNumber: item.collectorNumber,
+        rarity: item.rarity,
+        typeLine: item.typeLine,
+        manaCost: item.manaCost,
+        cmc: item.cmc,
+        colors: item.colors,
+        colorIdentity: item.colorIdentity,
+        oracleText: item.oracleText,
+        power: item.power,
+        toughness: item.toughness,
+        layout: item.layout,
+        image: item.image,
+        imageBack: item.imageBack,
+        foil: Boolean(item.foil),
+        condition: item.condition || 'NM',
+        language: (item.language || 'EN').toUpperCase(),
+        qty: Math.max(1, Math.min(9999, Math.round(Number(item.qty) || 1))),
+        priceEur: item.priceEur || 0,
+        initialPrice: item.priceEur || 0,
+        priceLocked: item.priceLocked,
+        pricesSnapshot: item.pricesSnapshot,
+        cardmarketUrl: item.cardmarketUrl,
+        edhrecUrl: item.edhrecUrl,
+        legalities: item.legalities,
+        tags: item.tags,
+        albumId: targetAlbumId,
+        notes: item.notes,
+        addedAt: now,
+        updatedAt: now,
+      }));
+      await get().addCardsBulk(cardsToAdd);
+      if (removeFromWishlist) {
+        await get().deleteWishlistBatch(selected.map((w) => w.id));
+      }
+      trackActivity(
+        'collection',
+        'wishlist_bulk_to_collection',
+        `${removeFromWishlist ? 'Spostate' : 'Copiate'} ${selected.length} carte da Wishlist a Collezione`
+      );
+      return selected.length;
     },
 
     moveWishlistToCollection: async (itemId, albumId) => {
@@ -3228,6 +3640,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }));
 
         if (s.user) {
+          beginStreamWrite('cards');
+          beginStreamWrite('wishlist');
           try {
             await commitAtomicVaultOps(s.user.uid, {
               upsertCards: [target],
@@ -3249,6 +3663,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }
             get().addToast('Errore spostamento carta in Collezione. Riprova.', 'error');
             throw err;
+          } finally {
+            endStreamWrite('cards');
+            endStreamWrite('wishlist');
           }
         } else {
           syncDemoIfNeeded();
@@ -3350,6 +3767,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }));
 
         if (s.user) {
+          beginStreamWrite('cards');
+          beginStreamWrite('wishlist');
           try {
             await commitAtomicVaultOps(s.user.uid, {
               upsertWishlist: [target],
@@ -3371,6 +3790,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }
             get().addToast('Errore spostamento carta in Wishlist. Riprova.', 'error');
             throw err;
+          } finally {
+            endStreamWrite('cards');
+            endStreamWrite('wishlist');
           }
         } else {
           syncDemoIfNeeded();
@@ -3408,6 +3830,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set((st) => ({ decks: [deck, ...st.decks] }));
       if (s.user) {
+        beginStreamWrite('decks');
         try {
           await upsertDeck(s.user.uid, deck, { alreadySanitized: true });
         } catch (err) {
@@ -3419,6 +3842,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
+        } finally {
+          endStreamWrite('decks');
         }
       } else {
         syncDemoIfNeeded();
@@ -3445,6 +3870,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }));
       if (s.user) {
         // Save private deck first so public-share constraints (e.g. >300 rows or unverified email) never block private edits
+        beginStreamWrite('decks');
         try {
           await upsertDeck(s.user.uid, updated, { alreadySanitized: true });
         } catch (err) {
@@ -3456,6 +3882,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast(translateFirestoreSyncError(err), 'error');
           throw err;
+        } finally {
+          endStreamWrite('decks');
         }
         if (
           updated.isPublic &&
@@ -3529,6 +3957,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const sessionId = activeVaultSessionId;
       set((st) => ({ decks: st.decks.filter((d) => d.id !== deckId) }));
       if (s.user) {
+        beginStreamWrite('decks');
         try {
           await deleteDeckWithShare(s.user.uid, deckId, deck?.shareId);
         } catch (err) {
@@ -3539,6 +3968,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           get().addToast('Errore eliminazione mazzo su Cloud.', 'error');
           throw err;
+        } finally {
+          endStreamWrite('decks');
         }
         if (
           activeVaultSessionId === sessionId &&

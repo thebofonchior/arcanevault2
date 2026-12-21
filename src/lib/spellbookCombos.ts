@@ -284,7 +284,7 @@ function persistBracketCombosForDeck(deckId: string, sig: string, included: Dete
       if (c.cards.length === 2 && req === 0) return 1;
       if (code === 'R' && c.cards.length <= 3 && req <= 1) return 2;
       if ((code === 'P' || code === 'S') && c.cards.length <= 3 && req <= 1) return 3;
-      if (code === 'C' || code === 'O' || code === 'P' || code === 'S') return 4;
+      if (code === 'C' || code === 'O' || code === 'P' || code === 'S' || code === 'R') return 4;
       return 99;
     };
     const compact: LiveBracketComboInput[] = included
@@ -687,17 +687,17 @@ export async function findDeckCombosSpellbook(
       }
     }
 
-    if (scanGeneration.get(sig) === myGen && !scanCache.has(sig)) {
-      scanGeneration.delete(sig);
-    }
+    // Keep scanGeneration monotonically increasing so an older slow scan cannot race a newer retry
 
     const proxyMsg = (lastProxyFailure?.error as Error)?.message || '';
     const msg = (lastError as Error)?.message || '';
+    const errName = (lastError as Error)?.name || '';
     const effectiveMsg = proxyMsg.startsWith('HTTP_') ? proxyMsg : msg;
     const effectiveUrl = proxyMsg.startsWith('HTTP_') ? lastProxyFailure!.url : lastUrl;
     const isHttpError = effectiveMsg.startsWith('HTTP_');
     const isInvalidContentType = effectiveMsg === 'INVALID_CONTENT_TYPE';
-    const isCorsLikely = !isHttpError && !isInvalidContentType && !lastUsingProxy;
+    const isTimeout = errName === 'TimeoutError' || errName === 'AbortError' || /timeout|timed out/i.test(effectiveMsg);
+    const isCorsLikely = !isHttpError && !isInvalidContentType && !isTimeout && !lastUsingProxy;
     const notice = isCorsLikely
       ? `Scansione live Commander Spellbook temporaneamente non disponibile. Mostro le combo del database locale integrato (${LOCAL_CURATED_COMBOS.length} combo principali).`
       : isInvalidContentType

@@ -10,6 +10,12 @@ import {
   selectEligibleFriendSharedDecks,
 } from '../lib/tradeMatch';
 import type { FriendProfileRecord } from '../types/friends';
+import type { Album, CardRecord, DeckRecord, WishlistRecord } from '../types/mtg';
+
+const EMPTY_ALBUMS: Album[] = [];
+const EMPTY_CARDS: CardRecord[] = [];
+const EMPTY_WISHLIST: WishlistRecord[] = [];
+const EMPTY_DECKS: DeckRecord[] = [];
 
 const SYNC_DEBOUNCE_MS = 1800;
 const LEGACY_FP_STORAGE_PREFIX = 'av2_friends_synced_fp_v1_';
@@ -76,11 +82,11 @@ const FriendsShareAutoSync: React.FC<{ userUid: string; myProfile: FriendProfile
 }) => {
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const syncStatus = useVaultStore((s) => s.syncStatus);
-  const albums = useVaultStore((s) => s.meta.albums);
-  const metaDisplayName = useVaultStore((s) => s.meta.displayName);
-  const collection = useVaultStore((s) => s.collection);
-  const wishlist = useVaultStore((s) => s.wishlist);
-  const decks = useVaultStore((s) => s.decks);
+  const albums = useVaultStore((s) => (myProfile.shareTradeBinder ? s.meta.albums : EMPTY_ALBUMS));
+  const metaDisplayName = useVaultStore((s) => (myProfile.shareDecks ? s.meta.displayName : ''));
+  const collection = useVaultStore((s) => (myProfile.shareTradeBinder ? s.collection : EMPTY_CARDS));
+  const wishlist = useVaultStore((s) => (myProfile.shareWishlist ? s.wishlist : EMPTY_WISHLIST));
+  const decks = useVaultStore((s) => (myProfile.shareDecks ? s.decks : EMPTY_DECKS));
   const syncShares = useFriendsStore((s) => s.syncShares);
 
   const lastSyncedRef = useRef<{
@@ -292,8 +298,7 @@ const FriendsShareAutoSync: React.FC<{ userUid: string; myProfile: FriendProfile
                   const totalCards =
                     (d.commander ? 1 : 0) +
                     (d.partnerCommander ? 1 : 0) +
-                    (d.mainboard || []).reduce((s, c) => s + (c.qty || 1), 0) +
-                    (d.sideboard || []).reduce((s, c) => s + (c.qty || 1), 0);
+                    (d.mainboard || []).reduce((s, c) => s + (c.qty || 1), 0);
                   return `${toSafeFriendDeckId(d.id)}:${d.name}:${d.format}:${d.updatedAt}:${d.isPublic ? 1 : 0}:${totalCards}`;
                 })
                 .sort()
@@ -335,6 +340,9 @@ const FriendsShareAutoSync: React.FC<{ userUid: string; myProfile: FriendProfile
           });
         return () => {
           alive = false;
+          if (freshCheckUidRef.current === userUid) {
+            freshCheckUidRef.current = null;
+          }
         };
       }
     }

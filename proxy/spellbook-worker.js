@@ -45,12 +45,14 @@ export class AiQuotaLimiter extends DurableObject {
     const safeSlot = Math.floor(Number(slot) || 0);
     const safeLimit = Math.max(1, Math.floor(Number(limit) || 1));
     const now = Number(nowMs) || Date.now();
-    // Prune older day slots synchronously
-    this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', safeSlot - 1);
     const rows = this.ctx.storage.sql
       .exec('SELECT count FROM quota_slots WHERE slot = ?', safeSlot)
       .toArray();
     const current = rows.length > 0 ? Math.max(0, Number(rows[0].count) || 0) : 0;
+    // Prune older day slots only on the first request of a new slot (avoids a DELETE on every call)
+    if (current === 0) {
+      this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', safeSlot - 1);
+    }
     if (current >= safeLimit) {
       return {
         allowed: false,
@@ -126,7 +128,8 @@ export class AiQuotaLimiter extends DurableObject {
     this.scheduledAlarmMs = 0;
     const currentSlot = Math.floor(Date.now() / DAY_WINDOW_MS);
     try {
-      this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', currentSlot);
+      // Preserve slot currentSlot - 1 during the 60s midnight grace window so in-flight SSE refunds succeed
+      this.ctx.storage.sql.exec('DELETE FROM quota_slots WHERE slot < ?', currentSlot - 1);
       const remaining = this.ctx.storage.sql
         .exec('SELECT COUNT(*) AS cnt FROM quota_slots WHERE count > 0')
         .toArray();
@@ -136,8 +139,11 @@ export class AiQuotaLimiter extends DurableObject {
         this.scheduledAlarmMs = 0;
         await this.ctx.storage.deleteAll();
       }
-    } catch {
-      // non-fatal alarm cleanup error
+    } catch (err) {
+      logWorkerEvent('warn', 'do_alarm_cleanup_error', {
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
     }
   }
 }
@@ -603,7 +609,7 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
       const raw = await kv.get(kvKey);
       const kvCurrent = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
       if (kvCurrent >= limit) {
-        localEntry.count = Math.max(localEntry.count, kvCurrent);
+        localEntry.count = Math.max(kvCurrent, localEntry.count - 1);
         return {
           allowed: false,
           remaining: 0,
@@ -655,8 +661,8 @@ async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot)
           ? quotaDo.getByName(bucketKey)
           : quotaDo.get(quotaDo.idFromName(bucketKey));
       if (stub && typeof stub.refundDailyQuota === 'function') {
-        await stub.refundDailyQuota(slot);
-        return;
+        const doRes = await stub.refundDailyQuota(slot);
+        if (doRes?.refunded) return;
       }
     } catch {
       // non-fatal refund error
@@ -738,16 +744,27 @@ async function readJsonResponseWithLimit(res, maxBytes) {
   const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Upstream JSON exceeded ${maxBytes} bytes`);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Upstream JSON exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(value);
       }
-      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
   }
   const merged = new Uint8Array(total);
@@ -761,11 +778,14 @@ async function readJsonResponseWithLimit(res, maxBytes) {
 
 function computeJwksTtlSec(res, defaultSec) {
   const cc = res.headers?.get?.('Cache-Control') || '';
-  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const maxAgeMatch = cc.match(/(?:^|,\s*)max-age=(\d+)/i);
   const rawMaxAge = maxAgeMatch ? Math.min(21600, parseInt(maxAgeMatch[1], 10)) : defaultSec;
   const ageSec = Math.max(0, parseInt(res.headers?.get?.('Age') || '0', 10) || 0);
   return Math.max(60, rawMaxAge - ageSec);
 }
+
+const MAX_JWT_LENGTH = 8192;
+const JWT_KID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 async function getFirebaseJwks(forceRefresh = false) {
   const now = Date.now();
@@ -875,6 +895,9 @@ async function verifyFirebaseAppCheckToken(request, env) {
     return { ok: false, status: 503, error: 'Configurazione App Check server mancante (FIREBASE_PROJECT_NUMBER).' };
   }
   const token = (request.headers.get('X-Firebase-AppCheck') || '').trim();
+  if (!token || token.length > MAX_JWT_LENGTH) {
+    return { ok: false, status: 401, error: 'Verifica App Check mancante o non valida.' };
+  }
   const parts = token.split('.');
   if (parts.length !== 3) {
     return { ok: false, status: 401, error: 'Verifica App Check mancante o non valida.' };
@@ -905,7 +928,7 @@ async function verifyFirebaseAppCheckToken(request, env) {
     header?.alg !== 'RS256' ||
     header?.typ !== 'JWT' ||
     typeof header?.kid !== 'string' ||
-    !header.kid ||
+    !JWT_KID_RE.test(header.kid) ||
     !validAud ||
     !validIss ||
     !validSub ||
@@ -924,7 +947,7 @@ async function verifyFirebaseAppCheckToken(request, env) {
       keys = await getAppCheckJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
     }
-    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) {
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig') || (jwk.alg && jwk.alg !== 'RS256')) {
       return { ok: false, status: 401, error: 'Chiave App Check non riconosciuta.' };
     }
     let cryptoKey = cachedAppCheckCryptoKeys.get(header.kid);
@@ -970,6 +993,9 @@ async function verifyFirebaseIdToken(request, env) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Autenticazione richiesta per utilizzare gli strumenti AI.' };
   }
   const token = authHeader.slice(7).trim();
+  if (!token || token.length > MAX_JWT_LENGTH) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Token di autenticazione non valido.' };
+  }
   const parts = token.split('.');
   if (parts.length !== 3) {
     return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Token di autenticazione non valido.' };
@@ -990,7 +1016,7 @@ async function verifyFirebaseIdToken(request, env) {
     header?.alg !== 'RS256' ||
     (header?.typ !== undefined && header.typ !== 'JWT') ||
     typeof header?.kid !== 'string' ||
-    !header.kid ||
+    !JWT_KID_RE.test(header.kid) ||
     claims?.aud !== projectId ||
     claims?.iss !== `https://securetoken.google.com/${projectId}` ||
     typeof claims?.sub !== 'string' ||
@@ -1014,7 +1040,7 @@ async function verifyFirebaseIdToken(request, env) {
       keys = await getFirebaseJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
     }
-    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig')) {
+    if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig') || (jwk.alg && jwk.alg !== 'RS256')) {
       return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Chiave firma token non riconosciuta.' };
     }
 
@@ -1179,7 +1205,7 @@ function normalizeCardNameWorker(name) {
 
 function getFrontFaceKeyWorker(normName, layout = '') {
   if (!normName || !normName.includes('//')) return normName;
-  if (layout === 'split') return normName;
+  if (layout === 'split' || layout === 'room' || layout === 'aftermath') return normName;
   const parts = normName.split('//').map((p) => p.trim()).filter(Boolean);
   if (parts.length !== 2) return normName;
   if (!layout && parts[0].split(' ').length === 1 && parts[1].split(' ').length === 1) {
@@ -1701,8 +1727,8 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
     const cutFront = getFrontFaceKeyWorker(cutNorm);
     const reasons = [];
 
-    // 1. Self-swap check
-    if (cutNorm && (cutNorm === addNorm || (cutFront !== cutNorm && cutFront === addFront))) {
+    // 1. Self-swap check (catches DFC front-face <-> full-name swaps in both directions)
+    if (cutNorm && (cutNorm === addNorm || (cutFront && cutFront === addFront))) {
       reasons.push(`Self-swap inutile ("${rawCut}" -> "${rawAdd}")`);
     }
 
@@ -1812,7 +1838,13 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
       if (enforceColorIdentity) {
         const ci = Array.isArray(resolvedCard.colorIdentity) ? resolvedCard.colorIdentity : [];
         const badCols = ci.filter((c) => ALLOWED_COLORS.has(c) && !allowedColors.has(c));
-        if (badCols.length > 0) {
+        // CR 903.12e: Colorless Brawl / Historic Brawl decks may run basic lands of ONE chosen colored type
+        const isAllowedColorlessBrawlBasic =
+          (ctx.format === 'Brawl' || ctx.format === 'Historic Brawl') &&
+          allowedColors.size === 0 &&
+          isBasicAdd &&
+          ci.length === 1;
+        if (badCols.length > 0 && !isAllowedColorlessBrawlBasic) {
           reasons.push(
             `"${resolvedCard.name}" ha identità colore ${ci.join('')} fuori dai colori del mazzo (${ctx.colorIdentity.join('') || 'Incolore'})`
           );
@@ -2290,6 +2322,9 @@ function buildDeckReviewPrompt(payload, retrievedCandidates = [], precomputedCtx
     '4. NON proporre nel campo "add" carte già presenti nel mazzo (salvo terre base o formati 60 carte con <4 copie).',
     '5. Proponi da 6 a 8 swap ad altissimo impatto ordinati per priorità ("alta", "media", "bassa"), compilando cutRole, addRole, synergyWith, solvesIssue, tradeoff e confidence.',
     ctx.format === 'Commander' && (ctx.goal === 'bracket' || ctx.currentBracket) ? WOTC_BRACKET_RULES_TEXT : '',
+    ctx.format === 'Commander' && ctx.goal !== 'bracket' && ctx.currentBracket && ctx.currentBracket <= 4
+      ? `LIMITE BRACKET ATTUALE: il mazzo è attualmente in Bracket ${ctx.currentBracket}. Non proporre Game Changer o Fast Mana GC che facciano sforare i limiti del Bracket ${ctx.currentBracket}.`
+      : '',
     `OBIETTIVO PRINCIPALE: ${goalDesc}.`,
     budgetNote,
     vaultNote,
@@ -2568,6 +2603,26 @@ async function readGeminiInteractionsSse(upstream, options = {}) {
       const idx = hasValidIndex ? Number(payload.index) : stepOrder.length;
       const stType = String(payload?.step?.type || '');
       recordStep(idx, stType);
+      if (Array.isArray(payload?.step?.content)) {
+        for (const item of payload.step.content) {
+          if (item?.type === 'text' && typeof item.text === 'string' && item.text.length > 0) {
+            accumulatedTextBytes += SSE_ENCODER.encode(item.text).byteLength;
+            if (accumulatedTextBytes > MAX_SSE_BYTES) {
+              throw new Error('Upstream Gemini SSE text exceeded 2 MiB limit');
+            }
+            let arr = stepTextParts.get(idx);
+            if (!arr) {
+              arr = [];
+              stepTextParts.set(idx, arr);
+            }
+            arr.push(item.text);
+            if (!emittedWriting) {
+              emittedWriting = true;
+              onPhase?.('writing');
+            }
+          }
+        }
+      }
       if (stType === 'thought' && !emittedThinking) {
         emittedThinking = true;
         onPhase?.('thinking');
@@ -2768,11 +2823,14 @@ function waitAbortableWorkerMs(ms, signal) {
 function isRefundableAiFailure(result) {
   if (!result || result.ok || result.spentUpstreamTokens) return false;
   return (
-    result.status === 429 ||
-    result.status === 503 ||
-    result.status === 504 ||
+    result.status === 400 ||
     result.status === 401 ||
-    result.status === 403
+    result.status === 403 ||
+    result.status === 429 ||
+    result.status === 500 ||
+    result.status === 502 ||
+    result.status === 503 ||
+    result.status === 504
   );
 }
 
@@ -2785,6 +2843,7 @@ async function callGeminiStructured(
   options = {}
 ) {
   let sawRateLimit = false;
+  let sawOverload503 = false;
   let spentUpstreamTokens = false;
   let lastStatus = 502;
   let lastCode = 'GEMINI_ERROR';
@@ -2794,7 +2853,9 @@ async function callGeminiStructured(
   const perAttemptTimeoutMs = options.perAttemptTimeoutMs || AI_PER_ATTEMPT_TIMEOUT_MS;
   const fallbackTimeoutMs = options.fallbackTimeoutMs || AI_FALLBACK_TIMEOUT_MS;
   const lastFallbackTimeoutMs = options.lastFallbackTimeoutMs || Math.max(AI_LAST_FALLBACK_TIMEOUT_MS, fallbackTimeoutMs);
-  const reserveForLastMs = options.reserveForLastMs ?? (overallBudgetMs >= 90000 ? 28000 : 18000);
+  // Scale final-fallback reservation proportionally so 32s/38s budgets don't starve primary or fallback models
+  const rawReserveMs = options.reserveForLastMs ?? (overallBudgetMs >= 90000 ? 24000 : 14000);
+  const reserveForLastMs = Math.min(rawReserveMs, Math.floor(overallBudgetMs * 0.42));
   const requestedMaxOutputTokens = Number(options.maxOutputTokens) || 0;
   const thinkingLevel = options.thinkingLevel || 'medium';
   const externalSignal = options.signal;
@@ -2873,14 +2934,16 @@ async function callGeminiStructured(
           ? Math.min(perAttemptTimeoutMs, fallbackTimeoutMs)
           : perAttemptTimeoutMs;
       const attemptTimeoutMs = Math.min(baseCap, effectiveBudgetForAttempt);
-      // Gemini 4 shares thinking + output within max_output_tokens (must remain >= 32,768);
-      // lighter 3.x flash-lite endpoints can use tighter output caps to avoid runaway generation.
-      const maxOutputTokens = model.startsWith('gemini-4-')
-        ? Math.max(32768, Math.min(65536, requestedMaxOutputTokens || 65536))
-        : Math.max(2048, Math.min(65536, requestedMaxOutputTokens || 32768));
       // On retry pass after transient 503 load spikes, step down to 'low' thinking to reduce server compute pressure
       const requestedForAttempt = passIdx > 0 ? 'low' : thinkingLevel;
       const safeThinking = resolveSafeThinkingLevel(model, requestedForAttempt, isFallback);
+      // Gemini 4 shares thinking + output within max_output_tokens (>= 32,768);
+      // 3.5 Flash-Lite with thinking enabled also shares budget and needs >= 16,384 to avoid JSON truncation.
+      const maxOutputTokens = model.startsWith('gemini-4-')
+        ? Math.max(32768, Math.min(65536, requestedMaxOutputTokens || 65536))
+        : safeThinking === 'minimal'
+          ? Math.max(2048, Math.min(65536, requestedMaxOutputTokens || 32768))
+          : Math.max(16384, Math.min(65536, requestedMaxOutputTokens || 32768));
       if (attemptIdx > 0) {
         onPhase?.('fallback', model);
       }
@@ -2943,6 +3006,7 @@ async function callGeminiStructured(
               'x-goog-api-key': apiKey,
             },
             body: JSON.stringify(requestPayload),
+            redirect: 'error',
             signal: attemptAbort.signal,
           });
 
@@ -2988,6 +3052,9 @@ async function callGeminiStructured(
             ) {
               if (!isLastModel && (upstream.status === 503 || upstream.status === 504 || upstream.status === 404)) {
                 recordModelFailureForCooldown(model, MODEL_COOLDOWN_OVERLOAD_MS);
+              }
+              if (upstream.status === 503) {
+                sawOverload503 = true;
               }
               if (upstream.status >= 500) {
                 sawTransientInPass = true;
@@ -3195,6 +3262,15 @@ async function callGeminiStructured(
       status: 429,
       code: 'RATE_LIMITED',
       error: 'Quota AI momentaneamente raggiunta. Attendi ~1 minuto e riprova.',
+      spentUpstreamTokens,
+    };
+  }
+  if (sawOverload503 && lastStatus === 502) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'GEMINI_OVERLOADED',
+      error: 'Servizio AI temporaneamente sovraccarico. Riprova tra qualche secondo.',
       spentUpstreamTokens,
     };
   }
@@ -3515,13 +3591,16 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal, 
     if (signal?.aborted) {
       return { ok: false, status: 499, error: 'Richiesta annullata dal client.', spentUpstreamTokens };
     }
+    if (!planRes.ok && (planRes.status === 429 || planRes.code === 'GEMINI_MISCONFIGURED')) {
+      return { ...planRes, spentUpstreamTokens };
+    }
 
-    // STAGE 2: Execute real Scryfall queries + card lookups (0 Gemini quota!)
+    // STAGE 2: Execute real Scryfall queries + card lookups (0 Gemini quota! Capped to 3 queries + 6 lookups for Free Tier CPU/subrequest headroom)
     if (planRes.ok && planRes.data) {
       const rawQueries = Array.isArray(planRes.data.scryfallQueries)
-        ? planRes.data.scryfallQueries.slice(0, 4)
+        ? planRes.data.scryfallQueries.slice(0, 3)
         : [];
-      const lookupNames = sanitizeStringArray(planRes.data.lookupCardNames, 8, 100);
+      const lookupNames = sanitizeStringArray(planRes.data.lookupCardNames, 6, 100);
       const isColorlessCmd = ctx.isSingleton && ctx.hasCommander && ctx.colorIdentity.length === 0;
       const sfFmt = FORMAT_TO_SCRYFALL_KEY[ctx.format] || '';
       const allowedColors = new Set(ctx.colorIdentity);
@@ -3597,7 +3676,7 @@ async function executeDeckReviewPipeline(apiKey, env, payload, onStage, signal, 
           isColorlessCmd
         );
         plannerQueries.push({ purpose: clampStr(qObj?.purpose, 80), query: safeQ });
-        const found = await fetchScryfallSearchWorker(safeQ, 14, signal);
+        const found = await fetchScryfallSearchWorker(safeQ, 12, signal);
         for (const c of found) addCandidate(c);
         if (qi < rawQueries.length - 1 && !signal?.aborted) {
           await new Promise((r) => setTimeout(r, 85));
@@ -3719,7 +3798,7 @@ function buildSwapRerollRequest(payload) {
     new Set([...excludeAddNames, ...(rejectedAddClean ? [rejectedAddClean] : [])])
   );
 
-  const userPrompt = JSON.stringify({
+  const userPromptObj = {
     name: ctx.deckName,
     format: ctx.format,
     archetype: ctx.archetype,
@@ -3740,7 +3819,8 @@ function buildSwapRerollRequest(payload) {
     lockedCards: ctx.lockedCards,
     cards: ctx.parsedMain.formattedLines.slice(0, 180),
     vaultPool: ctx.vaultList.slice(0, 60),
-  });
+  };
+  const userPrompt = JSON.stringify(userPromptObj);
 
   return {
     ctx,
@@ -3748,6 +3828,7 @@ function buildSwapRerollRequest(payload) {
     schema: buildSwapRerollSchema(cutEnum),
     systemInstruction,
     userPrompt,
+    userPromptObj,
   };
 }
 
@@ -3938,7 +4019,9 @@ function buildDeckWizardRequest(payload) {
   const targetTotal = getFormatTargetTotalWorker(format);
   const commanderName = clampStr(payload.commanderName, 100);
   const partnerName = isSingleton ? clampStr(payload.partnerCommanderName, 100) : '';
-  const targetMainWithoutCmd = isSingleton ? targetTotal - (partnerName ? 2 : 1) : targetTotal;
+  // Oathbreaker ALWAYS reserves 2 Command Zone slots (Planeswalker + Signature Spell -> 58 mainboard cards)
+  const commandZoneSlots = format === 'Oathbreaker' ? 2 : partnerName ? 2 : 1;
+  const targetMainWithoutCmd = isSingleton ? targetTotal - commandZoneSlots : targetTotal;
   const commanderOracle = clampStr(payload.commanderOracle, 650);
   const partnerOracle = isSingleton ? clampStr(payload.partnerCommanderOracle, 500) : '';
   const synergySummary = clampStr(payload.synergySummary, 220);
@@ -5020,7 +5103,7 @@ export default {
         }
         if (
           payload.goal === 'vault_only' &&
-          (!Array.isArray(payload.vaultPool) || payload.vaultPool.length === 0)
+          sanitizeStringArray(payload.vaultPool, 120, 160).length === 0
         ) {
           return jsonResponse(
             {
@@ -5179,7 +5262,7 @@ export default {
         }
         if (
           payload.goal === 'vault_only' &&
-          (!Array.isArray(payload.vaultPool) || payload.vaultPool.length === 0)
+          sanitizeStringArray(payload.vaultPool, 120, 160).length === 0
         ) {
           return jsonResponse(
             {
@@ -5242,6 +5325,7 @@ export default {
 
           let finalSwap = null;
           let finalNote = result.data?.note || '';
+          let finalModel = result.model;
           let verifiedOnServer = false;
           const candidateSwap = result.data?.swap;
           if (candidateSwap?.add) {
@@ -5261,7 +5345,7 @@ export default {
                 new Set([...spec.excludeAddNames, stripCardLineFormatting(candidateSwap.add)])
               );
               const repairUserPrompt = JSON.stringify({
-                ...JSON.parse(spec.userPrompt),
+                ...spec.userPromptObj,
                 excludeAddNames: retryExclude,
                 previousInvalidAttempt: {
                   cut: candidateSwap.cut || '',
@@ -5300,6 +5384,7 @@ export default {
                   if (recheck.validSwaps.length > 0) {
                     finalSwap = recheck.validSwaps[0];
                     finalNote = repairRes.data?.note || finalNote;
+                    finalModel = repairRes.model || finalModel;
                     verifiedOnServer = true;
                   } else {
                     finalNote =
@@ -5317,7 +5402,7 @@ export default {
           }
 
           return jsonResponse(
-            { ok: true, model: result.model, swap: finalSwap, note: finalNote, verifiedOnServer },
+            { ok: true, model: finalModel, swap: finalSwap, note: finalNote, verifiedOnServer },
             200,
             aiHeaders
           );
@@ -5467,9 +5552,11 @@ export default {
           const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
           if (!ct.includes('json')) {
             await upstream.body?.cancel().catch(() => {});
+            const errStatus =
+              upstream.ok || upstream.status === 204 || upstream.status === 304 ? 502 : upstream.status;
             return jsonResponse(
               { error: `Upstream Spellbook non-JSON response (HTTP ${upstream.status})` },
-              upstream.ok ? 502 : upstream.status,
+              errStatus,
               corsHeaders
             );
           }
@@ -5564,9 +5651,11 @@ export default {
         const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
         if (!ct.includes('json')) {
           await upstream.body?.cancel().catch(() => {});
+          const errStatus =
+            upstream.ok || upstream.status === 204 || upstream.status === 304 ? 502 : upstream.status;
           return jsonResponse(
             { error: `Upstream Spellbook non-JSON response (HTTP ${upstream.status})` },
-            upstream.ok ? 502 : upstream.status,
+            errStatus,
             corsHeaders
           );
         }

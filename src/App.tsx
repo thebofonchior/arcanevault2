@@ -1,4 +1,4 @@
-import React, { Component, Suspense, lazy, useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
+import React, { Component, Suspense, lazy, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import { AlertTriangle, Compass, Loader2, RefreshCw, Sparkles } from 'lucide-react';
@@ -207,62 +207,115 @@ const GlobalToastStack: React.FC = () => {
   const toasts = useVaultStore((s) => s.toasts);
   const removeToast = useVaultStore((s) => s.removeToast);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const toastSignature = toasts.map((t) => t.id).join(',');
+  const lastTopIdRef = useRef<string>('');
+  const latestToast = toasts[toasts.length - 1];
 
-  // Keep live region always mounted for screen readers and re-promote Popover to the top of Top Layer
-  // whenever a new toast arrives (so toasts stay above native <dialog> modals opened earlier).
+  // Show Popover in Top Layer without tearing down / re-showing on every dismissal;
+  // only re-promote when a brand new toast arrives while a native <dialog> may be open.
   useEffect(() => {
     const el = popoverRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
     if (!el || typeof el.showPopover !== 'function') return;
     try {
+      const topId = latestToast?.id || '';
+      const isNewTop = Boolean(topId && topId !== lastTopIdRef.current);
+      lastTopIdRef.current = topId;
       if (toasts.length > 0) {
-        if (el.matches(':popover-open')) {
+        if (!el.matches(':popover-open')) {
+          el.showPopover();
+        } else if (isNewTop && document.querySelector('dialog[open]')) {
           el.hidePopover();
+          el.showPopover();
         }
-        el.showPopover();
       } else if (el.matches(':popover-open')) {
         el.hidePopover();
       }
     } catch {
       // Ignore environments without Popover API support
     }
-  }, [toasts.length, toastSignature]);
+  }, [toasts.length, latestToast?.id]);
+
+  return (
+    <>
+      {/* Persistent off-screen live region so screen readers never miss announcements during popover transitions */}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {latestToast ? latestToast.message : ''}
+      </div>
+      <div
+        ref={popoverRef}
+        popover="manual"
+        className={`fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible ${
+          toasts.length === 0 ? 'pointer-events-none opacity-0' : ''
+        }`}
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            role="status"
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md flex items-center justify-between gap-2 transition ${
+              t.type === 'success'
+                ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
+                : t.type === 'error'
+                ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
+                : t.type === 'warning'
+                ? 'bg-amber-950/90 border-amber-500/40 text-amber-100'
+                : 'bg-slate-900/95 border-indigo-500/40 text-slate-100'
+            }`}
+          >
+            <span className="flex-1">{t.message}</span>
+            <button
+              type="button"
+              onClick={() => removeToast(t.id)}
+              aria-label="Chiudi notifica"
+              className="text-current/70 hover:text-current text-xs font-bold px-1.5 py-0.5 rounded-md hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              ✕
+            </button>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+};
+
+const PwaUpdateBanner: React.FC = () => {
+  const [applyFn, setApplyFn] = useState<(() => void) | null>(null);
+
+  useEffect(() => {
+    const onUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ applyUpdate?: () => void }>).detail;
+      if (typeof detail?.applyUpdate === 'function') {
+        setApplyFn(() => detail.applyUpdate!);
+      }
+    };
+    window.addEventListener('av2:sw-update-available', onUpdate);
+    return () => window.removeEventListener('av2:sw-update-available', onUpdate);
+  }, []);
+
+  if (!applyFn) return null;
 
   return (
     <div
-      ref={popoverRef}
-      popover="manual"
-      aria-live="polite"
-      aria-atomic="false"
-      className={`fixed inset-auto bottom-4 right-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 max-lg:max-w-none z-[80] flex flex-col gap-2 max-w-sm no-print bg-transparent border-0 p-0 m-0 overflow-visible ${
-        toasts.length === 0 ? 'pointer-events-none opacity-0' : ''
-      }`}
+      role="status"
+      className="fixed bottom-4 left-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 z-[79] px-3.5 py-2.5 rounded-xl bg-indigo-950/95 border border-indigo-400/50 text-indigo-100 text-xs shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 max-w-sm no-print"
     >
-      {toasts.map((t) => (
-        <div
-          key={t.id}
-          role="status"
-          className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md flex items-center justify-between gap-2 transition ${
-            t.type === 'success'
-              ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
-              : t.type === 'error'
-              ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
-              : t.type === 'warning'
-              ? 'bg-amber-950/90 border-amber-500/40 text-amber-100'
-              : 'bg-slate-900/95 border-indigo-500/40 text-slate-100'
-          }`}
+      <span className="font-medium">Nuova versione di Arcane Vault disponibile.</span>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => applyFn()}
+          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
         >
-          <span className="flex-1">{t.message}</span>
-          <button
-            type="button"
-            onClick={() => removeToast(t.id)}
-            aria-label="Chiudi notifica"
-            className="text-current/70 hover:text-current text-xs font-bold px-1.5 py-0.5 rounded-md hover:bg-white/10 cursor-pointer shrink-0"
-          >
-            ✕
-          </button>
-        </div>
-      ))}
+          Aggiorna
+        </button>
+        <button
+          type="button"
+          onClick={() => setApplyFn(null)}
+          aria-label="Rimanda aggiornamento"
+          className="text-indigo-200/70 hover:text-white px-1 py-0.5 cursor-pointer"
+        >
+          ✕
+        </button>
+      </div>
     </div>
   );
 };
@@ -295,7 +348,7 @@ export const App: React.FC = () => {
       void u
         .getIdTokenResult(false)
         .then((res) => {
-          if (!active) return;
+          if (!active || auth.currentUser?.uid !== u.uid) return;
           const claimKey = `${u.uid}|${Boolean(u.emailVerified)}|${res.claims?.admin === true}`;
           if (lastTokenClaimKey && claimKey !== lastTokenClaimKey) {
             setAuthUser(u);
@@ -309,14 +362,6 @@ export const App: React.FC = () => {
         useVaultStore.getState().detachForCrossTabAccountDeletion(evt.uid);
       }
     });
-    let preloadReloadAttempted = false;
-    const onVitePreloadError = (event: Event) => {
-      event.preventDefault();
-      if (preloadReloadAttempted) return;
-      if (attemptSafeChunkReload()) {
-        preloadReloadAttempted = true;
-      }
-    };
     const onUnhandledRejection = (event: PromiseRejectionEvent) => {
       console.error('[ArcaneVault UnhandledRejection]', event.reason);
     };
@@ -361,7 +406,6 @@ export const App: React.FC = () => {
         event.returnValue = '';
       }
     };
-    window.addEventListener('vite:preloadError', onVitePreloadError);
     window.addEventListener('unhandledrejection', onUnhandledRejection);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -372,7 +416,6 @@ export const App: React.FC = () => {
       unsub();
       unsubIdToken();
       unsubSessionEvents();
-      window.removeEventListener('vite:preloadError', onVitePreloadError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -386,6 +429,7 @@ export const App: React.FC = () => {
     <AppErrorBoundary>
       <BrowserRouter>
         <AppRoutes />
+        <PwaUpdateBanner />
         <GlobalToastStack />
       </BrowserRouter>
     </AppErrorBoundary>
@@ -394,6 +438,9 @@ export const App: React.FC = () => {
 
 const AppRoutes: React.FC = () => {
   const location = useLocation();
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+  }, [location.pathname]);
   return (
     <AppErrorBoundary resetKey={location.pathname}>
       <Suspense fallback={<PageLoader />}>

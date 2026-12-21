@@ -78,30 +78,32 @@
   box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.65);
 }
 
-/* Native top-layer modal dialog */
-dialog.vault-modal {
-  padding: 0;
-  margin: auto;
-  border-radius: 1rem;
-  color: inherit;
-  width: min(95vw, 56rem);
-  max-width: min(95vw, 56rem);
-  max-height: 92vh;
-  max-height: 92dvh;
-  overflow: hidden;
-}
-dialog.vault-modal[open] {
-  display: flex;
-  flex-direction: column;
-}
-dialog.vault-modal:modal {
-  overscroll-behavior: contain;
-}
-dialog.vault-modal::backdrop {
-  background-color: rgba(2, 6, 23, 0.82);
-  backdrop-filter: blur(4px);
-  overflow: hidden;
-  overscroll-behavior: contain;
+/* Native top-layer modal dialog (layered for Tailwind v4 utility compatibility) */
+@layer components {
+  dialog.vault-modal {
+    padding: 0;
+    margin: auto;
+    border-radius: 1rem;
+    color: inherit;
+    width: min(95vw, 56rem);
+    max-width: min(95vw, 56rem);
+    max-height: 92vh;
+    max-height: 92dvh;
+    overflow: hidden;
+  }
+  dialog.vault-modal[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog.vault-modal:modal {
+    overscroll-behavior: contain;
+  }
+  dialog.vault-modal::backdrop {
+    background-color: rgba(2, 6, 23, 0.82);
+    backdrop-filter: blur(4px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 }
 
 /* Foil rainbow sheen */

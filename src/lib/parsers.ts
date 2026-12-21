@@ -11,6 +11,7 @@ export interface ParsedCardEntry {
   condition?: CardCondition;
   language?: string;
   priceEur?: number;
+  purchasePriceEur?: number;
   albumName?: string;
   notes?: string;
   zone: DeckZone | 'commander';
@@ -262,14 +263,108 @@ const HEADER_ALIASES = {
   foil: ['foil', 'finish', 'printing', 'isfoil', 'premium'],
   condition: ['condition', 'condizione'],
   language: ['language', 'lang', 'lingua'],
-  price: ['purchaseprice', 'priceeur', 'myprice', 'price', 'prezzo', 'pricebought', 'eur', 'value', 'avg'],
+  price: ['currentprice', 'priceeur', 'marketprice', 'purchaseprice', 'myprice', 'price', 'prezzo', 'pricebought', 'eur', 'value', 'avg'],
+  purchasePrice: ['purchaseprice', 'pricebought', 'cost'],
   currency: ['purchasepricecurrency', 'currency', 'valuta'],
   scryfallId: ['scryfallid', 'scryfall', 'idscryfall'],
   zone: ['board', 'section', 'zone', 'zona', 'sideboarded'],
   categories: ['category', 'categories', 'tags', 'tag', 'group', 'groups'],
-  album: ['album', 'binder', 'bindername', 'folder', 'foldername'],
+  album: ['album', 'listname', 'binder', 'bindername', 'folder', 'foldername', 'collectionname'],
   notes: ['notes', 'note', 'comment', 'comments'],
 };
+
+const VARIANT_TERM_SRC =
+  '(?:borderless|showcase|extended\\s*art|full\\s*art|retro\\s*frame|non[-\\s]?foil|foil(?:\\s*etched)?|etched|promo|prerelease(?:\\s*promo)?|surge\\s*foil|textured\\s*foil|serialized|alt(?:ernate)?\\s*art|jp\\s*alt|anime|halo\\s*foil|confetti\\s*foil|galaxy\\s*foil|rainbow\\s*foil|gilded\\s*foil|step-and-compleat|oil\\s*slick|double\\s*rainbow|fracture\\s*foil|mana\\s*foil|raised\\s*foil|first-place\\s*foil|jp\\s*showcase|buy-a-box|bundle|box\\s*topper|store\\s*championship|planeswalker\\s*stamp|list|the\\s*list|oversized)';
+const KNOWN_VARIANT_SUFFIX_RE = new RegExp(
+  `\\s*(?:\\(${VARIANT_TERM_SRC}(?:[\\s,/+-]+${VARIANT_TERM_SRC}){0,3}\\)|\\s+-\\s+${VARIANT_TERM_SRC}\\b.*)$`,
+  'i'
+);
+
+/** Common Dragon Shield / Sorted / Deckbox / MTGO set code aliases -> Scryfall set codes */
+const SET_CODE_ALIASES: Record<string, string> = {
+  FBB: '3ED',
+  FWB: '3ED',
+  '4BB': '4BB',
+  MYB: 'MB1',
+  PLST: 'PLST',
+  TSB: 'TSB',
+  CM1: 'CM1',
+  PMEI: 'PMEI',
+  PRE: 'PMEI',
+  FNM: 'PFNM',
+  MPR: 'PMPR',
+  JR: 'PJGP',
+  GURU: 'PGRU',
+  APAC: 'PALP',
+  EURO: 'PELP',
+  MED: 'MED',
+  MS2: 'MPS',
+  MS3: 'MP2',
+  EXP: 'EXP',
+  MPS: 'MPS',
+  MP2: 'MP2',
+  // Dragon Shield / Sorted Extras sheet codes (X + 3-letter set code)
+  XDMR: 'DMR',
+  XONE: 'ONE',
+  XBRO: 'BRO',
+  XMOM: 'MOM',
+  XWOE: 'WOE',
+  XLCI: 'LCI',
+  XMKM: 'MKM',
+  XOTJ: 'OTJ',
+  XMH3: 'MH3',
+  XBLB: 'BLB',
+  XDSK: 'DSK',
+  XFDN: 'FDN',
+  XDFT: 'DFT',
+  XTDM: 'TDM',
+  XFIN: 'FIN',
+  XEOE: 'EOE',
+  XCMM: 'CMM',
+  XLTR: 'LTR',
+  X2X2: '2X2',
+  XMH2: 'MH2',
+  XNEO: 'NEO',
+  XCLB: 'CLB',
+  XSNC: 'SNC',
+  XDMU: 'DMU',
+};
+
+function normalizeCsvCardName(raw: string): { cleanName: string; variantImpliesFoil: boolean } {
+  let s = raw
+    .replace(/[’‘`´]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+\/\s+/g, ' // ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let variantImpliesFoil = false;
+  for (let i = 0; i < 3; i++) {
+    const m = s.match(KNOWN_VARIANT_SUFFIX_RE);
+    if (!m) break;
+    if (/\b(?:foil|etched)\b/i.test(m[0]) && !/\bnon[-\s]?foil\b/i.test(m[0])) {
+      variantImpliesFoil = true;
+    }
+    const next = s.slice(0, m.index).trim();
+    if (!next || next === s) break;
+    s = next;
+  }
+  return { cleanName: s, variantImpliesFoil };
+}
+
+function normalizeImportedSetCode(raw: string, setColHeader: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  // Avoid treating full English expansion words in Deckbox `Edition` column (e.g. "Beta", "Mirage", "Alpha") as set codes
+  const looksLikeFullEditionWord = setColHeader === 'edition' && /^[A-Z][a-z]{3,}$/.test(trimmed);
+  if (looksLikeFullEditionWord) return undefined;
+  if (!/^[A-Za-z0-9]{2,6}$/.test(trimmed)) return undefined;
+  const upper = trimmed.toUpperCase();
+  if (Object.hasOwn(SET_CODE_ALIASES, upper)) {
+    return SET_CODE_ALIASES[upper];
+  }
+  return upper;
+}
 
 const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -314,6 +409,7 @@ export function parseCsvImport(
   const condIdx = findExact(HEADER_ALIASES.condition);
   const langIdx = findExact(HEADER_ALIASES.language);
   const priceIdx = findExact(HEADER_ALIASES.price);
+  const purchasePriceIdx = findExact(HEADER_ALIASES.purchasePrice);
   const currencyIdx = findExact(HEADER_ALIASES.currency);
   const sfIdIdx = findExact(HEADER_ALIASES.scryfallId);
   const zoneIdx = findExact(HEADER_ALIASES.zone);
@@ -344,7 +440,9 @@ export function parseCsvImport(
     const simpleName =
       simpleNameIdx >= 0 ? unescapeFormulaPrefix((cols[simpleNameIdx] || '').trim()).trim() : '';
     const primaryName = unescapeFormulaPrefix((cols[nameIdx] || '').trim()).trim();
-    const name = simpleName || primaryName;
+    const rawName = simpleName || primaryName;
+    if (!rawName) continue;
+    const { cleanName: name, variantImpliesFoil } = normalizeCsvCardName(rawName);
     if (!name) continue;
 
     let qty = 1;
@@ -357,11 +455,7 @@ export function parseCsvImport(
       }
     }
     const setRaw = setIdx >= 0 ? (cols[setIdx] || '').trim() : '';
-    // Avoid treating full English expansion words in Deckbox `Edition` column (e.g. "Beta", "Mirage", "Alpha") as set codes
-    const looksLikeFullEditionWord =
-      setColHeader === 'edition' && /^[A-Z][a-z]{3,}$/.test(setRaw);
-    const setCode =
-      !looksLikeFullEditionWord && /^[A-Za-z0-9]{2,6}$/.test(setRaw) ? setRaw.toUpperCase() : undefined;
+    const setCode = normalizeImportedSetCode(setRaw, setColHeader);
     const collectorNumber = numIdx >= 0 ? unescapeFormulaPrefix((cols[numIdx] || '').trim()) || undefined : undefined;
     const sfRaw = sfIdIdx >= 0 ? (cols[sfIdIdx] || '').trim() : '';
     const scryfallId = sfRaw && SCRYFALL_UUID_RE.test(sfRaw) ? sfRaw : undefined;
@@ -373,12 +467,25 @@ export function parseCsvImport(
       (/(?:^|[^a-z])(?:[a-z]*)(?:foil|etched)\b/.test(foilRaw) && !/\bnon[-\s]?foil\b/.test(foilRaw));
     const foilFromCondition =
       Boolean(condRaw) && /\b(?:foil|etched)\b/.test(condRaw) && !/\bnon[-\s]?foil\b/.test(condRaw);
-    const foil = foilFromCol || foilFromCondition;
+    const foil = foilFromCol || foilFromCondition || variantImpliesFoil;
     const condition = condIdx >= 0 ? normalizeCondition(cols[condIdx]) : 'NM';
-    const language = langIdx >= 0 ? normalizeLanguage(cols[langIdx]) : 'IT';
+    const rawLangCell = langIdx >= 0 ? (cols[langIdx] || '').trim() : '';
+    const language = rawLangCell ? normalizeLanguage(rawLangCell) : undefined;
     const currencyRaw = currencyIdx >= 0 ? (cols[currencyIdx] || '').trim() : undefined;
-    const priceEur =
+    const parsedCurrentPrice =
       priceIdx >= 0 ? parsePrice(cols[priceIdx], currencyRaw, options?.usdToEurRate) : undefined;
+    const parsedPurchasePrice =
+      purchasePriceIdx >= 0 && purchasePriceIdx !== priceIdx
+        ? parsePrice(cols[purchasePriceIdx], currencyRaw, options?.usdToEurRate)
+        : undefined;
+    const priceEur =
+      parsedCurrentPrice !== undefined && parsedCurrentPrice > 0
+        ? parsedCurrentPrice
+        : parsedPurchasePrice !== undefined && parsedPurchasePrice > 0
+        ? parsedPurchasePrice
+        : parsedCurrentPrice ?? parsedPurchasePrice;
+    const purchasePriceEur =
+      parsedPurchasePrice !== undefined && parsedPurchasePrice > 0 ? parsedPurchasePrice : undefined;
     const albumName = albumIdx >= 0 ? unescapeFormulaPrefix((cols[albumIdx] || '').trim()).trim() || undefined : undefined;
     const notes = notesIdx >= 0 ? unescapeFormulaPrefix((cols[notesIdx] || '').trim()).trim() || undefined : undefined;
 
@@ -424,6 +531,7 @@ export function parseCsvImport(
       condition,
       language,
       priceEur,
+      ...(purchasePriceEur !== undefined ? { purchasePriceEur } : {}),
       albumName,
       notes,
       zone,

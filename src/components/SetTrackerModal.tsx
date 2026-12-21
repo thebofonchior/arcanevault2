@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Package, Search, Globe, Loader2 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
@@ -15,6 +15,8 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
   const collection = useVaultStore((s) => s.collection);
   const addToast = useVaultStore((s) => s.addToast);
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
+  const [visibleCount, setVisibleCount] = useState(60);
   const [totalsBySet, setTotalsBySet] = useState<Record<string, { name: string; cardCount: number }>>({});
   const [loadingSets, setLoadingSets] = useState<Set<string>>(() => new Set());
   const mountedRef = useRef(true);
@@ -32,10 +34,15 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
   useEffect(() => {
     if (!open) {
       setSearch('');
+      setVisibleCount(60);
     }
   }, [open]);
 
-  const setRows = useMemo(() => {
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [deferredSearch]);
+
+  const allSetRows = useMemo(() => {
     if (!open) return [];
     const map = new Map<
       string,
@@ -75,11 +82,18 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
       if (r === 'rare') entry.rares += qty;
     }
 
-    const q = search.trim().toLowerCase();
-    return Array.from(map.values())
-      .filter((s) => !q || s.code.toLowerCase().includes(q) || s.name.toLowerCase().includes(q))
-      .sort((a, b) => b.uniqueNames.size - a.uniqueNames.size || b.totalValue - a.totalValue);
-  }, [open, collection, search]);
+    return Array.from(map.values()).sort(
+      (a, b) => b.uniqueNames.size - a.uniqueNames.size || b.totalValue - a.totalValue
+    );
+  }, [open, collection]);
+
+  const setRows = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    if (!q) return allSetRows;
+    return allSetRows.filter((s) => s.code.toLowerCase().includes(q) || s.name.toLowerCase().includes(q));
+  }, [allSetRows, deferredSearch]);
+
+  const visibleSetRows = useMemo(() => setRows.slice(0, visibleCount), [setRows, visibleCount]);
 
   if (!open) return null;
 
@@ -159,7 +173,7 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
         </div>
 
         <div className="p-4 phone:p-3 phone:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] overflow-y-auto space-y-2.5">
-          {setRows.map((s) => {
+          {visibleSetRows.map((s) => {
             const verified = totalsBySet[s.code];
             const uniqueCount = s.uniqueNames.size;
             const pct =
@@ -232,6 +246,17 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
               </div>
             );
           })}
+          {setRows.length > visibleCount && (
+            <div className="pt-2 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((n) => n + 60)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+              >
+                + Mostra altri 60 set ({setRows.length - visibleCount} rimanenti)
+              </button>
+            </div>
+          )}
           {setRows.length === 0 && (
             <div className="py-10 text-center text-xs text-slate-500">Nessun set trovato.</div>
           )}

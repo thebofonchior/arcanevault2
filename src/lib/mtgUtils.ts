@@ -71,6 +71,7 @@ export function sanitizeDomainHttpsUrl(
       return undefined;
     }
     const host = parsed.hostname.toLowerCase();
+    if (!/^[a-z0-9.-]+$/.test(host)) return undefined;
     const ok = allowedDomains.some((d) => {
       const domain = d.toLowerCase();
       return exactHostOnly ? host === domain : host === domain || host.endsWith(`.${domain}`);
@@ -731,7 +732,39 @@ export function getCardCustomGroups(card: Pick<DeckCard, 'customGroup' | 'custom
   return Array.from(set);
 }
 
-export function buildCardmarketSearchUrl(cardName: string, setName?: string, layout?: string): string {
+const CARDMARKET_LANGUAGE_IDS: Record<string, number> = {
+  EN: 1,
+  FR: 2,
+  DE: 3,
+  ES: 4,
+  IT: 5,
+  CN: 6,
+  JP: 7,
+  PT: 8,
+  RU: 9,
+  KR: 10,
+};
+
+/**
+ * Vintage sets whose non-English printings (most notably Italian Legends / Leggende IT and The Dark IT)
+ * have substantially different market valuations from English prints and lack per-language EUR pricing on Scryfall.
+ */
+const NON_ENGLISH_VINTAGE_PRICE_SETS = new Set(['LEG', 'DRK']);
+
+export function isNonEnglishVintagePricingMismatch(setCode?: string, language?: string): boolean {
+  const setUp = (setCode || '').trim().toUpperCase();
+  const langUp = (language || '').trim().toUpperCase();
+  if (!setUp || !langUp || langUp === 'EN') return false;
+  return NON_ENGLISH_VINTAGE_PRICE_SETS.has(setUp);
+}
+
+export function buildCardmarketSearchUrl(
+  cardName: string,
+  setName?: string,
+  layout?: string,
+  language?: string,
+  setCode?: string
+): string {
   const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
   const isShortSplit =
     parts.length === 2 &&
@@ -747,10 +780,21 @@ export function buildCardmarketSearchUrl(cardName: string, setName?: string, lay
       /\broom\b/i.test(layout || '') ||
       isShortSplit);
   const cleanName = keepBothHalves ? `${parts[0]} // ${parts[1]}` : parts[0] || cardName.trim();
-  const fullQuery = setName && setName.trim() ? `${cleanName} ${setName.trim()}` : cleanName;
+  const langUp = (language || '').trim().toUpperCase();
+  const setUp = (setCode || '').trim().toUpperCase();
+  const effectiveSetName =
+    langUp === 'IT' && (setUp === 'LEG' || /^legends$/i.test((setName || '').trim()))
+      ? 'Legends (Italian)'
+      : langUp === 'IT' && (setUp === 'DRK' || /^the dark$/i.test((setName || '').trim()))
+      ? 'The Dark (Italian)'
+      : setName?.trim() || '';
+  const fullQuery = effectiveSetName ? `${cleanName} ${effectiveSetName}` : cleanName;
   const query = encodeURIComponent(fullQuery);
-  const base = `https://www.cardmarket.com/it/Magic/Products/Search?searchString=${query}`;
-  return setName ? `${base}&mode=gallery` : base;
+  let url = `https://www.cardmarket.com/it/Magic/Products/Search?searchString=${query}`;
+  if (effectiveSetName) url += '&mode=gallery';
+  const langId = langUp ? CARDMARKET_LANGUAGE_IDS[langUp] : undefined;
+  if (langId) url += `&language=${langId}`;
+  return url;
 }
 
 export function buildEdhrecUrl(cardName: string, layout?: string): string {

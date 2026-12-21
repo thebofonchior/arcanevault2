@@ -18,12 +18,18 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
   const addToast = useVaultStore((s) => s.addToast);
 
   const [merging, setMerging] = useState(false);
+  const [exactVisible, setExactVisible] = useState(40);
+  const [spreadVisible, setSpreadVisible] = useState(60);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, panelRef);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setExactVisible(40);
+      setSpreadVisible(60);
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !merging) onClose();
     };
@@ -154,7 +160,7 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
               </p>
             ) : (
               <div className="space-y-2">
-                {exactGroups.map((group) => {
+                {exactGroups.slice(0, exactVisible).map((group) => {
                   const first = group[0];
                   const totQty = group.reduce((s, c) => s + (c.qty || 1), 0);
                   const bestPrice = group.reduce(
@@ -194,6 +200,17 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
                     </div>
                   );
                 })}
+                {exactGroups.length > exactVisible && (
+                  <div className="pt-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setExactVisible((n) => n + 40)}
+                      className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                    >
+                      + Mostra altri 40 gruppi ({exactGroups.length - exactVisible} rimanenti)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -209,7 +226,7 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
               </p>
             ) : (
               <div className="divide-y divide-slate-800/70 rounded-xl bg-slate-900/70 border border-slate-800">
-                {spreadCards.map((sp) => (
+                {spreadCards.slice(0, spreadVisible).map((sp) => (
                   <div key={sp.displayName} className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-white">
                       {sp.displayName} <span className="text-slate-400">({sp.totalQty}x totali)</span>
@@ -226,6 +243,17 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
                     </div>
                   </div>
                 ))}
+                {spreadCards.length > spreadVisible && (
+                  <div className="p-3 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setSpreadVisible((n) => n + 60)}
+                      className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                    >
+                      + Mostra altre 60 carte ({spreadCards.length - spreadVisible} rimanenti)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>

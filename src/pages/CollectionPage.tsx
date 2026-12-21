@@ -22,6 +22,8 @@ import {
   Layers,
   Loader2,
   SlidersHorizontal,
+  Heart,
+  Lock,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
@@ -39,6 +41,7 @@ import {
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  isNonEnglishVintagePricingMismatch,
   mapScryfallLangToCardLanguage,
   normalizeCardName,
   normalizeSearchText,
@@ -90,6 +93,7 @@ export const CollectionPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const collection = useVaultStore((s) => s.collection);
   const albums = useVaultStore((s) => s.meta.albums);
+  const wishlists = useVaultStore((s) => s.meta.wishlists);
   const metaHydrated = useVaultStore((s) => s.metaHydrated);
   const decks = useVaultStore((s) => s.decks);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -97,6 +101,7 @@ export const CollectionPage: React.FC = () => {
   const updateCard = useVaultStore((s) => s.updateCard);
   const deleteCards = useVaultStore((s) => s.deleteCards);
   const moveCardsToAlbum = useVaultStore((s) => s.moveCardsToAlbum);
+  const addCardsToWishlistBulk = useVaultStore((s) => s.addCardsToWishlistBulk);
   const clearAlbumCards = useVaultStore((s) => s.clearAlbumCards);
   const deleteAlbum = useVaultStore((s) => s.deleteAlbum);
   const saveDeck = useVaultStore((s) => s.saveDeck);
@@ -125,6 +130,7 @@ export const CollectionPage: React.FC = () => {
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeckId, setBulkDeckId] = useState('');
+  const [bulkWishlistId, setBulkWishlistId] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [addingUnownedKeys, setAddingUnownedKeys] = useState<Set<string>>(() => new Set());
   const [busyQtyCardIds, setBusyQtyCardIds] = useState<Set<string>>(() => new Set());
@@ -252,6 +258,112 @@ export const CollectionPage: React.FC = () => {
   }, [collection]);
 
   const albumNameById = useMemo(() => new Map(albums.map((a) => [a.id, a.name])), [albums]);
+
+  // Detailed map of card -> decks (with zones, qty, and printings so exact-version vs other-version is clear)
+  const deckUsageByCardName = useMemo(() => {
+    interface DeckCardUsageEntry {
+      deckId: string;
+      deckName: string;
+      qty: number;
+      zones: string[];
+      printings: Array<{
+        scryfallId?: string;
+        setCode: string;
+        collectorNumber?: string;
+        foil: boolean;
+      }>;
+    }
+    const map = new Map<string, DeckCardUsageEntry[]>();
+    const pushEntry = (
+      key: string,
+      deckId: string,
+      deckName: string,
+      zoneLabel: string,
+      dc: DeckCard
+    ) => {
+      if (!key) return;
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      let existing = list.find((e) => e.deckId === deckId);
+      if (!existing) {
+        existing = { deckId, deckName, qty: 0, zones: [], printings: [] };
+        list.push(existing);
+      }
+      existing.qty += dc.qty || 1;
+      if (!existing.zones.includes(zoneLabel)) existing.zones.push(zoneLabel);
+      existing.printings.push({
+        scryfallId: dc.scryfallId,
+        setCode: (dc.setCode || '').toUpperCase(),
+        collectorNumber: dc.collectorNumber,
+        foil: Boolean(dc.foil),
+      });
+    };
+
+    for (const d of decks) {
+      const slots: Array<{ zone: string; card: DeckCard }> = [];
+      if (d.commander) slots.push({ zone: 'CMD', card: d.commander });
+      if (d.partnerCommander) slots.push({ zone: 'Partner', card: d.partnerCommander });
+      for (const dc of d.mainboard) slots.push({ zone: 'Main', card: dc });
+      for (const dc of d.sideboard) slots.push({ zone: 'Side', card: dc });
+      for (const dc of d.maybeboard) slots.push({ zone: 'Maybe', card: dc });
+
+      for (const { zone, card: dc } of slots) {
+        const k = normalizeCardName(dc.name);
+        pushEntry(k, d.id, d.name, zone, dc);
+        if (k.includes('//')) {
+          const front = k.split('//')[0].trim();
+          if (front && front !== k) pushEntry(front, d.id, d.name, zone, dc);
+        }
+      }
+    }
+    return map;
+  }, [decks]);
+
+  const getDeckUsagesForCard = (card: CardRecord) => {
+    const k = normalizeCardName(card.name);
+    const front = k.includes('//') ? k.split('//')[0].trim() : '';
+    const entries =
+      deckUsageByCardName.get(k) || (front ? deckUsageByCardName.get(front) : undefined) || [];
+    const cardSet = (card.setCode || '').toUpperCase();
+    const cardCn = (card.collectorNumber || '').trim().toLowerCase();
+    return entries.map((e) => {
+      const sameVersion = e.printings.some((p) => {
+        if (card.scryfallId && p.scryfallId && card.scryfallId === p.scryfallId) {
+          return true;
+        }
+        if (cardSet && p.setCode === cardSet) {
+          if (!cardCn || !p.collectorNumber) return true;
+          return p.collectorNumber.trim().toLowerCase() === cardCn;
+        }
+        return false;
+      });
+      const deckVersions = Array.from(
+        new Set(
+          e.printings.map(
+            (p) => `${p.setCode || '?'}${p.collectorNumber ? ` #${p.collectorNumber}` : ''}${p.foil ? ' ✨' : ''}`
+          )
+        )
+      ).join(', ');
+      return {
+        ...e,
+        sameVersion,
+        deckVersions,
+      };
+    });
+  };
+
+  const getCardmarketHref = (c: CardRecord) => {
+    if (isNonEnglishVintagePricingMismatch(c.setCode, c.language)) {
+      return buildCardmarketSearchUrl(c.name, c.setName, c.layout, c.language, c.setCode);
+    }
+    return (
+      sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) ||
+      buildCardmarketSearchUrl(c.name, c.setName, c.layout, c.language, c.setCode)
+    );
+  };
   const ownedQtyByName = useMemo(() => {
     const m = new Map<string, number>();
     for (const c of collection) {
@@ -682,6 +794,25 @@ export const CollectionPage: React.FC = () => {
       }
     } catch {
       // Error toast already emitted by useVaultStore.saveDeck
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkAddToWishlist = async () => {
+    if (bulkBusy || !selectedIds.size) return;
+    const targetWlId = bulkWishlistId || wishlists[0]?.id || 'wl_main';
+    const targetWlName = wishlists.find((w) => w.id === targetWlId)?.name || 'Wishlist';
+    const ids = Array.from(selectedIds);
+    setBulkBusy(true);
+    try {
+      const added = await addCardsToWishlistBulk(ids, targetWlId);
+      if (added > 0) {
+        addToast(`${added} carte aggiunte alla wishlist "${targetWlName}"!`, 'success');
+        setSelectedIds(new Set());
+      }
+    } catch (err) {
+      addToast((err as Error).message || 'Errore aggiunta in Wishlist.', 'error');
     } finally {
       setBulkBusy(false);
     }
@@ -1299,6 +1430,30 @@ export const CollectionPage: React.FC = () => {
                   </div>
                 )}
 
+                <div className="inline-flex flex-wrap items-center gap-1 max-w-full">
+                  <select
+                    aria-label="Wishlist di destinazione per aggiunta massiva"
+                    disabled={bulkBusy}
+                    value={bulkWishlistId || wishlists[0]?.id || 'wl_main'}
+                    onChange={(e) => setBulkWishlistId(e.target.value)}
+                    className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50 min-w-0 max-w-full"
+                  >
+                    {wishlists.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={handleBulkAddToWishlist}
+                    className="px-2.5 py-1 rounded-lg bg-pink-600 hover:bg-pink-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Heart className="w-3 h-3" /> + Wishlist
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   disabled={bulkBusy}
@@ -1363,6 +1518,7 @@ export const CollectionPage: React.FC = () => {
             {paginated.map((c) => {
               const isSel = selectedIds.has(c.id);
               const delta = computePriceDelta(c.priceEur, c.initialPrice, 1);
+              const deckUsages = getDeckUsagesForCard(c);
               return (
                 <article
                   key={c.id}
@@ -1423,7 +1579,7 @@ export const CollectionPage: React.FC = () => {
                       <div className="flex items-center justify-between gap-1 mt-0.5">
                         <ManaCost cost={c.manaCost} size="xs" />
                         <a
-                          href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
+                          href={getCardmarketHref(c)}
                           target="_blank"
                           rel="noopener noreferrer"
                           aria-label={`Cerca ${c.name} su Cardmarket`}
@@ -1440,7 +1596,15 @@ export const CollectionPage: React.FC = () => {
                         <span className="font-mono uppercase">
                           {c.setCode} · {c.condition} · {c.language || 'IT'}
                         </span>
-                        <span className="text-emerald-300 font-bold text-xs">{formatEur(c.priceEur)}</span>
+                        <span className="text-emerald-300 font-bold text-xs inline-flex items-center gap-0.5">
+                          {c.priceLocked && (
+                            <Lock
+                              className="w-2.5 h-2.5 text-amber-300 shrink-0"
+                              aria-label="Prezzo manuale bloccato"
+                            />
+                          )}
+                          {formatEur(c.priceEur)}
+                        </span>
                       </div>
                       <div className="flex items-center justify-between text-[10px]">
                         <span className="text-slate-500 truncate">
@@ -1455,6 +1619,49 @@ export const CollectionPage: React.FC = () => {
                           </span>
                         )}
                       </div>
+                      {deckUsages.length > 0 && (
+                        <div
+                          className="flex flex-wrap gap-1 pt-0.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {deckUsages.slice(0, 2).map((u) => (
+                            <Link
+                              key={u.deckId}
+                              to={`/decks/${u.deckId}`}
+                              title={`${u.deckName} (${u.zones.join('/')} · ${u.qty}x) — ${
+                                u.sameVersion
+                                  ? 'Stessa versione di questa copia'
+                                  : `Nel mazzo: ${u.deckVersions}`
+                              }`}
+                              className={`relative z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-semibold max-w-full truncate border transition ${
+                                u.sameVersion
+                                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25'
+                                  : 'bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25'
+                              }`}
+                            >
+                              <span className="truncate max-w-[92px]">🃏 {u.deckName}</span>
+                              <span className="shrink-0 opacity-85">
+                                {u.sameVersion ? '✓' : '~'}
+                              </span>
+                            </Link>
+                          ))}
+                          {deckUsages.length > 2 && (
+                            <span
+                              title={deckUsages
+                                .map(
+                                  (u) =>
+                                    `${u.deckName} (${u.zones.join('/')}, ${u.qty}x · ${
+                                      u.sameVersion ? 'stessa versione' : u.deckVersions
+                                    })`
+                                )
+                                .join(' • ')}
+                              className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[9px] font-semibold"
+                            >
+                              +{deckUsages.length - 2}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {(c.tags || []).length > 0 && (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {(c.tags || []).slice(0, 3).map((t) => (
@@ -1530,6 +1737,7 @@ export const CollectionPage: React.FC = () => {
               {paginated.map((c) => {
                 const rar = RARITY_LABELS[(c.rarity || '').toLowerCase()];
                 const delta = computePriceDelta(c.priceEur, c.initialPrice, c.qty);
+                const deckUsages = getDeckUsagesForCard(c);
                 return (
                   <tr
                     key={c.id}
@@ -1557,8 +1765,43 @@ export const CollectionPage: React.FC = () => {
                       </td>
                     )}
                     <td className="p-3 font-semibold text-slate-100 av-sticky-col">
-                      {c.printedName || c.name}{' '}
-                      {c.foil ? <span className="text-fuchsia-300 text-[10px]">✨ FOIL</span> : null}
+                      <div>
+                        {c.printedName || c.name}{' '}
+                        {c.foil ? <span className="text-fuchsia-300 text-[10px]">✨ FOIL</span> : null}
+                      </div>
+                      {deckUsages.length > 0 && (
+                        <div
+                          className="flex flex-wrap gap-1 mt-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {deckUsages.slice(0, 3).map((u) => (
+                            <Link
+                              key={u.deckId}
+                              to={`/decks/${u.deckId}`}
+                              title={`${u.deckName} (${u.zones.join('/')} · ${u.qty}x) — ${
+                                u.sameVersion
+                                  ? 'Stessa versione'
+                                  : `Nel mazzo: ${u.deckVersions}`
+                              }`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition ${
+                                u.sameVersion
+                                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25'
+                                  : 'bg-sky-500/15 border-sky-500/35 text-sky-200 hover:bg-sky-500/25'
+                              }`}
+                            >
+                              <span className="truncate max-w-[120px]">🃏 {u.deckName}</span>
+                              <span className="opacity-80">
+                                ({u.zones.join('/')}) {u.sameVersion ? '✓' : `~ ${u.deckVersions}`}
+                              </span>
+                            </Link>
+                          ))}
+                          {deckUsages.length > 3 && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                              +{deckUsages.length - 3} mazzi
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="p-3 phone:hidden">
                       <ManaCost cost={c.manaCost} size="xs" />
@@ -1633,7 +1876,15 @@ export const CollectionPage: React.FC = () => {
                         </button>
                       </div>
                     </td>
-                    <td className="p-3 text-right text-slate-300 whitespace-nowrap">{formatEur(c.priceEur)}</td>
+                    <td className="p-3 text-right text-slate-300 whitespace-nowrap">
+                      {c.priceLocked && (
+                        <Lock
+                          className="w-3 h-3 inline mr-1 text-amber-300 align-text-bottom"
+                          aria-label="Prezzo manuale bloccato"
+                        />
+                      )}
+                      {formatEur(c.priceEur)}
+                    </td>
                     <td className="p-3 text-right font-bold text-emerald-300 whitespace-nowrap">
                       {formatEur((c.priceEur || 0) * (c.qty || 1))}
                       {delta.hasDelta && (
@@ -1645,7 +1896,7 @@ export const CollectionPage: React.FC = () => {
                     </td>
                     <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <a
-                        href={sanitizeDomainHttpsUrl(c.cardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name, c.setName)}
+                        href={getCardmarketHref(c)}
                         target="_blank"
                         rel="noopener noreferrer"
                         aria-label={`Cerca ${c.name} su Cardmarket`}
@@ -1784,6 +2035,7 @@ export const CollectionPage: React.FC = () => {
                   const card = binderCards[slotIdx];
                   const isSel = card ? selectedIds.has(card.id) : false;
                   const delta = card ? computePriceDelta(card.priceEur, card.initialPrice, 1) : null;
+                  const binderDeckUsages = card ? getDeckUsagesForCard(card) : [];
                   return (
                     <div
                       key={card ? card.id : `empty-${slotIdx}`}
@@ -1829,6 +2081,25 @@ export const CollectionPage: React.FC = () => {
                               <span className="absolute top-1 right-1 px-1 py-0.5 rounded bg-fuchsia-600/85 text-[9px] font-bold text-white">
                                 <span className="phone:hidden">✨ FOIL</span>
                                 <span className="hidden phone:inline">✨</span>
+                              </span>
+                            )}
+                            {binderDeckUsages.length > 0 && (
+                              <span
+                                title={binderDeckUsages
+                                  .map(
+                                    (u) =>
+                                      `${u.deckName} (${u.zones.join('/')} · ${u.qty}x · ${
+                                        u.sameVersion ? 'stessa versione' : u.deckVersions
+                                      })`
+                                  )
+                                  .join(' • ')}
+                                className={`absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                  binderDeckUsages.some((u) => u.sameVersion)
+                                    ? 'bg-emerald-700/90 text-emerald-50'
+                                    : 'bg-sky-700/90 text-sky-50'
+                                }`}
+                              >
+                                🃏 {binderDeckUsages.length}
                               </span>
                             )}
                             {selectMode && (

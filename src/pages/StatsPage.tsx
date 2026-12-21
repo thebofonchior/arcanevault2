@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import {
   BarChart3,
@@ -60,6 +60,7 @@ const TradeCalculatorPanel = React.memo<TradeCalculatorPanelProps>(
 
     // Real Trade Binder Calculator state (isolated so typing never re-renders SVG charts above)
     const [giveSearch, setGiveSearch] = useState('');
+    const deferredGiveSearch = useDeferredValue(giveSearch);
     const [givenRows, setGivenRows] = useState<TradeGivenRow[]>([]);
     const [recvSearch, setRecvSearch] = useState('');
     const [recvResults, setRecvResults] = useState<ScryfallCard[]>([]);
@@ -127,12 +128,12 @@ const TradeCalculatorPanel = React.memo<TradeCalculatorPanelProps>(
     }, [recvSearch]);
 
     const giveMatches = useMemo(() => {
-      if (giveSearch.trim().length < 2) return [];
-      const q = giveSearch.trim();
+      if (deferredGiveSearch.trim().length < 2) return [];
+      const q = deferredGiveSearch.trim();
       return collection
         .filter((c) => matchesSearchQuery(`${c.name} ${c.printedName || ''} ${c.setCode}`, q))
         .slice(0, 8);
-    }, [collection, giveSearch]);
+    }, [collection, deferredGiveSearch]);
 
     // Resolve live collection entries so trade quantities & prices stay accurate if collection changes
     const liveGivenRows = useMemo(() => {

@@ -27,7 +27,7 @@ import {
   mapScryfallLangToCardLanguage,
   normalizeCardName,
   resolveColorHex,
-  sanitizeExternalUrl,
+  sanitizeDomainHttpsUrl,
   sanitizeScryfallImageUrl,
 } from '../lib/mtgUtils';
 import {
@@ -575,8 +575,8 @@ export const HomePage: React.FC = () => {
             )}
           </section>
 
-          {/* Albums & Recent Decks (up to 6 decks with color pips + EUR value) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Albums & Recent Decks (stack at <xl so 1089px viewports never clip album titles to "Coll...") */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
             <section className="vault-panel rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-bold text-white">📚 I tuoi Album</h2>
@@ -865,7 +865,7 @@ export const HomePage: React.FC = () => {
                       <div className="relative w-full">
                         <img
                           key={`${activeCombo.id || comboOffset}-${cc.name}-${cc.image || ''}`}
-                          src={sanitizeExternalUrl(cc.image) || getFallbackCardSvg(cc.name)}
+                          src={sanitizeScryfallImageUrl(cc.image) || getFallbackCardSvg(cc.name)}
                           alt={cc.name}
                           referrerPolicy="no-referrer"
                           loading="lazy"
@@ -954,9 +954,9 @@ export const HomePage: React.FC = () => {
                   >
                     EDHREC Combos <ExternalLink className="w-3 h-3" />
                   </a>
-                  {sanitizeExternalUrl(activeCombo.url) && (
+                  {sanitizeDomainHttpsUrl(activeCombo.url, ['commanderspellbook.com']) && (
                     <a
-                      href={sanitizeExternalUrl(activeCombo.url)!}
+                      href={sanitizeDomainHttpsUrl(activeCombo.url, ['commanderspellbook.com'])!}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-purple-300 hover:underline flex items-center gap-1 mobile-tablet:py-1.5 mobile-tablet:px-1"

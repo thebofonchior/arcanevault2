@@ -37,6 +37,7 @@ import {
   evaluateCommanderBracket,
   fetchOfficialGameChangers,
   getDeckColorIdentity,
+  isCardEligibleAsCommander,
   isCommanderLikeFormat,
   type LiveBracketComboInput,
 } from '../lib/analytics';
@@ -311,11 +312,11 @@ export const DecksPage: React.FC = () => {
     return collection
       .filter(
         (c) =>
-          (c.typeLine || '').toLowerCase().includes('legendary') &&
+          isCardEligibleAsCommander(c, format) &&
           matchesSearchQuery(`${c.name} ${c.printedName || ''}`, q)
       )
       .slice(0, 4);
-  }, [collection, cmdQuery]);
+  }, [collection, cmdQuery, format]);
 
   const filteredDecks = useMemo(() => {
     return decks.filter((d) => {

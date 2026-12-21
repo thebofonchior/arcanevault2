@@ -106,7 +106,8 @@ function ensureFreshTabSession(nowMs = Date.now()): void {
 async function writePresenceDocGuarded(
   uid: string,
   snapshot: UserPresenceRecord,
-  gen: number
+  gen: number,
+  touchLastActionAt = false
 ): Promise<void> {
   if (!telemetryConsentEnabled || presenceRevokeGen !== gen || !uid) return;
   try {
@@ -114,7 +115,9 @@ async function writePresenceDocGuarded(
       doc(db, 'user_presence', uid),
       stripUndefined({
         ...snapshot,
-        ...(snapshot.lastActionAt !== undefined ? { lastActionAt: serverTimestamp() } : {}),
+        ...(touchLastActionAt && snapshot.lastActionAt !== undefined
+          ? { lastActionAt: serverTimestamp() }
+          : {}),
         lastSeenAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       })
@@ -539,7 +542,7 @@ export async function logUserActivity(input: LogActivityInput): Promise<void> {
     now - lastPresenceWriteAt >= PRESENCE_SYNC_MIN_INTERVAL_MS
   ) {
     lastPresenceWriteAt = now;
-    await writePresenceDocGuarded(input.uid, lastPresenceSnapshot, gen);
+    await writePresenceDocGuarded(input.uid, lastPresenceSnapshot, gen, true);
   }
 }
 

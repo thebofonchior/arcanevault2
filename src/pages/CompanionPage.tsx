@@ -423,6 +423,11 @@ function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): Com
         clue: p.tokens.clue,
         food: p.tokens.food,
         blood: p.tokens.blood,
+        map: p.tokens.map,
+        junk: p.tokens.junk,
+        powerstone: p.tokens.powerstone,
+        lander: p.tokens.lander,
+        heartwood: p.tokens.heartwood,
         creature: p.tokens.creature,
       },
       deckId: p.deckId,
@@ -1088,6 +1093,11 @@ export const CompanionPage: React.FC = () => {
     manaPool: s.manaPool ? { ...s.manaPool } : createEmptyManaPool(),
   });
 
+  const undoStackRef = useRef(undoStack);
+  useEffect(() => {
+    undoStackRef.current = undoStack;
+  }, [undoStack]);
+
   const applyGameplayState = (
     updater: (prev: CompanionBoardState) => CompanionBoardState,
     recordUndo = true
@@ -1097,16 +1107,21 @@ export const CompanionPage: React.FC = () => {
     if (next === prev) return;
     if (recordUndo) {
       const snap = snapshotOfBoard(prev);
-      setUndoStack((stack) => [...stack.slice(-(MAX_UNDO_SNAPSHOTS - 1)), snap]);
+      const nextStack = [...undoStackRef.current.slice(-(MAX_UNDO_SNAPSHOTS - 1)), snap];
+      undoStackRef.current = nextStack;
+      setUndoStack(nextStack);
     }
     latestStateRef.current = next;
     setState(next);
   };
 
   const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const last = undoStack[undoStack.length - 1];
-    setUndoStack((stack) => stack.slice(0, -1));
+    const curStack = undoStackRef.current;
+    if (curStack.length === 0) return;
+    const last = curStack[curStack.length - 1];
+    const nextStack = curStack.slice(0, -1);
+    undoStackRef.current = nextStack;
+    setUndoStack(nextStack);
     clearAllDeltaTimers();
     setRecentDeltas({});
     const prev = latestStateRef.current;
@@ -1591,7 +1606,7 @@ export const CompanionPage: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }))}
+                  onClick={() => applyGameplayState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }), false)}
                   aria-label="Ruota 180 gradi"
                   className={`p-2 rounded-lg border cursor-pointer ${
                     state.tabletopRotate
@@ -1683,10 +1698,13 @@ export const CompanionPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() =>
-                    setState((p) => ({
-                      ...p,
-                      timerMode: p.timerMode === 'stopwatch' ? 'round50' : 'stopwatch',
-                    }))
+                    applyGameplayState(
+                      (p) => ({
+                        ...p,
+                        timerMode: p.timerMode === 'stopwatch' ? 'round50' : 'stopwatch',
+                      }),
+                      false
+                    )
                   }
                   title="Clicca per alternare Cronometro / Round 50 min"
                   className="font-mono font-bold text-slate-200 hover:text-white cursor-pointer mobile-tablet:py-1"
@@ -1853,7 +1871,7 @@ export const CompanionPage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }))}
+                onClick={() => applyGameplayState((p) => ({ ...p, tabletopRotate: !p.tabletopRotate }), false)}
                 title="Ruota di 180° la fila superiore per giocare su tablet/telefono al centro del tavolo"
                 className={`px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl border font-semibold flex items-center gap-1 cursor-pointer transition ${
                   state.tabletopRotate
@@ -2421,10 +2439,13 @@ export const CompanionPage: React.FC = () => {
                               type="checkbox"
                               checked={state.cmdDamageReducesLife}
                               onChange={(e) =>
-                                setState((prev) => ({
-                                  ...prev,
-                                  cmdDamageReducesLife: e.target.checked,
-                                }))
+                                applyGameplayState(
+                                  (prev) => ({
+                                    ...prev,
+                                    cmdDamageReducesLife: e.target.checked,
+                                  }),
+                                  false
+                                )
                               }
                               className="accent-indigo-500 mobile-tablet:w-4 mobile-tablet:h-4"
                             />

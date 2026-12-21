@@ -1246,7 +1246,7 @@ describe('16. Firestore Serialization, Backup Safety & Store Integrity Regressio
     assert.equal(singleOversized.length, 1);
     assert.equal(singleOversized[0].length, 1);
 
-    // Op-count cap still applies for small cards (900 cards -> 400 + 400 + 100)
+    // Op-count cap still applies for small cards (900 cards -> 6 batches of 150)
     const manySmallCards = Array.from({ length: 900 }, (_, i) => ({ id: i, bytes: 1024 }));
     const cardBatches = chunkItemsByBatchLimits(
       manySmallCards,
@@ -1256,7 +1256,7 @@ describe('16. Firestore Serialization, Backup Safety & Store Integrity Regressio
     );
     assert.deepEqual(
       cardBatches.map((b) => b.length),
-      [400, 400, 100]
+      [150, 150, 150, 150, 150, 150]
     );
 
     // 3. restoreJsonBackup emits monotonic progress updates reaching 100%

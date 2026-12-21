@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   X,
   RotateCw,
@@ -12,6 +13,8 @@ import {
   ChevronRight,
   Scale,
   SlidersHorizontal,
+  Lock,
+  AlertTriangle,
 } from 'lucide-react';
 import type { CardCondition, CardRecord, DeckCard, WishlistRecord } from '../types/mtg';
 import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
@@ -27,6 +30,7 @@ import {
   formatEur,
   getCardImageUrl,
   handleCardImgError,
+  isNonEnglishVintagePricingMismatch,
   normalizeCardName,
   sanitizeDomainHttpsUrl,
   sanitizeScryfallImageUrl,
@@ -103,6 +107,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [priceEur, setPriceEur] = useState('0');
   const [initialPrice, setInitialPrice] = useState('0');
   const [targetPriceEur, setTargetPriceEur] = useState('');
+  const [priceLocked, setPriceLocked] = useState(false);
+  const priceDirtyRef = useRef(false);
   const [tagsRaw, setTagsRaw] = useState('');
   const [notes, setNotes] = useState('');
   const [quickDeckId, setQuickDeckId] = useState('');
@@ -159,6 +165,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setPriceEur(safePrice.toFixed(2));
     setInitialPrice(safeInit.toFixed(2));
     setTargetPriceEur(safeTarget > 0 ? safeTarget.toFixed(2) : '');
+    setPriceLocked(Boolean(active.priceLocked));
+    priceDirtyRef.current = false;
     setTagsRaw((active.tags || []).join(', '));
     setNotes(active.notes || '');
     setActiveImage(active.image);
@@ -174,11 +182,12 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     setActiveLegalities(active.legalities);
     setQuickDeckId(decks[0]?.id || '');
 
-    // Auto-load all Scryfall printings on modal open (matching v1!)
+    // Auto-load all Scryfall printings on modal open with AbortController so rapid Prev/Next cancels stale calls
     let alive = true;
+    const controller = new AbortController();
     setPrintings([]);
     setLoadingPrints(true);
-    fetchCardPrintings(active.name)
+    fetchCardPrintings(active.name, controller.signal)
       .then((list) => {
         if (alive) setPrintings(list);
       })
@@ -191,6 +200,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
     return () => {
       alive = false;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card?.id, wishlistItem?.id]);
@@ -223,25 +233,54 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [active, confirmDel, busy, hasPrev, hasNext, onPrev, onNext]);
 
-  // Deck usage across ALL 4 zones with exact copy counts (memoized above early return)
+  // Deck usage across ALL 4 zones with exact copy counts, zones, and printing/version match comparison
   const activeCardName = active?.name || '';
   const usedInDecks = React.useMemo(() => {
     if (!activeCardName) return [];
     const target = normalizeCardName(activeCardName);
+    const activeSetUp = (activeSet || '').trim().toUpperCase();
+    const activeCnLow = (activeCollector || '').trim().toLowerCase().replace(/^0+(?=\d)/, '');
+    const isSamePrinting = (dc: DeckCard): boolean => {
+      if (activeScryfallId && dc.scryfallId && activeScryfallId === dc.scryfallId) {
+        return Boolean(dc.foil) === Boolean(foil);
+      }
+      const dcSet = (dc.setCode || '').trim().toUpperCase();
+      if (!activeSetUp || activeSetUp === '???' || !dcSet || dcSet !== activeSetUp) return false;
+      const dcCn = (dc.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '');
+      if (activeCnLow && dcCn && activeCnLow !== dcCn) return false;
+      return Boolean(dc.foil) === Boolean(foil);
+    };
     return decks
       .map((d) => {
         let count = 0;
-        if (d.commander && normalizeCardName(d.commander.name) === target) count += 1;
-        if (d.partnerCommander && normalizeCardName(d.partnerCommander.name) === target) count += 1;
-        for (const z of [d.mainboard, d.sideboard, d.maybeboard]) {
-          for (const dc of z) {
-            if (normalizeCardName(dc.name) === target) count += dc.qty || 1;
-          }
-        }
-        return { id: d.id, name: d.name, count };
+        let exactVersionMatch = false;
+        const zones: string[] = [];
+        const versions = new Set<string>();
+        const inspectDc = (dc: DeckCard, zoneLabel: string, qtyOverride?: number) => {
+          if (normalizeCardName(dc.name) !== target) return;
+          count += qtyOverride ?? (dc.qty || 1);
+          if (!zones.includes(zoneLabel)) zones.push(zoneLabel);
+          if (isSamePrinting(dc)) exactVersionMatch = true;
+          const vLabel = `${(dc.setCode || '???').toUpperCase()}${dc.collectorNumber ? ` #${dc.collectorNumber}` : ''}${dc.foil ? ' ✨' : ''}`;
+          versions.add(vLabel);
+        };
+        if (d.commander) inspectDc(d.commander, 'Commander', 1);
+        if (d.partnerCommander) inspectDc(d.partnerCommander, 'Partner', 1);
+        for (const dc of d.mainboard || []) inspectDc(dc, 'Main');
+        for (const dc of d.sideboard || []) inspectDc(dc, 'Side');
+        for (const dc of d.maybeboard || []) inspectDc(dc, 'Maybe');
+        return {
+          id: d.id,
+          name: d.name,
+          format: d.format,
+          count,
+          zones,
+          exactVersionMatch,
+          versions: Array.from(versions),
+        };
       })
       .filter((x) => x.count > 0);
-  }, [decks, activeCardName]);
+  }, [decks, activeCardName, activeScryfallId, activeSet, activeCollector, foil]);
 
   const quickDeckCheck = React.useMemo(() => {
     if (!active || !quickDeckId) return null;
@@ -354,8 +393,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       const safeQty = Math.max(1, Math.min(9999, Math.round(Number(qty) || 1)));
       const safeNotes = notes.slice(0, 2000);
       const parsedPrice = parseFloat(priceEur.replace(',', '.'));
-      const priceNum =
+      const formPriceNum =
         Number.isFinite(parsedPrice) && parsedPrice >= 0 ? Math.min(10_000_000, parsedPrice) : 0;
+      const priceNum = priceDirtyRef.current ? formPriceNum : Number(active.priceEur) || formPriceNum;
       const parsedInit = parseFloat(initialPrice.replace(',', '.'));
       const initNum =
         Number.isFinite(parsedInit) && parsedInit >= 0 ? Math.min(10_000_000, parsedInit) : priceNum;
@@ -375,6 +415,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           albumId: containerId,
           priceEur: priceNum,
           initialPrice: initNum,
+          priceLocked: priceLocked || undefined,
           pricesSnapshot: activeSnap,
           tags,
           notes: safeNotes,
@@ -400,6 +441,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
           priceEur: priceNum,
           initialPrice: initNum,
           targetPriceEur: targetNum,
+          priceLocked: priceLocked || undefined,
           pricesSnapshot: activeSnap,
           tags,
           notes: safeNotes,
@@ -685,12 +727,17 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
               <div className="flex gap-2 w-full">
                 <a
-                  href={sanitizeDomainHttpsUrl(activeCardmarketUrl, ['cardmarket.com']) || buildCardmarketSearchUrl(active.name, activeSetName)}
+                  href={
+                    isNonEnglishVintagePricingMismatch(activeSet, language)
+                      ? buildCardmarketSearchUrl(active.name, activeSetName, active.layout, language, activeSet)
+                      : sanitizeDomainHttpsUrl(activeCardmarketUrl, ['cardmarket.com']) ||
+                        buildCardmarketSearchUrl(active.name, activeSetName, active.layout, language, activeSet)
+                  }
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 py-1.5 px-2 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-200 text-xs font-medium text-center hover:bg-blue-500/25 flex items-center justify-center gap-1"
                 >
-                  Cardmarket <ExternalLink className="w-3 h-3" />
+                  Cardmarket {isNonEnglishVintagePricingMismatch(activeSet, language) ? language : ''} <ExternalLink className="w-3 h-3" />
                 </a>
                 <a
                   href={sanitizeDomainHttpsUrl(activeEdhrecUrl, ['edhrec.com']) || buildEdhrecUrl(active.name)}
@@ -797,14 +844,29 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       <Layers className="w-3.5 h-3.5" /> Usata in {usedInDecks.length} mazz
                       {usedInDecks.length === 1 ? 'o' : 'i'}:
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex flex-col gap-1.5">
                       {usedInDecks.map((d) => (
-                        <span
+                        <Link
                           key={d.id}
-                          className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-100 text-[11px]"
+                          to={`/decks/${encodeURIComponent(d.id)}`}
+                          onClick={onClose}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30 text-indigo-100 text-[11px] flex flex-wrap items-center justify-between gap-1.5 transition"
                         >
-                          {d.name} ({d.count}x)
-                        </span>
+                          <span className="font-semibold">
+                            {d.name} ({d.count}x · {d.zones.join('/')})
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              d.exactVersionMatch
+                                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/30'
+                                : 'bg-amber-500/20 text-amber-200 border border-amber-500/30'
+                            }`}
+                          >
+                            {d.exactVersionMatch
+                              ? '✓ Stessa versione'
+                              : `Altra versione (${d.versions.join(', ')})`}
+                          </span>
+                        </Link>
                       ))}
                     </div>
                   </div>
@@ -897,7 +959,10 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       setActiveCardmarketUrl(sanitizeDomainHttpsUrl(chosen.purchase_uris?.cardmarket, ['cardmarket.com']) || activeCardmarketUrl);
                       setActiveEdhrecUrl(sanitizeDomainHttpsUrl(chosen.related_uris?.edhrec, ['edhrec.com']) || activeEdhrecUrl);
                       setActiveLegalities(chosen.legalities || activeLegalities);
-                      if (nextPrice > 0) setPriceEur(nextPrice.toFixed(2));
+                      if (nextPrice > 0 && !priceLocked) {
+                        priceDirtyRef.current = true;
+                        setPriceEur(nextPrice.toFixed(2));
+                      }
                     }
                   }}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
@@ -968,17 +1033,39 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 </label>
               </div>
 
+              {isNonEnglishVintagePricingMismatch(activeSet, language) && (
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-100 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>Edizione vintage {language} ({activeSet}):</strong> Scryfall non separa i prezzi per lingua (es. <em>Leggende</em> italiano vale molto meno di <em>Legends</em> inglese). Inserisci la quotazione reale e spunta <strong>Blocca prezzo manuale</strong> per proteggerla dagli aggiornamenti automatici.
+                  </span>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Prezzo Attuale (€)</label>
+                  <label htmlFor="cdm-price-eur" className="block text-xs text-slate-400 mb-1">Prezzo Attuale (€)</label>
                   <input
+                    id="cdm-price-eur"
                     type="number"
                     min="0"
                     step="0.01"
                     value={priceEur}
-                    onChange={(e) => setPriceEur(e.target.value)}
+                    onChange={(e) => {
+                      priceDirtyRef.current = true;
+                      setPriceEur(e.target.value);
+                    }}
                     className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                   />
+                  <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-sky-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={priceLocked}
+                      onChange={(e) => setPriceLocked(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-sky-500"
+                    />
+                    <Lock className="w-3 h-3 shrink-0" /> Blocca prezzo manuale
+                  </label>
                 </div>
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">Prezzo all&apos;aggiunta (€)</label>

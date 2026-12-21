@@ -368,26 +368,38 @@ function isExactTimeLordDoctor(typeLineFront: string, oracleTextLower: string): 
  */
 export const DUEL_COMMANDER_BANNED_AS_COMMANDER = new Set(
   [
-    'rograkh, son of rohgahh',
-    'edgar markov',
-    "yuriko, the tiger's shadow",
-    'urza, lord high artificer',
-    'derevi, empyrial tactician',
-    'kinnan, bonder prodigy',
     'ajani, nacatl pariah',
-    'spider-man 2099',
-    'lumra, bellow of the woods',
-    'the fantasticar',
+    'arahbo, roar of the world',
     'baral, chief of compliance',
     'breya, etherium shaper',
     'bruse tarl, boorish herder',
+    'derevi, empyrial tactician',
+    'dihada, binder of wills',
+    'edgar markov',
+    'edric, spymaster of trest',
+    'eris, roar of the storm',
     'esior, wardwing familiar',
+    'ezio auditore da firenze',
     'inalla, archmage ritualist',
     'jeska, thrice reborn',
+    'kinnan, bonder prodigy',
+    'krark, the thumbless',
+    'lumra, bellow of the woods',
+    'minsc & boo, timeless heroes',
     'nadu, winged wisdom',
+    'old stickfingers',
     'oloro, ageless ascetic',
+    'omnath, locus of creation',
+    'raffine, scheming seer',
+    'rograkh, son of rohgahh',
+    'shorikai, genesis engine',
+    'spider-man 2099',
+    'tamiyo, inquisitive student',
+    'the fantasticar',
+    'urza, lord high artificer',
     'vial smasher the fierce',
     'winota, joiner of forces',
+    "yuriko, the tiger's shadow",
   ].map(normalizeCardName)
 );
 
@@ -410,6 +422,188 @@ function isCompanionCard(card: Pick<DeckCard, 'name' | 'oracleText'>): boolean {
   const norm = normalizeCardName(card.name);
   if (KNOWN_COMPANION_NAMES.has(norm)) return true;
   return /\bcompanion\s*[—-]/i.test(card.oracleText || '');
+}
+
+const COMPANION_ACTIVATED_KEYWORDS_RX =
+  /\b(cycling|plainscycling|islandcycling|swampcycling|mountaincycling|forestcycling|basic landcycling|wizardcycling|slivercycling|equip|crew|station|ninjutsu|channel|forecast|transmute|level up|outlast|monstrosity|boast|exhaust|saddle|adapt|fortify|reconfigure|unearth|encore|embalm|eternalize|bloodrush|reinforce|scavenge|morph|megamorph|disguise|suspend|buyback|kicker)\b/i;
+
+function cardHasActivatedAbility(card: DeckCard): boolean {
+  if (isBasicLandCard(card)) return true;
+  const tl = (card.typeLine || '').toLowerCase();
+  if (/\b(plains|island|swamp|mountain|forest)\b/.test(tl)) return true;
+  if (/\bplaneswalker\b/.test(tl)) return true;
+  const raw = card.oracleText || '';
+  if (!raw.trim()) return true; // Unhydrated oracle text: avoid false positives
+  const noReminder = raw.replace(/\([^)]*\)/g, '');
+  if (noReminder.includes(':')) return true;
+  return COMPANION_ACTIVATED_KEYWORDS_RX.test(noReminder);
+}
+
+function validateCompanionDeckCondition(
+  compNorm: string,
+  compName: string,
+  deck: DeckRecord,
+  rule: FormatRuleSpec
+): string | null {
+  const startingDeck: DeckCard[] = [
+    ...(deck.commander ? [deck.commander] : []),
+    ...(deck.partnerCommander ? [deck.partnerCommander] : []),
+    ...(deck.mainboard || []),
+  ];
+  const startingCount = startingDeck.reduce((s, c) => s + safeQty(c), 0);
+
+  if (compNorm === 'yorion, sky nomad') {
+    const required = rule.minMain + 20;
+    if (startingCount < required) {
+      return `Companion "${compName}" richiede almeno ${required} carte nel mazzo iniziale (attuali: ${startingCount}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'lutri, the spellchaser') {
+    const seenNonLand = new Map<string, number>();
+    for (const c of startingDeck) {
+      if (isLandCard(c.typeLine)) continue;
+      const k = normalizeCardName(c.name);
+      const total = (seenNonLand.get(k) || 0) + safeQty(c);
+      seenNonLand.set(k, total);
+      if (total > 1) {
+        return `Companion "${compName}" richiede che ogni carta non terra abbia nome unico ("${c.name}" ha ${total} copie).`;
+      }
+    }
+    return null;
+  }
+
+  if (compNorm === 'lurrus of the dream-den') {
+    const offenders = startingDeck.filter((c) => {
+      const tl = (c.typeLine || '').split('//')[0].toLowerCase();
+      if (!tl && c.cmc === undefined) return false;
+      if (/\b(instant|sorcery)\b/.test(tl) && !/\b(creature|artifact|enchantment|planeswalker|battle|land)\b/.test(tl)) {
+        return false;
+      }
+      return Number(c.cmc ?? 0) > 2;
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" richiede che ogni carta permanente nel mazzo iniziale abbia valore di mana ≤ 2 (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'jegantha, the wellspring') {
+    const offenders: string[] = [];
+    for (const c of startingDeck) {
+      const mc = (c.manaCost || '').trim();
+      if (!mc) continue;
+      const isBothHalves = c.layout === 'split' || c.layout === 'room' || c.layout === 'aftermath';
+      const costToScan = isBothHalves ? mc : mc.split('//')[0];
+      const tokens = costToScan.match(/\{[^}]+\}/g) || [];
+      const seen = new Set<string>();
+      for (const tok of tokens) {
+        const key = tok.toUpperCase();
+        if (seen.has(key)) {
+          offenders.push(c.name);
+          break;
+        }
+        seen.add(key);
+      }
+    }
+    if (offenders.length > 0) {
+      return `Companion "${compName}" vieta simboli di mana ripetuti nel costo di mana (violazioni: ${offenders.slice(0, 3).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'obosh, the preypiercer') {
+    const offenders = startingDeck.filter((c) => {
+      if (isLandCard(c.typeLine)) return false;
+      const mv = Math.round(Number(c.cmc ?? 0));
+      return mv % 2 === 0;
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" richiede che ogni carta non terra abbia valore di mana DISPARI (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'gyruda, doom of depths') {
+    const offenders = startingDeck.filter((c) => {
+      const mv = Math.round(Number(c.cmc ?? 0));
+      return mv % 2 !== 0;
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" richiede che ogni carta nel mazzo iniziale abbia valore di mana PARI (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'keruga, the macrosage') {
+    const offenders = startingDeck.filter((c) => {
+      if (isLandCard(c.typeLine)) return false;
+      return Number(c.cmc ?? 0) < 3;
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" richiede che ogni carta non terra abbia valore di mana ≥ 3 (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'umori, the collector') {
+    const NONLAND_TYPES = ['artifact', 'battle', 'creature', 'enchantment', 'instant', 'kindred', 'tribal', 'planeswalker', 'sorcery'] as const;
+    let shared: Set<string> | null = null;
+    for (const c of startingDeck) {
+      if (isLandCard(c.typeLine)) continue;
+      const tl = (c.typeLine || '').split('//')[0].toLowerCase();
+      if (!tl) continue;
+      const cardTypes = new Set<string>();
+      for (const t of NONLAND_TYPES) {
+        if (new RegExp(`\\b${t}\\b`).test(tl)) {
+          cardTypes.add(t === 'tribal' ? 'kindred' : t);
+        }
+      }
+      if (cardTypes.size === 0) continue;
+      if (shared === null) {
+        shared = cardTypes;
+      } else {
+        for (const existing of Array.from(shared)) {
+          if (!cardTypes.has(existing)) shared.delete(existing);
+        }
+      }
+    }
+    if (shared !== null && shared.size === 0) {
+      return `Companion "${compName}" richiede che tutte le carte non terra nel mazzo iniziale condividano almeno un tipo di carta.`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'kaheera, the orphanguard') {
+    const offenders = startingDeck.filter((c) => {
+      const tl = (c.typeLine || '').split('//')[0].toLowerCase();
+      if (!/\bcreature\b/.test(tl)) return false;
+      if (/\bchangeling\b/i.test(c.oracleText || '')) return false;
+      return !/\b(cat|elemental|nightmare|dinosaur|beast)\b/.test(tl);
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" consente solo creature Gatto, Elementale, Incubo, Dinosauro o Bestia (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  if (compNorm === 'zirda, the dawnwaker') {
+    const offenders = startingDeck.filter((c) => {
+      const tl = (c.typeLine || '').split('//')[0].toLowerCase();
+      if (!tl) return false;
+      if (/\b(instant|sorcery)\b/.test(tl) && !/\b(creature|artifact|enchantment|planeswalker|battle|land)\b/.test(tl)) {
+        return false;
+      }
+      return !cardHasActivatedAbility(c);
+    });
+    if (offenders.length > 0) {
+      return `Companion "${compName}" richiede che ogni carta permanente nel mazzo iniziale abbia un'abilità attivata (violazioni: ${offenders.slice(0, 3).map((c) => c.name).join(', ')}${offenders.length > 3 ? ` +${offenders.length - 3}` : ''}).`;
+    }
+    return null;
+  }
+
+  return null;
 }
 
 function isDuelCommanderBannedAsCommander(name: string, layout?: string): boolean {
@@ -534,13 +728,14 @@ export function isCardEligibleAsCommander(
   }
   if (format === 'Pauper Commander') {
     // PDH (PDHRC + CR 903.3): Any uncommon creature, uncommon Vehicle/Spacecraft with printed P/T,
-    // or Background in partner slot. Respect Scryfall `legalities.paupercommander === 'restricted'` so
-    // legal PDH commanders printed at Common/Rare in the selected edition (e.g. Zada, Peregrine Drake) pass!
+    // or Background in partner slot. Respect Scryfall `legalities.paupercommander === 'restricted'` AND
+    // downshifted common reprints (`legalities.paupercommander === 'legal'` + `rarity === 'common'`, e.g. Zada/Tatyova/Malcolm/Peregrine Drake).
     const pdhLegality = cmd.legalities?.paupercommander;
     if (pdhLegality === 'banned' || pdhLegality === 'not_legal') return false;
     const rarityOk =
       pdhLegality === 'restricted' ||
       cmd.rarity === 'uncommon' ||
+      (pdhLegality === 'legal' && cmd.rarity === 'common') ||
       (!cmd.rarity && (!pdhLegality || pdhLegality === 'legal'));
     if (isPartnerSlot && isBg && hasPrimaryCommander) {
       return rarityOk;
@@ -586,12 +781,31 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
         errors.push(`${label} "${cmd.name}" è BANDITO come Comandante in Duel Commander.`);
         return;
       }
-      const ok = isCardEligibleAsCommander(cmd, deck.format, isPartnerSlot, Boolean(deck.commander));
+      const otherCmd = isPartnerSlot ? deck.commander : deck.partnerCommander;
+      const isBgInPrimaryWithChooseBg =
+        !isPartnerSlot &&
+        Boolean(otherCmd) &&
+        (cmd.typeLine || '').split('//')[0].toLowerCase().includes('background') &&
+        extractFrontOracleForPartner(otherCmd!).includes('choose a background');
+      const ok = isCardEligibleAsCommander(
+        cmd,
+        deck.format,
+        isPartnerSlot || isBgInPrimaryWithChooseBg,
+        Boolean(isPartnerSlot ? deck.commander : deck.partnerCommander)
+      );
       if (!ok) {
         errors.push(
           deck.format === 'Oathbreaker' && isPartnerSlot
             ? `Signature Spell "${cmd.name}" deve essere un Istantaneo o una Stregoneria in formato Oathbreaker.`
             : `${label} "${cmd.name}" non è un Comandante legale per il formato ${deck.format}.`
+        );
+      } else if (
+        deck.format === 'Pauper Commander' &&
+        cmd.rarity === 'common' &&
+        cmd.legalities?.paupercommander === 'legal'
+      ) {
+        warnings.push(
+          `${label} "${cmd.name}" usa una ristampa Comune: verifica che la carta abbia almeno una stampa Non Comune per la legalità in Pauper Commander.`
         );
       }
     };
@@ -639,6 +853,10 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
         `Yorion, Sky Nomad non è legale come Companion in ${deck.format} (CR 903.5a: il mazzo deve avere esattamente ${rule.exactMain} carte).`
       );
       continue;
+    }
+    const companionViolation = validateCompanionDeckCondition(compNorm, sbCard.name, deck, rule);
+    if (companionViolation) {
+      errors.push(companionViolation);
     }
     if (rule.requiresCommander && sideCount === 1 && sideboardCards.length === 1) {
       hasSingleLegalCommanderCompanion = true;
@@ -1288,6 +1506,26 @@ function getCardProducedColors(
     return [];
   }
 
+  // Known utility lands that NEVER produce mana on their own (even when oracleText isn't hydrated yet)
+  const NON_MANA_UTILITY_LANDS = new Set([
+    'maze of ith',
+    'dark depths',
+    'glacial chasm',
+    'the tabernacle at pendrell vale',
+    'bazaar of baghdad',
+    'diamond valley',
+    'elephant graveyard',
+    'eye of ugin',
+    'halls of mist',
+    'island of wak-wak',
+    'oasis',
+    'safe haven',
+    "sorrow's path",
+  ]);
+  if (NON_MANA_UTILITY_LANDS.has(norm)) {
+    return [];
+  }
+
   // Prefer official Scryfall produced_mana when NON-EMPTY (filtered by deck identity so rainbow sources
   // never inflate off-color percentages). When Scryfall omits produced_mana (mapped to `[]` for conditional
   // producers like Exotic Orchard, Reflecting Pool, Nykthos, Cabal Coffers, or Capenna fetches), fall through
@@ -1618,7 +1856,8 @@ function evaluateManaAndPipProbability(params: {
   drawPoolN: number;
   drawPoolSeen: number;
   zeroManaSources: number;
-  usableDependentSources: number;
+  usableDependentTier1: number;
+  usableDependentTier2Plus: number;
   eligibleEntries: Array<{ qty: number; prodSet: Set<ManaSymbol> }>;
 }): number {
   const {
@@ -1628,29 +1867,60 @@ function evaluateManaAndPipProbability(params: {
     drawPoolN,
     drawPoolSeen,
     zeroManaSources,
-    usableDependentSources,
+    usableDependentTier1,
+    usableDependentTier2Plus,
     eligibleEntries,
   } = params;
 
-  const totalManaK = Math.min(drawPoolN, zeroManaSources + usableDependentSources);
-  let landProb = manaNeeded > 0 ? hypergeomAtLeast(drawPoolN, totalManaK, drawPoolSeen, manaNeeded) : 1;
-  if (manaNeeded > 0 && usableDependentSources > 0) {
-    const nonManaPool = Math.max(0, drawPoolN - zeroManaSources - usableDependentSources);
-    const maxR = Math.min(usableDependentSources, drawPoolSeen);
-    let pZeroBootstrapAndEnoughDependent = 0;
-    if (manaNeeded <= maxR) {
+  // Exact trivariate hypergeometric probability over (z = lands/0-CMC mana, r1 = 1-CMC ramp & filter lands, r2 = 2+-CMC rocks):
+  // - If z === 0: 0 usable mana (cannot cast paid ramp or activate Odyssey filter lands).
+  // - If z >= 1: tier-1 sources unlock -> m1 = z + r1 usable mana.
+  // - If z >= 1 && m1 >= 2: tier-2+ rocks unlock -> total usable mana = m1 + r2.
+  // Strictly monotonic in (z, r1, r2), preventing 1 land + 2 Arcane Signets from casting a 3-drop!
+  let landProb = 1;
+  if (manaNeeded > 0) {
+    const Z = Math.min(drawPoolN, Math.max(0, zeroManaSources));
+    const R1 = Math.min(Math.max(0, drawPoolN - Z), Math.max(0, usableDependentTier1));
+    const R2 = Math.min(Math.max(0, drawPoolN - Z - R1), Math.max(0, usableDependentTier2Plus));
+    if (Z === 0) {
+      landProb = 0;
+    } else if (R1 === 0 && R2 === 0) {
+      landProb = hypergeomAtLeast(drawPoolN, Z, drawPoolSeen, manaNeeded);
+    } else {
       const denom = logChoose(drawPoolN, drawPoolSeen);
-      for (let r = manaNeeded; r <= maxR; r++) {
-        const rem = drawPoolSeen - r;
-        if (rem >= 0 && rem <= nonManaPool) {
-          const lp = logChoose(usableDependentSources, r) + logChoose(nonManaPool, rem) - denom;
-          if (Number.isFinite(lp)) {
-            pZeroBootstrapAndEnoughDependent += Math.exp(lp);
+      const nonZ = drawPoolN - Z;
+      const nonZR1 = drawPoolN - Z - R1;
+      const maxZ = Math.min(Z, drawPoolSeen);
+      let acc = 0;
+      for (let z = 1; z <= maxZ; z++) {
+        if (z >= manaNeeded) {
+          acc += hypergeomExact(drawPoolN, Z, drawPoolSeen, z);
+          continue;
+        }
+        const remAfterZ = drawPoolSeen - z;
+        if (remAfterZ < 0 || remAfterZ > nonZ) continue;
+        const maxR1 = Math.min(R1, remAfterZ);
+        const minR1 = Math.max(0, remAfterZ - nonZR1);
+        for (let r1 = minR1; r1 <= maxR1; r1++) {
+          const m1 = z + r1;
+          const remAfterR1 = remAfterZ - r1;
+          if (remAfterR1 < 0 || remAfterR1 > nonZR1) continue;
+          const logPzr1 =
+            logChoose(Z, z) + logChoose(R1, r1) + logChoose(nonZR1, remAfterR1) - denom;
+          if (!Number.isFinite(logPzr1)) continue;
+          const pzr1 = Math.exp(logPzr1);
+          if (m1 >= manaNeeded) {
+            acc += pzr1;
+          } else if (m1 >= 2 && R2 > 0) {
+            const needR2 = manaNeeded - m1;
+            if (needR2 <= R2 && needR2 <= remAfterR1) {
+              acc += pzr1 * hypergeomAtLeast(nonZR1, R2, remAfterR1, needR2);
+            }
           }
         }
       }
+      landProb = Math.max(0, Math.min(1, acc));
     }
-    landProb = Math.max(0, Math.min(1, landProb - pZeroBootstrapAndEnoughDependent));
   }
 
   const effectiveEntries = zeroManaSources === 0 ? [] : eligibleEntries;
@@ -1724,8 +1994,24 @@ function evaluateManaAndPipProbability(params: {
   if (groups.length === 1) {
     return Math.min(landProb, singletonProbs[0]);
   }
-  const multiColorProb = singletonProbs.reduce((acc, p) => acc * p, 1);
-  return Math.min(landProb, minSubsetBound, multiColorProb);
+  const independentProd = singletonProbs.reduce((acc, p) => acc * p, 1);
+  // Adjust for positive correlation from shared dual/rainbow lands:
+  // - 0% shared sources (disjoint basics) -> independent product bound
+  // - 100% shared sources (all duals/rainbows) -> Hall subset union bound is exact!
+  let totalUnion = 0;
+  let sharedSources = 0;
+  for (const entry of effectiveEntries) {
+    let matchedGroups = 0;
+    for (const g of groups) {
+      if (g.colors.some((col) => entry.prodSet.has(col))) matchedGroups++;
+    }
+    if (matchedGroups >= 1) totalUnion += entry.qty;
+    if (matchedGroups >= 2) sharedSources += entry.qty;
+  }
+  const sharedRatio = totalUnion > 0 ? Math.min(1, sharedSources / totalUnion) : 0;
+  const blendedMultiColorProb =
+    independentProd + sharedRatio * Math.max(0, minSubsetBound - independentProd);
+  return Math.min(landProb, minSubsetBound, blendedMultiColorProb);
 }
 
 function recommendedSourcesForPips(pips: number, turn: number, deckSize: number): number {
@@ -1891,14 +2177,21 @@ export function computeDeckPlayabilityReport(
     deckColorSet,
     hasExplicitIdentity
   );
-  const effectiveManaSources = Math.round((totalLandsInLibrary + (includeNonLandRamp ? nonLandProducers : 0)) * 10) / 10;
+  // Exclude non-mana utility lands (Maze of Ith, Dark Depths, Glacial Chasm, etc.) from screw/flood mana-land math
+  let manaProducingLandsInLibrary = 0;
+  for (const c of main) {
+    if (isLandOrMdfcLand(c) && cardProducedMap.has(c)) {
+      manaProducingLandsInLibrary += safeQty(c);
+    }
+  }
+  const effectiveManaSources = Math.round((manaProducingLandsInLibrary + (includeNonLandRamp ? nonLandProducers : 0)) * 10) / 10;
 
   const avgCmc = totalNonLands > 0 ? cmcSum / totalNonLands : 0;
   const avgCmcWithLands = allCards.length > 0 ? cmcSum / Math.max(1, totalLands + totalNonLands) : 0;
   const commanderCmc = commanders.reduce((m, c) => Math.max(m, getEffectiveCmc(c)), 0);
 
   const baseHand = onTheDraw ? 7 : 6;
-  const Klands = Math.min(N, totalLandsInLibrary);
+  const Klands = Math.min(N, manaProducingLandsInLibrary);
   const prob3LandsByT3 = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 3), 3) * 100 : 0;
   const prob4LandsByT4 = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, baseHand + 4), 4) * 100 : 0;
   const probFloodOpening = totalDeckCards > 0 ? hypergeomAtLeast(N, Klands, Math.min(N, 7), 5) * 100 : 0;
@@ -2003,13 +2296,19 @@ export function computeDeckPlayabilityReport(
       R: Math.round(landSources.R),
       G: Math.round(landSources.G),
     };
-    // Recommend colored sources using strict (non-Phyrexian) pips so Dismember doesn't demand 20 black sources
+    // Recommend colored sources using strict (non-Phyrexian) pips; floor deck size to format minimum
+    // so partially built decks don't show unrealistically tiny Karsten targets
+    const formatRule = getFormatRule(deck.format);
+    const karstenDeckSize = Math.max(
+      formatRule.requiresCommander ? Math.max(1, formatRule.minMain - commanders.length) : formatRule.minMain,
+      N
+    );
     const colorSourcesRec = {
-      W: recommendedSourcesForPips(Math.ceil(strictPips.W), turnTarget, N),
-      U: recommendedSourcesForPips(Math.ceil(strictPips.U), turnTarget, N),
-      B: recommendedSourcesForPips(Math.ceil(strictPips.B), turnTarget, N),
-      R: recommendedSourcesForPips(Math.ceil(strictPips.R), turnTarget, N),
-      G: recommendedSourcesForPips(Math.ceil(strictPips.G), turnTarget, N),
+      W: recommendedSourcesForPips(Math.ceil(strictPips.W), turnTarget, karstenDeckSize),
+      U: recommendedSourcesForPips(Math.ceil(strictPips.U), turnTarget, karstenDeckSize),
+      B: recommendedSourcesForPips(Math.ceil(strictPips.B), turnTarget, karstenDeckSize),
+      R: recommendedSourcesForPips(Math.ceil(strictPips.R), turnTarget, karstenDeckSize),
+      G: recommendedSourcesForPips(Math.ceil(strictPips.G), turnTarget, karstenDeckSize),
     };
 
     if (!land) {
@@ -2021,11 +2320,12 @@ export function computeDeckPlayabilityReport(
         combined = 100;
       } else {
         // Exclude non-land producers that cost >= turnTarget, Odyssey filter lands on Turn 1, AND 1 copy of this card itself!
-        // Track zero-mana bootstrap lands + 0-CMC fast mana separately from bootstrap-dependent sources (Odyssey filter lands & CMC>=1 ramp).
+        // Separate bootstrap (lands + 0-CMC fast mana), tier-1 (1-CMC ramp & Odyssey filter lands), and tier-2+ (2+-CMC rocks).
         let eligibleBootstrapLands = 0;
         let eligibleOdysseyFilterLands = 0;
         let eligibleZeroCmcNonLand = 0;
-        let eligiblePaidNonLand = 0;
+        let eligibleTier1NonLand = 0;
+        let eligibleTier2PlusNonLand = 0;
         const eligibleColorSources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
         const eligibleEntries: Array<{ qty: number; prodSet: Set<ManaSymbol> }> = [];
         let selfExcluded = false;
@@ -2043,8 +2343,10 @@ export function computeDeckPlayabilityReport(
             else eligibleBootstrapLands += availQty;
           } else if (pm.cmc === 0) {
             eligibleZeroCmcNonLand += availQty;
+          } else if (pm.cmc === 1) {
+            eligibleTier1NonLand += availQty;
           } else {
-            eligiblePaidNonLand += availQty;
+            eligibleTier2PlusNonLand += availQty;
           }
           eligibleEntries.push({ qty: availQty, prodSet: pm.prodSet });
           for (const col of pm.prodSet) {
@@ -2060,15 +2362,21 @@ export function computeDeckPlayabilityReport(
           drawPoolN,
           Math.max(0, Math.round(eligibleBootstrapLands + (includeNonLandRamp ? eligibleZeroCmcNonLand : 0)))
         );
-        // Paid ramp (Llanowar Elves, Arcane Signet) & Odyssey filter lands require >=1 zero-mana bootstrap source
-        const usableDependentSources =
+        const usableDependentTier1 =
           zeroManaSources > 0
             ? Math.min(
                 Math.max(0, drawPoolN - zeroManaSources),
                 Math.max(
                   0,
-                  Math.round(eligibleOdysseyFilterLands + (includeNonLandRamp ? eligiblePaidNonLand : 0))
+                  Math.round(eligibleOdysseyFilterLands + (includeNonLandRamp ? eligibleTier1NonLand : 0))
                 )
+              )
+            : 0;
+        const usableDependentTier2Plus =
+          zeroManaSources > 0
+            ? Math.min(
+                Math.max(0, drawPoolN - zeroManaSources - usableDependentTier1),
+                Math.max(0, Math.round(includeNonLandRamp ? eligibleTier2PlusNonLand : 0))
               )
             : 0;
 
@@ -2079,7 +2387,8 @@ export function computeDeckPlayabilityReport(
           drawPoolN,
           drawPoolSeen,
           zeroManaSources,
-          usableDependentSources,
+          usableDependentTier1,
+          usableDependentTier2Plus,
           eligibleEntries,
         });
 
@@ -2097,7 +2406,8 @@ export function computeDeckPlayabilityReport(
             drawPoolN,
             drawPoolSeen,
             zeroManaSources,
-            usableDependentSources,
+            usableDependentTier1,
+            usableDependentTier2Plus,
             eligibleEntries,
           });
           if (fullColoredProb > rawProb) rawProb = fullColoredProb;
@@ -2119,7 +2429,8 @@ export function computeDeckPlayabilityReport(
               drawPoolN,
               drawPoolSeen,
               zeroManaSources,
-              usableDependentSources,
+              usableDependentTier1,
+              usableDependentTier2Plus,
               eligibleEntries,
             });
             if (partialColoredProb > rawProb) rawProb = partialColoredProb;
@@ -2183,7 +2494,15 @@ export function computeDeckPlayabilityReport(
             1000
         ) / 1000;
 
-  const edhScore = Math.max(0, Math.round(totalImpact * efficiencyMultiplier));
+  // Scale non-100-card formats (60-card Constructed/Brawl/Oathbreaker) to 100-card impact equivalence
+  // so EDHPL_POWER_CURVE doesn't underestimate 60-card decks by ~40%
+  const deckFormatRule = getFormatRule(deck.format);
+  const playedCardTotal = totalLands + totalNonLands;
+  const impactScaleFactor =
+    deckFormatRule.minMain < 100 && playedCardTotal >= 40 && playedCardTotal < 85
+      ? 100 / playedCardTotal
+      : 1;
+  const edhScore = Math.max(0, Math.round(totalImpact * impactScaleFactor * efficiencyMultiplier));
   const powerScore =
     Math.round(Math.max(0, Math.min(10, scoreOnCurve(edhScore, EDHPL_POWER_CURVE, 1))) * 100) / 100;
   const powerLabel =

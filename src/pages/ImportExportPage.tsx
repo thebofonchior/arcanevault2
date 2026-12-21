@@ -22,13 +22,18 @@ import {
   parseImportContentAuto,
 } from '../lib/parsers';
 import {
-  findResolvedCard,
+  findResolvedCardDetailed,
   isAbortError,
   resolveScryfallEntriesBatch,
   scryfallToCardBase,
   scryfallToWishlistBase,
 } from '../lib/scryfall';
-import { downloadTextFile, generateId } from '../lib/mtgUtils';
+import {
+  downloadTextFile,
+  generateId,
+  isNonEnglishVintagePricingMismatch,
+  mapScryfallLangToCardLanguage,
+} from '../lib/mtgUtils';
 import type { CardRecord, WishlistRecord } from '../types/mtg';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -42,6 +47,7 @@ export const ImportExportPage: React.FC = () => {
   const decks = useVaultStore((s) => s.decks);
   const addCardsBulk = useVaultStore((s) => s.addCardsBulk);
   const addWishlistBulk = useVaultStore((s) => s.addWishlistBulk);
+  const addAlbum = useVaultStore((s) => s.addAlbum);
   const restoreJsonBackup = useVaultStore((s) => s.restoreJsonBackup);
   const clearAllCollection = useVaultStore((s) => s.clearAllCollection);
   const loadDemoDataIntoVault = useVaultStore((s) => s.loadDemoDataIntoVault);
@@ -51,6 +57,16 @@ export const ImportExportPage: React.FC = () => {
   const [importDest, setImportDest] = useState<'collection' | 'wishlist'>('collection');
   const [targetAlbum, setTargetAlbum] = useState(meta.albums[0]?.id || 'album_main');
   const [targetWishlist, setTargetWishlist] = useState(meta.wishlists[0]?.id || 'wish_main');
+  const [autoCreateAlbums, setAutoCreateAlbums] = useState(true);
+  const [importReport, setImportReport] = useState<{
+    totalRows: number;
+    exactCount: number;
+    fallbackCount: number;
+    unmatchedCount: number;
+    vintageLockedCount: number;
+    createdAlbums: string[];
+    flaggedRows: Array<{ name: string; setCode: string; collectorNumber: string; reason: string }>;
+  } | null>(null);
   const { isTouchDevice } = useDeviceMode();
 
   useEffect(() => {
@@ -164,33 +180,73 @@ export const ImportExportPage: React.FC = () => {
     importAbortRef.current = controller;
 
     setImporting(true);
-    setProgressPct(10);
+    setImportReport(null);
+    setProgressPct(5);
     setProgressLabel(`Risoluzione Scryfall (${liveParsed.entries.length} righe)...`);
 
     try {
-      // Exact printing resolver (id -> set+cn -> name+set -> name + Pass 2 + Pass 3 multilingual!)
-      const lookup = await resolveScryfallEntriesBatch(
-        liveParsed.entries,
-        (done, total) => {
+      const phaseLabels: Record<'pass1' | 'pass15' | 'pass2' | 'pass3', string> = {
+        pass1: 'Scryfall — Match esatti',
+        pass15: 'Scryfall — Recupero edizioni/set',
+        pass2: 'Scryfall — Recupero per nome',
+        pass3: 'Scryfall — Ricerca multilingua',
+      };
+      // Full 3-pass exact printing resolver with verified card-name matching and real progress across ALL phases
+      const lookup = await resolveScryfallEntriesBatch(liveParsed.entries, {
+        signal: controller.signal,
+        allowPartialFailure: true,
+        onPhaseProgress: ({ phase, done, total, overallPct }) => {
           if (!mountedRef.current || controller.signal.aborted) return;
-          const pct = 10 + Math.round((done / Math.max(1, total)) * 70);
-          setProgressPct(pct);
-          setProgressLabel(`Risoluzione carte su Scryfall (${done}/${total})...`);
+          const pct = 5 + Math.round((overallPct / 100) * 75);
+          setProgressPct(Math.min(80, pct));
+          setProgressLabel(`${phaseLabels[phase]} (${done}/${total})...`);
         },
-        { signal: controller.signal }
-      );
+      });
       if (!mountedRef.current || controller.signal.aborted) return;
 
-      setProgressPct(85);
-      setProgressLabel('Salvataggio su Cloud...');
+      setProgressPct(82);
+      setProgressLabel('Preparazione salvataggio su Cloud...');
+
+      let exactCount = 0;
+      let fallbackCount = 0;
+      let unmatchedCount = 0;
+      let vintageLockedCount = 0;
+      const createdAlbums: string[] = [];
+      const flaggedRows: Array<{ name: string; setCode: string; collectorNumber: string; reason: string }> = [];
 
       if (importDest === 'collection') {
         const albumByLowerName = new Map(
-          meta.albums.map((a) => [a.name.trim().toLowerCase(), a.id])
+          useVaultStore.getState().meta.albums.map((a) => [a.name.trim().toLowerCase(), a.id])
         );
-        const fallbackAlbumId = targetAlbum || meta.albums[0]?.id || 'album_main';
+        if (autoCreateAlbums) {
+          const missingAlbumNames = new Map<string, string>();
+          for (const p of liveParsed.entries) {
+            const rawAlb = p.albumName?.trim();
+            if (!rawAlb) continue;
+            const low = rawAlb.toLowerCase();
+            if (!albumByLowerName.has(low) && !missingAlbumNames.has(low)) {
+              missingAlbumNames.set(low, rawAlb.slice(0, 80));
+            }
+          }
+          for (const [low, displayAlbName] of missingAlbumNames.entries()) {
+            if (useVaultStore.getState().meta.albums.length >= 100) break;
+            try {
+              const created = await addAlbum({
+                name: displayAlbName,
+                icon: '📁',
+                color: '#6366f1',
+              });
+              albumByLowerName.set(low, created.id);
+              createdAlbums.push(created.name);
+            } catch {
+              // Non-fatal: fallback to selected targetAlbum
+            }
+          }
+        }
+        const fallbackAlbumId = targetAlbum || useVaultStore.getState().meta.albums[0]?.id || 'album_main';
         const records: CardRecord[] = liveParsed.entries.map((p) => {
-          const sc = findResolvedCard(p, lookup);
+          const detail = findResolvedCardDetailed(p, lookup);
+          const sc = detail.card;
           const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
           const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
           const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
@@ -198,22 +254,62 @@ export const ImportExportPage: React.FC = () => {
             ? albumByLowerName.get(p.albumName.trim().toLowerCase()) || fallbackAlbumId
             : fallbackAlbumId;
           if (sc) {
+            const resolvedLang = p.language || mapScryfallLangToCardLanguage(sc.lang);
+            const resolvedSet = (sc.set || p.setCode || '???').toUpperCase();
+            const isVintageNonEn = isNonEnglishVintagePricingMismatch(resolvedSet, resolvedLang);
+            const hasCsvPrice = typeof p.priceEur === 'number' && p.priceEur > 0;
             const base = scryfallToCardBase(sc, Boolean(p.foil), meta.priceSettings);
-            const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
+            // Preserve CSV valuation & lock price for Italian Legends / non-English vintage sets (Scryfall only prices EN)
+            const lockVintagePrice = isVintageNonEn && hasCsvPrice;
+            const finalPrice = lockVintagePrice
+              ? p.priceEur!
+              : base.priceEur > 0
+              ? base.priceEur
+              : p.priceEur || 0;
+            if (lockVintagePrice) vintageLockedCount++;
+            if (detail.matchQuality === 'exact_id' || detail.matchQuality === 'exact_set_cn') {
+              exactCount++;
+            } else {
+              fallbackCount++;
+              if (detail.cnNameMismatch || (p.setCode && p.setCode.toUpperCase() !== resolvedSet)) {
+                flaggedRows.push({
+                  name: p.name,
+                  setCode: p.setCode || '',
+                  collectorNumber: p.collectorNumber || '',
+                  reason: detail.cnNameMismatch
+                    ? `Numero collezione non coerente col nome: risolta stampa ${resolvedSet} #${sc.collector_number}`
+                    : `Set ${p.setCode} non trovato: usata stampa ${resolvedSet} #${sc.collector_number}`,
+                });
+              }
+            }
+            const initialVal =
+              p.purchasePriceEur && p.purchasePriceEur > 0
+                ? p.purchasePriceEur
+                : p.priceEur && p.priceEur > 0
+                ? p.priceEur
+                : finalPrice;
             return {
               ...base,
               id: generateId('card'),
               condition: p.condition || 'NM',
-              language: p.language || 'IT',
+              language: resolvedLang,
               qty: safeQty,
               priceEur: finalPrice,
-              initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+              initialPrice: initialVal,
+              ...(lockVintagePrice ? { priceLocked: true } : {}),
               albumId: matchedAlbumId,
               ...(tags ? { tags } : {}),
               ...(safeNotes ? { notes: safeNotes } : {}),
               addedAt: Date.now(),
             };
           }
+          unmatchedCount++;
+          flaggedRows.push({
+            name: p.name,
+            setCode: p.setCode || '',
+            collectorNumber: p.collectorNumber || '',
+            reason: 'Non trovata su Scryfall (salvata con dati CSV)',
+          });
           return {
             id: generateId('card'),
             scryfallId: p.scryfallId,
@@ -222,41 +318,70 @@ export const ImportExportPage: React.FC = () => {
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
-            language: p.language || 'IT',
+            language: p.language || 'EN',
             qty: safeQty,
             priceEur: p.priceEur || 0,
-            initialPrice: p.priceEur || 0,
+            initialPrice: p.purchasePriceEur || p.priceEur || 0,
             albumId: matchedAlbumId,
             ...(tags ? { tags } : {}),
             ...(safeNotes ? { notes: safeNotes } : {}),
             addedAt: Date.now(),
           };
         });
-        await addCardsBulk(records);
+        await addCardsBulk(records, (done, total) => {
+          if (!mountedRef.current || controller.signal.aborted) return;
+          const pct = 82 + Math.round((done / Math.max(1, total)) * 18);
+          setProgressPct(Math.min(100, pct));
+          setProgressLabel(`Salvataggio Cloud (${done}/${total} carte)...`);
+        });
         addToast(`Importate ${records.length} carte nella Collezione!`, 'success');
       } else {
         const wlId = targetWishlist || meta.wishlists[0]?.id || 'wish_main';
         const items: WishlistRecord[] = liveParsed.entries.map((p) => {
-          const sc = findResolvedCard(p, lookup);
+          const detail = findResolvedCardDetailed(p, lookup);
+          const sc = detail.card;
           const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
           const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
           const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
           if (sc) {
+            const resolvedLang = p.language || mapScryfallLangToCardLanguage(sc.lang);
+            const resolvedSet = (sc.set || p.setCode || '???').toUpperCase();
+            const isVintageNonEn = isNonEnglishVintagePricingMismatch(resolvedSet, resolvedLang);
+            const hasCsvPrice = typeof p.priceEur === 'number' && p.priceEur > 0;
+            const lockVintagePrice = isVintageNonEn && hasCsvPrice;
             const base = scryfallToWishlistBase(sc, wlId, safeQty, meta.priceSettings, Boolean(p.foil));
-            const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
+            const finalPrice = lockVintagePrice
+              ? p.priceEur!
+              : base.priceEur > 0
+              ? base.priceEur
+              : p.priceEur || 0;
+            if (lockVintagePrice) vintageLockedCount++;
+            if (detail.matchQuality === 'exact_id' || detail.matchQuality === 'exact_set_cn') {
+              exactCount++;
+            } else {
+              fallbackCount++;
+            }
             return {
               ...base,
               id: generateId('wish'),
               foil: Boolean(p.foil),
               condition: p.condition || 'NM',
-              language: p.language || 'IT',
+              language: resolvedLang,
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+              ...(lockVintagePrice ? { priceLocked: true } : {}),
               ...(tags ? { tags } : {}),
               ...(safeNotes ? { notes: safeNotes } : {}),
               addedAt: Date.now(),
             };
           }
+          unmatchedCount++;
+          flaggedRows.push({
+            name: p.name,
+            setCode: p.setCode || '',
+            collectorNumber: p.collectorNumber || '',
+            reason: 'Non trovata su Scryfall (salvata con dati CSV)',
+          });
           return {
             id: generateId('wish'),
             scryfallId: p.scryfallId,
@@ -265,7 +390,7 @@ export const ImportExportPage: React.FC = () => {
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
-            language: p.language || 'IT',
+            language: p.language || 'EN',
             qty: safeQty,
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
@@ -276,12 +401,26 @@ export const ImportExportPage: React.FC = () => {
             addedAt: Date.now(),
           };
         });
-        await addWishlistBulk(items);
+        await addWishlistBulk(items, (done, total) => {
+          if (!mountedRef.current || controller.signal.aborted) return;
+          const pct = 82 + Math.round((done / Math.max(1, total)) * 18);
+          setProgressPct(Math.min(100, pct));
+          setProgressLabel(`Salvataggio Wishlist Cloud (${done}/${total})...`);
+        });
         addToast(`Importate ${items.length} carte nella Wishlist!`, 'success');
       }
 
       if (mountedRef.current) {
         setProgressPct(100);
+        setImportReport({
+          totalRows: liveParsed.entries.length,
+          exactCount,
+          fallbackCount,
+          unmatchedCount,
+          vintageLockedCount,
+          createdAlbums,
+          flaggedRows,
+        });
         setBulkText('');
         setFileName('');
       }
@@ -524,6 +663,21 @@ export const ImportExportPage: React.FC = () => {
             </div>
           </div>
 
+          {importDest === 'collection' && (
+            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoCreateAlbums}
+                disabled={anyBusy}
+                onChange={(e) => setAutoCreateAlbums(e.target.checked)}
+                className="w-4 h-4 accent-indigo-500 rounded"
+              />
+              <span>
+                Crea automaticamente gli album/binder mancanti letti dal CSV (<code className="text-indigo-300">Album</code> / <code className="text-indigo-300">List Name</code>)
+              </span>
+            </label>
+          )}
+
           {/* Drag & Drop Zone */}
           <label
             onDragOver={(e) => {
@@ -643,6 +797,86 @@ export const ImportExportPage: React.FC = () => {
               ? 'Importazione in corso...'
               : `Importa in ${importDest === 'collection' ? 'Collezione' : 'Wishlist'}`}
           </button>
+
+          {/* Post-Import Diagnostic Summary */}
+          {importReport && !importing && (
+            <div className="p-3.5 rounded-xl bg-slate-900/90 border border-indigo-500/35 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong className="text-indigo-200">
+                  Riepilogo Importazione ({importReport.totalRows} righe)
+                </strong>
+                <button
+                  type="button"
+                  onClick={() => setImportReport(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Chiudi
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-200">
+                  ✓ Stampa esatta: <strong>{importReport.exactCount}</strong>
+                </span>
+                {importReport.fallbackCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200">
+                    ⚠ Versione adattata: <strong>{importReport.fallbackCount}</strong>
+                  </span>
+                )}
+                {importReport.vintageLockedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-200">
+                    🔒 Prezzo CSV vintage/Leggende IT bloccato: <strong>{importReport.vintageLockedCount}</strong>
+                  </span>
+                )}
+                {importReport.unmatchedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-200">
+                    ✕ Non trovate su Scryfall: <strong>{importReport.unmatchedCount}</strong>
+                  </span>
+                )}
+              </div>
+              {importReport.createdAlbums.length > 0 && (
+                <div className="text-emerald-300">
+                  Album creati automaticamente: {importReport.createdAlbums.join(', ')}
+                </div>
+              )}
+              {importReport.flaggedRows.length > 0 && (
+                <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-amber-200 font-semibold">
+                      Carte da verificare ({importReport.flaggedRows.length}):
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const esc = (v: string) => (/[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+                        const lines = [
+                          'Card Name,Set Code,Collector Number,Nota',
+                          ...importReport.flaggedRows.map((r) =>
+                            [r.name, r.setCode, r.collectorNumber, r.reason].map(esc).join(',')
+                          ),
+                        ];
+                        downloadTextFile('arcane-vault-import-verifica.csv', `\uFEFF${lines.join('\n')}`, 'text/csv;charset=utf-8');
+                      }}
+                      className="text-indigo-300 hover:underline font-semibold cursor-pointer"
+                    >
+                      ↓ Scarica CSV verifica
+                    </button>
+                  </div>
+                  <ul className="max-h-28 overflow-y-auto space-y-0.5 text-[10px] text-slate-300 font-mono">
+                    {importReport.flaggedRows.slice(0, 15).map((r, i) => (
+                      <li key={i} className="truncate">
+                        • {r.name} {r.setCode ? `[${r.setCode}${r.collectorNumber ? ` #${r.collectorNumber}` : ''}]` : ''} — {r.reason}
+                      </li>
+                    ))}
+                    {importReport.flaggedRows.length > 15 && (
+                      <li className="text-slate-400">
+                        …e altre {importReport.flaggedRows.length - 15} righe (scarica il CSV completo).
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
         </form>
 
         {/* Right Column: Export, JSON Backup Restore & Danger Zone */}

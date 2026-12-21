@@ -22,39 +22,47 @@ const SW_RELOAD_COOLDOWN_MS = 30_000;
 
 if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   let pendingWaitingWorker: ServiceWorker | null = null;
-  let activationTriggeredInBackground = false;
+  let userApprovedReload = false;
 
-  const queueWaitingActivation = (worker: ServiceWorker | null) => {
+  const notifyUpdateAvailable = (worker: ServiceWorker | null) => {
     if (!worker) return;
     pendingWaitingWorker = worker;
+    window.dispatchEvent(
+      new CustomEvent('av2:sw-update-available', {
+        detail: {
+          applyUpdate: () => {
+            if (!pendingWaitingWorker) {
+              window.location.reload();
+              return;
+            }
+            const target = pendingWaitingWorker;
+            pendingWaitingWorker = null;
+            userApprovedReload = true;
+            try {
+              target.postMessage({ type: 'SKIP_WAITING' });
+            } catch {
+              window.location.reload();
+            }
+          },
+        },
+      })
+    );
   };
-
-  const activateWaitingWorker = () => {
-    if (!pendingWaitingWorker) return;
-    const target = pendingWaitingWorker;
-    pendingWaitingWorker = null;
-    activationTriggeredInBackground = true;
-    try {
-      target.postMessage({ type: 'SKIP_WAITING' });
-    } catch {
-      // Non-fatal
-    }
-  };
-
-  // Promote waiting Service Worker cleanly when tab backgrounds or closes so active sessions
-  // never suffer mid-session ChunkLoadError while updates never stall indefinitely in waiting.
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      activateWaitingWorker();
-    }
-  });
-  window.addEventListener('pagehide', activateWaitingWorker);
 
   let controllerChangeHandled = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (controllerChangeHandled) return;
     controllerChangeHandled = true;
     if (navigator.onLine === false) return;
+    // Only reload automatically when the user explicitly clicked "Aggiorna", never mid-session!
+    if (!userApprovedReload) {
+      window.dispatchEvent(
+        new CustomEvent('av2:sw-update-available', {
+          detail: { applyUpdate: () => window.location.reload() },
+        })
+      );
+      return;
+    }
     try {
       const now = Date.now();
       const last = Number(sessionStorage.getItem(SW_RELOAD_GUARD_KEY) || '0');
@@ -62,19 +70,9 @@ if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in 
         return;
       }
       sessionStorage.setItem(SW_RELOAD_GUARD_KEY, String(now));
-      if (activationTriggeredInBackground && document.visibilityState === 'hidden') {
-        const onVisible = () => {
-          if (document.visibilityState === 'visible') {
-            document.removeEventListener('visibilitychange', onVisible);
-            window.location.reload();
-          }
-        };
-        document.addEventListener('visibilitychange', onVisible);
-        return;
-      }
       window.location.reload();
     } catch {
-      // Avoid reload loops when sessionStorage is unavailable
+      window.location.reload();
     }
   });
 
@@ -83,14 +81,14 @@ if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in 
       .register('/sw.js', { scope: '/' })
       .then((reg) => {
         if (reg.waiting && navigator.serviceWorker.controller) {
-          queueWaitingActivation(reg.waiting);
+          notifyUpdateAvailable(reg.waiting);
         }
         reg.addEventListener('updatefound', () => {
           const installing = reg.installing;
           if (!installing) return;
           installing.addEventListener('statechange', () => {
             if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-              queueWaitingActivation(reg.waiting || installing);
+              notifyUpdateAvailable(reg.waiting || installing);
             }
           });
         });

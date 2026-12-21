@@ -153,14 +153,41 @@ function createHoverPreviewBus(): HoverPreviewBus {
   return bus;
 }
 
+interface OwnedCardLocation {
+  cardId: string;
+  albumName: string;
+  setCode: string;
+  collectorNumber?: string;
+  foil: boolean;
+  language: string;
+  condition: string;
+  qty: number;
+  scryfallId?: string;
+}
+
+function ownedLocationMatchesDeckCard(loc: OwnedCardLocation, dc: DeckCard): boolean {
+  if (dc.scryfallId && loc.scryfallId && dc.scryfallId === loc.scryfallId) {
+    return true;
+  }
+  const dcSet = (dc.setCode || '').toUpperCase();
+  if (dcSet && loc.setCode === dcSet) {
+    const dcCn = (dc.collectorNumber || '').trim().toLowerCase();
+    const locCn = (loc.collectorNumber || '').trim().toLowerCase();
+    if (!dcCn || !locCn) return true;
+    return dcCn === locCn;
+  }
+  return false;
+}
+
 const DeckStickyCardPreview: React.FC<{
   bus: HoverPreviewBus;
   deck: import('../types/mtg').DeckRecord;
   ownedByName: Map<string, number>;
+  ownedDetailsByName: Map<string, OwnedCardLocation[]>;
   zoneCards: DeckCard[];
   isTouchDevice: boolean;
   onOpenAction: (cardId: string) => void;
-}> = React.memo(({ bus, deck, ownedByName, zoneCards, isTouchDevice, onOpenAction }) => {
+}> = React.memo(({ bus, deck, ownedByName, ownedDetailsByName, zoneCards, isTouchDevice, onOpenAction }) => {
   const [hoveredId, setHoveredId] = useState<string | null>(bus.currentId);
   const [flipped, setFlipped] = useState(false);
 
@@ -219,6 +246,49 @@ const DeckStickyCardPreview: React.FC<{
               </span>
               <span className="text-emerald-300 font-bold">{formatEur(previewTarget.priceEur)}</span>
             </div>
+            {(() => {
+              const norm = normalizeCardName(previewTarget.name);
+              const front = norm.includes('//') ? norm.split('//')[0].trim() : '';
+              const locs =
+                ownedDetailsByName.get(norm) ||
+                (front ? ownedDetailsByName.get(front) : undefined) ||
+                [];
+              if (!locs.length) return null;
+              return (
+                <div className="pt-1 space-y-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    Posizione in Collezione
+                  </div>
+                  <div className="space-y-1 max-h-24 overflow-y-auto av-untrap-scroll">
+                    {locs.map((loc) => {
+                      const exact = ownedLocationMatchesDeckCard(loc, previewTarget);
+                      return (
+                        <div
+                          key={loc.cardId}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg border text-[10px] ${
+                            exact
+                              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-100'
+                              : 'bg-slate-900/80 border-slate-800 text-slate-300'
+                          }`}
+                        >
+                          <span className="truncate">
+                            📁 <strong>{loc.albumName}</strong> ·{' '}
+                            <span className="font-mono uppercase">
+                              {loc.setCode}
+                              {loc.collectorNumber ? ` #${loc.collectorNumber}` : ''}
+                            </span>
+                            {loc.foil ? ' ✨' : ''} · {loc.language}
+                          </span>
+                          <span className="shrink-0 font-bold">
+                            {loc.qty}x {exact ? '✓' : ''}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
             {previewTarget.oracleText && (
               <div className="mt-1.5 p-2 rounded-xl bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 max-h-28 overflow-y-auto av-untrap-scroll">
                 <OracleText text={previewTarget.oracleText} size="xs" />
@@ -306,6 +376,7 @@ export const DeckDetailPage: React.FC = () => {
 
   const deck = useVaultStore((s) => s.decks.find((d) => d.id === deckId));
   const collection = useVaultStore((s) => s.collection);
+  const albums = useVaultStore((s) => s.meta.albums);
   const wishlists = useVaultStore((s) => s.meta.wishlists);
   const folders = useVaultStore((s) => s.meta.deckFolders);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
@@ -649,16 +720,41 @@ export const DeckDetailPage: React.FC = () => {
       .slice(0, 8);
   }, [collection, addQuery, addSource]);
 
-  // Owned quantities & contention across ALL decks (read on demand without subscribing to unrelated deck edits)
-  const { ownedByName, deckUsageMap } = useMemo(() => {
+  // Owned quantities, exact album/edition locations & contention across ALL decks
+  const { ownedByName, ownedDetailsByName, deckUsageMap } = useMemo(() => {
+    const albumMap = new Map(albums.map((a) => [a.id, a.name]));
     const owned = new Map<string, number>();
+    const details = new Map<string, OwnedCardLocation[]>();
+    const pushDetail = (key: string, loc: OwnedCardLocation) => {
+      let arr = details.get(key);
+      if (!arr) {
+        arr = [];
+        details.set(key, arr);
+      }
+      arr.push(loc);
+    };
     for (const c of collection) {
       const qty = c.qty || 1;
       const k = normalizeCardName(c.name);
+      const loc: OwnedCardLocation = {
+        cardId: c.id,
+        albumName: albumMap.get(c.albumId) || 'Collezione',
+        setCode: (c.setCode || '???').toUpperCase(),
+        collectorNumber: c.collectorNumber,
+        foil: Boolean(c.foil),
+        language: (c.language || 'IT').toUpperCase(),
+        condition: c.condition || 'NM',
+        qty,
+        scryfallId: c.scryfallId,
+      };
       owned.set(k, (owned.get(k) || 0) + qty);
+      pushDetail(k, loc);
       if (k.includes('//')) {
         const front = k.split('//')[0].trim();
-        if (front && front !== k) owned.set(front, (owned.get(front) || 0) + qty);
+        if (front && front !== k) {
+          owned.set(front, (owned.get(front) || 0) + qty);
+          pushDetail(front, loc);
+        }
       }
     }
     const allDecks = useVaultStore.getState().decks;
@@ -682,8 +778,8 @@ export const DeckDetailPage: React.FC = () => {
         entry.decks.push({ id: d.id, name: d.name, qty: q });
       }
     }
-    return { ownedByName: owned, deckUsageMap: usage };
-  }, [collection, deck, bulkCopyNonce]);
+    return { ownedByName: owned, ownedDetailsByName: details, deckUsageMap: usage };
+  }, [collection, albums, deck, bulkCopyNonce]);
 
   const otherDecksForBulkCopy = useMemo(() => {
     if (!selectMode || !deck) return [];
@@ -2898,7 +2994,29 @@ export const DeckDetailPage: React.FC = () => {
                       <div className="divide-y divide-slate-800/60">
                         {cardsToRender.map((c) => {
                           const norm = normalizeCardName(c.name);
-                          const owned = ownedByName.get(norm) || 0;
+                          const frontNorm = norm.includes('//') ? norm.split('//')[0].trim() : '';
+                          const owned =
+                            ownedByName.get(norm) ||
+                            (frontNorm ? ownedByName.get(frontNorm) || 0 : 0);
+                          const ownedLocs =
+                            ownedDetailsByName.get(norm) ||
+                            (frontNorm ? ownedDetailsByName.get(frontNorm) : undefined) ||
+                            [];
+                          const exactOwnedLoc =
+                            ownedLocs.find((loc) => ownedLocationMatchesDeckCard(loc, c)) || null;
+                          const primaryOwnedLoc = exactOwnedLoc || ownedLocs[0] || null;
+                          const ownedLocTooltip = ownedLocs.length
+                            ? ownedLocs
+                                .map(
+                                  (loc) =>
+                                    `${loc.albumName} · ${loc.setCode}${
+                                      loc.collectorNumber ? ` #${loc.collectorNumber}` : ''
+                                    }${loc.foil ? ' FOIL' : ''} · ${loc.language} · ${loc.condition} (${loc.qty}x)${
+                                      ownedLocationMatchesDeckCard(loc, c) ? ' [Stessa versione]' : ''
+                                    }`
+                                )
+                                .join(' | ')
+                            : 'Non presente in Collezione';
                           const usage = deckUsageMap.get(norm);
                           const otherDecks = (usage?.decks || []).filter((u) => u.id !== deck.id);
                           const isContended =
@@ -2984,7 +3102,7 @@ export const DeckDetailPage: React.FC = () => {
                                     className={`text-[10px] font-bold shrink-0 ${
                                       isOwnedOk ? 'text-emerald-400' : 'text-amber-400'
                                     }`}
-                                    title={`In Collezione: ${owned}`}
+                                    title={ownedLocTooltip}
                                   >
                                     {isOwnedOk ? '✓' : `${owned}/${c.qty}`}
                                   </span>
@@ -2993,6 +3111,21 @@ export const DeckDetailPage: React.FC = () => {
                                     <span className="font-medium text-slate-100 truncate phone:whitespace-normal phone:leading-tight" title={c.name}>
                                       {c.name}
                                     </span>
+                                    {primaryOwnedLoc && (
+                                      <span
+                                        title={ownedLocTooltip}
+                                        className={`px-1.5 py-0.5 rounded border text-[9px] font-medium shrink-0 max-w-[165px] truncate ${
+                                          exactOwnedLoc
+                                            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                                            : 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+                                        }`}
+                                      >
+                                        📁 {primaryOwnedLoc.albumName} · {primaryOwnedLoc.setCode}
+                                        {primaryOwnedLoc.foil ? ' ✨' : ''}
+                                        {ownedLocs.length > 1 ? ` +${ownedLocs.length - 1}` : ''}
+                                        {exactOwnedLoc ? '' : ' ~'}
+                                      </span>
+                                    )}
                                     {legalIssue.colorViolation && (
                                       <span className="px-1 py-0.5 rounded bg-rose-600/30 border border-rose-500/50 text-rose-200 text-[9px] font-bold">
                                         ⚠ Colore
@@ -3108,6 +3241,7 @@ export const DeckDetailPage: React.FC = () => {
               bus={hoverBus}
               deck={deck}
               ownedByName={ownedByName}
+              ownedDetailsByName={ownedDetailsByName}
               zoneCards={zoneCards}
               isTouchDevice={isTouchDevice}
               onOpenAction={setActionCardId}
@@ -3333,9 +3467,15 @@ export const DeckDetailPage: React.FC = () => {
                       <th className="py-2 px-2 text-center whitespace-nowrap">Carte</th>
                       <th className="py-2 px-2 text-right whitespace-nowrap">Singola Pescata (1)</th>
                       <th className="py-2 px-2 text-right whitespace-nowrap">Mano Iniziale (7)</th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">Turno 3 (10)</th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">Turno 5 (12)</th>
-                      <th className="py-2 pl-2 text-right whitespace-nowrap">Turno 8 (15)</th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">
+                        Turno 3 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 10 : 9})
+                      </th>
+                      <th className="py-2 px-2 text-right whitespace-nowrap">
+                        Turno 5 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 12 : 11})
+                      </th>
+                      <th className="py-2 pl-2 text-right whitespace-nowrap">
+                        Turno 8 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 15 : 14})
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
@@ -3962,7 +4102,12 @@ export const DeckDetailPage: React.FC = () => {
             <ul className="text-slate-300 space-y-1 list-disc pl-5">
               <li><strong>Singola Pescata (1)</strong>: quota esatta K / {report.totalDeckCards}.</li>
               <li><strong>Mano Iniziale (7)</strong>: n = 7 carte iniziali.</li>
-              <li><strong>Turno 3 / 5 / 8</strong>: rispettivamente 10, 12 e 15 carte viste.</li>
+              <li>
+                <strong>Turno 3 / 5 / 8</strong>: rispettivamente{' '}
+                {deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker'
+                  ? '10, 12 e 15 carte viste (multiplayer: pesca anche al turno 1).'
+                  : '9, 11 e 14 carte viste (1v1 on-the-play: prima pescata al turno 2).'}
+              </li>
             </ul>
             <p className="text-[11px] text-slate-400">
               Le carte assegnate a più Gruppi Custom contribuiscono a ciascuno dei gruppi di appartenenza.

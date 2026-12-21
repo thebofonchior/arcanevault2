@@ -147,6 +147,9 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Google Gemini API:</strong> elaborazione on-demand delle richieste AI.
                   </li>
                   <li>
+                    <strong>Google Fonts &amp; Google reCAPTCHA (ove attivo App Check):</strong> erogazione dei font tipografici dell’interfaccia e protezione anti-abuso opzionale per gli endpoint AI.
+                  </li>
+                  <li>
                     <strong>Scryfall LLC &amp; Commander Spellbook:</strong> interrogati per metadati carte, immagini, prezzi indicativi e combo senza trasmettere dati identificativi del tuo account.
                   </li>
                 </ul>
@@ -176,7 +179,7 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Revoca del consenso (Art. 7(3)):</strong> disattivare in un clic la diagnostica live dalle impostazioni <em>Account &amp; Privacy</em>.
                   </li>
                   <li>
-                    <strong>Cancellazione completa (Art. 17 — Diritto all’oblio):</strong> eliminare autonomamente e definitivamente il tuo account e tutti i dati associati (collezione, wishlist, mazzi, link condivisi, stato presenza e profilo) dalle impostazioni <em>Account &amp; Privacy</em> previa verifica dell’identità. Eventuali log diagnostici tecnici (raccolti solo con consenso esplicito) vengono eliminati automaticamente entro 14 giorni tramite policy di scadenza TTL.
+                    <strong>Cancellazione completa (Art. 17 — Diritto all’oblio):</strong> eliminare autonomamente e definitivamente il tuo account e tutti i dati associati (collezione, wishlist, mazzi, link condivisi, profilo amici, stato presenza, log diagnostici tecnici e profilo) dalle impostazioni <em>Account &amp; Privacy</em> previa verifica dell’identità. Eventuali log diagnostici residui non eliminabili in caso di errore di rete scadono comunque automaticamente entro 14 giorni tramite policy TTL.
                   </li>
                   <li>
                     <strong>Reclamo:</strong> proporre reclamo all’Autorità Garante per la protezione dei dati personali competente.

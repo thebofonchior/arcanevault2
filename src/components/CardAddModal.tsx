@@ -82,6 +82,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   const [tagsRaw, setTagsRaw] = useState('');
   const [saving, setSaving] = useState(false);
   const printReqIdRef = useRef(0);
+  const printAbortRef = useRef<AbortController | null>(null);
+  const customPriceDirtyRef = useRef(false);
 
   // Manual entry fields
   const [mName, setMName] = useState('');
@@ -103,6 +105,9 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   useEffect(() => {
     if (!open) {
       printReqIdRef.current++;
+      printAbortRef.current?.abort();
+      printAbortRef.current = null;
+      customPriceDirtyRef.current = false;
       return;
     }
     setTarget(defaultTarget);
@@ -189,6 +194,10 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
 
   const handleSelectCard = async (card: ScryfallCard) => {
     const reqId = ++printReqIdRef.current;
+    printAbortRef.current?.abort();
+    const controller = new AbortController();
+    printAbortRef.current = controller;
+    customPriceDirtyRef.current = false;
     resetCardOptions();
     setSelected(card);
     setPrintings([card]);
@@ -196,8 +205,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
     setCustomPrice(String(extractScryfallPriceEur(card, false, priceSettings).toFixed(2)));
     setLoadingPrints(true);
     try {
-      const prints = await fetchCardPrintings(card.name);
-      if (printReqIdRef.current === reqId) {
+      const prints = await fetchCardPrintings(card.name, controller.signal);
+      if (printReqIdRef.current === reqId && !controller.signal.aborted) {
         if (prints.length) {
           // Ensure currently selected (possibly localized) printing is always present in <select>
           const hasSelected = prints.some((p) => p.id === card.id);
@@ -206,7 +215,8 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
           setPrintings([card]);
         }
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       if (printReqIdRef.current === reqId) {
         setPrintings([card]);
       }
@@ -218,7 +228,13 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
   };
 
   useEffect(() => {
-    if (selected) {
+    return () => {
+      printAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selected && !customPriceDirtyRef.current) {
       setCustomPrice(String(extractScryfallPriceEur(selected, foil, priceSettings).toFixed(2)));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -667,6 +683,7 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                         onChange={(e) => {
                           const next = printings.find((p) => p.id === e.target.value);
                           if (next) {
+                            customPriceDirtyRef.current = false;
                             setSelected(next);
                             setFlipped(false);
                             setCustomPrice(String(extractScryfallPriceEur(next, foil, priceSettings).toFixed(2)));
@@ -694,7 +711,10 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                           step="0.01"
                           min="0"
                           value={customPrice}
-                          onChange={(e) => setCustomPrice(e.target.value)}
+                          onChange={(e) => {
+                            customPriceDirtyRef.current = true;
+                            setCustomPrice(e.target.value);
+                          }}
                           className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white"
                         />
                       </div>

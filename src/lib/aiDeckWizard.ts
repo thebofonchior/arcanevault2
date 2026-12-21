@@ -352,7 +352,9 @@ function buildVaultPoolForWizard(
 ): string[] {
   if (vaultMode === 'ignore' || collection.length === 0) return [];
   const rule = FORMAT_RULES[format] || FORMAT_RULES.Casual;
-  const allowed = new Set(colors);
+  const allowed = new Set<'W' | 'U' | 'B' | 'R' | 'G'>(
+    colors.filter((c): c is 'W' | 'U' | 'B' | 'R' | 'G' => ['W', 'U', 'B', 'R', 'G'].includes(c))
+  );
   const unique = new Map<string, CardRecord>();
 
   for (const c of collection) {
@@ -363,8 +365,18 @@ function buildVaultPoolForWizard(
       if (format === 'Pauper Commander' && st === 'restricted') continue;
     }
     if (allowed.size > 0 || enforceColorless) {
-      const ci = getCardColorIdentityLoose(c);
-      if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !allowed.has(col))) {
+      if (rule.requiresCommander || enforceColorless || isLandCard(c.typeLine)) {
+        const ci = getCardColorIdentityLoose(c);
+        if (
+          ci.some(
+            (col) =>
+              ['W', 'U', 'B', 'R', 'G'].includes(col) &&
+              !allowed.has(col as 'W' | 'U' | 'B' | 'R' | 'G')
+          )
+        ) {
+          continue;
+        }
+      } else if (hasConstructedColorViolation(c, allowed)) {
         continue;
       }
     }
@@ -802,18 +814,20 @@ async function callWizardAi<T>(
       const workerTimeoutMs = mode === 'generate' ? 160000 : 80000;
       const attemptStartedAt = Date.now();
       let refreshedAuthOnce = false;
+      let refreshedAppCheckOnce = false;
 
       const executeWorkerAttempt = async (
         useStream: boolean,
         token: string | null,
-        remainingBudgetMs: number
+        remainingBudgetMs: number,
+        forceAppCheck = false
       ): Promise<{ data: T; modelUsed: string } | null> => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
-        const appCheckToken = await getAppCheckTokenBestEffort();
+        const appCheckToken = await getAppCheckTokenBestEffort(forceAppCheck);
         if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
 
         const { signal, cleanup, isTimedOut } = createWizardCombinedSignal(
@@ -903,6 +917,11 @@ async function callWizardAi<T>(
             const errJson = contentType.includes('application/json')
               ? await res.json().catch(() => ({}))
               : {};
+            if (errJson?.error === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+              refreshedAppCheckOnce = true;
+              cleanup();
+              return await executeWorkerAttempt(useStream, token, workerTimeoutMs - (Date.now() - attemptStartedAt), true);
+            }
             if (needsAuth && !refreshedAuthOnce && (!errJson?.error || errJson.error === 'UNAUTHORIZED')) {
               refreshedAuthOnce = true;
               const fresh = await getCurrentAuthToken(true);
@@ -1654,18 +1673,23 @@ export async function generateVerifiedAiDeck(params: {
     card: DeckCard,
     qtyToAdd: number,
     roleLabel: string,
-    opts?: { isMustInclude?: boolean }
+    opts?: { isMustInclude?: boolean; recordDiscard?: boolean }
   ): boolean => {
+    const shouldRecordDiscard = opts?.recordDiscard !== false;
     const norm = normalizeCardName(card.name);
     const frontNorm = getCanonicalDeckCardKey(card.name, card.layout);
     if (!frontNorm || commanderNorms.has(norm) || commanderNorms.has(frontNorm)) return false;
 
-    const issue = getCardLegalityIssues({ ...card, qty: 1 }, tempDeckShell, { isCommanderSlot: false });
+    const liveDeckShell: DeckRecord = {
+      ...tempDeckShell,
+      mainboard: Array.from(mainByNorm.values()),
+    };
+    const issue = getCardLegalityIssues({ ...card, qty: 1 }, liveDeckShell, { isCommanderSlot: false });
     // On 60/40-card Constructed formats, check castable colors (colors + manaCost pips for Devoid; CI for lands)
     const constructedColorViolation =
       !rule.requiresCommander && hasConstructedColorViolation(card, allowedFinalColorSet);
     if (issue.colorViolation || constructedColorViolation || issue.banned || issue.notLegal) {
-      discardedNames.push(card.name);
+      if (shouldRecordDiscard) discardedNames.push(card.name);
       return false;
     }
 
@@ -1673,7 +1697,7 @@ export async function generateVerifiedAiDeck(params: {
     const isGc = knownGcSet.has(norm) || knownGcSet.has(frontNorm);
     const isFastManaGc = isPermanentFastManaGameChanger(card.name, card.layout);
     if (!opts?.isMustInclude && !existing && Number.isFinite(gcCap) && isGc && currentGcCount >= gcCap) {
-      discardedNames.push(card.name);
+      if (shouldRecordDiscard) discardedNames.push(card.name);
       return false;
     }
     if (
@@ -1683,7 +1707,7 @@ export async function generateVerifiedAiDeck(params: {
       isFastManaGc &&
       currentFastManaGcCount >= fastManaGcCap
     ) {
-      discardedNames.push(card.name);
+      if (shouldRecordDiscard) discardedNames.push(card.name);
       return false;
     }
     if (
@@ -1694,7 +1718,7 @@ export async function generateVerifiedAiDeck(params: {
       Number.isFinite(card.priceEur) &&
       (card.priceEur || 0) > hardBudgetSingleCardEur
     ) {
-      discardedNames.push(card.name);
+      if (shouldRecordDiscard) discardedNames.push(card.name);
       return false;
     }
 
@@ -1841,7 +1865,7 @@ export async function generateVerifiedAiDeck(params: {
           let addedForRole = 0;
           for (const s of vaultSugg) {
             if (nonLandFillBudget <= 0 || addedForRole >= want) break;
-            if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
+            if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label, { recordDiscard: false })) {
               nonLandFillBudget--;
               autoFilledNonLands++;
               addedForRole++;
@@ -1853,7 +1877,29 @@ export async function generateVerifiedAiDeck(params: {
         if (nonLandFillBudget > 0 && coreMissing > 0) {
           const wantCore = Math.min(nonLandFillBudget, coreMissing);
           const coreCandidates = params.collection
-            .filter((c) => !isLandCard(c.typeLine) && !isBasicLandName(c.name))
+            .filter((c) => {
+              if (isLandCard(c.typeLine) || isBasicLandName(c.name)) return false;
+              if (rule.scryfallKey && c.legalities) {
+                const st = c.legalities[rule.scryfallKey];
+                if (st === 'banned' || st === 'not_legal') return false;
+                if (params.format === 'Pauper Commander' && st === 'restricted') return false;
+              }
+              if (rule.requiresCommander) {
+                const ci = getCardColorIdentityLoose(c);
+                if (
+                  ci.some(
+                    (col) =>
+                      ['W', 'U', 'B', 'R', 'G'].includes(col) &&
+                      !allowedFinalColorSet.has(col as 'W' | 'U' | 'B' | 'R' | 'G')
+                  )
+                ) {
+                  return false;
+                }
+              } else if (allowedFinalColorSet.size > 0 && hasConstructedColorViolation(c, allowedFinalColorSet)) {
+                return false;
+              }
+              return true;
+            })
             .map((c) => ({ c, syn: scoreCardSynergyWithProfile(c, liveProfile).score }))
             .filter((x) => x.syn >= 6)
             .sort((a, b) => b.syn - a.syn || (a.c.cmc || 0) - (b.c.cmc || 0))
@@ -1889,7 +1935,7 @@ export async function generateVerifiedAiDeck(params: {
               priceEur: c.priceEur,
               qty: 1,
             };
-            if (tryInsertCard(deckCard, 1, 'Sinergia')) {
+            if (tryInsertCard(deckCard, 1, 'Sinergia', { recordDiscard: false })) {
               nonLandFillBudget--;
               coreMissing--;
               autoFilledNonLands++;
@@ -1909,7 +1955,7 @@ export async function generateVerifiedAiDeck(params: {
             const fmtClause = rule.scryfallKey ? `f:${rule.scryfallKey}` : '';
             const idClause =
               effectiveFinalColors.length > 0
-                ? `id<=${effectiveFinalColors.join('').toLowerCase()}`
+                ? `${rule.requiresCommander ? 'id' : 'c'}<=${effectiveFinalColors.join('').toLowerCase()}`
                 : rule.requiresCommander
                 ? 'id:c'
                 : '';
@@ -1931,7 +1977,7 @@ export async function generateVerifiedAiDeck(params: {
               for (const sc of res.data || []) {
                 if (nonLandFillBudget <= 0 || addedCore >= wantCore) break;
                 const payload = scryfallToDeckCard(sc, 1, priceSettings);
-                if (tryInsertCard({ ...payload, id: generateId('dc') }, 1, 'Sinergia')) {
+                if (tryInsertCard({ ...payload, id: generateId('dc') }, 1, 'Sinergia', { recordDiscard: false })) {
                   nonLandFillBudget--;
                   coreMissing--;
                   autoFilledNonLands++;
@@ -1967,7 +2013,7 @@ export async function generateVerifiedAiDeck(params: {
             let added = 0;
             for (const s of page.suggestions) {
               if (nonLandFillBudget <= 0 || added >= want) break;
-              if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label)) {
+              if (tryInsertCard({ ...s.deckCardPayload, id: generateId('dc') }, 1, rd.label, { recordDiscard: false })) {
                 nonLandFillBudget--;
                 autoFilledNonLands++;
                 added++;
@@ -2028,6 +2074,10 @@ export async function generateVerifiedAiDeck(params: {
     // Trim excess down to exact target (reduce basics first, then last added non-mustInclude cards)
     let toCut = -diff;
     const mustSet = new Set(params.mustInclude.map((c) => getCanonicalDeckCardKey(c.name)));
+    if (!rule.requiresCommander && params.commander?.name) {
+      const buildAroundKey = getCanonicalDeckCardKey(params.commander.name);
+      if (buildAroundKey) mustSet.add(buildAroundKey);
+    }
     const entries = Array.from(mainByNorm.entries());
 
     // Pass A: trim basics above 1
@@ -2273,7 +2323,7 @@ export async function refineDraftDeckWithAi(params: {
       continue;
     }
 
-    const issue = getCardLegalityIssues(addDeckCard, params.deck, { isCommanderSlot: false });
+    const issue = getCardLegalityIssues(addDeckCard, { ...params.deck, mainboard: nextMain }, { isCommanderSlot: false });
     const constructedColorViolation =
       !rule.requiresCommander && hasConstructedColorViolation(addDeckCard, allowedColorsSet);
     if (issue.colorViolation || constructedColorViolation || issue.banned || issue.notLegal) {
@@ -2288,7 +2338,8 @@ export async function refineDraftDeckWithAi(params: {
     const remKey = getCanonicalDeckCardKey(nextMain[remIdx].name, nextMain[remIdx].layout);
     const remIsGc = activeGcSet.has(remKey);
     const remIsFastManaGc = activeFastManaGcSet.has(remKey);
-    const willFullyRemoveRem = nextMain[remIdx].qty <= 1;
+    const requestedRemQty = Math.max(1, Math.min(nextMain[remIdx].qty, Math.round(Number(rep.qty) || 1)));
+    const willFullyRemoveRem = nextMain[remIdx].qty <= requestedRemQty;
     if (Number.isFinite(refineFastManaGcCap) && addIsFastManaGc && !activeFastManaGcSet.has(addGcKey)) {
       const projectedFast = activeFastManaGcSet.size + 1 - (willFullyRemoveRem && remIsFastManaGc ? 1 : 0);
       if (projectedFast > refineFastManaGcCap) {

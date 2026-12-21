@@ -32,13 +32,17 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
   deck,
   precomputedReport,
 }) => {
-  // In Commander multiplayer every player draws on Turn 1 (7 + T cards seen, matching edhpowerlevel.com)
-  const [onTheDraw, setOnTheDraw] = useState(() => deck.format === 'Commander');
+  // In multiplayer Commander-family formats every player draws on Turn 1 (7 + T cards seen, matching analytics.ts)
+  const defaultOnTheDraw =
+    deck.format === 'Commander' ||
+    deck.format === 'Pauper Commander' ||
+    deck.format === 'Oathbreaker';
+  const [onTheDraw, setOnTheDraw] = useState(() => defaultOnTheDraw);
   const [includeNonLandRamp, setIncludeNonLandRamp] = useState(true);
 
   useEffect(() => {
-    setOnTheDraw(deck.format === 'Commander');
-  }, [deck.id, deck.format]);
+    setOnTheDraw(defaultOnTheDraw);
+  }, [deck.id, defaultOnTheDraw]);
 
   // Auto-hydrate missing Scryfall EDHREC rank / USD price / produced_mana / reserved metadata
   const [metaMap, setMetaMap] = useState<Map<string, AnalyticsCardMetadata>>(() => new Map());
@@ -93,7 +97,6 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
     [deck, metaMap]
   );
 
-  const defaultOnTheDraw = deck.format === 'Commander';
   const report = useMemo(() => {
     if (
       precomputedReport &&

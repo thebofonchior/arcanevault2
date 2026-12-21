@@ -461,12 +461,14 @@ export const SearchPage: React.FC = () => {
     setError(null);
     setHasSearched(true);
     try {
-      const res = await searchScryfall(queryToRun, {
+      // Default to fast English index (includeMultilingual: false) to avoid 9s+ Scryfall latency & non-EN N/D price pollution.
+      // Automatically fall back to multilingual search ONLY when searching by name returns 0 English results (e.g. Italian card name).
+      let res = await searchScryfall(queryToRun, {
         page: nextPage,
         order: sDef.order,
         dir: sDef.dir,
         unique: 'cards',
-        includeMultilingual: !italianOnlyToRun,
+        includeMultilingual: false,
         signal: controller.signal,
       });
       if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
@@ -474,6 +476,27 @@ export const SearchPage: React.FC = () => {
       let pageData = res.data;
       let total = res.total_cards;
       let more = res.has_more;
+
+      if (
+        !append &&
+        !italianOnlyToRun &&
+        pageData.length === 0 &&
+        nameToRun.trim().length >= 2
+      ) {
+        const multiRes = await searchScryfall(queryToRun, {
+          page: nextPage,
+          order: sDef.order,
+          dir: sDef.dir,
+          unique: 'cards',
+          includeMultilingual: true,
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
+        res = multiRes;
+        pageData = multiRes.data;
+        total = multiRes.total_cards;
+        more = multiRes.has_more;
+      }
 
       // Smart fallback & exact-match ranking when searching by card name on page 1
       if (!append && nameToRun.trim().length >= 2) {

@@ -33,7 +33,13 @@ import { useFriendsStore } from '../store/useFriendsStore';
 import { logoutUser } from '../lib/firebase';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import { logUserActivity, markUserOffline } from '../lib/activityTracker';
-import { buildCardmarketSearchUrl, formatEur, getCardImageUrl, handleCardImgError, sanitizeExternalUrl } from '../lib/mtgUtils';
+import {
+  buildCardmarketSearchUrl,
+  formatEur,
+  getCardImageUrl,
+  handleCardImgError,
+  sanitizeDomainHttpsUrl,
+} from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { FriendsSyncTracker } from './FriendsSyncTracker';
@@ -215,7 +221,7 @@ export const Layout: React.FC = () => {
     drawerTimerRef.current = window.setTimeout(() => {
       drawerOpeningRef.current = false;
       drawerTimerRef.current = null;
-    }, 400);
+    }, 180);
   };
 
   useEffect(() => {
@@ -230,6 +236,10 @@ export const Layout: React.FC = () => {
     const dialog = drawerRef.current;
     const scroller = drawerScrollerRef.current;
     drawerOpeningRef.current = false;
+    if (drawerTimerRef.current !== null) {
+      window.clearTimeout(drawerTimerRef.current);
+      drawerTimerRef.current = null;
+    }
     if (!dialog || !dialog.open) {
       setMobileMenu(false);
       return;
@@ -295,6 +305,10 @@ export const Layout: React.FC = () => {
         if (!entry || !dialog.open) return;
         if (entry.intersectionRatio >= 0.35) {
           drawerOpeningRef.current = false;
+          if (drawerTimerRef.current !== null) {
+            window.clearTimeout(drawerTimerRef.current);
+            drawerTimerRef.current = null;
+          }
         }
         if (!drawerOpeningRef.current && entry.intersectionRatio < visibleThreshold) {
           dialog.close();
@@ -490,7 +504,19 @@ export const Layout: React.FC = () => {
                 }
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                {label}
+                {to === '/import-export' ? (
+                  <>
+                    <span className="xl:hidden">Import</span>
+                    <span className="hidden xl:inline">{label}</span>
+                  </>
+                ) : to === '/stats' ? (
+                  <>
+                    <span className="xl:hidden">Stats</span>
+                    <span className="hidden xl:inline">{label}</span>
+                  </>
+                ) : (
+                  label
+                )}
               </NavLink>
             ))}
           </nav>
@@ -688,7 +714,16 @@ export const Layout: React.FC = () => {
                           </div>
 
                           <a
-                            href={sanitizeExternalUrl(item.cardmarketUrl) || buildCardmarketSearchUrl(item.name, item.setName)}
+                            href={
+                              sanitizeDomainHttpsUrl(item.cardmarketUrl, ['cardmarket.com']) ||
+                              buildCardmarketSearchUrl(
+                                item.name,
+                                item.setName,
+                                item.layout,
+                                item.language,
+                                item.setCode
+                              )
+                            }
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label={`Apri ${item.name} su Cardmarket`}
@@ -1128,9 +1163,16 @@ export const Layout: React.FC = () => {
             )}
             <span className="relative inline-flex">
               <MoreHorizontal className="w-5 h-5" />
-              {priceAlerts.length > 0 && (
+              {pendingIncomingRequests > 0 ? (
+                <span
+                  className="absolute -top-1.5 -right-2 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold flex items-center justify-center shadow"
+                  aria-label={`${pendingIncomingRequests} richieste amicizia in attesa`}
+                >
+                  {pendingIncomingRequests}
+                </span>
+              ) : priceAlerts.length > 0 ? (
                 <span className="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" />
-              )}
+              ) : null}
             </span>
             <span>Altro</span>
           </button>

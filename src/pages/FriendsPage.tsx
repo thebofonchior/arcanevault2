@@ -95,7 +95,8 @@ export const FriendsPage: React.FC = () => {
   const user = useVaultStore((s) => s.user);
   const emailVerified = useVaultStore((s) => s.emailVerified);
   const isDemo = useVaultStore((s) => s.isDemo);
-  const meta = useVaultStore((s) => s.meta);
+  const metaAlbums = useVaultStore((s) => s.meta.albums);
+  const metaDisplayName = useVaultStore((s) => s.meta.displayName);
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
   const decks = useVaultStore((s) => s.decks);
@@ -148,6 +149,7 @@ export const FriendsPage: React.FC = () => {
   // Trade match filters
   const [tradeOnlyMutual, setTradeOnlyMutual] = useState(false);
   const [tradeSearch, setTradeSearch] = useState('');
+  const deferredTradeSearch = useDeferredValue(tradeSearch);
   const [loadingAllTrades, setLoadingAllTrades] = useState(false);
 
   // Profile editor draft
@@ -194,7 +196,7 @@ export const FriendsPage: React.FC = () => {
 
   const isVerified = !isDemo && Boolean(user) && emailVerified;
   const myUid = user?.uid || '';
-  const myName = meta.displayName || user?.displayName || 'Collezionista';
+  const myName = metaDisplayName || user?.displayName || 'Collezionista';
   const albumCardCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const c of collection) {
@@ -338,8 +340,8 @@ export const FriendsPage: React.FC = () => {
   }, [isVerified, myUid, activeTab, acceptedFriendships.length, loadAllAcceptedFriendBundles]);
 
   const myTradeAlbumId = useMemo(
-    () => resolveEffectiveTradeBinderAlbumId(meta.albums, myProfile?.tradeBinderAlbumId).albumId,
-    [meta.albums, myProfile?.tradeBinderAlbumId]
+    () => resolveEffectiveTradeBinderAlbumId(metaAlbums, myProfile?.tradeBinderAlbumId).albumId,
+    [metaAlbums, myProfile?.tradeBinderAlbumId]
   );
   const myTradeBinderCards = useMemo(
     () => collection.filter((c) => c.albumId === myTradeAlbumId && (c.qty || 0) > 0),
@@ -396,7 +398,7 @@ export const FriendsPage: React.FC = () => {
   );
 
   const filteredTradeMatches = useMemo(() => {
-    const q = tradeSearch.trim().toLowerCase();
+    const q = deferredTradeSearch.trim().toLowerCase();
     return allTradeMatches
       .map((m) => {
         if (!q || m.friendName.toLowerCase().includes(q)) return m;
@@ -421,7 +423,7 @@ export const FriendsPage: React.FC = () => {
       })
       .filter((m) => (!tradeOnlyMutual ? true : m.isMutualMatch))
       .filter((m) => m.friendHasForMe.length > 0 || m.iHaveForFriend.length > 0);
-  }, [allTradeMatches, tradeOnlyMutual, tradeSearch]);
+  }, [allTradeMatches, tradeOnlyMutual, deferredTradeSearch]);
 
   const totalTradeMatchCount = useMemo(
     () => allTradeMatches.reduce((sum, m) => sum + m.friendHasForMe.length + m.iHaveForFriend.length, 0),
@@ -669,7 +671,7 @@ export const FriendsPage: React.FC = () => {
         collection,
         wishlist,
         decks,
-        albums: meta.albums,
+        albums: metaAlbums,
       });
       const labels = {
         shareDecks: nextVal
@@ -701,7 +703,7 @@ export const FriendsPage: React.FC = () => {
         collection,
         wishlist,
         decks,
-        albums: meta.albums,
+        albums: metaAlbums,
       });
       addToast('Album Trade Binder aggiornato.', 'success');
     } catch {
@@ -723,7 +725,7 @@ export const FriendsPage: React.FC = () => {
         collection,
         wishlist,
         decks,
-        albums: meta.albums,
+        albums: metaAlbums,
       });
       profileDirtyRef.current = false;
       addToast('Profilo amici salvato!', 'success');
@@ -743,7 +745,7 @@ export const FriendsPage: React.FC = () => {
         collection,
         wishlist,
         decks,
-        albums: meta.albums,
+        albums: metaAlbums,
       });
       addToast('Snapshot condivisi sincronizzati con successo!', 'success');
     } catch {
@@ -1021,11 +1023,11 @@ export const FriendsPage: React.FC = () => {
         </form>
       </section>
 
-      {/* Main Accessible Tablist */}
+      {/* Main Accessible Tablist (wraps cleanly on narrow mobile viewports instead of clipping) */}
       <div
         role="tablist"
         aria-label="Sezioni Lista Amici"
-        className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-slate-800/90"
+        className="flex flex-wrap sm:flex-nowrap items-center gap-1 sm:gap-1.5 sm:overflow-x-auto pb-1 border-b border-slate-800/90"
       >
         {tabs.map((t, idx) => {
           const selected = activeTab === t.id;
@@ -1042,7 +1044,7 @@ export const FriendsPage: React.FC = () => {
               tabIndex={selected ? 0 : -1}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
               onClick={() => setActiveTab(t.id)}
-              className={`av-tab-btn flex-none px-3.5 py-2.5 rounded-t-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap transition cursor-pointer ${
+              className={`av-tab-btn flex-none px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-t-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap transition cursor-pointer ${
                 selected
                   ? 'text-indigo-200 bg-indigo-500/15'
                   : 'text-slate-400 hover:text-white hover:bg-white/5'
@@ -2203,7 +2205,7 @@ export const FriendsPage: React.FC = () => {
                     onChange={(e) => void handleTradeAlbumChange(e.target.value)}
                     className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
                   >
-                    {meta.albums.map((a) => (
+                    {metaAlbums.map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.icon ? `${a.icon} ` : ''}
                         {a.name} ({albumCardCounts.get(a.id) || 0})

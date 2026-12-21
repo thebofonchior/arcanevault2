@@ -45,6 +45,8 @@ export function clearAllClientSessionStorage(): void {
       const toRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
+        // Preserve local Demo Companion match state when signing out of a real account
+        if (k === 'arcane_vault_companion_v2_demo') continue;
         if (k && LOCAL_KEY_PREFIXES.some((prefix) => k.startsWith(prefix))) {
           toRemove.push(k);
         }

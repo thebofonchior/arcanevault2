@@ -119,7 +119,9 @@ export const AuthGate: React.FC = () => {
         useVaultStore.getState().setAuthUser(createdUser);
         if (trimmedName) {
           useVaultStore.setState((st) => ({
-            meta: !st.meta.nicknameConfirmed ? { ...st.meta, displayName: trimmedName } : st.meta,
+            meta: !st.meta.nicknameConfirmed
+              ? { ...st.meta, displayName: trimmedName, nicknameConfirmed: true }
+              : st.meta,
           }));
           void import('../lib/firestoreVault')
             .then(({ saveProfileMetaPatch }) =>

@@ -8,6 +8,7 @@ import {
   getBracketGameChangerLimits,
   getCardLegalityIssues,
   getDeckColorIdentity,
+  getKnownGameChangersSet,
   getMaxAllowedCopiesForCard,
   isPermanentFastManaGameChanger,
   type CommanderBracketReport,
@@ -592,10 +593,28 @@ function buildSynergyVaultShortlist(
       if (deck.format === 'Pauper Commander' && st === 'restricted') continue;
       if (st === 'restricted' && existingQty >= 1) continue;
     }
-    if (enforceCi || deckColors.size > 0) {
+    if (enforceCi) {
       const ci = getCardColorIdentityLoose(c);
       if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !deckColors.has(col))) {
         continue;
+      }
+    } else if (deckColors.size > 0) {
+      if (isLandCard(c.typeLine)) {
+        const ci = getCardColorIdentityLoose(c);
+        if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !deckColors.has(col))) {
+          continue;
+        }
+      } else {
+        const pips = parseColoredManaPips(c.manaCost, { ignorePhyrexian: true });
+        const castCols = new Set<string>(
+          (c.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
+        );
+        for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
+          if (pips[k] > 0) castCols.add(k);
+        }
+        if (Array.from(castCols).some((col) => !deckColors.has(col))) {
+          continue;
+        }
       }
     }
     const prev = unique.get(norm);
@@ -1393,7 +1412,8 @@ export async function verifySwapsWithScryfall(
     }
 
     let bracketWarning: string | undefined;
-    const isAddGc = Boolean(gcSet && (gcSet.has(addNorm) || gcSet.has(addFront)));
+    const effectiveGcSet = gcSet && gcSet.size > 0 ? gcSet : getKnownGameChangersSet();
+    const isAddGc = Boolean(effectiveGcSet.has(addNorm) || effectiveGcSet.has(addFront));
     const isAddFastManaGc = isPermanentFastManaGameChanger(finalAddName, addDeckCard?.layout);
     const cutGcCanon =
       cutCard && cutNorm ? gcCanonByKey.get(cutNorm) || gcCanonByKey.get(cutFront) : undefined;
@@ -1930,6 +1950,8 @@ export async function runAiDeckReview(
   options: AiDeckReviewOptions,
   priceSettings: PriceSettings = DEFAULT_PRICE_SETTINGS
 ): Promise<AiDeckReviewResult> {
+  const localKey = getLocalGeminiKey();
+  const status = await checkAiBackendStatus();
   const cacheKey = buildReviewCacheKey(deck, collection, options, priceSettings);
   if (!options.forceRefresh) {
     const cachedRaw = safeStorageGet(cacheKey);
@@ -1954,9 +1976,6 @@ export async function runAiDeckReview(
     options
   );
 
-  const localKey = getLocalGeminiKey();
-  const status = await checkAiBackendStatus();
-
   let rawReview: RawAiReview | null = null;
   let modelUsed = 'gemini-4-hydrogen';
   let source: 'worker' | 'local-key' = 'worker';
@@ -1975,18 +1994,20 @@ export async function runAiDeckReview(
       const timeoutMs = (options.analysisMode || 'fast') === 'deep' ? 160000 : 80000;
       const startedAt = Date.now();
       let refreshedAuthOnce = false;
+      let refreshedAppCheckOnce = false;
 
       const executeReviewAttempt = async (
         useStream: boolean,
         token: string | null,
-        remainingMs: number
+        remainingMs: number,
+        forceAppCheckRefresh = false
       ): Promise<{ ok: true; review: RawAiReview; model: string; meta?: AiReviewMeta } | { ok: false; retryableStreamDrop: boolean; error?: Error }> => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
-        const appCheckToken = await getAppCheckTokenBestEffort();
+        const appCheckToken = await getAppCheckTokenBestEffort(forceAppCheckRefresh);
         if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
 
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(
@@ -2088,6 +2109,11 @@ export async function runAiDeckReview(
                 'EMAIL_NOT_VERIFIED: Verifica il tuo indirizzo email (dalle Impostazioni Account) per usare il Deck Coach AI.'
               );
             }
+            if (res.status === 401 && errJson?.error === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+              refreshedAppCheckOnce = true;
+              cleanup();
+              return await executeReviewAttempt(useStream, token, timeoutMs - (Date.now() - startedAt), true);
+            }
             const isFirebaseAuthError = res.status === 401 && (!errJson?.error || errJson.error === 'UNAUTHORIZED');
             if (isFirebaseAuthError && needsAuth && !refreshedAuthOnce) {
               refreshedAuthOnce = true;
@@ -2105,9 +2131,10 @@ export async function runAiDeckReview(
                 'Accedi con un account registrato e verificato per utilizzare il Deck Coach AI.'
               );
             } else if (res.status >= 500 && res.status <= 504) {
+              // Do not blindly auto-retry after server-returned 5xx (Worker already ran full fallback chain + may double-bill quota)
               return {
                 ok: false,
-                retryableStreamDrop: true,
+                retryableStreamDrop: false,
                 error: new Error(errJson?.message || `Servizio AI temporaneamente non disponibile (${res.status}).`),
               };
             } else if (!localKey) {
@@ -2274,13 +2301,14 @@ export async function rerollSingleAiSwap(params: {
     if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
       let refreshedOnce = false;
-      const runRerollFetch = async (token: string | null): Promise<void> => {
+      let refreshedAppCheckOnce = false;
+      const runRerollFetch = async (token: string | null, forceAppCheck = false): Promise<void> => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
-        const appCheckToken = await getAppCheckTokenBestEffort();
+        const appCheckToken = await getAppCheckTokenBestEffort(forceAppCheck);
         if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(80000, params.options.signal);
         try {
@@ -2341,7 +2369,13 @@ export async function rerollSingleAiSwap(params: {
                 throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
               }
             } else if (res.status === 401) {
-              if (needsAuth && !refreshedOnce) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              if (errJson?.error === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+                refreshedAppCheckOnce = true;
+                cleanup();
+                return await runRerollFetch(token, true);
+              }
+              if (needsAuth && !refreshedOnce && (!errJson?.error || errJson.error === 'UNAUTHORIZED')) {
                 refreshedOnce = true;
                 const fresh = await getCurrentAuthToken(true);
                 if (fresh) {
@@ -2351,7 +2385,11 @@ export async function rerollSingleAiSwap(params: {
                 }
               }
               if (!localKey) {
-                throw new Error('Accedi con un account registrato e verificato per rigenerare uno swap AI.');
+                throw new Error(
+                  errJson?.error === 'APP_CHECK_FAILED'
+                    ? errJson?.message || 'Verifica sicurezza App Check fallita. Ricarica la pagina e riprova.'
+                    : 'Accedi con un account registrato e verificato per rigenerare uno swap AI.'
+                );
               }
             } else if (!localKey) {
               const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
@@ -2497,7 +2535,7 @@ export async function askAiDeckFollowup(params: {
               const ci = getCardColorIdentityLoose(dc);
               if (ci.some((col) => !allowedColors.has(col))) return null;
             } else {
-              const pips = parseColoredManaPips(dc.manaCost);
+              const pips = parseColoredManaPips(dc.manaCost, { ignorePhyrexian: true });
               const castCols = new Set<string>(
                 (dc.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
               );
@@ -2530,15 +2568,17 @@ export async function askAiDeckFollowup(params: {
     if (!needsAuth || idToken) {
       const base = resolveAiBaseUrl();
       let refreshedOnce = false;
+      let refreshedAppCheckOnce = false;
       const runFollowupFetch = async (
-        token: string | null
+        token: string | null,
+        forceAppCheck = false
       ): Promise<{ answer: string; suggestedCards: Array<{ name: string; note: string }>; modelUsed: string } | null> => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         };
         if (token) headers.Authorization = `Bearer ${token}`;
-        const appCheckToken = await getAppCheckTokenBestEffort();
+        const appCheckToken = await getAppCheckTokenBestEffort(forceAppCheck);
         if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
         const { signal, cleanup, isTimedOut } = createCombinedTimeoutSignal(55000, params.options.signal);
         try {
@@ -2604,7 +2644,13 @@ export async function askAiDeckFollowup(params: {
                 throw new Error(errJson?.message || 'Accesso negato al servizio AI.');
               }
             } else if (res.status === 401) {
-              if (needsAuth && !refreshedOnce) {
+              const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+              if (errJson?.error === 'APP_CHECK_FAILED' && !refreshedAppCheckOnce) {
+                refreshedAppCheckOnce = true;
+                cleanup();
+                return await runFollowupFetch(token, true);
+              }
+              if (needsAuth && !refreshedOnce && (!errJson?.error || errJson.error === 'UNAUTHORIZED')) {
                 refreshedOnce = true;
                 const fresh = await getCurrentAuthToken(true);
                 if (fresh) {
@@ -2614,7 +2660,11 @@ export async function askAiDeckFollowup(params: {
                 }
               }
               if (!localKey) {
-                throw new Error('Accedi con un account registrato e verificato per chiedere al Deck Coach AI.');
+                throw new Error(
+                  errJson?.error === 'APP_CHECK_FAILED'
+                    ? errJson?.message || 'Verifica sicurezza App Check fallita. Ricarica la pagina e riprova.'
+                    : 'Accedi con un account registrato e verificato per chiedere al Deck Coach AI.'
+                );
               }
             } else if (!localKey) {
               const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
