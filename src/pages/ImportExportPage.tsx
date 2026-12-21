@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import {
   MAX_JSON_BACKUP_BYTES,
   MAX_JSON_BACKUP_MB,
@@ -638,9 +639,9 @@ export const ImportExportPage: React.FC = () => {
                   onChange={(e) => setTargetAlbum(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white disabled:opacity-50"
                 >
-                  {meta.albums.map((a) => (
+                  {flattenFolderTreeOptions(meta.albums).map(({ item: a, pathLabel }) => (
                     <option key={a.id} value={a.id}>
-                      {a.icon || '📚'} {a.name}
+                      {a.icon || '📚'} {pathLabel}
                     </option>
                   ))}
                 </select>

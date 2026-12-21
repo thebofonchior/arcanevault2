@@ -19,6 +19,7 @@ import {
 import type { CardCondition, CardRecord, DeckCard, WishlistRecord } from '../types/mtg';
 import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import {
   CONDITION_OPTIONS,
   LANGUAGE_OPTIONS,
@@ -1100,9 +1101,9 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       onChange={(e) => setContainerId(e.target.value)}
                       className="w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                     >
-                      {albums.map((a) => (
+                      {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
                         <option key={a.id} value={a.id}>
-                          {a.icon || '📚'} {a.name}
+                          {a.icon || '📚'} {pathLabel}
                         </option>
                       ))}
                     </select>

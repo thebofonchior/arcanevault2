@@ -26,6 +26,7 @@ import {
   sanitizeScryfallImageUrl,
 } from './mtgUtils';
 import { DEFAULT_PRICE_SETTINGS, sanitizePricesSnapshot } from './priceUtils';
+import { sanitizeParentLinks } from './folderTree';
 import type {
   Album,
   CardRecord,
@@ -502,6 +503,7 @@ export function sanitizeDeckForFirestore(deck: DeckRecord): DeckRecord {
     name: safeName,
     format: (String(deck.format || 'Commander').slice(0, 40) as DeckFormat),
     folderId: clampOptionalString(deck.folderId, 128),
+    linkedAlbumId: clampOptionalString(deck.linkedAlbumId, 128),
     description: typeof deck.description === 'string' ? deck.description.slice(0, 4000) : '',
     coverImage: clampScryfallUrl(deck.coverImage, 600),
     colorIdentity: clampStringList(deck.colorIdentity, 10, 10),
@@ -531,20 +533,23 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
   if (patch.nicknameConfirmed !== undefined) out.nicknameConfirmed = Boolean(patch.nicknameConfirmed);
   if (patch.email !== undefined) out.email = String(patch.email).trim().slice(0, 200);
   if (Array.isArray(patch.albums)) {
-    out.albums = patch.albums
+    const cleanAlbums = patch.albums
       .filter((a) => Boolean(a && typeof a === 'object'))
       .slice(0, 100)
       .map((a) => {
         const createdAt = clampOptionalFiniteNonNeg(a.createdAt, MAX_EPOCH_MS);
+        const parentId = clampOptionalString(a.parentId, 128);
         return {
           id: sanitizeFirestoreDocId(a.id, 'album'),
           name: (String(a.name || 'Album').trim().slice(0, 80)) || 'Album',
           description: clampOptionalString(a.description, 300),
           icon: clampOptionalString(a.icon, 12),
           color: typeof a.color === 'string' && a.color.trim() ? resolveColorHex(a.color) : undefined,
+          ...(parentId ? { parentId } : {}),
           ...(createdAt !== undefined ? { createdAt } : {}),
         };
       });
+    out.albums = sanitizeParentLinks(cleanAlbums);
   }
   if (Array.isArray(patch.wishlists)) {
     out.wishlists = patch.wishlists
@@ -563,16 +568,21 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
       });
   }
   if (Array.isArray(patch.deckFolders)) {
-    out.deckFolders = patch.deckFolders
+    const cleanFolders = patch.deckFolders
       .filter((f) => Boolean(f && typeof f === 'object'))
       .slice(0, 100)
-      .map((f) => ({
-        id: sanitizeFirestoreDocId(f.id, 'folder'),
-        name: (String(f.name || 'Cartella').trim().slice(0, 80)) || 'Cartella',
-        description: clampOptionalString(f.description, 300),
-        icon: clampOptionalString(f.icon, 12),
-        color: typeof f.color === 'string' && f.color.trim() ? resolveColorHex(f.color) : '#6366f1',
-      }));
+      .map((f) => {
+        const parentId = clampOptionalString(f.parentId, 128);
+        return {
+          id: sanitizeFirestoreDocId(f.id, 'folder'),
+          name: (String(f.name || 'Cartella').trim().slice(0, 80)) || 'Cartella',
+          description: clampOptionalString(f.description, 300),
+          icon: clampOptionalString(f.icon, 12),
+          color: typeof f.color === 'string' && f.color.trim() ? resolveColorHex(f.color) : '#6366f1',
+          ...(parentId ? { parentId } : {}),
+        };
+      });
+    out.deckFolders = sanitizeParentLinks(cleanFolders);
   }
   if (Array.isArray(patch.valueHistory)) {
     out.valueHistory = patch.valueHistory
@@ -2183,23 +2193,26 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   };
 
   const seenAlbumIds = new Set<string>();
-  const albums: Album[] =
+  const rawParsedAlbums: Album[] =
     Array.isArray(rawMeta.albums) && rawMeta.albums.length
       ? rawMeta.albums
           .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
           .slice(0, 100)
           .map((a: Record<string, unknown>) => {
             const createdAt = clampOptionalFiniteNonNeg(a.createdAt, MAX_EPOCH_MS);
+            const parentId = typeof a.parentId === 'string' && a.parentId.trim() ? a.parentId.trim().slice(0, 128) : undefined;
             return {
               id: dedupId(seenAlbumIds, a.id, 'album'),
               name: String(a.name || 'Album').slice(0, 80),
               description: a.description ? String(a.description).slice(0, 300) : undefined,
               icon: a.icon ? String(a.icon).slice(0, 12) : '📚',
               color: resolveColorHex(a.color ? String(a.color) : undefined),
+              ...(parentId ? { parentId } : {}),
               ...(createdAt !== undefined ? { createdAt } : {}),
             };
           })
       : fallbackMeta.albums;
+  const albums: Album[] = sanitizeParentLinks(rawParsedAlbums);
 
   const seenWishMetaIds = new Set<string>();
   const wishlists: WishlistMeta[] =
@@ -2221,17 +2234,22 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       : fallbackMeta.wishlists;
 
   const seenFolderIds = new Set<string>();
-  const deckFolders: DeckFolder[] = Array.isArray(rawMeta.deckFolders)
+  const rawParsedFolders: DeckFolder[] = Array.isArray(rawMeta.deckFolders)
     ? rawMeta.deckFolders
         .filter((f: unknown): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
         .slice(0, 100)
-        .map((f: Record<string, unknown>) => ({
-          id: dedupId(seenFolderIds, f.id, 'folder'),
-          name: String(f.name || 'Cartella').slice(0, 80),
-          description: f.description ? String(f.description).slice(0, 300) : undefined,
-          color: resolveColorHex(f.color ? String(f.color) : '#a855f7'),
-        }))
+        .map((f: Record<string, unknown>) => {
+          const parentId = typeof f.parentId === 'string' && f.parentId.trim() ? f.parentId.trim().slice(0, 128) : undefined;
+          return {
+            id: dedupId(seenFolderIds, f.id, 'folder'),
+            name: String(f.name || 'Cartella').slice(0, 80),
+            description: f.description ? String(f.description).slice(0, 300) : undefined,
+            color: resolveColorHex(f.color ? String(f.color) : '#a855f7'),
+            ...(parentId ? { parentId } : {}),
+          };
+        })
     : fallbackMeta.deckFolders;
+  const deckFolders: DeckFolder[] = sanitizeParentLinks(rawParsedFolders);
 
   const validAlbumIds = new Set(albums.map((a) => a.id));
   const validWishIds = new Set(wishlists.map((w) => w.id));
@@ -2429,11 +2447,13 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       : [];
 
     const rawFolderId = typeof d.folderId === 'string' ? d.folderId : '';
+    const rawLinkedAlbumId = typeof d.linkedAlbumId === 'string' ? d.linkedAlbumId : '';
     const sanitizedDeck = sanitizeDeckForFirestore({
       id: dedupId(seenDeckIds, d.id, 'deck'),
       name: (typeof d.name === 'string' ? d.name.trim() : '') || 'Mazzo Importato',
       format: normalizeV1Format(d.format),
       folderId: validFolderIds.has(rawFolderId) ? rawFolderId : undefined,
+      linkedAlbumId: validAlbumIds.has(rawLinkedAlbumId) ? rawLinkedAlbumId : undefined,
       description: typeof (d.description || d.notes) === 'string' ? String(d.description || d.notes).slice(0, 4000) : '',
       coverImage: clampScryfallUrl(d.coverImage, 600) || commander?.image || mainboard[0]?.image || undefined,
       colorIdentity: Array.isArray(d.colorIdentity) ? d.colorIdentity.filter((c: unknown) => typeof c === 'string') : undefined,

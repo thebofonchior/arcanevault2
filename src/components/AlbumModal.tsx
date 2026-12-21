@@ -3,6 +3,7 @@ import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
 import type { Album, CardRecord } from '../types/mtg';
 import { useVaultStore } from '../store/useVaultStore';
 import { ACCENT_COLORS, generateId, resolveColorHex } from '../lib/mtgUtils';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import { parseImportContentAuto } from '../lib/parsers';
 import { findResolvedCard, resolveScryfallEntriesBatch, scryfallToCardBase } from '../lib/scryfall';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -13,11 +14,19 @@ const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
 interface AlbumModalProps {
   open: boolean;
   editAlbum?: Album | null;
+  defaultParentId?: string;
   onClose: () => void;
   onSaved?: (albumId: string) => void;
 }
 
-export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, onClose, onSaved }) => {
+export const AlbumModal: React.FC<AlbumModalProps> = ({
+  open,
+  editAlbum = null,
+  defaultParentId = '',
+  onClose,
+  onSaved,
+}) => {
+  const albums = useVaultStore((s) => s.meta.albums);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const addAlbum = useVaultStore((s) => s.addAlbum);
   const updateAlbum = useVaultStore((s) => s.updateAlbum);
@@ -27,6 +36,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [color, setColor] = useState('#6366f1');
+  const [parentId, setParentId] = useState('');
   const [importMode, setImportMode] = useState<'none' | 'text'>('none');
   const [importText, setImportText] = useState('');
   const [importFileName, setImportFileName] = useState('');
@@ -39,6 +49,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
   const titleId = useId();
   const nameId = useId();
   const descId = useId();
+  const parentIdInput = useId();
   const importFileId = useId();
   const importTextId = useId();
 
@@ -78,11 +89,17 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
     setName(editAlbum?.name || '');
     setDescription(editAlbum?.description || '');
     setColor(resolveColorHex(editAlbum?.color || '#6366f1'));
+    setParentId(editAlbum ? editAlbum.parentId || '' : defaultParentId || '');
     setImportMode('none');
     setImportText('');
     setImportFileName('');
     setProgress('');
-  }, [open, editAlbum?.id]);
+  }, [open, editAlbum?.id, defaultParentId]);
+
+  const parentOptions = useMemo(
+    () => flattenFolderTreeOptions(albums, editAlbum?.id || null),
+    [albums, editAlbum?.id]
+  );
 
   const usdToEurRate = priceSettings?.usdToEurRate;
   const deferredImportText = useDeferredValue(importText);
@@ -111,6 +128,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           name: name.trim(),
           description: description.trim(),
           color,
+          parentId: parentId || undefined,
         });
         targetId = editAlbum.id;
       } else if (existingCreated) {
@@ -119,6 +137,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           name: name.trim(),
           description: description.trim(),
           color,
+          parentId: parentId || undefined,
         });
         targetId = existingCreated.id;
       } else {
@@ -126,7 +145,8 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
           name: name.trim(),
           description: description.trim(),
           color,
-          icon: '📚',
+          icon: parentId ? '📂' : '📚',
+          parentId: parentId || undefined,
         });
         targetId = created.id;
         createdAlbumIdRef.current = created.id;
@@ -256,6 +276,31 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({ open, editAlbum = null, 
               className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50"
             />
           </div>
+
+          {parentOptions.length > 0 && (
+            <div>
+              <label htmlFor={parentIdInput} className="block text-slate-400 mb-1">
+                Cartella / Album Padre (opzionale)
+              </label>
+              <select
+                id={parentIdInput}
+                disabled={saving}
+                value={parentId}
+                onChange={(e) => setParentId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50"
+              >
+                <option value="">Nessuno (livello principale)</option>
+                {parentOptions.map(({ item, pathLabel }) => (
+                  <option key={item.id} value={item.id}>
+                    {item.icon || '📚'} {pathLabel}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Scegli un album padre per creare una sottocartella (es. Mazzi Montati / Atraxa o Raccoglitori / Foil).
+              </p>
+            </div>
+          )}
 
           <div role="group" aria-label="Colore Copertina">
             <span className="block text-slate-400 mb-1.5">Colore Copertina</span>

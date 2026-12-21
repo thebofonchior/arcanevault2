@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import type { DeckCard, DeckFormat, DeckRecord } from '../types/mtg';
 import {
   FORMAT_RULES,
@@ -1654,9 +1655,9 @@ export const AiDeckBuilderPage: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
                 >
                   <option value="">Nessuna cartella</option>
-                  {folders.map((f) => (
+                  {flattenFolderTreeOptions(folders).map(({ item: f, pathLabel }) => (
                     <option key={f.id} value={f.id}>
-                      📁 {f.name}
+                      📁 {pathLabel}
                     </option>
                   ))}
                 </select>

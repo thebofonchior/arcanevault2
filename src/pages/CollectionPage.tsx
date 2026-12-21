@@ -24,6 +24,8 @@ import {
   SlidersHorizontal,
   Heart,
   Lock,
+  FolderPlus,
+  PackageOpen,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
@@ -61,8 +63,16 @@ import { CardAddModal } from '../components/CardAddModal';
 import { SetTrackerModal } from '../components/SetTrackerModal';
 import { DuplicatesModal } from '../components/DuplicatesModal';
 import { AlbumModal } from '../components/AlbumModal';
+import { DeckDisassembleModal } from '../components/DeckDisassembleModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { ManaCost, ManaPip } from '../components/ManaSymbol';
+import {
+  flattenFolderTreeOptions,
+  getDirectChildren,
+  getFolderBreadcrumbs,
+  getFolderPathLabel,
+  getSubtreeIds,
+} from '../lib/folderTree';
 
 type ViewMode = 'grid' | 'table' | 'binder';
 const RARITY_RANK: Record<string, number> = { mythic: 4, rare: 3, uncommon: 2, common: 1 };
@@ -148,6 +158,9 @@ export const CollectionPage: React.FC = () => {
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [albumModalOpen, setAlbumModalOpen] = useState(false);
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
+  const [newAlbumDefaultParentId, setNewAlbumDefaultParentId] = useState<string>('');
+  const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
+  const [disassembleOpen, setDisassembleOpen] = useState<boolean>(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
@@ -257,7 +270,70 @@ export const CollectionPage: React.FC = () => {
     return map;
   }, [collection]);
 
-  const albumNameById = useMemo(() => new Map(albums.map((a) => [a.id, a.name])), [albums]);
+  const albumTreeOptions = useMemo(() => flattenFolderTreeOptions(albums), [albums]);
+
+  const rootAlbums = useMemo(() => getDirectChildren(albums, null), [albums]);
+
+  const activeAlbumChildren = useMemo(
+    () => (activeAlbum !== 'ALL' ? getDirectChildren(albums, activeAlbum) : []),
+    [albums, activeAlbum]
+  );
+
+  const activeAlbumBreadcrumbs = useMemo(
+    () => (activeAlbum !== 'ALL' ? getFolderBreadcrumbs(albums, activeAlbum) : []),
+    [albums, activeAlbum]
+  );
+
+  const activeAlbumSubtreeIds = useMemo(
+    () => (activeAlbum !== 'ALL' ? getSubtreeIds(albums, activeAlbum) : null),
+    [albums, activeAlbum]
+  );
+
+  const deckByLinkedAlbumId = useMemo(() => {
+    const m = new Map<string, (typeof decks)[number]>();
+    for (const d of decks) {
+      if (d.linkedAlbumId && !m.has(d.linkedAlbumId)) m.set(d.linkedAlbumId, d);
+    }
+    return m;
+  }, [decks]);
+
+  const albumTreeStatsById = useMemo(() => {
+    const map = new Map<
+      string,
+      { unique: number; copies: number; val: number; previews: CardRecord[]; subCount: number }
+    >();
+    for (const a of albums) {
+      const subtree = getSubtreeIds(albums, a.id);
+      let unique = 0;
+      let copies = 0;
+      let val = 0;
+      const previews: CardRecord[] = [];
+      for (const id of subtree) {
+        const b = albumStatsById.get(id);
+        if (!b) continue;
+        unique += b.unique;
+        copies += b.copies;
+        val += b.val;
+        for (const p of b.previews) {
+          previews.push(p);
+        }
+      }
+      previews.sort((x, y) => (y.priceEur || 0) - (x.priceEur || 0));
+      map.set(a.id, {
+        unique,
+        copies,
+        val,
+        previews: previews.slice(0, 3),
+        subCount: Math.max(0, subtree.size - 1),
+      });
+    }
+    return map;
+  }, [albums, albumStatsById]);
+
+  const albumNameById = useMemo(
+    () => new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name])),
+    [albums]
+  );
 
   // Detailed map of card -> decks (with zones, qty, and printings so exact-version vs other-version is clear)
   const deckUsageByCardName = useMemo(() => {
@@ -458,7 +534,13 @@ export const CollectionPage: React.FC = () => {
     const hasMultiTokens = qTokens.length > 1;
     return collection
       .filter((c) => {
-        if (activeAlbum !== 'ALL' && c.albumId !== activeAlbum) return false;
+        if (activeAlbum !== 'ALL') {
+          if (includeSubfolders && activeAlbumSubtreeIds) {
+            if (!activeAlbumSubtreeIds.has(c.albumId)) return false;
+          } else if (c.albumId !== activeAlbum) {
+            return false;
+          }
+        }
         if (normQ) {
           // Fast path: check name/printedName/setCode/setName/typeLine before scanning oracleText/notes/tags
           const primaryNorm = normalizeSearchText(
@@ -533,6 +615,8 @@ export const CollectionPage: React.FC = () => {
   }, [
     collection,
     activeAlbum,
+    includeSubfolders,
+    activeAlbumSubtreeIds,
     deferredSearch,
     colorFilter,
     setFilter,
@@ -885,11 +969,12 @@ export const CollectionPage: React.FC = () => {
               type="button"
               onClick={() => {
                 setEditingAlbum(null);
+                setNewAlbumDefaultParentId(activeAlbum !== 'ALL' ? activeAlbum : '');
                 setAlbumModalOpen(true);
               }}
               className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
             >
-              + Nuovo Album
+              {activeAlbum !== 'ALL' ? '+ Sottocartella' : '+ Nuovo Album'}
             </button>
             <button
               type="button"
@@ -905,15 +990,17 @@ export const CollectionPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Visual Albums Shelf (when viewing ALL) OR Active Album Banner */}
+        {/* Visual Albums Shelf (when viewing ALL) OR Active Album Banner + Subfolders */}
         {activeAlbum === 'ALL' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {albums.map((a) => {
-              const bucket = albumStatsById.get(a.id);
+            {rootAlbums.map((a) => {
+              const bucket = albumTreeStatsById.get(a.id);
               const uniqueCount = bucket?.unique || 0;
               const copies = bucket?.copies || 0;
               const val = bucket?.val || 0;
               const previews = bucket?.previews || [];
+              const subCount = bucket?.subCount || 0;
+              const linkedDeck = deckByLinkedAlbumId.get(a.id);
               const hex = resolveColorHex(a.color);
               return (
                 <button
@@ -929,16 +1016,30 @@ export const CollectionPage: React.FC = () => {
                   <div className="h-1.5 w-full" style={{ backgroundColor: hex }} />
                   <div className="p-3.5 flex items-center justify-between gap-3">
                     <div className="min-w-0 space-y-1">
-                      <div className="font-display text-sm font-bold text-white group-hover:text-indigo-200 truncate">
-                        {a.icon || '📚'} {a.name}
+                      <div className="font-display text-sm font-bold text-white group-hover:text-indigo-200 truncate flex items-center gap-1.5">
+                        <span className="truncate">{a.icon || '📚'} {a.name}</span>
                       </div>
                       {a.description && (
                         <div className="text-[11px] text-slate-400 truncate">{a.description}</div>
                       )}
-                      <div className="text-xs text-slate-300 flex items-center gap-2 pt-0.5">
+                      <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2 pt-0.5">
                         <span>{copies} carte ({uniqueCount} uniche)</span>
                         <span className="text-emerald-300 font-bold">{formatEur(val)}</span>
                       </div>
+                      {(subCount > 0 || linkedDeck) && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                          {subCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 font-semibold">
+                              📂 {subCount} sottocartell{subCount === 1 ? 'a' : 'e'}
+                            </span>
+                          )}
+                          {linkedDeck && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200 font-semibold truncate max-w-[160px]">
+                              🃏 Mazzo: {linkedDeck.name}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <div className="flex -space-x-4 shrink-0 pr-1">
                       {previews.map((p) => (
@@ -962,81 +1063,120 @@ export const CollectionPage: React.FC = () => {
             })}
           </div>
         ) : activeAlbumObj ? (
-          <div
-            className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3"
-            style={{ borderLeftWidth: 4, borderLeftColor: resolveColorHex(activeAlbumObj.color) }}
-          >
-            <div className="space-y-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveAlbum('ALL');
-                  updateAlbumParam(null);
-                  setBinderPage(0);
-                }}
-                className="text-xs text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer mobile-tablet:py-1.5"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" /> Tutti gli Album
-              </button>
-              <div className="font-display text-lg font-bold text-white">
-                {activeAlbumObj.icon || '📚'} {activeAlbumObj.name}
+          <div className="space-y-3">
+            <div
+              className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3"
+              style={{ borderLeftWidth: 4, borderLeftColor: resolveColorHex(activeAlbumObj.color) }}
+            >
+              <div className="space-y-1 min-w-0">
+                <nav aria-label="Percorso album" className="flex flex-wrap items-center gap-1 text-xs text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveAlbum('ALL');
+                      updateAlbumParam(null);
+                      setBinderPage(0);
+                    }}
+                    className="text-indigo-300 hover:underline inline-flex items-center gap-1 cursor-pointer mobile-tablet:py-1"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" /> Tutti gli Album
+                  </button>
+                  {activeAlbumBreadcrumbs.slice(0, -1).map((crumb) => (
+                    <React.Fragment key={crumb.id}>
+                      <span className="text-slate-600">/</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveAlbum(crumb.id);
+                          updateAlbumParam(crumb.id);
+                          setBinderPage(0);
+                        }}
+                        className="text-indigo-300 hover:underline cursor-pointer truncate max-w-[160px]"
+                      >
+                        {crumb.name}
+                      </button>
+                    </React.Fragment>
+                  ))}
+                </nav>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="font-display text-lg font-bold text-white">
+                    {activeAlbumObj.icon || '📚'} {activeAlbumObj.name}
+                  </div>
+                  {deckByLinkedAlbumId.get(activeAlbumObj.id) && (
+                    <Link
+                      to={`/decks/${encodeURIComponent(deckByLinkedAlbumId.get(activeAlbumObj.id)!.id)}`}
+                      className="px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[11px] font-semibold"
+                    >
+                      🃏 Mazzo collegato: {deckByLinkedAlbumId.get(activeAlbumObj.id)!.name} →
+                    </Link>
+                  )}
+                </div>
+                {activeAlbumObj.description && (
+                  <div className="text-xs text-slate-400">{activeAlbumObj.description}</div>
+                )}
               </div>
-              {activeAlbumObj.description && (
-                <div className="text-xs text-slate-400">{activeAlbumObj.description}</div>
-              )}
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingAlbum(activeAlbumObj);
-                  setAlbumModalOpen(true);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
-              >
-                <Edit3 className="w-3.5 h-3.5" /> Modifica
-              </button>
-              <button
-                type="button"
-                disabled={bulkBusy}
-                onClick={() =>
-                  setConfirmState({
-                    title: 'Svuota Carte Album',
-                    message: `Vuoi eliminare tutte le carte presenti in "${activeAlbumObj.name}"? L'album rimarrà vuoto.`,
-                    onConfirm: async () => {
-                      setConfirmState(null);
-                      setBulkBusy(true);
-                      try {
-                        await clearAlbumCards(activeAlbumObj.id);
-                        addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
-                      } catch {
-                        // Error toast already emitted by store
-                      } finally {
-                        setBulkBusy(false);
-                      }
-                    },
-                  })
-                }
-                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Svuota Carte
-              </button>
-              {albums.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {activeAlbumChildren.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={includeSubfolders}
+                    onClick={() => setIncludeSubfolders((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer ${
+                      includeSubfolders
+                        ? 'bg-indigo-600/25 border-indigo-400/60 text-indigo-100'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {includeSubfolders ? '📂 Include sottocartelle ✓' : '📂 Solo questo album'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAlbum(null);
+                    setNewAlbumDefaultParentId(activeAlbumObj.id);
+                    setAlbumModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-xs text-indigo-100 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" /> + Sottocartella
+                </button>
+                {(deckByLinkedAlbumId.has(activeAlbumObj.id) || (albumStatsById.get(activeAlbumObj.id)?.copies || 0) > 0) &&
+                  deckByLinkedAlbumId.has(activeAlbumObj.id) && (
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => setDisassembleOpen(true)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <PackageOpen className="w-3.5 h-3.5" /> Smonta Mazzo
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAlbum(activeAlbumObj);
+                    setNewAlbumDefaultParentId('');
+                    setAlbumModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" /> Modifica
+                </button>
                 <button
                   type="button"
                   disabled={bulkBusy}
                   onClick={() =>
                     setConfirmState({
-                      title: 'Elimina Album',
-                      message: `Eliminare l'album "${activeAlbumObj.name}"? Le sue carte verranno spostate automaticamente in un altro album.`,
+                      title: 'Svuota Carte Album',
+                      message: `Vuoi eliminare tutte le carte presenti direttamente in "${activeAlbumObj.name}"? L'album rimarrà vuoto.`,
                       onConfirm: async () => {
                         setConfirmState(null);
                         setBulkBusy(true);
                         try {
-                          await deleteAlbum(activeAlbumObj.id);
-                          setActiveAlbum('ALL');
-                          updateAlbumParam(null);
+                          await clearAlbumCards(activeAlbumObj.id);
+                          addToast(`Carte di "${activeAlbumObj.name}" svuotate.`, 'info');
                         } catch {
                           // Error toast already emitted by store
                         } finally {
@@ -1045,12 +1185,112 @@ export const CollectionPage: React.FC = () => {
                       },
                     })
                   }
-                  className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs disabled:opacity-40 cursor-pointer"
+                  className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
-                  ✕ Elimina
+                  <Trash2 className="w-3.5 h-3.5" /> Svuota Carte
                 </button>
-              )}
+                {albums.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() =>
+                      setConfirmState({
+                        title: 'Elimina Album',
+                        message: `Eliminare l'album "${activeAlbumObj.name}"? Le sue carte verranno spostate automaticamente nell'album padre o principale, e le eventuali sottocartelle verranno mantenute.`,
+                        onConfirm: async () => {
+                          const parentAfterDelete = activeAlbumObj.parentId || null;
+                          setConfirmState(null);
+                          setBulkBusy(true);
+                          try {
+                            await deleteAlbum(activeAlbumObj.id);
+                            setActiveAlbum(parentAfterDelete || 'ALL');
+                            updateAlbumParam(parentAfterDelete);
+                          } catch {
+                            // Error toast already emitted by store
+                          } finally {
+                            setBulkBusy(false);
+                          }
+                        },
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs disabled:opacity-40 cursor-pointer"
+                  >
+                    ✕ Elimina
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* Direct Subfolders Shelf inside Active Album */}
+            {activeAlbumChildren.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {activeAlbumChildren.map((sub) => {
+                  const bucket = albumTreeStatsById.get(sub.id);
+                  const copies = bucket?.copies || 0;
+                  const uniqueCount = bucket?.unique || 0;
+                  const val = bucket?.val || 0;
+                  const previews = bucket?.previews || [];
+                  const subCount = bucket?.subCount || 0;
+                  const linkedDeck = deckByLinkedAlbumId.get(sub.id);
+                  const hex = resolveColorHex(sub.color);
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveAlbum(sub.id);
+                        updateAlbumParam(sub.id);
+                        setBinderPage(0);
+                      }}
+                      className="text-left rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 overflow-hidden transition flex flex-col cursor-pointer group"
+                    >
+                      <div className="h-1 w-full" style={{ backgroundColor: hex }} />
+                      <div className="p-3 flex items-center justify-between gap-2.5">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-display text-xs font-bold text-white group-hover:text-indigo-200 truncate">
+                            {sub.icon || '📂'} {sub.name}
+                          </div>
+                          {sub.description && (
+                            <div className="text-[10px] text-slate-400 truncate">{sub.description}</div>
+                          )}
+                          <div className="text-[11px] text-slate-300 flex flex-wrap items-center gap-2">
+                            <span>{copies} carte ({uniqueCount})</span>
+                            <span className="text-emerald-300 font-bold">{formatEur(val)}</span>
+                          </div>
+                          {(subCount > 0 || linkedDeck) && (
+                            <div className="flex flex-wrap gap-1 pt-0.5 text-[10px]">
+                              {subCount > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-200">
+                                  📂 +{subCount}
+                                </span>
+                              )}
+                              {linkedDeck && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 truncate max-w-[140px]">
+                                  🃏 {linkedDeck.name}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex -space-x-3 shrink-0 pr-1">
+                          {previews.slice(0, 2).map((p) => (
+                            <img
+                              key={p.id}
+                              src={getCardImageUrl(p)}
+                              alt={p.name}
+                              onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-7 h-10 rounded object-cover border border-slate-700"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         ) : null}
       </div>
@@ -1397,9 +1637,9 @@ export const CollectionPage: React.FC = () => {
                   <option value="" disabled>
                     Sposta in album...
                   </option>
-                  {albums.map((a) => (
+                  {albumTreeOptions.map(({ item: a, pathLabel }) => (
                     <option key={a.id} value={a.id}>
-                      {a.name}
+                      {pathLabel}
                     </option>
                   ))}
                 </select>
@@ -2207,9 +2447,9 @@ export const CollectionPage: React.FC = () => {
                 onChange={(e) => setUnownedTargetAlbum(e.target.value)}
                 className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
               >
-                {albums.map((a) => (
+                {albumTreeOptions.map(({ item: a, pathLabel }) => (
                   <option key={a.id} value={a.id}>
-                    {a.name}
+                    {pathLabel}
                   </option>
                 ))}
               </select>
@@ -2336,10 +2576,28 @@ export const CollectionPage: React.FC = () => {
         <AlbumModal
           open={true}
           editAlbum={editingAlbum}
-          onClose={() => setAlbumModalOpen(false)}
+          defaultParentId={editingAlbum ? undefined : newAlbumDefaultParentId}
+          onClose={() => {
+            setAlbumModalOpen(false);
+            setNewAlbumDefaultParentId('');
+          }}
           onSaved={(id) => {
             setActiveAlbum(id);
             updateAlbumParam(id);
+          }}
+        />
+      )}
+      {disassembleOpen && activeAlbumObj && (
+        <DeckDisassembleModal
+          open={true}
+          deck={deckByLinkedAlbumId.get(activeAlbumObj.id) || null}
+          sourceAlbum={activeAlbumObj}
+          onClose={() => setDisassembleOpen(false)}
+          onCompleted={(res) => {
+            if (res.deletedSourceAlbum) {
+              setActiveAlbum(res.destinationAlbumId);
+              updateAlbumParam(res.destinationAlbumId);
+            }
           }}
         />
       )}

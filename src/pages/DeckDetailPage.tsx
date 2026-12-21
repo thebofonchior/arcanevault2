@@ -35,8 +35,12 @@ import {
   SlidersHorizontal,
   ChevronDown,
   Users,
+  ArrowRightLeft,
+  Package,
+  PackageOpen,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
 import type { DeckCard, DeckFormat, DeckZone } from '../types/mtg';
 import {
   ROLE_LABELS,
@@ -89,6 +93,8 @@ import {
 import { ColorIdentityPips, MANA_COLOR_NAMES, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
 import { DonutChart, HorizontalBars, StackedBarChart } from '../components/SvgCharts';
 import { DeckCardActionModal } from '../components/DeckCardActionModal';
+import { DeckAssemblyModal } from '../components/DeckAssemblyModal';
+import { DeckDisassembleModal } from '../components/DeckDisassembleModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import {
@@ -477,6 +483,8 @@ export const DeckDetailPage: React.FC = () => {
   const [importReplace, setImportReplace] = useState(false);
   const [importing, setImporting] = useState(false);
   const [wantsOpen, setWantsOpen] = useState(false);
+  const [assemblyOpen, setAssemblyOpen] = useState(false);
+  const [disassembleOpen, setDisassembleOpen] = useState(false);
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyScope, setProxyScope] = useState<'missing' | 'main' | 'all'>('missing');
   const [proxyIncludeBasics, setProxyIncludeBasics] = useState(false);
@@ -529,6 +537,8 @@ export const DeckDetailPage: React.FC = () => {
     setImportFilename('');
     setImportReplace(false);
     setWantsOpen(false);
+    setAssemblyOpen(false);
+    setDisassembleOpen(false);
     setProxyOpen(false);
     setExportOpen(false);
     setHyperInfoOpen(false);
@@ -722,7 +732,7 @@ export const DeckDetailPage: React.FC = () => {
 
   // Owned quantities, exact album/edition locations & contention across ALL decks
   const { ownedByName, ownedDetailsByName, deckUsageMap } = useMemo(() => {
-    const albumMap = new Map(albums.map((a) => [a.id, a.name]));
+    const albumMap = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
     const owned = new Map<string, number>();
     const details = new Map<string, OwnedCardLocation[]>();
     const pushDetail = (key: string, loc: OwnedCardLocation) => {
@@ -1127,7 +1137,16 @@ export const DeckDetailPage: React.FC = () => {
     (deck.partnerCommander ? 1 : 0) +
     deck.mainboard.reduce((s, c) => s + (c.qty || 1), 0);
   const deckCi = getDeckColorIdentity(deck);
-  const deckFolderName = folders.find((f) => f.id === deck.folderId)?.name;
+  const deckFolderName = deck.folderId ? getFolderPathLabel(folders, deck.folderId) : '';
+  const linkedAlbum = deck.linkedAlbumId
+    ? albums.find((a) => a.id === deck.linkedAlbumId) || null
+    : null;
+  const linkedAlbumPath = linkedAlbum ? getFolderPathLabel(albums, linkedAlbum.id) || linkedAlbum.name : '';
+  const linkedAlbumCopies = linkedAlbum
+    ? collection
+        .filter((c) => c.albumId === linkedAlbum.id)
+        .reduce((sum, c) => sum + (c.qty || 1), 0)
+    : 0;
 
   const activeFiltersCount =
     (filterSearch ? 1 : 0) +
@@ -1730,7 +1749,7 @@ export const DeckDetailPage: React.FC = () => {
       <div className="vault-panel rounded-2xl p-5 phone:p-4 space-y-4 no-print">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <Link to="/decks" className="hover:text-indigo-300 inline-flex items-center gap-1 mobile-tablet:py-1">
                 <ArrowLeft className="w-3.5 h-3.5" /> Tutti i Mazzi
               </Link>
@@ -1738,6 +1757,16 @@ export const DeckDetailPage: React.FC = () => {
                 <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
                   📁 {deckFolderName}
                 </span>
+              )}
+              {linkedAlbum && (
+                <Link
+                  to={`/collection?album=${encodeURIComponent(linkedAlbum.id)}`}
+                  title="Apri la cartella fisica di questo mazzo in Collezione"
+                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[10px] font-semibold inline-flex items-center gap-1"
+                >
+                  <Package className="w-3 h-3" aria-hidden="true" />
+                  Cartella: {linkedAlbumPath} ({linkedAlbumCopies} copie) →
+                </Link>
               )}
             </div>
 
@@ -1815,6 +1844,28 @@ export const DeckDetailPage: React.FC = () => {
                 className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/35 text-amber-200 font-semibold flex items-center gap-1 cursor-pointer"
               >
                 <Star className="w-3.5 h-3.5" /> + Mancanti ({economy.missingList.length})
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={deckBusy}
+              onClick={() => setAssemblyOpen(true)}
+              title="Crea o aggiorna una cartella in Collezione per questo mazzo spostando le carte possedute e opzionalmente mettendo le mancanti in Wishlist"
+              className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 border border-emerald-500/40 text-emerald-100 font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+              {linkedAlbum ? 'Aggiorna Cartella Mazzo' : 'Sposta da Collezione'}
+            </button>
+            {linkedAlbum && (
+              <button
+                type="button"
+                disabled={deckBusy}
+                onClick={() => setDisassembleOpen(true)}
+                title="Sposta tutte le carte della cartella fisica del mazzo in 'Da smistare' (o altro album) mantenendo la lista salvata"
+                className="px-2.5 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 disabled:opacity-50 border border-amber-500/40 text-amber-100 font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <PackageOpen className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                Smonta Mazzo
               </button>
             )}
             <button
@@ -3721,9 +3772,9 @@ export const DeckDetailPage: React.FC = () => {
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
                   >
                     <option value="">Nessuna</option>
-                    {folders.map((f) => (
+                    {flattenFolderTreeOptions(folders).map(({ item: f, pathLabel }) => (
                       <option key={f.id} value={f.id}>
-                        📁 {f.name}
+                        📁 {pathLabel}
                       </option>
                     ))}
                   </select>
@@ -4180,6 +4231,23 @@ export const DeckDetailPage: React.FC = () => {
           </FocusTrapDialog>
         );
       })()}
+
+      {assemblyOpen && (
+        <DeckAssemblyModal
+          open={true}
+          deck={deck}
+          onClose={() => setAssemblyOpen(false)}
+        />
+      )}
+
+      {disassembleOpen && linkedAlbum && (
+        <DeckDisassembleModal
+          open={true}
+          deck={deck}
+          sourceAlbum={linkedAlbum}
+          onClose={() => setDisassembleOpen(false)}
+        />
+      )}
 
       {confirmState && (
         <ConfirmModal

@@ -15,6 +15,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import {
   buildCardmarketSearchUrl,
   buildEdhrecUrl,
@@ -585,7 +586,7 @@ export const HomePage: React.FC = () => {
                 </Link>
               </div>
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1 av-untrap-scroll">
-                {albums.map((a) => {
+                {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => {
                   const st = albumStatsMap.get(a.id) || { copies: 0, val: 0 };
                   const copies = st.copies;
                   const val = st.val;
@@ -600,7 +601,7 @@ export const HomePage: React.FC = () => {
                           className="w-1.5 h-6 rounded-full shrink-0"
                           style={{ backgroundColor: resolveColorHex(a.color) }}
                         />
-                        <span className="truncate">{a.name}</span>
+                        <span className="truncate">{pathLabel}</span>
                       </span>
                       <span className="text-[11px] text-slate-400 shrink-0 ml-2">
                         {copies} carte • <strong className="text-emerald-300">{formatEur(val)}</strong>

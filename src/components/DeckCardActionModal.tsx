@@ -22,6 +22,7 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { useVaultStore } from '../store/useVaultStore';
+import { getFolderPathLabel } from '../lib/folderTree';
 import { FORMAT_RULES } from '../lib/analytics';
 import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
@@ -148,7 +149,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (!activeCard) return [];
     const targetNorm = normalizeCardName(activeCard.name);
     const targetFront = targetNorm.includes('//') ? targetNorm.split('//')[0].trim() : targetNorm;
-    const albumById = new Map(albums.map((a) => [a.id, a.name]));
+    const albumById = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
     const activeSetUp = (activeCard.setCode || '').trim().toUpperCase();
     const activeCnNorm = (activeCard.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '');
     return collection

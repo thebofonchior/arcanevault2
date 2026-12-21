@@ -113,6 +113,7 @@ export interface Album {
   icon?: string;
   color?: string;
   description?: string;
+  parentId?: string;
   createdAt?: number;
 }
 
@@ -131,6 +132,7 @@ export interface DeckFolder {
   description?: string;
   color?: string;
   icon?: string;
+  parentId?: string;
 }
 
 export interface CustomGroup {
@@ -202,6 +204,7 @@ export interface DeckRecord {
   name: string;
   format: DeckFormat;
   folderId?: string;
+  linkedAlbumId?: string;
   description?: string;
   coverImage?: string;
   colorIdentity?: string[];

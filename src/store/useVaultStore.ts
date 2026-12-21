@@ -68,6 +68,17 @@ import {
 } from '../lib/firestoreVault';
 import { generateId, isNonEnglishVintagePricingMismatch, normalizeCardName } from '../lib/mtgUtils';
 import {
+  removeFolderAndReparentChildren,
+  sanitizeParentLinks,
+  wouldCreateFolderCycle,
+} from '../lib/folderTree';
+import {
+  DEFAULT_UNSORTED_ALBUM_NAME,
+  bindAssemblyPlanTargetAlbum,
+  buildMissingWishlistRecords,
+  planDeckAssemblyFromCollection,
+} from '../lib/deckCollectionSync';
+import {
   deleteOwnActivityLogs,
   deleteOwnUserPresence,
   logUserActivity,
@@ -812,6 +823,41 @@ export interface VaultState {
   publishDeck: (deckId: string) => Promise<string | null>;
   unpublishDeck: (deckId: string) => Promise<void>;
   toggleDeckFriendsShare: (deckId: string, enabled?: boolean) => Promise<boolean>;
+  assembleDeckToAlbum: (options: {
+    deckId: string;
+    targetAlbumId?: string | null;
+    newAlbum?: {
+      name: string;
+      description?: string;
+      color?: string;
+      icon?: string;
+      parentId?: string;
+    };
+    includeSideboard?: boolean;
+    addMissingToWishlist?: boolean;
+    targetWishlistId?: string;
+  }) => Promise<{
+    albumId: string;
+    albumName: string;
+    movedCopies: number;
+    alreadyInTargetCopies: number;
+    missingCopies: number;
+    wishlistAddedCount: number;
+    wishlistSkippedCount: number;
+  }>;
+  disassembleDeckAlbum: (options: {
+    deckId?: string;
+    sourceAlbumId: string;
+    destinationAlbumId?: string | null;
+    createDefaultUnsortedAlbum?: boolean;
+    deleteEmptyDeckAlbum?: boolean;
+  }) => Promise<{
+    movedCopies: number;
+    movedRecords: number;
+    destinationAlbumId: string;
+    destinationAlbumName: string;
+    deletedSourceAlbum: boolean;
+  }>;
 
   // Backup / Restore / Reset
   restoreJsonBackup: (
@@ -2971,22 +3017,41 @@ export const useVaultStore = create<VaultState>((set, get) => {
         s.addToast('Hai raggiunto il limite massimo di 100 album.', 'warning');
         throw new Error('Limite massimo di 100 album raggiunto.');
       }
+      const rawParent = typeof album.parentId === 'string' ? album.parentId.trim() : '';
+      const validParentId =
+        rawParent && s.meta.albums.some((a) => a.id === rawParent) ? rawParent : undefined;
       const created: Album = {
         ...album,
         id: generateId('album'),
         name: (album.name || 'Album').trim().slice(0, 80) || 'Album',
         description: album.description?.trim().slice(0, 300) || undefined,
+        ...(validParentId ? { parentId: validParentId } : { parentId: undefined }),
         createdAt: Date.now(),
       };
-      await s.saveMeta({ albums: [...s.meta.albums, created] });
+      if (!created.parentId) delete created.parentId;
+      await s.saveMeta({ albums: sanitizeParentLinks([...s.meta.albums, created]) });
       trackActivity('collection', 'album_create', 'Creato nuovo album');
       return created;
     },
 
     updateAlbum: async (album) => {
       const s = get();
+      const rawParent = typeof album.parentId === 'string' ? album.parentId.trim() : '';
+      const safeParent =
+        rawParent &&
+        s.meta.albums.some((a) => a.id === rawParent) &&
+        !wouldCreateFolderCycle(s.meta.albums, album.id, rawParent)
+          ? rawParent
+          : undefined;
+      const normalized: Album = {
+        ...album,
+        name: (album.name || 'Album').trim().slice(0, 80) || 'Album',
+        description: album.description?.trim().slice(0, 300) || undefined,
+      };
+      if (safeParent) normalized.parentId = safeParent;
+      else delete normalized.parentId;
       await s.saveMeta({
-        albums: s.meta.albums.map((a) => (a.id === album.id ? album : a)),
+        albums: sanitizeParentLinks(s.meta.albums.map((a) => (a.id === album.id ? normalized : a))),
       });
     },
 
@@ -3003,7 +3068,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
         s.addToast('Devi mantenere almeno un album.', 'warning');
         return;
       }
-      const remainingAlbums = s.meta.albums.filter((a) => a.id !== albumId);
+      const { remaining: remainingAlbums, fallbackParentId } = removeFolderAndReparentChildren(
+        s.meta.albums,
+        albumId
+      );
       // Privacy guard FIRST: if the deleted album was shared as Friends Trade Binder, disable sharing
       // BEFORE removing the album so FriendsSyncTracker can NEVER publish another album (like album_main)!
       const fState = useFriendsStore.getState();
@@ -3042,13 +3110,46 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (activeVaultSessionId !== sessionId) return;
       }
       const curState = get();
-      const fallback = curState.meta.albums.find((a) => a.id !== albumId) || DEFAULT_ALBUMS[0];
+      const { remaining: latestRemaining, fallbackParentId: latestFallbackParentId } =
+        removeFolderAndReparentChildren(curState.meta.albums, albumId);
+      const fallbackId =
+        latestFallbackParentId ||
+        fallbackParentId ||
+        latestRemaining[0]?.id ||
+        DEFAULT_ALBUMS[0].id;
       const affectedIds = curState.collection.filter((c) => c.albumId === albumId).map((c) => c.id);
       if (affectedIds.length) {
-        await curState.moveCardsToAlbum(affectedIds, fallback.id);
+        await curState.moveCardsToAlbum(affectedIds, fallbackId);
         if (activeVaultSessionId !== sessionId) return;
       }
-      await get().saveMeta({ albums: get().meta.albums.filter((a) => a.id !== albumId) });
+      // Clear linkedAlbumId on any decks that pointed to the deleted album
+      const decksToUnlink = get().decks.filter((d) => d.linkedAlbumId === albumId);
+      if (decksToUnlink.length) {
+        const unlinked = decksToUnlink.map((d) => ({
+          ...d,
+          linkedAlbumId: undefined,
+          updatedAt: Date.now(),
+        }));
+        const unlinkedById = new Map(unlinked.map((d) => [d.id, d]));
+        bumpMutationEpoch();
+        set((st) => ({
+          decks: st.decks.map((d) => unlinkedById.get(d.id) || d),
+        }));
+        if (get().user) {
+          beginStreamWrite('decks');
+          try {
+            await upsertDecksBatch(get().user!.uid, unlinked);
+          } catch {
+            // Non-blocking: album removal still proceeds safely
+          } finally {
+            endStreamWrite('decks');
+          }
+        } else {
+          syncDemoIfNeeded();
+        }
+        if (activeVaultSessionId !== sessionId) return;
+      }
+      await get().saveMeta({ albums: latestRemaining });
     },
 
     addWishlistMeta: async (wl) => {
@@ -3121,21 +3222,42 @@ export const useVaultStore = create<VaultState>((set, get) => {
         s.addToast('Hai raggiunto il limite massimo di 100 cartelle mazzi.', 'warning');
         throw new Error('Limite massimo di 100 cartelle raggiunto.');
       }
+      const rawParent = typeof folder.parentId === 'string' ? folder.parentId.trim() : '';
+      const validParentId =
+        rawParent && s.meta.deckFolders.some((f) => f.id === rawParent) ? rawParent : undefined;
       const created: DeckFolder = {
         ...folder,
         id: generateId('folder'),
         name: (folder.name || 'Cartella').trim().slice(0, 80) || 'Cartella',
         description: folder.description?.trim().slice(0, 300) || undefined,
+        ...(validParentId ? { parentId: validParentId } : {}),
       };
-      await s.saveMeta({ deckFolders: [...s.meta.deckFolders, created] });
+      if (!created.parentId) delete created.parentId;
+      await s.saveMeta({ deckFolders: sanitizeParentLinks([...s.meta.deckFolders, created]) });
       return created;
     },
 
     updateDeckFolder: async (folder, assignDeckIds) => {
       const s = get();
       const sessionId = activeVaultSessionId;
+      const rawParent = typeof folder.parentId === 'string' ? folder.parentId.trim() : '';
+      const safeParent =
+        rawParent &&
+        s.meta.deckFolders.some((f) => f.id === rawParent) &&
+        !wouldCreateFolderCycle(s.meta.deckFolders, folder.id, rawParent)
+          ? rawParent
+          : undefined;
+      const normalized: DeckFolder = {
+        ...folder,
+        name: (folder.name || 'Cartella').trim().slice(0, 80) || 'Cartella',
+        description: folder.description?.trim().slice(0, 300) || undefined,
+      };
+      if (safeParent) normalized.parentId = safeParent;
+      else delete normalized.parentId;
       await s.saveMeta({
-        deckFolders: s.meta.deckFolders.map((f) => (f.id === folder.id ? folder : f)),
+        deckFolders: sanitizeParentLinks(
+          s.meta.deckFolders.map((f) => (f.id === folder.id ? normalized : f))
+        ),
       });
       if (activeVaultSessionId !== sessionId) return;
       if (assignDeckIds) {
@@ -3164,6 +3286,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           bumpMutationEpoch();
           set({ decks: nextDecks });
           if (latest.user) {
+            beginStreamWrite('decks');
             try {
               await upsertDecksBatch(latest.user.uid, changedDecks);
             } catch (err) {
@@ -3174,6 +3297,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
               }
               get().addToast('Errore aggiornamento cartella mazzi su Cloud.', 'error');
               throw err;
+            } finally {
+              endStreamWrite('decks');
             }
           } else {
             syncDemoIfNeeded();
@@ -3184,11 +3309,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     deleteDeckFolder: async (folderId) => {
       const s = get();
+      const { remaining: remainingFolders, fallbackParentId } = removeFolderAndReparentChildren(
+        s.meta.deckFolders,
+        folderId
+      );
       const prevDecks = s.decks;
       const changed: DeckRecord[] = [];
       const nextDecks = s.decks.map((d) => {
         if (d.folderId !== folderId) return d;
-        const u = { ...d, folderId: undefined, updatedAt: Date.now() };
+        const u = { ...d, folderId: fallbackParentId, updatedAt: Date.now() };
         changed.push(u);
         return u;
       });
@@ -3198,6 +3327,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         bumpMutationEpoch();
         set({ decks: nextDecks });
         if (s.user) {
+          beginStreamWrite('decks');
           try {
             await upsertDecksBatch(s.user.uid, changed);
           } catch (err) {
@@ -3208,11 +3338,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }
             get().addToast('Errore rimozione cartella mazzi su Cloud.', 'error');
             throw err;
+          } finally {
+            endStreamWrite('decks');
           }
         }
       }
       if (activeVaultSessionId !== sessionId) return;
-      await get().saveMeta({ deckFolders: get().meta.deckFolders.filter((f) => f.id !== folderId) });
+      await get().saveMeta({ deckFolders: remainingFolders });
       syncDemoIfNeeded();
     },
 
@@ -3940,6 +4072,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const cloned = await s.createDeck({
         ...structuredClone(src),
         name: `${baseName} (Copia)`,
+        linkedAlbumId: undefined,
         isPublic: false,
         shareWithFriends: false,
         shareId: undefined,
@@ -4337,6 +4470,286 @@ export const useVaultStore = create<VaultState>((set, get) => {
         throw err;
       }
       return next;
+    },
+
+    assembleDeckToAlbum: async (options) => {
+      const sessionId = activeVaultSessionId;
+      const initial = get();
+      const deck = initial.decks.find((d) => d.id === options.deckId);
+      if (!deck) {
+        throw new Error('Mazzo non trovato.');
+      }
+
+      // 1. Resolve or create target collection album
+      let targetAlbum: Album | undefined = options.targetAlbumId
+        ? initial.meta.albums.find((a) => a.id === options.targetAlbumId)
+        : undefined;
+      let createdNewAlbum = false;
+
+      if (!targetAlbum) {
+        const albumName =
+          (options.newAlbum?.name || deck.name || 'Mazzo').trim().slice(0, 80) || 'Mazzo';
+        targetAlbum = await initial.addAlbum({
+          name: albumName,
+          description:
+            options.newAlbum?.description?.trim() ||
+            `Cartella fisica del mazzo ${deck.name} (${deck.format})`,
+          color: options.newAlbum?.color || '#6366f1',
+          icon: options.newAlbum?.icon || '🃏',
+          parentId: options.newAlbum?.parentId || undefined,
+        });
+        createdNewAlbum = true;
+        if (activeVaultSessionId !== sessionId) {
+          return {
+            albumId: targetAlbum.id,
+            albumName: targetAlbum.name,
+            movedCopies: 0,
+            alreadyInTargetCopies: 0,
+            missingCopies: 0,
+            wishlistAddedCount: 0,
+            wishlistSkippedCount: 0,
+          };
+        }
+      }
+
+      // 2. Compute exact assembly plan (move whole rows or split stacked rows cleanly)
+      const latest = get();
+      const freshDeck = latest.decks.find((d) => d.id === options.deckId) || deck;
+      const otherDeckAlbumIds = new Set(
+        latest.decks
+          .filter(
+            (d) =>
+              d.id !== freshDeck.id &&
+              d.linkedAlbumId &&
+              d.linkedAlbumId !== targetAlbum!.id
+          )
+          .map((d) => d.linkedAlbumId!)
+      );
+
+      const plan = planDeckAssemblyFromCollection({
+        deck: freshDeck,
+        collection: latest.collection,
+        targetAlbumId: createdNewAlbum ? null : targetAlbum.id,
+        otherDeckAlbumIds,
+        includeSideboard: options.includeSideboard !== false,
+      });
+
+      const boundCards = bindAssemblyPlanTargetAlbum(plan.cardsToUpsert, targetAlbum.id).map((c) =>
+        sanitizeCardForFirestore(c)
+      );
+
+      // 3. Persist collection mutations atomically with anti-rubber-banding & rollback
+      if (boundCards.length > 0) {
+        const prevCollection = latest.collection;
+        const boundById = new Map(boundCards.map((c) => [c.id, c]));
+        const existingIds = new Set(prevCollection.map((c) => c.id));
+        const nextCollection = prevCollection.map((c) => boundById.get(c.id) || c);
+        for (const c of boundCards) {
+          if (!existingIds.has(c.id)) nextCollection.push(c);
+        }
+        bumpMutationEpoch();
+        const revs = bumpEntityRevisions(boundCards.map((c) => `card:${c.id}`));
+        set({ collection: nextCollection });
+
+        if (latest.user) {
+          beginStreamWrite('cards');
+          try {
+            await upsertCardsBatch(latest.user.uid, boundCards, undefined, { alreadySanitized: true });
+          } catch (err) {
+            if (activeVaultSessionId === sessionId) {
+              const rollbackIds = filterUnchangedRevisionIds('card:', revs);
+              if (rollbackIds.size > 0) {
+                set((st) => ({
+                  collection: rollbackByIds(st.collection, rollbackIds, prevCollection),
+                }));
+              }
+            }
+            get().addToast('Errore spostamento carte nella cartella del mazzo su Cloud.', 'error');
+            throw err;
+          } finally {
+            endStreamWrite('cards');
+          }
+        } else {
+          syncDemoIfNeeded();
+        }
+        if (activeVaultSessionId !== sessionId) {
+          return {
+            albumId: targetAlbum.id,
+            albumName: targetAlbum.name,
+            movedCopies: plan.moveTotalCopies,
+            alreadyInTargetCopies: plan.alreadyInTargetCopies,
+            missingCopies: plan.missingTotalCopies,
+            wishlistAddedCount: 0,
+            wishlistSkippedCount: 0,
+          };
+        }
+        scheduleTodaySnapshot();
+      }
+
+      // 4. Link deck to its physical album
+      const deckToLink = get().decks.find((d) => d.id === freshDeck.id);
+      if (deckToLink && deckToLink.linkedAlbumId !== targetAlbum.id) {
+        await get().saveDeck({ ...deckToLink, linkedAlbumId: targetAlbum.id });
+        if (activeVaultSessionId !== sessionId) {
+          return {
+            albumId: targetAlbum.id,
+            albumName: targetAlbum.name,
+            movedCopies: plan.moveTotalCopies,
+            alreadyInTargetCopies: plan.alreadyInTargetCopies,
+            missingCopies: plan.missingTotalCopies,
+            wishlistAddedCount: 0,
+            wishlistSkippedCount: 0,
+          };
+        }
+      }
+
+      // 5. Optionally add missing cards to selected wishlist
+      let wishlistAddedCount = 0;
+      let wishlistSkippedCount = 0;
+      if (options.addMissingToWishlist && plan.missing.length > 0) {
+        const afterMove = get();
+        const wlId = options.targetWishlistId || afterMove.meta.wishlists[0]?.id || 'wish_main';
+        const { records, skippedAlreadyInWishlist } = buildMissingWishlistRecords(
+          plan.missing,
+          wlId,
+          afterMove.wishlist
+        );
+        wishlistSkippedCount = skippedAlreadyInWishlist;
+        if (records.length > 0) {
+          await afterMove.addWishlistBulk(records);
+          wishlistAddedCount = records.length;
+        }
+      }
+
+      trackActivity(
+        'deck',
+        'deck_assemble',
+        `Montato mazzo in cartella (${plan.moveTotalCopies} copie spostate)`
+      );
+
+      return {
+        albumId: targetAlbum.id,
+        albumName: targetAlbum.name,
+        movedCopies: plan.moveTotalCopies,
+        alreadyInTargetCopies: plan.alreadyInTargetCopies,
+        missingCopies: plan.missingTotalCopies,
+        wishlistAddedCount,
+        wishlistSkippedCount,
+      };
+    },
+
+    disassembleDeckAlbum: async (options) => {
+      const sessionId = activeVaultSessionId;
+      const initial = get();
+      const sourceAlbum = initial.meta.albums.find((a) => a.id === options.sourceAlbumId);
+      if (!sourceAlbum) {
+        throw new Error('Cartella del mazzo non trovata.');
+      }
+
+      // 1. Resolve or create destination album (defaults to "Da smistare")
+      let destAlbum: Album | undefined =
+        options.destinationAlbumId && options.destinationAlbumId !== sourceAlbum.id
+          ? initial.meta.albums.find((a) => a.id === options.destinationAlbumId)
+          : undefined;
+
+      if (!destAlbum && options.createDefaultUnsortedAlbum !== false) {
+        const unsortedNorm = DEFAULT_UNSORTED_ALBUM_NAME.toLowerCase();
+        destAlbum = initial.meta.albums.find(
+          (a) => a.id !== sourceAlbum.id && a.name.trim().toLowerCase() === unsortedNorm
+        );
+        if (!destAlbum) {
+          destAlbum = await initial.addAlbum({
+            name: DEFAULT_UNSORTED_ALBUM_NAME,
+            description: 'Carte rimosse da mazzi smontati, pronte da riorganizzare',
+            icon: '📥',
+            color: '#f59e0b',
+          });
+          if (activeVaultSessionId !== sessionId) {
+            return {
+              movedCopies: 0,
+              movedRecords: 0,
+              destinationAlbumId: destAlbum.id,
+              destinationAlbumName: destAlbum.name,
+              deletedSourceAlbum: false,
+            };
+          }
+        }
+      }
+
+      if (!destAlbum) {
+        destAlbum = get().meta.albums.find((a) => a.id !== sourceAlbum.id);
+      }
+      if (!destAlbum) {
+        throw new Error('Impossibile smontare: crea prima un altro album di destinazione.');
+      }
+
+      // 2. Move all cards currently sitting in the deck's collection folder to destination album
+      const latest = get();
+      const cardsInDeckAlbum = latest.collection.filter((c) => c.albumId === sourceAlbum.id);
+      const movedCopies = cardsInDeckAlbum.reduce((sum, c) => sum + (c.qty || 1), 0);
+      const movedRecords = cardsInDeckAlbum.length;
+      if (movedRecords > 0) {
+        await latest.moveCardsToAlbum(
+          cardsInDeckAlbum.map((c) => c.id),
+          destAlbum.id
+        );
+        if (activeVaultSessionId !== sessionId) {
+          return {
+            movedCopies,
+            movedRecords,
+            destinationAlbumId: destAlbum.id,
+            destinationAlbumName: destAlbum.name,
+            deletedSourceAlbum: false,
+          };
+        }
+      }
+
+      // 3. Unlink deck(s) referencing this album
+      const decksAfterMove = get().decks;
+      const toUnlink = decksAfterMove.filter(
+        (d) =>
+          (options.deckId && d.id === options.deckId && d.linkedAlbumId === sourceAlbum.id) ||
+          (options.deleteEmptyDeckAlbum && d.linkedAlbumId === sourceAlbum.id)
+      );
+      if (toUnlink.length > 0) {
+        for (const d of toUnlink) {
+          await get().saveDeck({ ...d, linkedAlbumId: undefined });
+          if (activeVaultSessionId !== sessionId) {
+            return {
+              movedCopies,
+              movedRecords,
+              destinationAlbumId: destAlbum.id,
+              destinationAlbumName: destAlbum.name,
+              deletedSourceAlbum: false,
+            };
+          }
+        }
+      }
+
+      // 4. Optionally delete the now-empty deck album
+      let deletedSourceAlbum = false;
+      if (options.deleteEmptyDeckAlbum) {
+        const afterUnlink = get();
+        const stillHasCards = afterUnlink.collection.some((c) => c.albumId === sourceAlbum.id);
+        if (!stillHasCards && afterUnlink.meta.albums.length > 1) {
+          await afterUnlink.deleteAlbum(sourceAlbum.id);
+          deletedSourceAlbum = true;
+        }
+      }
+
+      trackActivity(
+        'deck',
+        'deck_disassemble',
+        `Smontato mazzo (${movedCopies} copie spostate in ${destAlbum.name})`
+      );
+
+      return {
+        movedCopies,
+        movedRecords,
+        destinationAlbumId: destAlbum.id,
+        destinationAlbumName: destAlbum.name,
+        deletedSourceAlbum,
+      };
     },
 
     restoreJsonBackup: async (rawJson, onProgress) => {

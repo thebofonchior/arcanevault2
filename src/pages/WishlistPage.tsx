@@ -15,6 +15,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import type { WishlistMeta, WishlistRecord } from '../types/mtg';
 import {
   ACCENT_COLORS,
@@ -425,9 +426,9 @@ export const WishlistPage: React.FC = () => {
                   onChange={(e) => setBulkDestAlbumId(e.target.value)}
                   className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white disabled:opacity-50"
                 >
-                  {albums.map((a) => (
+                  {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
                     <option key={a.id} value={a.id}>
-                      {a.icon || '📚'} {a.name}
+                      {a.icon || '📚'} {pathLabel}
                     </option>
                   ))}
                 </select>

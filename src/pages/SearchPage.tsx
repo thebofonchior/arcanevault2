@@ -38,6 +38,7 @@ import {
   sanitizeDomainHttpsUrl,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
 import { ManaCost, ManaPip } from '../components/ManaSymbol';
 import { CardAddModal } from '../components/CardAddModal';
@@ -1022,9 +1023,9 @@ export const SearchPage: React.FC = () => {
                 onChange={(e) => setTargetAlbumId(e.target.value)}
                 className="min-w-0 max-w-full sm:max-w-[220px] px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-indigo-200"
               >
-                {albums.map((a) => (
+                {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
                   <option key={a.id} value={a.id}>
-                    📚 Album: {a.name}
+                    📚 Album: {pathLabel}
                   </option>
                 ))}
               </select>

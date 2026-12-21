@@ -19,6 +19,7 @@ import {
   handleCardImgError,
 } from '../lib/mtgUtils';
 import { useVaultStore } from '../store/useVaultStore';
+import { flattenFolderTreeOptions } from '../lib/folderTree';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { CardCondition } from '../types/mtg';
@@ -893,9 +894,9 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                       onChange={(e) => setAlbumId(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
                     >
-                      {albums.map((a) => (
+                      {flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => (
                         <option key={a.id} value={a.id}>
-                          {a.icon || '📚'} {a.name}
+                          {a.icon || '📚'} {pathLabel}
                         </option>
                       ))}
                     </select>

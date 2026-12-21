@@ -25,9 +25,9 @@
 //   - displayName: string (optional, <= 100 chars)
 //   - nicknameConfirmed: bool (optional)
 //   - email: string (optional, <= 254 chars)
-//   - albums: list (optional, <= 100 items; elem 0 validated via isValidAlbumItem incl. icon <= 16, color <= 32, null-safe createdAt)
-//   - wishlists: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/createdAt)
-//   - deckFolders: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/createdAt)
+//   - albums: list (optional, <= 100 items; elem 0 validated via isValidAlbumItem incl. icon <= 16, color <= 32, null-safe parentId <= 128, createdAt)
+//   - wishlists: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/parentId/createdAt)
+//   - deckFolders: list (optional, <= 100 items; elem 0 validated via isValidMetaCollectionItem incl. null-safe description/parentId/createdAt)
 //   - valueHistory: list (optional, <= 365 items; elem 0 validated via isValidValueHistoryPoint)
 //   - matchHistory: list (optional, <= 250 items; elem 0 validated via isValidMatchHistoryEntry)
 //   - priceSettings: map (optional, strict 6-key hasOnly allowlist via isValidPriceSettings)
@@ -114,11 +114,12 @@
 //     private partnerCommander / sideboard[0] / maybeboard[0] strict key allowlist; shared
 //     partnerCommander & sideboard[0] upgraded to Scryfall image/imageBack CDN pinning; friend
 //     payload lists validate first/middle/last). Client-side sanitizers also clamp all elements.
-// Fields (strict 20-key hasOnly allowlist matching DeckRecord):
+// Fields (strict 21-key hasOnly allowlist matching DeckRecord):
 //   - id: string (optional, <= 128 chars)
 //   - name: string (required, 1..150 chars)
 //   - format: string (optional, <= 40 chars)
 //   - folderId: string (optional, <= 128 chars)
+//   - linkedAlbumId: string (optional, <= 128 chars, private-only; omitted from public_decks & friend_shares)
 //   - description: string (optional, <= 4000 chars)
 //   - coverImage: string (optional, '' or Scryfall CDN HTTPS URL <= 600 chars)
 //   - colorIdentity: list (optional, <= 10 items)
@@ -145,7 +146,7 @@
 //   - ownerName: string (required, 1..100 chars)
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m])
 //   - deck: map (required, strict allowlist of 17 sanitized DeckRecord keys;
-//     folderId forbidden, coverImage domain-pinned Scryfall HTTPS-only, maybeboard/versions empty,
+//     folderId/linkedAlbumId forbidden, coverImage domain-pinned Scryfall HTTPS-only, maybeboard/versions empty,
 //     customGroups <= 50 elem 0 validated; mainboard[0] full public card check incl. all 4 domain-pinned URLs,
 //     commander / partnerCommander / mainboard[last] / sideboard[0] strict 32-key publicDeckCardAllowedKeys
 //     (omitting private notes) + Scryfall image/imageBack CDN pinning via isValidDeckCardImagesLite)
@@ -741,6 +742,7 @@ service cloud.firestore {
         && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
         && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
         && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
+        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128))
         && (item.get('createdAt', null) == null || isEpochMillis(item.createdAt));
     }
 
@@ -750,6 +752,7 @@ service cloud.firestore {
         && item.id is string && item.id != '' && item.id.size() <= 128
         && item.name is string && item.name != '' && item.name.size() <= 100
         && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
+        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128))
         && (item.get('createdAt', null) == null || isEpochMillis(item.createdAt));
     }
 
@@ -813,7 +816,7 @@ service cloud.firestore {
 
     function isValidProfileMeta(changedKeys) {
       let data = request.resource.data;
-      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'createdAt'];
+      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'];
       return (data.get('displayName', null) == null || (data.displayName is string && data.displayName.size() <= 100))
         && (!('nicknameConfirmed' in data) || data.nicknameConfirmed is bool)
         && (data.get('email', null) == null || (data.email is string && data.email.size() <= 254))
@@ -1064,6 +1067,7 @@ service cloud.firestore {
           'name',
           'format',
           'folderId',
+          'linkedAlbumId',
           'description',
           'coverImage',
           'colorIdentity',
@@ -1087,6 +1091,7 @@ service cloud.firestore {
         && data.name.size() <= 150
         && isStrMax(data.get('format', ''), 40)
         && (!('folderId' in data) || (data.folderId is string && data.folderId.size() <= 128))
+        && (!('linkedAlbumId' in data) || (data.linkedAlbumId is string && data.linkedAlbumId.size() <= 128))
         && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
         && (!('coverImage' in data) || isValidOptionalScryfallImageUrl(data.coverImage))
         && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
