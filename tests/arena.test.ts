@@ -688,4 +688,81 @@ describe('30. Online Magic Arena Engine, Fog-of-War, Combat, DO & Security', () 
     assert.equal(ape.card.scryfallId, apePreset.scryfallId);
     assert.equal(evil.card.image, undefined);
   });
+
+  it('supports free-form battlefield positioning, clamping, controller authorization, and auto/stack arrange', () => {
+    const now = 1_750_000_000_000;
+    const state = createArenaRoomState(
+      {
+        format: 'Commander',
+        maxPlayers: 2,
+        hostUid: 'u1',
+        hostName: 'Alice',
+        hostDeck: makeSampleDeck('Alice', 'Commander'),
+      },
+      now
+    );
+    joinArenaRoom(state, { uid: 'u2', name: 'Bob', deck: makeSampleDeck('Bob', 'Commander') }, now);
+    applyArenaAction(state, 'u1', { type: 'start_game' }, now);
+
+    // Create 3 identical Treasure tokens + 1 Creature token -> verify auto positions & stacking
+    applyArenaAction(
+      state,
+      'u1',
+      { type: 'create_token', name: 'Tesoro', typeLine: 'Token Artifact — Treasure', count: 3 },
+      now
+    );
+    applyArenaAction(
+      state,
+      'u1',
+      { type: 'create_token', name: 'Ape', typeLine: 'Token Creature — Ape', power: '3', toughness: '3', count: 1 },
+      now
+    );
+
+    const bf = (state as any).players[0].battlefield;
+    assert.equal(bf.length, 4);
+    for (const perm of bf) {
+      assert.ok(typeof perm.posX === 'number' && perm.posX >= 5 && perm.posX <= 95);
+      assert.ok(typeof perm.posY === 'number' && perm.posY >= 10 && perm.posY <= 90);
+      assert.ok(typeof perm.zIndex === 'number' && perm.zIndex >= 1);
+    }
+
+    // Move Ape to custom coordinates; out-of-range coordinates must clamp cleanly
+    const ape = bf.find((p: any) => p.card.name === 'Ape');
+    const moveRes = applyArenaAction(
+      state,
+      'u1',
+      { type: 'move_permanent_pos', permanentUid: ape.uid, posX: 72.34, posY: 31.86 },
+      now
+    );
+    assert.equal(moveRes.ok, true);
+    assert.equal(ape.posX, 72.3);
+    assert.equal(ape.posY, 31.9);
+
+    const clampRes = applyArenaAction(
+      state,
+      'u1',
+      { type: 'move_permanent_pos', permanentUid: ape.uid, posX: -40, posY: 999 },
+      now
+    );
+    assert.equal(clampRes.ok, true);
+    assert.equal(ape.posX, 5);
+    assert.equal(ape.posY, 90);
+
+    // Opponent cannot drag Alice's permanent
+    const hijackRes = applyArenaAction(
+      state,
+      'u2',
+      { type: 'move_permanent_pos', permanentUid: ape.uid, posX: 50, posY: 50 },
+      now
+    );
+    assert.equal(hijackRes.ok, false);
+
+    // Arrange modes ('auto' and 'stack_same') keep all cards in bounds and fan identical treasures
+    assert.equal(applyArenaAction(state, 'u1', { type: 'arrange_battlefield', mode: 'auto' }, now).ok, true);
+    assert.equal(applyArenaAction(state, 'u1', { type: 'arrange_battlefield', mode: 'stack_same' }, now).ok, true);
+    const treasures = bf.filter((p: any) => p.card.name === 'Tesoro');
+    assert.equal(treasures.length, 3);
+    assert.ok(Math.abs(treasures[1].posX - treasures[0].posX) <= 3);
+    assert.ok(Math.abs(treasures[1].posY - treasures[0].posY) <= 3);
+  });
 });

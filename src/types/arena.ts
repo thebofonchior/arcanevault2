@@ -121,6 +121,9 @@ export interface ArenaPermanent {
   counters: Record<string, number>;
   note?: string;
   attachedTo?: string | null;
+  posX?: number;
+  posY?: number;
+  zIndex?: number;
   enteredTurn: number;
 }
 
@@ -368,6 +371,14 @@ export type ArenaActionPayload =
       tapped?: boolean;
     }
   | { type: 'delete_token'; permanentUid: string }
+  | {
+      type: 'move_permanent_pos';
+      permanentUid: string;
+      posX: number;
+      posY: number;
+      bringToFront?: boolean;
+    }
+  | { type: 'arrange_battlefield'; mode?: 'auto' | 'stack_same' }
   | { type: 'attach_permanent'; permanentUid: string; targetPermanentUid: string | null }
   | { type: 'start_scry'; count?: number; mode?: 'scry' | 'surveil' | 'look' }
   | {

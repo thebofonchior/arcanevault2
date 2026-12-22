@@ -86,6 +86,11 @@ export declare function applyArenaAction(
 
 export declare function computeCombatOutcome(state: ArenaProjectedState): ArenaCombatOutcome;
 
+export declare function arrangePlayerBattlefield(
+  player: { battlefield?: ArenaPermanent[] },
+  mode?: 'auto' | 'stack_same'
+): void;
+
 export declare function projectArenaStateForViewer(
   state: ArenaInternalState,
   viewerUid: string,

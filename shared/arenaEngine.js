@@ -128,6 +128,141 @@ function clampInt(v, min, max, fallback = 0) {
   return Math.max(min, Math.min(max, n));
 }
 
+function clampPos(v, min, max, fallback = 50) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(min, Math.min(max, n)) * 10) / 10;
+}
+
+function nextPermanentZIndex(player) {
+  let maxZ = 0;
+  for (const b of player.battlefield || []) {
+    if (typeof b.zIndex === 'number' && b.zIndex > maxZ) maxZ = b.zIndex;
+  }
+  return maxZ + 1;
+}
+
+function normalizeBattlefieldZIndices(player) {
+  const ordered = [...(player.battlefield || [])].sort(
+    (a, b) => (Number(a.zIndex) || 0) - (Number(b.zIndex) || 0)
+  );
+  ordered.forEach((p, idx) => {
+    p.zIndex = idx + 1;
+  });
+}
+
+function computeNextPermanentPosition(player, row, cardName, isToken = false) {
+  const bf = player.battlefield || [];
+  if (row === 'lands' || isToken) {
+    const normName = String(cardName || '').trim().toLowerCase();
+    if (normName) {
+      let lastMatch = null;
+      for (let i = bf.length - 1; i >= 0; i--) {
+        const b = bf[i];
+        if (
+          b.row === row &&
+          !b.faceDown &&
+          String(b.card?.name || '').trim().toLowerCase() === normName &&
+          typeof b.posX === 'number' &&
+          typeof b.posY === 'number'
+        ) {
+          lastMatch = b;
+          break;
+        }
+      }
+      if (lastMatch) {
+        return {
+          posX: clampPos(lastMatch.posX + 2.0, 6, 94, 12),
+          posY: clampPos(lastMatch.posY + 2.3, 12, 88, row === 'lands' ? 80 : 24),
+        };
+      }
+    }
+  }
+
+  const bandRows =
+    row === 'lands'
+      ? [80, 68, 86]
+      : row === 'other'
+        ? [51, 36, 64]
+        : [21, 38, 14];
+  const cols = [9, 20.5, 32, 43.5, 55, 66.5, 78, 89.5];
+
+  for (const y of bandRows) {
+    for (const x of cols) {
+      const occupied = bf.some(
+        (b) =>
+          typeof b.posX === 'number' &&
+          typeof b.posY === 'number' &&
+          Math.abs(b.posX - x) < 7.5 &&
+          Math.abs(b.posY - y) < 11
+      );
+      if (!occupied) {
+        return { posX: x, posY: y };
+      }
+    }
+  }
+
+  const idx = bf.length;
+  return {
+    posX: clampPos(10 + ((idx * 9.5) % 80), 6, 94, 50),
+    posY: clampPos(bandRows[0] + ((idx % 3) - 1) * 5, 12, 88, 50),
+  };
+}
+
+export function arrangePlayerBattlefield(player, mode = 'auto') {
+  const bf = player?.battlefield || [];
+  if (bf.length === 0) return;
+
+  const groups = {
+    creatures: bf.filter((p) => p.row === 'creatures'),
+    other: bf.filter((p) => p.row === 'other'),
+    lands: bf.filter((p) => p.row === 'lands'),
+  };
+
+  const placeRow = (items, yPrimary, yOverflow, stackByName) => {
+    if (items.length === 0) return;
+    if (stackByName) {
+      const buckets = new Map();
+      for (const p of items) {
+        const key = p.faceDown ? `fd_${p.uid}` : String(p.card?.name || p.uid).trim().toLowerCase();
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(p);
+      }
+      const bucketList = Array.from(buckets.values());
+      const perRow = Math.min(8, Math.max(1, bucketList.length));
+      const stepX = perRow <= 1 ? 0 : Math.min(12, 80 / Math.max(1, perRow - 1));
+      bucketList.forEach((stack, bIdx) => {
+        const rowNum = Math.floor(bIdx / 8);
+        const colIdx = bIdx % 8;
+        const baseX = clampPos(10 + colIdx * (stepX || 12), 8, 90, 10);
+        const baseY = rowNum === 0 ? yPrimary : yOverflow;
+        stack.forEach((perm, sIdx) => {
+          perm.posX = clampPos(baseX + sIdx * 1.8, 6, 94, baseX);
+          perm.posY = clampPos(baseY + sIdx * 2.2, 12, 89, baseY);
+        });
+      });
+      return;
+    }
+
+    const maxPerRow = 8;
+    items.forEach((perm, idx) => {
+      const rowNum = Math.floor(idx / maxPerRow);
+      const colIdx = idx % maxPerRow;
+      const countInThisRow = Math.min(maxPerRow, items.length - rowNum * maxPerRow);
+      const stepX = countInThisRow <= 1 ? 0 : Math.min(11.5, 82 / (countInThisRow - 1));
+      perm.posX = clampPos(9 + colIdx * (stepX || 11.5), 7, 93, 9);
+      perm.posY = rowNum === 0 ? yPrimary : clampPos(yOverflow + (rowNum - 1) * 8, 12, 88, yOverflow);
+    });
+  };
+
+  const stackSame = mode === 'stack_same';
+  const hasOther = groups.other.length > 0;
+  placeRow(groups.creatures, hasOther ? 21 : 28, hasOther ? 36 : 46, stackSame);
+  placeRow(groups.other, 51, 38, stackSame);
+  placeRow(groups.lands, 81, 69, stackSame);
+  normalizeBattlefieldZIndices(player);
+}
+
 export function sanitizeArenaImageUrl(raw) {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
@@ -684,6 +819,9 @@ function buildLibraryAndDealForPlayer(player, settings, mullCount, nowMs) {
         playedAsLand: false,
         row: 'creatures',
         counters: {},
+        posX: 32,
+        posY: 46,
+        zIndex: 1,
         enteredTurn: 0,
       },
       {
@@ -711,6 +849,9 @@ function buildLibraryAndDealForPlayer(player, settings, mullCount, nowMs) {
         playedAsLand: false,
         row: 'creatures',
         counters: {},
+        posX: 52,
+        posY: 46,
+        zIndex: 2,
         enteredTurn: 0,
       },
     ];
@@ -1655,6 +1796,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             const loy = parseNumericStat(cardInst.card.loyalty);
             if (loy > 0) initialCounters.loyalty = loy;
           }
+          const pos = computeNextPermanentPosition(actor, row, cardInst.card.name, false);
           actor.battlefield.push({
             uid: cardInst.uid,
             ownerUid: cardInst.ownerUid,
@@ -1669,6 +1811,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             row,
             counters: initialCounters,
             attachedTo: null,
+            posX: pos.posX,
+            posY: pos.posY,
+            zIndex: nextPermanentZIndex(actor),
             enteredTurn: state.turnNumber,
           });
           appendLog(
@@ -1788,6 +1933,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             const loy = parseNumericStat(ci.card.loyalty);
             if (loy > 0) initialCounters.loyalty = loy;
           }
+          const pos = computeNextPermanentPosition(ctrl, row, ci.card.name, false);
           ctrl.battlefield.push({
             uid: ci.uid,
             ownerUid: ci.ownerUid,
@@ -1802,6 +1948,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             row,
             counters: initialCounters,
             attachedTo: null,
+            posX: pos.posX,
+            posY: pos.posY,
+            zIndex: nextPermanentZIndex(ctrl),
             enteredTurn: state.turnNumber,
           });
         }
@@ -2215,6 +2364,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         const asLand = isLandTypeLine(inst.card.typeLine);
         const row = classifyPermanentRow(inst.card, asLand, false);
         const kws = extractCardKeywords(inst.card, false);
+        const pos = computeNextPermanentPosition(actor, row, inst.card.name, false);
         actor.battlefield.push({
           uid: inst.uid,
           ownerUid: inst.ownerUid,
@@ -2229,6 +2379,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           row,
           counters: {},
           attachedTo: null,
+          posX: pos.posX,
+          posY: pos.posY,
+          zIndex: nextPermanentZIndex(actor),
           enteredTurn: state.turnNumber,
         });
       } else if (toZone === 'hand') {
@@ -2387,6 +2540,10 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       found.player.battlefield.splice(found.index, 1);
       found.perm.controllerUid = nextCtrl.uid;
       found.perm.summoningSick = found.perm.row === 'creatures';
+      const nextPos = computeNextPermanentPosition(nextCtrl, found.perm.row, found.perm.card?.name, Boolean(found.perm.isToken));
+      found.perm.posX = nextPos.posX;
+      found.perm.posY = nextPos.posY;
+      found.perm.zIndex = nextPermanentZIndex(nextCtrl);
       nextCtrl.battlefield.push(found.perm);
       appendLog(
         state,
@@ -2425,6 +2582,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       const kws = extractCardKeywords({ oracleText }, false);
 
       for (let i = 0; i < count; i++) {
+        const pos = computeNextPermanentPosition(actor, row, tokenName, true);
         actor.battlefield.push({
           uid: makeUid('tok', nowMs),
           ownerUid: actor.uid,
@@ -2452,6 +2610,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           row,
           counters: {},
           attachedTo: null,
+          posX: pos.posX,
+          posY: pos.posY,
+          zIndex: nextPermanentZIndex(actor),
           enteredTurn: state.turnNumber,
         });
       }
@@ -2479,6 +2640,32 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         return { ok: false, error: 'Puoi rimuovere solo le tue pedine.' };
       }
       found.player.battlefield.splice(found.index, 1);
+      touch();
+      return { ok: true };
+    }
+
+    case 'move_permanent_pos': {
+      if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      const found = findPermanentAnywhere(state, action.permanentUid);
+      if (!found) return { ok: false, error: 'Permanente non trovato.' };
+      const allowed = found.perm.controllerUid === actor.uid || (state.soloMode && found.player.isDummy);
+      if (!allowed) return { ok: false, error: 'Puoi spostare solo i tuoi permanenti.' };
+      found.perm.posX = clampPos(action.posX, 5, 95, found.perm.posX ?? 50);
+      found.perm.posY = clampPos(action.posY, 10, 90, found.perm.posY ?? 50);
+      if (action.bringToFront !== false) {
+        found.perm.zIndex = nextPermanentZIndex(found.player);
+        if (found.perm.zIndex > 500) {
+          normalizeBattlefieldZIndices(found.player);
+        }
+      }
+      touch();
+      return { ok: true };
+    }
+
+    case 'arrange_battlefield': {
+      if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      const mode = action.mode === 'stack_same' ? 'stack_same' : 'auto';
+      arrangePlayerBattlefield(actor, mode);
       touch();
       return { ok: true };
     }
@@ -2631,6 +2818,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           const asLand = isLandTypeLine(chosen.card.typeLine);
           const row = classifyPermanentRow(chosen.card, asLand, false);
           const kws = extractCardKeywords(chosen.card, false);
+          const pos = computeNextPermanentPosition(actor, row, chosen.card.name, false);
           actor.battlefield.push({
             uid: chosen.uid,
             ownerUid: chosen.ownerUid,
@@ -2645,6 +2833,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             row,
             counters: {},
             attachedTo: null,
+            posX: pos.posX,
+            posY: pos.posY,
+            zIndex: nextPermanentZIndex(actor),
             enteredTurn: state.turnNumber,
           });
         } else if (dest === 'library_top') {

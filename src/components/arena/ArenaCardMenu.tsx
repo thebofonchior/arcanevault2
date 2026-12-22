@@ -394,6 +394,26 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
             </div>
           )}
 
+          {target.isMine &&
+            typeof target.perm.posX === 'number' &&
+            typeof target.perm.posY === 'number' && (
+              <button
+                type="button"
+                onClick={() =>
+                  run({
+                    type: 'move_permanent_pos',
+                    permanentUid: target.perm.uid,
+                    posX: target.perm.posX!,
+                    posY: target.perm.posY!,
+                    bringToFront: true,
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded-xl hover:bg-white/10 text-slate-200 flex items-center gap-2 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-sky-300" /> Porta in Primo Piano
+              </button>
+            )}
+
           {target.isMine && hasBackFace && (
             <button
               type="button"

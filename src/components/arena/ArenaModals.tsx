@@ -232,8 +232,50 @@ export const ArenaScryModal: React.FC<{
 };
 
 // ============================================================
-// 2. TUTOR / LIBRARY SEARCH MODAL
+// 2. TUTOR / LIBRARY SEARCH MODAL (Fast Multi-Field Filter + 1-Click Dest & Shuffle)
 // ============================================================
+type TutorTypeFilter = 'all' | 'land' | 'creature' | 'spell' | 'artifact' | 'enchantment' | 'planeswalker';
+type TutorSortMode = 'name' | 'cmc' | 'deck';
+
+const ITALIAN_TYPE_QUERY_ALIASES: Record<string, string> = {
+  terra: 'land',
+  terre: 'land',
+  creatura: 'creature',
+  creature: 'creature',
+  artefatto: 'artifact',
+  artefatti: 'artifact',
+  incantesimo: 'enchantment',
+  incantesimi: 'enchantment',
+  istantaneo: 'instant',
+  istantanei: 'instant',
+  stregoneria: 'sorcery',
+  stregonerie: 'sorcery',
+  leggendaria: 'legendary',
+  leggendario: 'legendary',
+  base: 'basic',
+};
+
+function matchesTutorTypeFilter(typeLine: string, filter: TutorTypeFilter): boolean {
+  if (filter === 'all') return true;
+  const tl = typeLine.toLowerCase();
+  switch (filter) {
+    case 'land':
+      return /\b(land|terra)\b/.test(tl);
+    case 'creature':
+      return /\b(creature|creatura)\b/.test(tl);
+    case 'spell':
+      return /\b(instant|sorcery|istantaneo|stregoneria)\b/.test(tl);
+    case 'artifact':
+      return /\b(artifact|artefatto)\b/.test(tl);
+    case 'enchantment':
+      return /\b(enchantment|incantesimo)\b/.test(tl);
+    case 'planeswalker':
+      return /\bplaneswalker\b/.test(tl);
+    default:
+      return true;
+  }
+}
+
 export const ArenaTutorModal: React.FC<{
   pending: ArenaPendingReveal;
   onResolve: (params: {
@@ -246,75 +288,155 @@ export const ArenaTutorModal: React.FC<{
 }> = ({ pending, onResolve, onCancel }) => {
   const titleId = useId();
   const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<TutorTypeFilter>('all');
+  const [sortMode, setSortMode] = useState<TutorSortMode>('name');
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [dest, setDest] = useState<'hand' | 'battlefield' | 'battlefield_tapped' | 'library_top' | 'graveyard'>('hand');
   const [reveal, setReveal] = useState(true);
   const [shuffle, setShuffle] = useState(true);
 
+  const typeCounts = useMemo(() => {
+    const counts: Record<TutorTypeFilter, number> = {
+      all: pending.cards.length,
+      land: 0,
+      creature: 0,
+      spell: 0,
+      artifact: 0,
+      enchantment: 0,
+      planeswalker: 0,
+    };
+    for (const inst of pending.cards) {
+      const tl = inst.card.typeLine || '';
+      if (matchesTutorTypeFilter(tl, 'land')) counts.land++;
+      if (matchesTutorTypeFilter(tl, 'creature')) counts.creature++;
+      if (matchesTutorTypeFilter(tl, 'spell')) counts.spell++;
+      if (matchesTutorTypeFilter(tl, 'artifact')) counts.artifact++;
+      if (matchesTutorTypeFilter(tl, 'enchantment')) counts.enchantment++;
+      if (matchesTutorTypeFilter(tl, 'planeswalker')) counts.planeswalker++;
+    }
+    return counts;
+  }, [pending.cards]);
+
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const sorted = [...pending.cards].sort((a, b) => a.card.name.localeCompare(b.card.name));
-    if (!q) return sorted;
-    return sorted.filter(
-      (c) =>
-        c.card.name.toLowerCase().includes(q) ||
-        (c.card.printedName || '').toLowerCase().includes(q) ||
-        c.card.typeLine.toLowerCase().includes(q)
-    );
-  }, [pending.cards, search]);
+    const rawQ = search.trim().toLowerCase();
+    const tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+    const list = pending.cards.filter((inst) => {
+      if (!matchesTutorTypeFilter(inst.card.typeLine || '', typeFilter)) return false;
+      if (tokens.length === 0) return true;
+      const haystack = `${inst.card.name} ${inst.card.printedName || ''} ${inst.card.typeLine || ''} ${
+        inst.card.oracleText || ''
+      } ${inst.card.manaCost || ''}`.toLowerCase();
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const alias = ITALIAN_TYPE_QUERY_ALIASES[tok];
+        return Boolean(alias && haystack.includes(alias));
+      });
+    });
+
+    if (sortMode === 'deck') return list;
+    return [...list].sort((a, b) => {
+      if (sortMode === 'cmc') {
+        return (a.card.cmc ?? 0) - (b.card.cmc ?? 0) || a.card.name.localeCompare(b.card.name);
+      }
+      return a.card.name.localeCompare(b.card.name);
+    });
+  }, [pending.cards, search, typeFilter, sortMode]);
+
+  const selectedCard = useMemo(
+    () => (selectedUid ? pending.cards.find((c) => c.uid === selectedUid) || null : null),
+    [pending.cards, selectedUid]
+  );
+
+  const filterChips: Array<{ key: TutorTypeFilter; label: string }> = [
+    { key: 'all', label: 'Tutte' },
+    { key: 'land', label: 'Terre' },
+    { key: 'creature', label: 'Creature' },
+    { key: 'spell', label: 'Ist./Streg.' },
+    { key: 'artifact', label: 'Artefatti' },
+    { key: 'enchantment', label: 'Incantesimi' },
+    { key: 'planeswalker', label: 'PW' },
+  ];
+
+  const sendCard = (
+    cardUid: string,
+    targetDest: 'hand' | 'battlefield' | 'battlefield_tapped' | 'library_top' | 'graveyard'
+  ) => {
+    onResolve({ cardUid, destination: targetDest, reveal, shuffle });
+  };
 
   return (
     <FocusTrapDialog
       open={true}
       onEscape={onCancel}
       aria-labelledby={titleId}
-      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
     >
-      <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl vault-panel border border-indigo-500/40 p-5 gap-3.5">
-        <div className="flex items-center justify-between gap-2">
+      <div className="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-2xl vault-panel border border-sky-500/40 p-4 sm:p-5 gap-3">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
-              <Search className="w-5 h-5 text-indigo-400" /> Cerca nel Grimorio / Tutor ({pending.cards.length} carte)
+              <Search className="w-5 h-5 text-sky-400" /> Cerca nel Mazzo / Tutor ({filtered.length} / {pending.cards.length})
             </h1>
             <p className="text-xs text-slate-400">
-              Visualizzazione privata del tuo grimorio. Seleziona una carta e scegli dove spostarla.
+              Cerca per nome, tipo o testo abilità. Doppio clic per spostare subito nella destinazione scelta.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onCancel}
-            aria-label="Chiudi Tutor"
-            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onResolve({ cardUid: null, destination: dest, reveal: false, shuffle: true })}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Shuffle className="w-3.5 h-3.5" /> Rimescola Mazzo
+            </button>
+            <button
+              type="button"
+              onClick={onCancel}
+              aria-label="Chiudi Tutor"
+              className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
+        {/* Search + Sort + Default Double-Click Dest + Flags */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[200px]">
+          <div className="relative flex-1 min-w-[220px]">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="search"
               autoFocus
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filtra per nome o tipo (es. Land, Creature, Sol Ring)..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              placeholder="Nome carta, tipo o effetto (es. Sol Ring, Terra, Island, draw, counter, destroy)..."
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-700 focus:border-sky-400 text-xs text-white outline-none"
             />
           </div>
           <select
+            value={sortMode}
+            onChange={(e) => setSortMode(e.target.value as TutorSortMode)}
+            aria-label="Ordina carte nel mazzo"
+            className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-slate-200"
+          >
+            <option value="name">Ordine: A–Z</option>
+            <option value="cmc">Ordine: Mana ↑</option>
+            <option value="deck">Ordine Mazzo</option>
+          </select>
+          <select
             value={dest}
             onChange={(e) => setDest(e.target.value as typeof dest)}
-            aria-label="Destinazione carta cercata"
-            className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+            aria-label="Destinazione predefinita"
+            className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
           >
-            <option value="hand">→ In Mano</option>
-            <option value="battlefield">→ In Campo (STAP)</option>
-            <option value="battlefield_tapped">→ In Campo (TAP)</option>
-            <option value="library_top">→ In Cima al Grimorio</option>
-            <option value="graveyard">→ Al Cimitero (Entomb)</option>
+            <option value="hand">Doppio clic → Mano</option>
+            <option value="battlefield">Doppio clic → Campo (STAP)</option>
+            <option value="battlefield_tapped">Doppio clic → Campo (TAP)</option>
+            <option value="library_top">Doppio clic → Cima Mazzo</option>
+            <option value="graveyard">Doppio clic → Cimitero</option>
           </select>
-          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-2 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800">
             <input
               type="checkbox"
               checked={reveal}
@@ -323,18 +445,54 @@ export const ArenaTutorModal: React.FC<{
             />
             Rivela
           </label>
-          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-2 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800">
             <input
               type="checkbox"
               checked={shuffle}
               onChange={(e) => setShuffle(e.target.checked)}
-              className="accent-indigo-500"
+              className="accent-emerald-500"
             />
-            Mescola
+            Rimescola dopo
           </label>
         </div>
 
-        <div className="flex-1 min-h-[220px] overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 pr-1">
+        {/* Quick Type Filter Pills */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {filterChips.map((chip) => {
+            const qty = typeCounts[chip.key];
+            if (chip.key !== 'all' && qty === 0) return null;
+            const active = typeFilter === chip.key;
+            return (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => setTypeFilter(chip.key)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                  active
+                    ? 'bg-sky-600 text-white shadow'
+                    : 'bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300'
+                }`}
+              >
+                {chip.label} <span className="opacity-75">({qty})</span>
+              </button>
+            );
+          })}
+          {(search.trim() || typeFilter !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setTypeFilter('all');
+              }}
+              className="px-2 py-1 rounded-lg text-[11px] text-amber-300 hover:bg-amber-500/15 cursor-pointer"
+            >
+              Reset filtri
+            </button>
+          )}
+        </div>
+
+        {/* Cards Grid */}
+        <div className="flex-1 min-h-[240px] overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5 pr-1">
           {filtered.map((inst) => {
             const active = selectedUid === inst.uid;
             return (
@@ -342,19 +500,27 @@ export const ArenaTutorModal: React.FC<{
                 key={inst.uid}
                 type="button"
                 onClick={() => setSelectedUid(active ? null : inst.uid)}
-                className={`text-left rounded-xl p-1.5 border transition flex flex-col gap-1 cursor-pointer ${
+                onDoubleClick={() => sendCard(inst.uid, dest)}
+                className={`group text-left rounded-xl p-1.5 border transition flex flex-col gap-1 cursor-pointer ${
                   active
-                    ? 'bg-indigo-600/25 border-indigo-400 ring-2 ring-indigo-400/60'
-                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                    ? 'bg-sky-600/25 border-sky-400 ring-2 ring-sky-400/60'
+                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-500'
                 }`}
               >
-                <img
-                  src={getCardImageUrl(inst.card)}
-                  alt={inst.card.name}
-                  loading="lazy"
-                  onError={(e) => handleCardImgError(e, inst.card.name, inst.card.scryfallId)}
-                  className="w-full aspect-[5/7] object-cover rounded-lg"
-                />
+                <div className="relative w-full aspect-[5/7] rounded-lg overflow-hidden bg-slate-950">
+                  <img
+                    src={getCardImageUrl(inst.card)}
+                    alt={inst.card.name}
+                    loading="lazy"
+                    onError={(e) => handleCardImgError(e, inst.card.name, inst.card.scryfallId)}
+                    className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-150"
+                  />
+                  {inst.card.manaCost && (
+                    <div className="absolute top-1 right-1 px-1 py-0.5 rounded bg-black/80 border border-white/10 pointer-events-none flex items-center">
+                      <ManaCost cost={inst.card.manaCost} size="xs" />
+                    </div>
+                  )}
+                </div>
                 <span className="text-[10px] font-semibold text-white truncate w-full">
                   {inst.card.printedName || inst.card.name}
                 </span>
@@ -364,29 +530,70 @@ export const ArenaTutorModal: React.FC<{
           })}
           {filtered.length === 0 && (
             <div className="col-span-full py-12 text-center text-xs text-slate-500">
-              Nessuna carta trovata nel grimorio con questo filtro.
+              Nessuna carta trovata nel mazzo con questi filtri.
             </div>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
-          <button
-            type="button"
-            onClick={() => onResolve({ cardUid: null, destination: dest, reveal: false, shuffle })}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Shuffle className="w-3.5 h-3.5" /> Chiudi {shuffle ? 'e Mescola' : ''} (senza scegliere)
-          </button>
-          <button
-            type="button"
-            disabled={!selectedUid}
-            onClick={() =>
-              onResolve({ cardUid: selectedUid, destination: dest, reveal, shuffle })
-            }
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Check className="w-4 h-4" /> Prendi Carta Selezionata
-          </button>
+        {/* Footer: 1-Click Direct Destinations for Selected Card */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => onResolve({ cardUid: null, destination: dest, reveal: false, shuffle })}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Shuffle className="w-3.5 h-3.5" /> Chiudi {shuffle ? 'e Rimescola' : ''}
+            </button>
+            {selectedCard && (
+              <span className="text-xs text-sky-200 font-semibold truncate hidden sm:inline">
+                Selezionata: {selectedCard.card.printedName || selectedCard.card.name}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              disabled={!selectedUid}
+              onClick={() => selectedUid && sendCard(selectedUid, 'hand')}
+              className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-35 text-white font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <Hand className="w-3.5 h-3.5" /> In Mano
+            </button>
+            <button
+              type="button"
+              disabled={!selectedUid}
+              onClick={() => selectedUid && sendCard(selectedUid, 'battlefield')}
+              className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 text-white font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" /> Campo
+            </button>
+            <button
+              type="button"
+              disabled={!selectedUid}
+              onClick={() => selectedUid && sendCard(selectedUid, 'battlefield_tapped')}
+              className="px-2.5 py-2 rounded-xl bg-emerald-800/80 hover:bg-emerald-700 disabled:opacity-35 text-emerald-100 font-semibold cursor-pointer"
+            >
+              Campo TAP
+            </button>
+            <button
+              type="button"
+              disabled={!selectedUid}
+              onClick={() => selectedUid && sendCard(selectedUid, 'library_top')}
+              className="px-2.5 py-2 rounded-xl bg-sky-700/80 hover:bg-sky-600 disabled:opacity-35 text-sky-100 font-semibold cursor-pointer"
+            >
+              Cima
+            </button>
+            <button
+              type="button"
+              disabled={!selectedUid}
+              onClick={() => selectedUid && sendCard(selectedUid, 'graveyard')}
+              className="px-2.5 py-2 rounded-xl bg-purple-700/80 hover:bg-purple-600 disabled:opacity-35 text-purple-100 font-semibold cursor-pointer"
+            >
+              Cimit.
+            </button>
+          </div>
         </div>
       </div>
     </FocusTrapDialog>
