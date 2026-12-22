@@ -1,0 +1,1413 @@
+import React, { useId, useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Coins,
+  Crown,
+  Dices,
+  Eye,
+  Flame,
+  FlipHorizontal2,
+  Hand,
+  Layers,
+  Minus,
+  Plus,
+  Radiation,
+  RotateCcw,
+  Search,
+  Shuffle,
+  Skull,
+  Sparkles,
+  Target,
+  Trophy,
+  X,
+  Zap,
+} from 'lucide-react';
+import { FocusTrapDialog } from '../FocusTrapDialog';
+import { ManaCost, OracleText } from '../ManaSymbol';
+import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
+import {
+  ARENA_KEYWORD_LABELS,
+  ARENA_TOKEN_PRESETS,
+  extractCardKeywords,
+  getPermanentEffectiveStats,
+} from '../../lib/arenaEngine';
+import type {
+  ArenaActionPayload,
+  ArenaCardInstance,
+  ArenaPendingReveal,
+  ArenaPermanent,
+  ArenaPlayerState,
+  ArenaProjectedState,
+} from '../../types/arena';
+import type { MatchHistoryEntry } from '../../types/mtg';
+
+// ============================================================
+// 1. SCRY / SURVEIL / LOOK TOP MODAL
+// ============================================================
+export const ArenaScryModal: React.FC<{
+  pending: ArenaPendingReveal;
+  onResolve: (topUids: string[], bottomUids: string[], graveyardUids: string[]) => void;
+  onCancel: () => void;
+}> = ({ pending, onResolve, onCancel }) => {
+  const titleId = useId();
+  const isSurveil = pending.mode === 'surveil';
+  const [buckets, setBuckets] = useState<Record<string, 'top' | 'bottom' | 'graveyard'>>(() => {
+    const init: Record<string, 'top' | 'bottom' | 'graveyard'> = {};
+    for (const c of pending.cards) init[c.uid] = 'top';
+    return init;
+  });
+  const [order, setOrder] = useState<string[]>(() => pending.cards.map((c) => c.uid));
+
+  const cardByUid = useMemo(() => new Map(pending.cards.map((c) => [c.uid, c])), [pending.cards]);
+
+  const moveOrder = (uid: string, dir: -1 | 1) => {
+    setOrder((prev) => {
+      const idx = prev.indexOf(uid);
+      if (idx === -1) return prev;
+      const nextIdx = idx + dir;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+      return copy;
+    });
+  };
+
+  const handleConfirm = () => {
+    const topUids = order.filter((id) => buckets[id] === 'top');
+    const bottomUids = order.filter((id) => buckets[id] === 'bottom');
+    const gyUids = order.filter((id) => buckets[id] === 'graveyard');
+    onResolve(topUids, bottomUids, gyUids);
+  };
+
+  const title =
+    pending.mode === 'surveil'
+      ? `Sorvegliare ${pending.cards.length} (Surveil)`
+      : pending.mode === 'look'
+        ? `Prime ${pending.cards.length} carte del Grimorio`
+        : `Profetizzare ${pending.cards.length} (Scry)`;
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onCancel}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl vault-panel border border-indigo-500/40 p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+              <Eye className="w-5 h-5 text-indigo-400" /> {title}
+            </h1>
+            <p className="text-xs text-slate-400">
+              Solo tu puoi vedere queste carte. Scegli per ognuna se rimetterla in cima, in fondo
+              {isSurveil ? ' o al cimitero' : ''}.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Chiudi finestra Scry"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+          {order.map((uid, idx) => {
+            const inst = cardByUid.get(uid);
+            if (!inst) return null;
+            const dest = buckets[uid] || 'top';
+            return (
+              <div
+                key={uid}
+                className={`rounded-xl p-2.5 border transition space-y-2 ${
+                  dest === 'top'
+                    ? 'bg-indigo-500/10 border-indigo-400/50'
+                    : dest === 'bottom'
+                      ? 'bg-amber-500/10 border-amber-400/50'
+                      : 'bg-purple-500/10 border-purple-400/50'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px] text-slate-300">
+                  <span className="font-bold">#{idx + 1}</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => moveOrder(uid, -1)}
+                      aria-label="Sposta prima"
+                      className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === order.length - 1}
+                      onClick={() => moveOrder(uid, 1)}
+                      aria-label="Sposta dopo"
+                      className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 cursor-pointer"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <img
+                  src={getCardImageUrl(inst.card)}
+                  alt={inst.card.name}
+                  onError={(e) => handleCardImgError(e, inst.card.name, inst.card.scryfallId)}
+                  className="w-full aspect-[5/7] object-cover rounded-lg"
+                />
+                <div className="text-xs font-semibold text-white truncate text-center">
+                  {inst.card.printedName || inst.card.name}
+                </div>
+                <div className={`grid gap-1 text-[11px] ${isSurveil ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                  <button
+                    type="button"
+                    onClick={() => setBuckets((b) => ({ ...b, [uid]: 'top' }))}
+                    className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
+                      dest === 'top'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    Cima
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBuckets((b) => ({ ...b, [uid]: 'bottom' }))}
+                    className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
+                      dest === 'bottom'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    Fondo
+                  </button>
+                  {isSurveil && (
+                    <button
+                      type="button"
+                      onClick={() => setBuckets((b) => ({ ...b, [uid]: 'graveyard' }))}
+                      className={`py-1.5 rounded-lg font-semibold cursor-pointer ${
+                        dest === 'graveyard'
+                          ? 'bg-purple-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      Cimit.
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+          >
+            Annulla
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Check className="w-4 h-4" /> Conferma Ordine
+          </button>
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 2. TUTOR / LIBRARY SEARCH MODAL
+// ============================================================
+export const ArenaTutorModal: React.FC<{
+  pending: ArenaPendingReveal;
+  onResolve: (params: {
+    cardUid: string | null;
+    destination: 'hand' | 'battlefield' | 'battlefield_tapped' | 'library_top' | 'graveyard';
+    reveal: boolean;
+    shuffle: boolean;
+  }) => void;
+  onCancel: () => void;
+}> = ({ pending, onResolve, onCancel }) => {
+  const titleId = useId();
+  const [search, setSearch] = useState('');
+  const [selectedUid, setSelectedUid] = useState<string | null>(null);
+  const [dest, setDest] = useState<'hand' | 'battlefield' | 'battlefield_tapped' | 'library_top' | 'graveyard'>('hand');
+  const [reveal, setReveal] = useState(true);
+  const [shuffle, setShuffle] = useState(true);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const sorted = [...pending.cards].sort((a, b) => a.card.name.localeCompare(b.card.name));
+    if (!q) return sorted;
+    return sorted.filter(
+      (c) =>
+        c.card.name.toLowerCase().includes(q) ||
+        (c.card.printedName || '').toLowerCase().includes(q) ||
+        c.card.typeLine.toLowerCase().includes(q)
+    );
+  }, [pending.cards, search]);
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onCancel}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl vault-panel border border-indigo-500/40 p-5 gap-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+              <Search className="w-5 h-5 text-indigo-400" /> Cerca nel Grimorio / Tutor ({pending.cards.length} carte)
+            </h1>
+            <p className="text-xs text-slate-400">
+              Visualizzazione privata del tuo grimorio. Seleziona una carta e scegli dove spostarla.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Chiudi Tutor"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filtra per nome o tipo (es. Land, Creature, Sol Ring)..."
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+            />
+          </div>
+          <select
+            value={dest}
+            onChange={(e) => setDest(e.target.value as typeof dest)}
+            aria-label="Destinazione carta cercata"
+            className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+          >
+            <option value="hand">→ In Mano</option>
+            <option value="battlefield">→ In Campo (STAP)</option>
+            <option value="battlefield_tapped">→ In Campo (TAP)</option>
+            <option value="library_top">→ In Cima al Grimorio</option>
+            <option value="graveyard">→ Al Cimitero (Entomb)</option>
+          </select>
+          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reveal}
+              onChange={(e) => setReveal(e.target.checked)}
+              className="accent-indigo-500"
+            />
+            Rivela
+          </label>
+          <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={shuffle}
+              onChange={(e) => setShuffle(e.target.checked)}
+              className="accent-indigo-500"
+            />
+            Mescola
+          </label>
+        </div>
+
+        <div className="flex-1 min-h-[220px] overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 pr-1">
+          {filtered.map((inst) => {
+            const active = selectedUid === inst.uid;
+            return (
+              <button
+                key={inst.uid}
+                type="button"
+                onClick={() => setSelectedUid(active ? null : inst.uid)}
+                className={`text-left rounded-xl p-1.5 border transition flex flex-col gap-1 cursor-pointer ${
+                  active
+                    ? 'bg-indigo-600/25 border-indigo-400 ring-2 ring-indigo-400/60'
+                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                }`}
+              >
+                <img
+                  src={getCardImageUrl(inst.card)}
+                  alt={inst.card.name}
+                  loading="lazy"
+                  onError={(e) => handleCardImgError(e, inst.card.name, inst.card.scryfallId)}
+                  className="w-full aspect-[5/7] object-cover rounded-lg"
+                />
+                <span className="text-[10px] font-semibold text-white truncate w-full">
+                  {inst.card.printedName || inst.card.name}
+                </span>
+                <span className="text-[9px] text-slate-400 truncate w-full">{inst.card.typeLine}</span>
+              </button>
+            );
+          })}
+          {filtered.length === 0 && (
+            <div className="col-span-full py-12 text-center text-xs text-slate-500">
+              Nessuna carta trovata nel grimorio con questo filtro.
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={() => onResolve({ cardUid: null, destination: dest, reveal: false, shuffle })}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Shuffle className="w-3.5 h-3.5" /> Chiudi {shuffle ? 'e Mescola' : ''} (senza scegliere)
+          </button>
+          <button
+            type="button"
+            disabled={!selectedUid}
+            onClick={() =>
+              onResolve({ cardUid: selectedUid, destination: dest, reveal, shuffle })
+            }
+            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Check className="w-4 h-4" /> Prendi Carta Selezionata
+          </button>
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 3. TOKEN CREATOR MODAL
+// ============================================================
+export const ArenaTokenModal: React.FC<{
+  open: boolean;
+  onCreate: (action: Extract<ArenaActionPayload, { type: 'create_token' }>) => void;
+  onClose: () => void;
+}> = ({ open, onCreate, onClose }) => {
+  const titleId = useId();
+  const [name, setName] = useState('Pedina Creatura');
+  const [typeLine, setTypeLine] = useState('Token Creature');
+  const [power, setPower] = useState('1');
+  const [toughness, setToughness] = useState('1');
+  const [oracleText, setOracleText] = useState('');
+  const [count, setCount] = useState(1);
+  const [tapped, setTapped] = useState(false);
+
+  if (!open) return null;
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl vault-panel border border-emerald-500/35 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <Sparkles className="w-5 h-5 text-emerald-400" /> Crea Pedina (Token)
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi crea pedina"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Quick Presets */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold uppercase tracking-wider text-slate-400">Pedine Rapide</span>
+            <div className="flex items-center gap-2">
+              <label className="text-slate-300 flex items-center gap-1.5">
+                Qtà:
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={count}
+                  onChange={(e) => setCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                  className="w-14 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-white text-center"
+                />
+              </label>
+              <label className="text-slate-300 flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tapped}
+                  onChange={(e) => setTapped(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                TAP
+              </label>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {ARENA_TOKEN_PRESETS.map((tp) => (
+              <button
+                key={tp.id}
+                type="button"
+                onClick={() => {
+                  onCreate({
+                    type: 'create_token',
+                    name: tp.name,
+                    typeLine: tp.typeLine,
+                    power: tp.power,
+                    toughness: tp.toughness,
+                    colors: tp.colors,
+                    oracleText: tp.oracleText,
+                    count,
+                    tapped,
+                  });
+                  onClose();
+                }}
+                className="p-2.5 rounded-xl bg-slate-900/90 hover:bg-emerald-500/15 border border-slate-800 hover:border-emerald-400/50 text-left transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-base">{tp.badge}</span>
+                  {tp.power && tp.toughness && (
+                    <span className="text-[11px] font-mono font-bold text-emerald-300">
+                      {tp.power}/{tp.toughness}
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs font-semibold text-white mt-1 truncate">{tp.name}</div>
+                <div className="text-[10px] text-slate-400 truncate">
+                  {tp.oracleText ? tp.oracleText.slice(0, 26) : tp.typeLine.replace('Token ', '')}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Custom Token Form */}
+        <form
+          className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2.5 text-xs"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onCreate({
+              type: 'create_token',
+              name: name.trim() || 'Pedina',
+              typeLine: typeLine.trim() || 'Token Creature',
+              power: power.trim() || undefined,
+              toughness: toughness.trim() || undefined,
+              oracleText: oracleText.trim() || undefined,
+              count,
+              tapped,
+            });
+            onClose();
+          }}
+        >
+          <div className="font-bold uppercase tracking-wider text-slate-400 text-[11px]">
+            Pedina Personalizzata
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Nome (es. Costrutto)"
+              className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={typeLine}
+              onChange={(e) => setTypeLine(e.target.value)}
+              placeholder="Tipo (es. Token Artifact Creature)"
+              className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+            />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <input
+              type="text"
+              value={power}
+              onChange={(e) => setPower(e.target.value)}
+              placeholder="Forza (es. 2)"
+              className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={toughness}
+              onChange={(e) => setToughness(e.target.value)}
+              placeholder="Costit. (es. 2)"
+              className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+            />
+            <input
+              type="text"
+              value={oracleText}
+              onChange={(e) => setOracleText(e.target.value)}
+              placeholder="Abilità (es. Flying, Lifelink)"
+              className="col-span-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+            />
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" /> Crea {count}× Pedina
+            </button>
+          </div>
+        </form>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 4. GRAVEYARD / EXILE ZONE VIEWER MODAL
+// ============================================================
+export const ArenaZoneViewerModal: React.FC<{
+  player: ArenaPlayerState;
+  zone: 'graveyard' | 'exile';
+  isMine: boolean;
+  onAction: (action: ArenaActionPayload) => void;
+  onInspect: (cardInst: ArenaCardInstance) => void;
+  onClose: () => void;
+}> = ({ player, zone, isMine, onAction, onInspect, onClose }) => {
+  const titleId = useId();
+  const [search, setSearch] = useState('');
+  const rawList = zone === 'graveyard' ? player.graveyard : player.exile;
+  const visibleCards = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rawList.filter((item) => {
+      if (!('card' in item)) return !q;
+      if (!q) return true;
+      return (
+        item.card.name.toLowerCase().includes(q) ||
+        (item.card.printedName || '').toLowerCase().includes(q) ||
+        item.card.typeLine.toLowerCase().includes(q)
+      );
+    });
+  }, [rawList, search]);
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-2xl vault-panel border border-purple-500/35 p-5 gap-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            {zone === 'graveyard' ? (
+              <Skull className="w-5 h-5 text-purple-400" />
+            ) : (
+              <Sparkles className="w-5 h-5 text-sky-400" />
+            )}
+            {zone === 'graveyard' ? 'Cimitero' : 'Esilio'} di {player.name} ({rawList.length})
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi visualizzazione zona"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Filtra carte..."
+          className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+        />
+
+        <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
+          {visibleCards.map((item) => {
+            if (!('card' in item)) {
+              return (
+                <div
+                  key={item.uid}
+                  className="rounded-xl bg-slate-900/90 border border-slate-700 p-2 flex flex-col items-center justify-center aspect-[5/7] text-center text-[11px] text-slate-400"
+                >
+                  <Sparkles className="w-5 h-5 mb-1 text-slate-500" />
+                  Esiliata coperta
+                </div>
+              );
+            }
+            return (
+              <div
+                key={item.uid}
+                className="rounded-xl bg-slate-900/90 border border-slate-800 p-1.5 flex flex-col gap-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => onInspect(item)}
+                  className="cursor-pointer group"
+                >
+                  <img
+                    src={getCardImageUrl(item.card)}
+                    alt={item.card.name}
+                    loading="lazy"
+                    onError={(e) => handleCardImgError(e, item.card.name, item.card.scryfallId)}
+                    className="w-full aspect-[5/7] object-cover rounded-lg group-hover:scale-[1.02] transition"
+                  />
+                </button>
+                <div className="text-[10px] font-semibold text-white truncate text-center">
+                  {item.card.printedName || item.card.name}
+                </div>
+                {isMine && (
+                  <div className="grid grid-cols-2 gap-1 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAction({
+                          type: 'move_card',
+                          cardUid: item.uid,
+                          fromZone: zone,
+                          toZone: 'hand',
+                        })
+                      }
+                      className="py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/45 text-indigo-200 font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                    >
+                      <Hand className="w-3 h-3" /> Mano
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAction({
+                          type: 'move_card',
+                          cardUid: item.uid,
+                          fromZone: zone,
+                          toZone: 'battlefield',
+                        })
+                      }
+                      className="py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/45 text-emerald-200 font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                    >
+                      <Layers className="w-3 h-3" /> Campo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAction({
+                          type: 'cast_spell',
+                          cardUid: item.uid,
+                          fromZone: zone,
+                        })
+                      }
+                      className="py-1 rounded-lg bg-amber-600/25 hover:bg-amber-600/45 text-amber-200 font-semibold flex items-center justify-center gap-0.5 cursor-pointer"
+                    >
+                      <Flame className="w-3 h-3" /> Lancia
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAction({
+                          type: 'move_card',
+                          cardUid: item.uid,
+                          fromZone: zone,
+                          toZone: zone === 'graveyard' ? 'exile' : 'graveyard',
+                        })
+                      }
+                      className="py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+                    >
+                      {zone === 'graveyard' ? 'Esilia' : 'Cimit.'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {visibleCards.length === 0 && (
+            <div className="col-span-full py-10 text-center text-xs text-slate-500">
+              Nessuna carta in questa zona.
+            </div>
+          )}
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 5. CARD ZOOM INSPECTOR MODAL
+// ============================================================
+export const ArenaCardZoomModal: React.FC<{
+  item: ArenaPermanent | ArenaCardInstance | null;
+  onPing?: () => void;
+  onClose: () => void;
+}> = ({ item, onPing, onClose }) => {
+  const titleId = useId();
+  const [showBack, setShowBack] = useState(false);
+
+  if (!item) return null;
+  const isPerm = 'controllerUid' in item;
+  const card = item.card;
+  const hasBack = Boolean(card.imageBack);
+  const showingBack = (isPerm && item.flipped) !== showBack;
+  const imgUrl = showingBack && card.imageBack ? card.imageBack : getCardImageUrl(card);
+  const kws = extractCardKeywords(card, isPerm ? item.faceDown : false, isPerm ? item.note : '');
+  const stats = isPerm ? getPermanentEffectiveStats(item) : null;
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[95] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-2xl rounded-2xl vault-panel border border-indigo-500/40 p-5 grid grid-cols-1 sm:grid-cols-[240px_1fr] gap-5">
+        <div className="space-y-2">
+          <img
+            src={imgUrl}
+            alt={card.name}
+            onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
+            className="w-full aspect-[5/7] object-cover rounded-xl shadow-xl border border-slate-700"
+          />
+          {hasBack && (
+            <button
+              type="button"
+              onClick={() => setShowBack((s) => !s)}
+              className="w-full py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-sky-200 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" /> Mostra {showingBack ? 'Fronte' : 'Retro'}
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-col justify-between gap-3 min-w-0">
+          <div className="space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h1 id={titleId} className="font-display text-lg font-bold text-white leading-tight">
+                  {card.printedName || card.name}
+                </h1>
+                {card.printedName && card.printedName !== card.name && (
+                  <div className="text-xs text-slate-400">{card.name}</div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Chiudi anteprima carta"
+                className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-300 font-medium">{card.typeLine}</span>
+              {card.manaCost && <ManaCost cost={card.manaCost} size="sm" />}
+            </div>
+
+            {kws.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {kws.map((kw) => (
+                  <span
+                    key={kw}
+                    className="px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/35 text-indigo-200 text-[10px] font-bold"
+                  >
+                    {ARENA_KEYWORD_LABELS[kw]}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {card.oracleText && (
+              <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs text-slate-200 leading-relaxed max-h-52 overflow-y-auto">
+                <OracleText text={card.oracleText} />
+              </div>
+            )}
+
+            {(stats?.isCreature || (card.power && card.toughness)) && (
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs font-mono font-bold text-emerald-200">
+                Forza / Costituzione:{' '}
+                {stats?.isCreature ? `${stats.power}/${stats.toughness}` : `${card.power}/${card.toughness}`}
+              </div>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            {onPing && (
+              <button
+                type="button"
+                onClick={() => {
+                  onPing();
+                  onClose();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Target className="w-3.5 h-3.5" /> Ping / Bersaglia
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              Chiudi
+            </button>
+          </div>
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 6. COMMANDER DAMAGE & PLAYER COUNTERS MODAL
+// ============================================================
+export const ArenaPlayerCountersModal: React.FC<{
+  state: ArenaProjectedState;
+  targetPlayer: ArenaPlayerState;
+  onAction: (action: ArenaActionPayload) => void;
+  onClose: () => void;
+}> = ({ state, targetPlayer, onAction, onClose }) => {
+  const titleId = useId();
+  const commanders = useMemo(() => {
+    const out: Array<{ key: string; name: string; ownerName: string }> = [];
+    for (const p of state.players) {
+      const seen = new Set<string>();
+      const all = [...p.commandZone, ...p.battlefield.filter((b) => b.isCommander)];
+      for (const item of all) {
+        const key = `${item.ownerUid}:${item.card.name}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ key, name: item.card.name, ownerName: p.name });
+        }
+      }
+      if (p.commanderName && !Array.from(seen).some((k) => k.endsWith(`:${p.commanderName}`))) {
+        out.push({ key: `${p.uid}:${p.commanderName}`, name: p.commanderName, ownerName: p.name });
+      }
+    }
+    return out;
+  }, [state.players]);
+
+  const counters = [
+    { key: 'poison' as const, label: `Veleno (letale ${state.settings.poisonLethal})`, icon: Skull, val: targetPlayer.poison, color: 'text-emerald-300' },
+    { key: 'energy' as const, label: 'Energia', icon: Zap, val: targetPlayer.energy, color: 'text-sky-300' },
+    { key: 'experience' as const, label: 'Esperienza', icon: Sparkles, val: targetPlayer.experience, color: 'text-amber-300' },
+    { key: 'rad' as const, label: 'Radiazioni (Rad)', icon: Radiation, val: targetPlayer.rad, color: 'text-lime-300' },
+    { key: 'storm' as const, label: 'Storm (Magie turno)', icon: Flame, val: targetPlayer.storm, color: 'text-rose-300' },
+  ];
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl vault-panel border border-amber-500/35 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <Crown className="w-5 h-5 text-amber-400" /> Segnalini &amp; Comandante — {targetPlayer.name}
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi segnalini giocatore"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Special Counters */}
+        <div className="space-y-2">
+          {counters.map(({ key, label, icon: Icon, val, color }) => (
+            <div
+              key={key}
+              className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 text-xs"
+            >
+              <span className={`flex items-center gap-2 font-semibold ${color}`}>
+                <Icon className="w-4 h-4" /> {label}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAction({
+                      type: 'adjust_player_counter',
+                      targetUid: targetPlayer.uid,
+                      counter: key,
+                      delta: -1,
+                    })
+                  }
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <span className="w-8 text-center font-mono font-bold text-white text-sm">{val}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAction({
+                      type: 'adjust_player_counter',
+                      targetUid: targetPlayer.uid,
+                      counter: key,
+                      delta: 1,
+                    })
+                  }
+                  className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Commander Damage */}
+        {state.settings.hasCommanderDamage && (
+          <div className="space-y-2 pt-2 border-t border-slate-800">
+            <div className="text-xs font-bold uppercase tracking-wider text-amber-300">
+              Danni da Comandante subiti (Letale: {state.settings.cmdDamageLethal})
+            </div>
+            {commanders.length === 0 ? (
+              <p className="text-xs text-slate-500">Nessun comandante registrato sui mazzi di questo tavolo.</p>
+            ) : (
+              commanders.map((cmd) => {
+                const dmg = targetPlayer.commanderDamage[cmd.key] || 0;
+                const pct = Math.min(100, Math.round((dmg / state.settings.cmdDamageLethal) * 100));
+                return (
+                  <div
+                    key={cmd.key}
+                    className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">{cmd.name}</div>
+                        <div className="text-[10px] text-slate-400">di {cmd.ownerName}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAction({
+                              type: 'adjust_commander_damage',
+                              targetUid: targetPlayer.uid,
+                              sourceKey: cmd.key,
+                              sourceName: cmd.name,
+                              delta: -1,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                        >
+                          -1
+                        </button>
+                        <span className="w-10 text-center font-mono font-bold text-amber-300 text-sm">
+                          {dmg}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAction({
+                              type: 'adjust_commander_damage',
+                              targetUid: targetPlayer.uid,
+                              sourceKey: cmd.key,
+                              sourceName: cmd.name,
+                              delta: 1,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold cursor-pointer"
+                        >
+                          +1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAction({
+                              type: 'adjust_commander_damage',
+                              targetUid: targetPlayer.uid,
+                              sourceKey: cmd.key,
+                              sourceName: cmd.name,
+                              delta: 5,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                        >
+                          +5
+                        </button>
+                      </div>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          dmg >= state.settings.cmdDamageLethal ? 'bg-rose-500' : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {/* Monarch / Initiative */}
+        <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-800 text-xs">
+          <button
+            type="button"
+            onClick={() =>
+              onAction({
+                type: 'set_monarch',
+                uid: state.monarchUid === targetPlayer.uid ? null : targetPlayer.uid,
+              })
+            }
+            className={`flex-1 py-2 px-3 rounded-xl font-semibold border cursor-pointer ${
+              state.monarchUid === targetPlayer.uid
+                ? 'bg-amber-500/25 border-amber-400 text-amber-100'
+                : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-amber-400/50'
+            }`}
+          >
+            👑 {state.monarchUid === targetPlayer.uid ? 'Togli Monarca' : 'Assegna Monarca'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onAction({
+                type: 'set_initiative',
+                uid: state.initiativeUid === targetPlayer.uid ? null : targetPlayer.uid,
+              })
+            }
+            className={`flex-1 py-2 px-3 rounded-xl font-semibold border cursor-pointer ${
+              state.initiativeUid === targetPlayer.uid
+                ? 'bg-emerald-500/25 border-emerald-400 text-emerald-100'
+                : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-400/50'
+            }`}
+          >
+            🧭 {state.initiativeUid === targetPlayer.uid ? 'Togli Iniziativa' : 'Assegna Iniziativa'}
+          </button>
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 7. DICE, COIN & TABLETOP TOOLS MODAL
+// ============================================================
+export const ArenaDiceModal: React.FC<{
+  open: boolean;
+  onAction: (action: ArenaActionPayload) => void;
+  onClose: () => void;
+}> = ({ open, onAction, onClose }) => {
+  const titleId = useId();
+  if (!open) return null;
+
+  const dice = [4, 6, 8, 10, 12, 20, 100];
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-md rounded-2xl vault-panel border border-indigo-500/40 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <Dices className="w-5 h-5 text-indigo-400" /> Dadi, Moneta &amp; Sorteggio
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi dadi"
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-400">
+          Ogni lancio viene eseguito sul server e pubblicato subito nel Registro Azioni per tutti i giocatori.
+        </p>
+
+        <div className="grid grid-cols-4 gap-2">
+          {dice.map((sides) => (
+            <button
+              key={sides}
+              type="button"
+              onClick={() => {
+                onAction({ type: 'roll_dice', sides, count: 1 });
+                onClose();
+              }}
+              className="py-3 rounded-xl bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-400/60 text-sm font-mono font-bold text-white cursor-pointer transition"
+            >
+              d{sides}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              onAction({ type: 'flip_coin', count: 1 });
+              onClose();
+            }}
+            className="py-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/45 text-xs font-bold text-amber-200 flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <Coins className="w-4 h-4" /> Moneta
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onAction({ type: 'high_roll' });
+            onClose();
+          }}
+          className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+        >
+          <Dices className="w-4 h-4" /> High-Roll (d20 per tutti i giocatori)
+        </button>
+      </div>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 8. ADD ABILITY TO STACK MODAL
+// ============================================================
+export const ArenaStackAbilityModal: React.FC<{
+  open: boolean;
+  onAdd: (label: string, targetDesc?: string) => void;
+  onClose: () => void;
+}> = ({ open, onAdd, onClose }) => {
+  const titleId = useId();
+  const [label, setLabel] = useState('');
+  const [targetDesc, setTargetDesc] = useState('');
+  if (!open) return null;
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onClose}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <form
+        className="w-full max-w-md rounded-2xl vault-panel border border-indigo-500/40 p-5 space-y-3.5 text-xs"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!label.trim()) return;
+          onAdd(label.trim(), targetDesc.trim() || undefined);
+          setLabel('');
+          setTargetDesc('');
+          onClose();
+        }}
+      >
+        <div className="flex items-center justify-between">
+          <h1 id={titleId} className="font-display text-base font-bold text-white flex items-center gap-2">
+            <Flame className="w-4 h-4 text-amber-400" /> Aggiungi Abilità in Pila
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Chiudi aggiungi abilità"
+            className="p-1.5 rounded-xl text-slate-400 hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <input
+          type="text"
+          autoFocus
+          required
+          maxLength={140}
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="Es. Innesco Rhystic Study, Attivata Boseiju..."
+          className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+        />
+        <input
+          type="text"
+          maxLength={140}
+          value={targetDesc}
+          onChange={(e) => setTargetDesc(e.target.value)}
+          placeholder="Bersaglio opzionale (es. Sol Ring di Marco)"
+          className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+        />
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold cursor-pointer"
+          >
+            Annulla
+          </button>
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
+          >
+            Metti in Pila
+          </button>
+        </div>
+      </form>
+    </FocusTrapDialog>
+  );
+};
+
+// ============================================================
+// 9. MATCH SUMMARY & SAVE HISTORY MODAL
+// ============================================================
+export const ArenaMatchSummaryModal: React.FC<{
+  state: ArenaProjectedState;
+  isHost: boolean;
+  saved: boolean;
+  onSaveHistory: (entry: Omit<MatchHistoryEntry, 'id'>) => Promise<void>;
+  onRematch: () => void;
+  onExit: () => void;
+}> = ({ state, isHost, saved, onSaveHistory, onRematch, onExit }) => {
+  const titleId = useId();
+  const [saving, setSaving] = useState(false);
+  const [notes, setNotes] = useState('');
+
+  const durationSeconds =
+    state.startedAt && state.finishedAt
+      ? Math.max(1, Math.round((state.finishedAt - state.startedAt) / 1000))
+      : state.startedAt
+        ? Math.max(1, Math.round((Date.now() - state.startedAt) / 1000))
+        : 60;
+
+  const winnerPlayer = state.players.find((p) => p.uid === state.winnerUid) || null;
+
+  const handleSave = async () => {
+    if (saving || saved) return;
+    setSaving(true);
+    try {
+      const noteText = `[Arena Online · ${state.roomCode}]${notes.trim() ? ` ${notes.trim()}` : ''}`;
+      await onSaveHistory({
+        date: state.finishedAt || Date.now(),
+        format: state.settings.format,
+        players: state.players.map((p) => ({
+          name: p.name,
+          deckId: p.deckId,
+          deckName: p.deckName,
+          finalLife: p.life,
+          eliminated: p.eliminated,
+        })),
+        winnerName: state.winnerName || winnerPlayer?.name || 'Pareggio',
+        winnerDeckId: winnerPlayer?.deckId,
+        winnerDeckName: winnerPlayer?.deckName,
+        turns: Math.max(1, state.turnNumber),
+        durationSeconds,
+        notes: noteText.slice(0, 280),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <FocusTrapDialog
+      open={true}
+      onEscape={onExit}
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-[92] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg rounded-2xl vault-panel border border-amber-400/50 p-6 space-y-4 text-center">
+        <div className="mx-auto w-14 h-14 rounded-2xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center">
+          <Trophy className="w-7 h-7 text-amber-300" />
+        </div>
+        <div className="space-y-1">
+          <h1 id={titleId} className="font-display text-2xl font-bold text-white">
+            {state.winnerName ? `Vince ${state.winnerName}!` : 'Partita Terminata'}
+          </h1>
+          <p className="text-xs text-slate-400">
+            {state.settings.format} · {state.turnNumber} turni · {Math.floor(durationSeconds / 60)}m{' '}
+            {durationSeconds % 60}s
+          </p>
+        </div>
+
+        <div className="space-y-1.5 text-left">
+          {state.players.map((p) => (
+            <div
+              key={p.uid}
+              className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
+                p.uid === state.winnerUid
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100'
+                  : 'bg-slate-900/80 border-slate-800 text-slate-300'
+              }`}
+            >
+              <div>
+                <div className="font-semibold">
+                  {p.uid === state.winnerUid ? '🏆 ' : ''}
+                  {p.name}
+                </div>
+                {p.deckName && <div className="text-[10px] text-slate-400">{p.deckName}</div>}
+              </div>
+              <div className="text-right font-mono">
+                <div className="font-bold">❤️ {p.life}</div>
+                {p.eliminationReason && (
+                  <div className="text-[10px] text-rose-300">{p.eliminationReason}</div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {!state.soloMode && (
+          <div className="space-y-2 text-left">
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              maxLength={180}
+              placeholder="Nota opzionale per lo storico (es. chiusura di combo al turno 7)..."
+              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+            />
+            <button
+              type="button"
+              disabled={saving || saved}
+              onClick={handleSave}
+              className={`w-full py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition ${
+                saved
+                  ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-200'
+                  : 'bg-amber-600 hover:bg-amber-500 text-white'
+              }`}
+            >
+              <Check className="w-4 h-4" />
+              {saved ? 'Salvata nello Storico Partite!' : saving ? 'Salvataggio...' : 'Salva nello Storico Partite & V/S Amici'}
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          {isHost && (
+            <button
+              type="button"
+              onClick={onRematch}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" /> Rivincita
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onExit}
+            className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+          >
+            Torna alla Lobby Arena
+          </button>
+        </div>
+      </div>
+    </FocusTrapDialog>
+  );
+};

@@ -38,6 +38,7 @@ import {
   normalizeFriendCode,
   selectEligibleFriendSharedDecks,
 } from './tradeMatch';
+import { deleteUserArenaInvites } from './arenaInvitesService';
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
   FriendBundleData,
@@ -1330,4 +1331,7 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
     }
     await batch.commit();
   }
+
+  // 6. GDPR Art. 17: delete all online Arena challenge invites sent or received by this user
+  await deleteUserArenaInvites(uid);
 }

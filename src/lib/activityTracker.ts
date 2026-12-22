@@ -65,6 +65,9 @@ export function normalizeTelemetryPath(rawPath?: string | null): string {
   if (path.startsWith('/share/')) {
     return '/share/[redacted]';
   }
+  if (path.startsWith('/arena/')) {
+    return '/arena/[redacted]';
+  }
   return clampString(path, 200) || '/';
 }
 
@@ -286,6 +289,9 @@ export function describeRoute(
   }
   if (path.startsWith('/companion')) {
     return { section: 'Companion', detail: 'Segnapunti partita dal vivo' };
+  }
+  if (path.startsWith('/arena')) {
+    return { section: 'Arena Online', detail: 'Sfide Magic online con amici' };
   }
   if (path.startsWith('/friends')) {
     return { section: 'Amici', detail: 'Lista amici e scambi' };

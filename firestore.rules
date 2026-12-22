@@ -281,6 +281,34 @@
 //   - deck: map (required, same 17-key sanitized deck schema as public_decks, deck.id == deckId, optional shareId <= 64)
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m])
 //
+// Collection: arena_invites/{inviteId}
+// Document ID: {inviteId} (matches ^[A-Za-z0-9_-]{8,80}$;
+//   get/list: admin or signed-in participant where hostUid == uid or recipientUid == uid;
+//   create: verified host creating a 'pending' invite for an accepted friend via isAcceptedFriend(recipientUid);
+//   update: verified participant on 'pending' invite modifying ONLY ['status', 'updatedAt'] with strict role
+//     state machine (recipient -> 'accepted' | 'declined', host -> 'cancelled');
+//   delete: admin or signed-in participant where hostUid == uid or recipientUid == uid for cleanup & GDPR Art. 17)
+// Firestore TTL Policy Prerequisite (Storage Limitation):
+//   - A Cloud Firestore TTL policy MUST be enabled on collection `arena_invites`,
+//     field `expireAt` (via GCP Console, gcloud CLI, or Terraform) so expired challenge invites
+//     are automatically purged after the 24-hour retention window.
+//   - Rules strictly require `expireAt` (> request.time && <= request.time + 25h) on create and
+//     keep it immutable on update so crafted writes cannot evade the TTL policy.
+// Fields (strict 13-key hasOnly allowlist, no PII):
+//   - id: string (required, immutable, must equal {inviteId})
+//   - roomCode: string (required, immutable, matches ^AR-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$)
+//   - hostUid: string (required, immutable, 1..128 chars, must equal request.auth.uid on create)
+//   - hostName: string (required, immutable, 1..100 chars)
+//   - recipientUid: string (required, immutable, 1..128 chars, != hostUid, must satisfy isAcceptedFriend(recipientUid) on create)
+//   - recipientName: string (required, immutable, 1..100 chars)
+//   - format: string (required, immutable, enum of 14 allowed DeckFormat values)
+//   - maxPlayers: int (required, immutable, 2..4)
+//   - hostDeckName: string (optional, immutable if present, <= 140 chars)
+//   - status: string (required, enum: 'pending' | 'accepted' | 'declined' | 'cancelled'; 'pending' on create)
+//   - createdAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m]) on create (required, immutable)
+//   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m]) on create & update (required)
+//   - expireAt: timestamp (required, immutable; on create > request.time && <= request.time + 25h for Firestore TTL)
+//
 // ===============================================================
 
 rules_version = '2';
@@ -627,6 +655,10 @@ service cloud.firestore {
 
     function isValidFriendCode(code) {
       return code is string && code.matches('^AV-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$');
+    }
+
+    function isValidArenaRoomCode(code) {
+      return code is string && code.matches('^AR-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$');
     }
 
     // Safe prefix/suffix check for non-existent friendship pairIds even when a UID contains '_'
@@ -1767,6 +1799,95 @@ service cloud.firestore {
         && isRecentMillisOrServerTimestamp(data.updatedAt);
     }
 
+    function isValidArenaInvite(inviteId) {
+      let data = request.resource.data;
+      return inviteId.matches('^[A-Za-z0-9_-]{8,80}$')
+        && data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'recipientUid',
+          'recipientName',
+          'format',
+          'maxPlayers',
+          'hostDeckName',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'expireAt'
+        ])
+        && data.keys().hasAll([
+          'id',
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'recipientUid',
+          'recipientName',
+          'format',
+          'maxPlayers',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'expireAt'
+        ])
+        && data.id is string
+        && data.id == inviteId
+        && isValidArenaRoomCode(data.roomCode)
+        && data.hostUid is string
+        && data.hostUid.size() >= 1
+        && data.hostUid.size() <= 128
+        && data.hostUid.split('/').size() == 1
+        && data.hostName is string
+        && data.hostName.size() >= 1
+        && data.hostName.size() <= 100
+        && data.recipientUid is string
+        && data.recipientUid.size() >= 1
+        && data.recipientUid.size() <= 128
+        && data.recipientUid.split('/').size() == 1
+        && data.recipientUid != data.hostUid
+        && data.recipientName is string
+        && data.recipientName.size() >= 1
+        && data.recipientName.size() <= 100
+        && data.format is string
+        && data.format in [
+          'Commander',
+          'Historic Brawl',
+          'Duel Commander',
+          'Pauper Commander',
+          'Standard',
+          'Modern',
+          'Pioneer',
+          'Pauper',
+          'Legacy',
+          'Vintage',
+          'Premodern',
+          'Brawl',
+          'Oathbreaker',
+          'Casual'
+        ]
+        && data.maxPlayers is int
+        && data.maxPlayers >= 2
+        && data.maxPlayers <= 4
+        && (!('hostDeckName' in data) || (data.hostDeckName is string && data.hostDeckName.size() <= 140))
+        && data.status is string
+        && data.status in ['pending', 'accepted', 'declined', 'cancelled']
+        && (data.createdAt is timestamp || (data.createdAt is number && data.createdAt > 0 && data.createdAt <= 8640000000000000))
+        && isRecentMillisOrServerTimestamp(data.updatedAt)
+        && data.expireAt is timestamp;
+    }
+
+    function isValidArenaInviteCreate(inviteId) {
+      let data = request.resource.data;
+      return isValidArenaInvite(inviteId)
+        && data.hostUid == request.auth.uid
+        && data.status == 'pending'
+        && isRecentMillisOrServerTimestamp(data.createdAt)
+        && data.expireAt > request.time
+        && data.expireAt <= request.time + duration.value(25, 'h')
+        && isAcceptedFriend(data.recipientUid);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -2029,6 +2150,36 @@ service cloud.firestore {
         && resource.data.deckId == deckId
         && isValidFriendDeckShare(userId, deckId);
       allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Inviti di sfida Magic Online Arena tra amici accettati (TTL automatico 24h su expireAt)
+    match /arena_invites/{inviteId} {
+      allow get: if isAdmin()
+        || (isSignedIn()
+          && resource != null
+          && (resource.data.hostUid == request.auth.uid || resource.data.recipientUid == request.auth.uid));
+      allow list: if isAdmin()
+        || (isSignedIn()
+          && (resource.data.hostUid == request.auth.uid || resource.data.recipientUid == request.auth.uid));
+      allow create: if isVerifiedUser()
+        && inviteId.matches('^[A-Za-z0-9_-]{8,80}$')
+        && isValidArenaInviteCreate(inviteId);
+      allow update: if isVerifiedUser()
+        && resource != null
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && isValidArenaInvite(inviteId)
+        && isRecentMillisOrServerTimestamp(request.resource.data.updatedAt)
+        && (
+          (request.auth.uid == resource.data.recipientUid
+            && request.resource.data.status in ['accepted', 'declined'])
+          || (request.auth.uid == resource.data.hostUid
+            && request.resource.data.status == 'cancelled')
+        );
+      allow delete: if isAdmin()
+        || (isSignedIn()
+          && resource != null
+          && (resource.data.hostUid == request.auth.uid || resource.data.recipientUid == request.auth.uid));
     }
 
     // Default deny for all unspecified paths

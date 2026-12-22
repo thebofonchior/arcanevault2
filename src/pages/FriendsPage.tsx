@@ -9,6 +9,7 @@ import {
   Copy,
   Crown,
   ExternalLink,
+  Flame,
   Layers,
   Link2,
   Loader2,
@@ -1224,6 +1225,13 @@ export const FriendsPage: React.FC = () => {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <Link
+                            to={`/arena?challenge=${encodeURIComponent(selectedFriendUid)}`}
+                            className="px-3 py-2 av-touch-btn rounded-xl bg-amber-600/85 hover:bg-amber-500 text-xs text-white font-semibold inline-flex items-center gap-1.5 shadow shadow-amber-900/30"
+                          >
+                            <Flame className="w-3.5 h-3.5" aria-hidden="true" />
+                            Sfida Online
+                          </Link>
                           <button
                             type="button"
                             onClick={() => void loadFriendBundle(selectedFriendUid, true)}

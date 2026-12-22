@@ -6,6 +6,7 @@ import {
   RotateCcw,
   BookOpen,
   Scale,
+  Flame,
   Plus,
   Star,
   ExternalLink,
@@ -480,6 +481,12 @@ export const HomePage: React.FC = () => {
                   className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5"
                 >
                   <Scale className="w-3.5 h-3.5 text-emerald-300" /> Scambi
+                </Link>
+                <Link
+                  to="/arena"
+                  className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-xs font-semibold text-amber-200 flex items-center gap-1.5"
+                >
+                  <Flame className="w-3.5 h-3.5 text-amber-300" /> Arena Online
                 </Link>
                 <Link
                   to="/collection"

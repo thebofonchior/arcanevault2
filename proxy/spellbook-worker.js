@@ -14,6 +14,14 @@
  */
 
 import { DurableObject } from 'cloudflare:workers';
+import { ArenaRoom } from './arenaRoomDo.js';
+import {
+  generateArenaRoomCode,
+  isValidArenaRoomCode,
+  normalizeArenaRoomCode,
+} from '../shared/arenaEngine.js';
+
+export { ArenaRoom };
 
 /**
  * Free-tier SQLite-backed Durable Object providing strongly-consistent, atomic per-user
@@ -4687,6 +4695,69 @@ async function authenticateAiGate(request, url, env, corsHeaders) {
   return { ok: true, clientIp, authRes, apiKey };
 }
 
+async function authenticateArenaGate(request, url, env, corsHeaders) {
+  const clientIp = getClientIp(request, url, env);
+  const rl = await checkEdgeBurstLimit(env, 'ARENA_LIMITER', `arena:${clientIp}`, 60, 60_000);
+  if (!rl.allowed) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: 'RATE_LIMITED', message: 'Troppe richieste Arena ravvicinate. Riprova tra poco.' },
+        429,
+        { ...corsHeaders, 'Retry-After': String(rl.retryAfterSec) }
+      ),
+    };
+  }
+
+  const appCheckRes = await verifyFirebaseAppCheckToken(request, env);
+  if (!appCheckRes.ok) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: 'APP_CHECK_FAILED', message: appCheckRes.error },
+        appCheckRes.status || 401,
+        corsHeaders
+      ),
+    };
+  }
+
+  const authRes = await verifyFirebaseIdToken(request, env);
+  if (!authRes.ok) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: authRes.code || 'UNAUTHORIZED',
+          message:
+            authRes.code === 'EMAIL_NOT_VERIFIED'
+              ? 'Verifica il tuo indirizzo email per creare o entrare in una stanza online.'
+              : authRes.error || 'Autenticazione richiesta per l’Arena Online.',
+        },
+        authRes.status || 401,
+        corsHeaders
+      ),
+    };
+  }
+
+  if (!env?.ARENA_ROOM_DO || (typeof env.ARENA_ROOM_DO.getByName !== 'function' && typeof env.ARENA_ROOM_DO.idFromName !== 'function')) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: 'ARENA_UNAVAILABLE', message: 'Servizio Arena Online non configurato sul server.' },
+        503,
+        corsHeaders
+      ),
+    };
+  }
+
+  return { ok: true, clientIp, authRes };
+}
+
+function getArenaRoomStub(env, roomCode) {
+  const ns = env.ARENA_ROOM_DO;
+  return typeof ns.getByName === 'function' ? ns.getByName(roomCode) : ns.get(ns.idFromName(roomCode));
+}
+
 async function consumeAiQuotaGate(env, authRes, clientIp, corsHeaders) {
   const rlUid = await checkEdgeBurstLimit(env, 'AI_BURST_LIMITER', `uid:${authRes.uid}`, 12, 60_000);
   const rlIp = checkInMemoryRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
@@ -4786,6 +4857,11 @@ export default {
       const isAiDeckFollowup =
         url.pathname === '/api/ai/deck-followup' ||
         url.pathname === '/api/ai/deck-followup/';
+      const isArenaCreate =
+        url.pathname === '/api/arena/rooms' ||
+        url.pathname === '/api/arena/rooms/';
+      const arenaRoomMatch = url.pathname.match(/^\/api\/arena\/rooms\/([A-Za-z0-9-]+)\/(ticket|info|ws)\/?$/);
+      const isArenaRoute = isArenaCreate || Boolean(arenaRoomMatch);
       const isApiPrefix = url.pathname.startsWith('/api/');
       const isKnownApi =
         isFindMyCombos ||
@@ -4794,7 +4870,8 @@ export default {
         isAiDeckReview ||
         isAiDeckWizard ||
         isAiSwapReroll ||
-        isAiDeckFollowup;
+        isAiDeckFollowup ||
+        isArenaRoute;
 
       // Serve static SPA assets for non-API routes when ASSETS binding exists (with baseline security headers)
       if (!isApiPrefix && env?.ASSETS) {
@@ -4847,6 +4924,159 @@ export default {
       // Unknown /api/* or unknown standalone path -> explicit 404 JSON
       if (!isKnownApi) {
         return jsonResponse({ error: 'Endpoint not found' }, 404, corsHeaders);
+      }
+
+      // ============================================================
+      // MTG Online Arena Routes (/api/arena/rooms/*)
+      // ============================================================
+      if (isArenaCreate) {
+        if (request.method !== 'POST') {
+          return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+        }
+        const gate = await authenticateArenaGate(request, url, env, corsHeaders);
+        if (!gate.ok) return gate.response;
+
+        const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
+        if (!bodyRes.ok) {
+          return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+        }
+        let payload = {};
+        if (bodyRes.text.trim()) {
+          try {
+            payload = JSON.parse(bodyRes.text);
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+          }
+        }
+        const hostName = clampStr(payload?.hostName || 'Giocatore', 80) || 'Giocatore';
+        let created = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const roomCode = generateArenaRoomCode();
+          const stub = getArenaRoomStub(env, roomCode);
+          const res = await stub.createRoom({
+            roomCode,
+            hostUid: gate.authRes.uid,
+            hostName,
+            format: payload?.format,
+            startingLife: payload?.startingLife,
+            maxPlayers: payload?.maxPlayers,
+            cmdDamageReducesLife: payload?.cmdDamageReducesLife,
+            hostDeck: payload?.hostDeck || null,
+          });
+          if (res?.ok) {
+            created = res;
+            break;
+          }
+          if (res?.code !== 'ROOM_EXISTS') {
+            return jsonResponse({ error: res?.code || 'CREATE_FAILED', message: res?.error }, 400, corsHeaders);
+          }
+        }
+        if (!created) {
+          return jsonResponse(
+            { error: 'CREATE_FAILED', message: 'Impossibile generare un codice stanza libero. Riprova.' },
+            503,
+            corsHeaders
+          );
+        }
+        return jsonResponse(created, 201, corsHeaders);
+      }
+
+      if (arenaRoomMatch) {
+        const rawCode = arenaRoomMatch[1];
+        const subAction = arenaRoomMatch[2];
+        const roomCode = normalizeArenaRoomCode(rawCode);
+        if (!isValidArenaRoomCode(roomCode)) {
+          return jsonResponse(
+            { error: 'INVALID_ROOM_CODE', message: 'Codice stanza non valido (formato atteso: AR-XXXX-YYYY).' },
+            400,
+            corsHeaders
+          );
+        }
+
+        // WebSocket upgrade (authenticated via single-use ticket inside ArenaRoom DO)
+        if (subAction === 'ws') {
+          if (request.method !== 'GET') {
+            return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+          }
+          if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') {
+            return jsonResponse({ error: 'Expected WebSocket upgrade' }, 426, corsHeaders);
+          }
+          if (!env?.ARENA_ROOM_DO) {
+            return jsonResponse({ error: 'ARENA_UNAVAILABLE' }, 503, corsHeaders);
+          }
+          const wsRl = await checkEdgeBurstLimit(
+            env,
+            'ARENA_LIMITER',
+            `arena-ws:${getClientIp(request, url, env)}`,
+            60,
+            60_000
+          );
+          if (!wsRl.allowed) {
+            return jsonResponse(
+              { error: 'RATE_LIMITED' },
+              429,
+              { ...corsHeaders, 'Retry-After': String(wsRl.retryAfterSec) }
+            );
+          }
+          const stub = getArenaRoomStub(env, roomCode);
+          return await stub.fetch(request);
+        }
+
+        // Authenticated room info preview
+        if (subAction === 'info') {
+          if (request.method !== 'GET') {
+            return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+          }
+          const gate = await authenticateArenaGate(request, url, env, corsHeaders);
+          if (!gate.ok) return gate.response;
+          const stub = getArenaRoomStub(env, roomCode);
+          const infoRes = await stub.getRoomSummary(gate.authRes.uid);
+          if (!infoRes?.ok) {
+            return jsonResponse(
+              { error: infoRes?.code || 'ROOM_NOT_FOUND', message: infoRes?.error || 'Stanza non trovata.' },
+              404,
+              corsHeaders
+            );
+          }
+          return jsonResponse(infoRes, 200, corsHeaders);
+        }
+
+        // Authenticated join/reconnect & mint single-use WS ticket
+        if (subAction === 'ticket') {
+          if (request.method !== 'POST') {
+            return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+          }
+          const gate = await authenticateArenaGate(request, url, env, corsHeaders);
+          if (!gate.ok) return gate.response;
+          const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
+          if (!bodyRes.ok) {
+            return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
+          }
+          let payload = {};
+          if (bodyRes.text.trim()) {
+            try {
+              payload = JSON.parse(bodyRes.text);
+            } catch {
+              return jsonResponse({ error: 'Invalid JSON payload' }, 400, corsHeaders);
+            }
+          }
+          const displayName = clampStr(payload?.name || 'Giocatore', 80) || 'Giocatore';
+          const stub = getArenaRoomStub(env, roomCode);
+          const joinRes = await stub.issueJoinTicket({
+            uid: gate.authRes.uid,
+            name: displayName,
+            deck: payload?.deck || null,
+          });
+          if (!joinRes?.ok) {
+            const status = joinRes?.code === 'ROOM_NOT_FOUND' ? 404 : 409;
+            return jsonResponse(
+              { error: joinRes?.code || 'JOIN_FAILED', message: joinRes?.error || 'Impossibile entrare nella stanza.' },
+              status,
+              corsHeaders
+            );
+          }
+          return jsonResponse(joinRes, 200, corsHeaders);
+        }
       }
 
       // AI Backend status check (minimal surface, never exposes API key or internal model chain)

@@ -41,14 +41,16 @@ Nella **Firebase Console** (progetto configurato in `.firebaserc`):
      ```bash
      firebase deploy --only firestore:rules
      ```
-   - Abilita la **Firestore TTL Policy** sul campo `expireAt` della collezione `activity_logs` per garantire la cancellazione automatica dei log diagnostici opt-in dopo 14 giorni.
+   - Abilita la **Firestore TTL Policy** sui campi:
+     - `activity_logs.expireAt` (cancellazione automatica dei log diagnostici opt-in dopo 14 giorni)
+     - `arena_invites.expireAt` (cancellazione automatica degli inviti di sfida online scaduti dopo 24 ore)
 4. **Ruolo Admin**: l'accesso alla dashboard `/admin` è controllato tramite Firebase Auth Custom Claim `admin: true` (nessuna email hardcoded).
 
 ---
 
 ## Deploy su Cloudflare Workers (Frontend + API Same-Origin)
 
-L'applicazione frontend (`dist/`) e il proxy API (`/api/ai/*`, `/api/spellbook/*`, `/__/auth/*`) sono serviti same-origin tramite `wrangler.jsonc` e `proxy/spellbook-worker.js`.
+L'applicazione frontend (`dist/`), il proxy API (`/api/ai/*`, `/api/spellbook/*`, `/__/auth/*`) e le stanze multiplayer WebSocket dell'**Arena Online** (`/api/arena/*` su SQLite Durable Object `ArenaRoom`) sono serviti same-origin tramite `wrangler.jsonc` e `proxy/spellbook-worker.js`.
 
 1. Configura il secret Gemini sul Worker (mai nel repository):
 

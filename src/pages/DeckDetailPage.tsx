@@ -38,6 +38,7 @@ import {
   ArrowRightLeft,
   Package,
   PackageOpen,
+  Flame,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
@@ -2008,6 +2009,13 @@ export const DeckDetailPage: React.FC = () => {
               {deck.isPublic ? <Globe className="w-3.5 h-3.5" /> : <Share2 className="w-3.5 h-3.5" />}
               {deck.isPublic ? 'Copia Link' : 'Condividi'}
             </button>
+            <Link
+              to={`/arena?deck=${encodeURIComponent(deck.id)}`}
+              className="px-3 py-1.5 mobile-tablet:py-2 rounded-xl font-semibold flex items-center gap-1 bg-amber-600/85 hover:bg-amber-500 text-white"
+            >
+              <Flame className="w-3.5 h-3.5" />
+              Gioca in Arena
+            </Link>
             <button
               type="button"
               disabled={deckBusy}

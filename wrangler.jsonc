@@ -37,12 +37,16 @@
     "AI_DAILY_LIMIT": "30",
     "REQUIRE_APP_CHECK": "false"
   },
-  // Free-tier SQLite Durable Object for strongly-consistent atomic daily AI quotas
+  // Free-tier SQLite Durable Objects for strongly-consistent atomic daily AI quotas & real-time MTG Arena tables
   "durable_objects": {
     "bindings": [
       {
         "name": "AI_QUOTA_DO",
         "class_name": "AiQuotaLimiter"
+      },
+      {
+        "name": "ARENA_ROOM_DO",
+        "class_name": "ArenaRoom"
       }
     ]
   },
@@ -50,6 +54,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["AiQuotaLimiter"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ArenaRoom"]
     }
   ],
   // Free-tier native edge rate limiters for burst / pre-auth protection
@@ -83,6 +91,14 @@
       "namespace_id": "2004",
       "simple": {
         "limit": 30,
+        "period": 60
+      }
+    },
+    {
+      "name": "ARENA_LIMITER",
+      "namespace_id": "2005",
+      "simple": {
+        "limit": 60,
         "period": 60
       }
     }

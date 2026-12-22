@@ -21,6 +21,7 @@ import {
   ExternalLink,
   Pencil,
   Swords,
+  Flame,
   Radio,
   MoreHorizontal,
   Wand2,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
+import { useArenaStore } from '../store/useArenaStore';
 import { logoutUser } from '../lib/firebase';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import { logUserActivity, markUserOffline } from '../lib/activityTracker';
@@ -43,6 +45,7 @@ import {
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { ActivityPresenceTracker } from './ActivityPresenceTracker';
 import { FriendsSyncTracker } from './FriendsSyncTracker';
+import { ArenaInviteTracker } from './ArenaInviteTracker';
 import { GlobalKpiBar } from './GlobalKpiBar';
 import { LegalFooter } from './LegalFooter';
 import { attemptSafeChunkReload, isChunkLoadError } from '../lib/chunkRecovery';
@@ -152,6 +155,7 @@ const NAV_ITEMS = [
   { to: '/decks', label: 'Mazzi', icon: Layers },
   { to: '/search', label: 'Ricerca', icon: Search },
   { to: '/wishlist', label: 'Wishlist', icon: Star },
+  { to: '/arena', label: 'Arena', icon: Flame },
   { to: '/companion', label: 'Companion', icon: Swords },
   { to: '/stats', label: 'Statistiche', icon: BarChart3 },
   { to: '/import-export', label: 'Importa / Esporta', icon: ArrowLeftRight },
@@ -176,10 +180,16 @@ export const Layout: React.FC = () => {
   const exitDemoMode = useVaultStore((s) => s.exitDemoMode);
   const setNickname = useVaultStore((s) => s.setNickname);
   const friendships = useFriendsStore((s) => s.friendships);
+  const incomingArenaInvites = useArenaStore((s) => s.incomingInvites);
+  const arenaPlayingStatus = useArenaStore((s) => s.roomState?.status);
   const pendingIncomingRequests = useMemo(() => {
     if (isDemo || !user) return 0;
     return friendships.filter((f) => f.status === 'pending' && f.recipientUid === user.uid).length;
   }, [isDemo, user, friendships]);
+  const pendingArenaChallenges = isDemo || !user ? 0 : incomingArenaInvites.length;
+  const isArenaTableFullBleed =
+    location.pathname.startsWith('/arena/') ||
+    (location.pathname === '/arena' && (arenaPlayingStatus === 'playing' || arenaPlayingStatus === 'finished'));
 
   const [addOpen, setAddOpen] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
@@ -444,6 +454,7 @@ export const Layout: React.FC = () => {
   const defaultAddTarget = location.pathname.startsWith('/wishlist') ? 'wishlist' : 'collection';
   const isOverflowRouteActive =
     location.pathname.startsWith('/wishlist') ||
+    location.pathname.startsWith('/arena') ||
     location.pathname.startsWith('/companion') ||
     location.pathname.startsWith('/friends') ||
     location.pathname.startsWith('/stats') ||
@@ -515,7 +526,14 @@ export const Layout: React.FC = () => {
                     <span className="hidden 2xl:inline">{label}</span>
                   </>
                 ) : (
-                  label
+                  <>
+                    {label}
+                    {to === '/arena' && pendingArenaChallenges > 0 && (
+                      <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold">
+                        {pendingArenaChallenges}
+                      </span>
+                    )}
+                  </>
                 )}
               </NavLink>
             ))}
@@ -927,6 +945,11 @@ export const Layout: React.FC = () => {
                       {priceAlerts.length}
                     </span>
                   )}
+                  {to === '/arena' && pendingArenaChallenges > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-extrabold shrink-0">
+                      {pendingArenaChallenges}
+                    </span>
+                  )}
                 </NavLink>
               ))}
 
@@ -1096,13 +1119,14 @@ export const Layout: React.FC = () => {
           </div>
         )}
 
-        {/* Persistent Global 5-Card KPI Bar (hidden on Companion tabletop and Admin dashboard for max vertical room) */}
-        {location.pathname !== '/companion' && location.pathname !== '/admin' && (
+        {/* Persistent Global 5-Card KPI Bar (hidden on Companion tabletop, live Arena tabletop, and Admin dashboard for max vertical room) */}
+        {location.pathname !== '/companion' && location.pathname !== '/admin' && !isArenaTableFullBleed && (
           <GlobalKpiBar onOpenDeals={() => setDealsModalOpen(true)} />
         )}
 
         <ActivityPresenceTracker />
         <FriendsSyncTracker />
+        <ArenaInviteTracker />
 
         <RouteErrorBoundary routeKey={location.pathname}>
           <Suspense fallback={<PageLoader />}>
@@ -1111,7 +1135,7 @@ export const Layout: React.FC = () => {
         </RouteErrorBoundary>
       </main>
 
-      {location.pathname !== '/companion' && (
+      {location.pathname !== '/companion' && !isArenaTableFullBleed && (
         <LegalFooter onOpenPrivacySettings={() => setPrivacyModalOpen(true)} />
       )}
 
@@ -1163,12 +1187,12 @@ export const Layout: React.FC = () => {
             )}
             <span className="relative inline-flex">
               <MoreHorizontal className="w-5 h-5" />
-              {pendingIncomingRequests > 0 ? (
+              {pendingIncomingRequests + pendingArenaChallenges > 0 ? (
                 <span
                   className="absolute -top-1.5 -right-2 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold flex items-center justify-center shadow"
-                  aria-label={`${pendingIncomingRequests} richieste amicizia in attesa`}
+                  aria-label={`${pendingIncomingRequests + pendingArenaChallenges} notifiche amici e sfide in attesa`}
                 >
-                  {pendingIncomingRequests}
+                  {pendingIncomingRequests + pendingArenaChallenges}
                 </span>
               ) : priceAlerts.length > 0 ? (
                 <span className="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-emerald-400" aria-hidden="true" />

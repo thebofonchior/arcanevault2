@@ -45,6 +45,9 @@ const WishlistPage = lazy(() =>
 const CompanionPage = lazy(() =>
   import('./pages/CompanionPage').then((m) => ({ default: m.CompanionPage }))
 );
+const ArenaPage = lazy(() =>
+  import('./pages/ArenaPage').then((m) => ({ default: m.ArenaPage }))
+);
 const FriendsPage = lazy(() =>
   import('./pages/FriendsPage').then((m) => ({ default: m.FriendsPage }))
 );
@@ -461,6 +464,8 @@ const AppRoutes: React.FC = () => {
             <Route path="/search" element={<SearchPage />} />
             <Route path="/wishlist" element={<WishlistPage />} />
             <Route path="/companion" element={<CompanionPage />} />
+            <Route path="/arena" element={<ArenaPage />} />
+            <Route path="/arena/:roomCode" element={<ArenaPage />} />
             <Route path="/friends" element={<FriendsPage />} />
             <Route path="/stats" element={<StatsPage />} />
             <Route path="/import-export" element={<ImportExportPage />} />
