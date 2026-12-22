@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { EyeOff } from 'lucide-react';
 import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
 import {
   ARENA_KEYWORD_LABELS,
   extractCardKeywords,
   getPermanentEffectiveStats,
 } from '../../lib/arenaEngine';
+import { MtgCardBack, MtgCustomTokenFallback } from './MtgCardBack';
 import type { ArenaCardSnapshot, ArenaPermanent } from '../../types/arena';
 
 export interface ArenaHoverZoomTarget {
@@ -77,6 +77,7 @@ export const ArenaHoverZoom: React.FC<ArenaHoverZoomProps> = ({ target, onDismis
   const counterEntries = perm ? Object.entries(perm.counters || {}).filter(([, v]) => v > 0) : [];
   const hasFooter =
     Boolean(zoneLabel) ||
+    Boolean(perm?.isToken) ||
     Boolean(commandTax && commandTax > 0) ||
     Boolean(stats?.isCreature) ||
     counterEntries.length > 0 ||
@@ -132,34 +133,30 @@ export const ArenaHoverZoom: React.FC<ArenaHoverZoomProps> = ({ target, onDismis
       {faceDownHidden ? (
         <div
           style={{ height: `${cardH}px` }}
-          className="w-full rounded-xl bg-gradient-to-br from-slate-800 via-indigo-950 to-slate-950 border border-indigo-400/30 flex flex-col items-center justify-center p-5 text-center gap-2"
+          className="relative w-full rounded-xl overflow-hidden border border-amber-500/35 shadow-lg"
         >
-          <EyeOff className="w-10 h-10 text-indigo-300" />
-          <div className="font-display text-base font-bold text-white">Carta a faccia in giù</div>
-          <p className="text-xs text-slate-300">
-            Creatura 2/2 coperta (Morph / Manifest / Cloak). Identità protetta dal Fog-of-War.
-          </p>
+          <MtgCardBack label="Carta a faccia in giù (2/2)" />
+          <div className="absolute inset-x-2 bottom-2 rounded-lg bg-black/82 border border-white/15 px-3 py-2 text-center backdrop-blur-xs">
+            <div className="font-display text-xs font-bold text-amber-100">Carta a faccia in giù (2/2)</div>
+            <p className="text-[10px] text-slate-300 mt-0.5">
+              Morph / Manifest / Cloak — identità protetta dal Fog-of-War.
+            </p>
+          </div>
         </div>
       ) : perm?.isToken && !card.image ? (
         <div
           style={{ height: `${cardH}px` }}
-          className="w-full rounded-xl bg-gradient-to-br from-emerald-950 via-slate-900 to-indigo-950 border border-emerald-400/45 p-5 flex flex-col justify-between text-left"
+          className="w-full rounded-xl overflow-hidden shadow-lg border border-white/10"
         >
-          <div>
-            <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">Pedina (Token)</div>
-            <div className="font-display text-xl font-bold text-white mt-1">{card.name}</div>
-            <div className="text-xs text-slate-300 mt-0.5">{card.typeLine}</div>
-          </div>
-          {card.oracleText && (
-            <p className="text-xs text-slate-200 leading-relaxed bg-black/35 rounded-xl p-3 border border-white/10">
-              {card.oracleText}
-            </p>
-          )}
-          {stats?.isCreature && (
-            <div className="self-end px-3 py-1 rounded-xl bg-black/80 border border-emerald-400/50 font-mono text-lg font-extrabold text-emerald-200">
-              {stats.power}/{stats.toughness}
-            </div>
-          )}
+          <MtgCustomTokenFallback
+            name={card.name}
+            typeLine={card.typeLine}
+            colors={card.colors}
+            oracleText={card.oracleText}
+            power={stats?.isCreature ? String(stats.power) : card.power}
+            toughness={stats?.isCreature ? String(stats.toughness) : card.toughness}
+            large
+          />
         </div>
       ) : (
         <div className={`flex items-start gap-2.5 ${showDualDfc ? 'justify-center' : ''}`}>
@@ -189,6 +186,11 @@ export const ArenaHoverZoom: React.FC<ArenaHoverZoomProps> = ({ target, onDismis
             {zoneLabel && (
               <span className="px-1.5 py-0.5 rounded-md bg-slate-800/95 text-slate-300 font-semibold">
                 {zoneLabel}
+              </span>
+            )}
+            {perm?.isToken && (
+              <span className="px-1.5 py-0.5 rounded-md bg-black/85 border border-white/20 text-white font-bold">
+                Token
               </span>
             )}
             {Boolean(commandTax && commandTax > 0) && (

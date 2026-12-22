@@ -2419,6 +2419,8 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       const colors = Array.isArray(action.colors)
         ? action.colors.filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(String(c))).slice(0, 5)
         : [];
+      const image = sanitizeArenaImageUrl(action.image);
+      const scryfallId = action.scryfallId ? clampStr(action.scryfallId, 64) : undefined;
       const row = classifyPermanentRow({ typeLine }, false, false);
       const kws = extractCardKeywords({ oracleText }, false);
 
@@ -2429,6 +2431,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           controllerUid: actor.uid,
           card: {
             id: makeUid('tokc', nowMs),
+            scryfallId,
             name: tokenName,
             typeLine,
             cmc: 0,
@@ -2437,6 +2440,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             oracleText,
             power,
             toughness,
+            image,
             isToken: true,
           },
           isToken: true,

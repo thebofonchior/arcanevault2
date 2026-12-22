@@ -362,6 +362,8 @@ export type ArenaActionPayload =
       toughness?: string;
       colors?: string[];
       oracleText?: string;
+      image?: string;
+      scryfallId?: string;
       count?: number;
       tapped?: boolean;
     }

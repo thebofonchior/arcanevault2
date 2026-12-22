@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  ARENA_TOKEN_PRESETS,
   applyArenaAction,
   computeArenaHeadToHeadStats,
   computeCombatOutcome,
@@ -12,6 +13,7 @@ import {
   isValidArenaRoomCode,
   joinArenaRoom,
   normalizeArenaRoomCode,
+  normalizeItalianTokenQuery,
   projectArenaStateForViewer,
   sanitizeArenaImageUrl,
 } from '../src/lib/arenaEngine';
@@ -612,5 +614,78 @@ describe('30. Online Magic Arena Engine, Fog-of-War, Combat, DO & Security', () 
     assert.ok(rules.includes('isValidArenaRoomCode'));
     assert.ok(headers.includes('wss://arcanevault2.arcanevault-app.workers.dev'));
     assert.ok(fbJson.includes('wss://arcanevault2.arcanevault-app.workers.dev'));
+  });
+
+  it('sanitizes official Scryfall token artwork on create_token and validates all token presets', () => {
+    const now = 1_750_000_000_000;
+    assert.ok(ARENA_TOKEN_PRESETS.length >= 16);
+    for (const preset of ARENA_TOKEN_PRESETS) {
+      assert.equal(
+        sanitizeArenaImageUrl(preset.image),
+        preset.image,
+        `Preset ${preset.id} must have a valid domain-pinned Scryfall URL`
+      );
+      assert.ok(preset.scryfallId.length >= 16, `Preset ${preset.id} must include scryfallId`);
+    }
+
+    assert.equal(normalizeItalianTokenQuery('Tesoro'), 'treasure');
+    assert.equal(normalizeItalianTokenQuery('Scimmia'), 'ape');
+    assert.equal(normalizeItalianTokenQuery('Piovra'), 'octopus');
+    assert.equal(normalizeItalianTokenQuery('Angelo 4/4'), 'angel 4/4');
+
+    const state = createArenaRoomState(
+      {
+        format: 'Commander',
+        maxPlayers: 2,
+        hostUid: 'u1',
+        hostName: 'Alice',
+        hostDeck: makeSampleDeck('Alice', 'Commander'),
+        soloMode: true,
+      },
+      now
+    );
+    applyArenaAction(state, 'u1', { type: 'start_game' }, now);
+
+    const apePreset = ARENA_TOKEN_PRESETS.find((p) => p.id === 'ape')!;
+    assert.equal(
+      applyArenaAction(
+        state,
+        'u1',
+        {
+          type: 'create_token',
+          name: apePreset.name,
+          typeLine: apePreset.typeLine,
+          power: apePreset.power,
+          toughness: apePreset.toughness,
+          colors: apePreset.colors,
+          image: apePreset.image,
+          scryfallId: apePreset.scryfallId,
+        },
+        now
+      ).ok,
+      true
+    );
+
+    // Malicious non-Scryfall image URL must be stripped server-side
+    assert.equal(
+      applyArenaAction(
+        state,
+        'u1',
+        {
+          type: 'create_token',
+          name: 'Evil Token',
+          image: 'https://evil.example/xss.svg',
+        },
+        now
+      ).ok,
+      true
+    );
+
+    const bf = (state as any).players[0].battlefield;
+    const ape = bf.find((p: any) => p.card.name === 'Ape');
+    const evil = bf.find((p: any) => p.card.name === 'Evil Token');
+    assert.equal(ape.card.image, apePreset.image);
+    assert.equal(ape.card.scryfallId, apePreset.scryfallId);
+    assert.equal(evil.card.image, undefined);
   });
 });

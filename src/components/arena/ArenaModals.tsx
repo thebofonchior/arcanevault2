@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -11,6 +11,7 @@ import {
   FlipHorizontal2,
   Hand,
   Layers,
+  Loader2,
   Minus,
   Plus,
   Radiation,
@@ -25,14 +26,17 @@ import {
   Zap,
 } from 'lucide-react';
 import { FocusTrapDialog } from '../FocusTrapDialog';
-import { ManaCost, OracleText } from '../ManaSymbol';
+import { ManaCost, ManaPip, OracleText } from '../ManaSymbol';
 import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
 import {
   ARENA_KEYWORD_LABELS,
   ARENA_TOKEN_PRESETS,
   extractCardKeywords,
   getPermanentEffectiveStats,
+  searchScryfallTokens,
+  type ScryfallTokenSearchResult,
 } from '../../lib/arenaEngine';
+import { MtgCardBack, MtgCustomTokenFallback } from './MtgCardBack';
 import type {
   ArenaActionPayload,
   ArenaCardInstance,
@@ -390,23 +394,67 @@ export const ArenaTutorModal: React.FC<{
 };
 
 // ============================================================
-// 3. TOKEN CREATOR MODAL
+// 3. TOKEN CREATOR MODAL (Official Scryfall Art + Quick Presets + Custom)
 // ============================================================
+const TOKEN_COLOR_OPTIONS = ['W', 'U', 'B', 'R', 'G'] as const;
+
 export const ArenaTokenModal: React.FC<{
   open: boolean;
   onCreate: (action: Extract<ArenaActionPayload, { type: 'create_token' }>) => void;
   onClose: () => void;
 }> = ({ open, onCreate, onClose }) => {
   const titleId = useId();
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<ScryfallTokenSearchResult[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [name, setName] = useState('Pedina Creatura');
   const [typeLine, setTypeLine] = useState('Token Creature');
   const [power, setPower] = useState('1');
   const [toughness, setToughness] = useState('1');
   const [oracleText, setOracleText] = useState('');
+  const [customColors, setCustomColors] = useState<string[]>([]);
   const [count, setCount] = useState(1);
   const [tapped, setTapped] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) {
+      setSearchResults([]);
+      setSearchError(null);
+      setSearchLoading(false);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    setSearchLoading(true);
+    setSearchError(null);
+    const timer = window.setTimeout(() => {
+      searchScryfallTokens(trimmed, ctrl.signal)
+        .then((res) => {
+          setSearchResults(res);
+          setSearchLoading(false);
+        })
+        .catch((err) => {
+          if (ctrl.signal.aborted) return;
+          setSearchResults([]);
+          setSearchError(err instanceof Error ? err.message : 'Errore ricerca Scryfall');
+          setSearchLoading(false);
+        });
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [open, searchQuery]);
+
   if (!open) return null;
+
+  const toggleCustomColor = (c: string) => {
+    setCustomColors((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]));
+  };
 
   return (
     <FocusTrapDialog
@@ -415,50 +463,138 @@ export const ArenaTokenModal: React.FC<{
       aria-labelledby={titleId}
       className="fixed inset-0 z-[90] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl vault-panel border border-emerald-500/35 p-5 space-y-4">
-        <div className="flex items-center justify-between">
-          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-emerald-400" /> Crea Pedina (Token)
-          </h1>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Chiudi crea pedina"
-            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+      <div className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-2xl vault-panel border border-emerald-500/35 p-5 space-y-4">
+        {/* Header + Global Quantity / Tapped Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-emerald-400" /> Crea Pedina (Token Ufficiali MTG)
+            </h1>
+            <p className="text-xs text-slate-400">
+              Cerca qualsiasi token ufficiale con artwork Scryfall, oppure scegli tra i preset rapidi.
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 text-xs">
+            <label className="text-slate-300 flex items-center gap-1.5">
+              Qtà:
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={count}
+                onChange={(e) => setCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                className="w-14 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-white text-center font-mono font-bold"
+              />
+            </label>
+            <label className="text-slate-300 flex items-center gap-1.5 cursor-pointer px-2 py-1 rounded-lg bg-slate-900 border border-slate-700">
+              <input
+                type="checkbox"
+                checked={tapped}
+                onChange={(e) => setTapped(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              Entra TAP
+            </label>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Chiudi crea pedina"
+              className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Quick Presets */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-bold uppercase tracking-wider text-slate-400">Pedine Rapide</span>
-            <div className="flex items-center gap-2">
-              <label className="text-slate-300 flex items-center gap-1.5">
-                Qtà:
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={count}
-                  onChange={(e) => setCount(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
-                  className="w-14 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-white text-center"
-                />
-              </label>
-              <label className="text-slate-300 flex items-center gap-1 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={tapped}
-                  onChange={(e) => setTapped(e.target.checked)}
-                  className="accent-emerald-500"
-                />
-                TAP
-              </label>
-            </div>
+        {/* Live Official Scryfall Token Search */}
+        <div className="space-y-2.5">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              autoFocus
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cerca qualsiasi pedina ufficiale Scryfall (es. Ape, Eldrazi Spawn, Scion, Vampiro, Angelo, Tesoro)..."
+              className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-slate-950 border border-slate-700 focus:border-sky-400 text-xs text-white outline-none"
+            />
+            {searchLoading && (
+              <Loader2 className="w-4 h-4 text-sky-400 animate-spin absolute right-3 top-1/2 -translate-y-1/2" />
+            )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {searchQuery.trim().length >= 2 && (
+            <div className="space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                Risultati Scryfall {searchResults.length > 0 ? `(${searchResults.length})` : ''}
+              </div>
+              {searchError ? (
+                <div className="text-xs text-rose-300 bg-rose-950/30 border border-rose-500/30 rounded-xl p-3">
+                  Impossibile interrogare Scryfall al momento ({searchError}). Puoi usare i preset qui sotto o creare una pedina personalizzata.
+                </div>
+              ) : !searchLoading && searchResults.length === 0 ? (
+                <div className="text-xs text-slate-400 bg-slate-900/70 border border-slate-800 rounded-xl p-3">
+                  Nessuna pedina ufficiale trovata per &ldquo;{searchQuery.trim()}&rdquo;. Prova il nome inglese o crea una pedina personalizzata sotto.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 max-h-[300px] overflow-y-auto pr-1">
+                  {searchResults.map((tok) => (
+                    <button
+                      key={`${tok.scryfallId}-${tok.name}`}
+                      type="button"
+                      onClick={() => {
+                        onCreate({
+                          type: 'create_token',
+                          name: tok.name,
+                          typeLine: tok.typeLine,
+                          power: tok.power,
+                          toughness: tok.toughness,
+                          colors: tok.colors,
+                          oracleText: tok.oracleText,
+                          image: tok.image,
+                          scryfallId: tok.scryfallId,
+                          count,
+                          tapped,
+                        });
+                        onClose();
+                      }}
+                      className="group text-left rounded-xl p-1.5 bg-slate-900/90 hover:bg-sky-500/15 border border-slate-800 hover:border-sky-400 transition cursor-pointer flex flex-col gap-1"
+                    >
+                      <div className="relative w-full aspect-[5/7] rounded-lg overflow-hidden bg-slate-950 border border-slate-700/80">
+                        <img
+                          src={tok.image}
+                          alt={tok.name}
+                          loading="lazy"
+                          onError={(e) => handleCardImgError(e, tok.name, tok.scryfallId)}
+                          className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-150"
+                        />
+                        <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded bg-black/80 border border-white/15 text-white text-[9px] font-bold pointer-events-none">
+                          Token
+                        </span>
+                        {tok.power && tok.toughness && (
+                          <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/90 border border-slate-600 text-white font-mono text-[10px] font-extrabold pointer-events-none">
+                            {tok.power}/{tok.toughness}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-semibold text-white truncate px-0.5">{tok.name}</div>
+                      <div className="text-[9px] text-slate-400 truncate px-0.5">
+                        {tok.setName || tok.typeLine.replace(/^Token\s+/i, '')}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Quick Presets with Official Full-Art Token Previews */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            Pedine Rapide ({ARENA_TOKEN_PRESETS.length} con artwork ufficiale)
+          </div>
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
             {ARENA_TOKEN_PRESETS.map((tp) => (
               <button
                 key={tp.id}
@@ -472,24 +608,34 @@ export const ArenaTokenModal: React.FC<{
                     toughness: tp.toughness,
                     colors: tp.colors,
                     oracleText: tp.oracleText,
+                    image: tp.image,
+                    scryfallId: tp.scryfallId,
                     count,
                     tapped,
                   });
                   onClose();
                 }}
-                className="p-2.5 rounded-xl bg-slate-900/90 hover:bg-emerald-500/15 border border-slate-800 hover:border-emerald-400/50 text-left transition cursor-pointer"
+                className="group rounded-xl p-1 bg-slate-900/90 hover:bg-sky-500/15 border border-slate-800 hover:border-sky-400 text-left transition cursor-pointer flex flex-col gap-1"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-base">{tp.badge}</span>
+                <div className="relative w-full aspect-[5/7] rounded-lg overflow-hidden bg-slate-950 border border-slate-700/80">
+                  <img
+                    src={tp.image}
+                    alt={tp.name}
+                    loading="lazy"
+                    onError={(e) => handleCardImgError(e, tp.name, tp.scryfallId)}
+                    className="w-full h-full object-cover group-hover:scale-[1.04] transition duration-150"
+                  />
+                  <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-black/80 border border-white/15 text-white text-[8px] font-bold pointer-events-none">
+                    Token
+                  </span>
                   {tp.power && tp.toughness && (
-                    <span className="text-[11px] font-mono font-bold text-emerald-300">
+                    <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/90 border border-slate-600 text-white font-mono text-[9px] font-extrabold leading-none pointer-events-none">
                       {tp.power}/{tp.toughness}
                     </span>
                   )}
                 </div>
-                <div className="text-xs font-semibold text-white mt-1 truncate">{tp.name}</div>
-                <div className="text-[10px] text-slate-400 truncate">
-                  {tp.oracleText ? tp.oracleText.slice(0, 26) : tp.typeLine.replace('Token ', '')}
+                <div className="text-[10px] font-semibold text-white truncate text-center px-0.5">
+                  {tp.name}
                 </div>
               </button>
             ))}
@@ -507,6 +653,7 @@ export const ArenaTokenModal: React.FC<{
               typeLine: typeLine.trim() || 'Token Creature',
               power: power.trim() || undefined,
               toughness: toughness.trim() || undefined,
+              colors: customColors,
               oracleText: oracleText.trim() || undefined,
               count,
               tapped,
@@ -514,8 +661,31 @@ export const ArenaTokenModal: React.FC<{
             onClose();
           }}
         >
-          <div className="font-bold uppercase tracking-wider text-slate-400 text-[11px]">
-            Pedina Personalizzata
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold uppercase tracking-wider text-slate-400 text-[11px]">
+              Pedina Personalizzata
+            </span>
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] text-slate-400 mr-1">Colori:</span>
+              {TOKEN_COLOR_OPTIONS.map((c) => {
+                const active = customColors.includes(c);
+                return (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => toggleCustomColor(c)}
+                    className={`p-0.5 rounded-full border transition cursor-pointer ${
+                      active
+                        ? 'border-sky-400 ring-2 ring-sky-400/50 scale-110'
+                        : 'border-slate-700 opacity-55 hover:opacity-100'
+                    }`}
+                    title={`Colore ${c}`}
+                  >
+                    <ManaPip symbol={c} size="xs" />
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <input
@@ -561,7 +731,7 @@ export const ArenaTokenModal: React.FC<{
               type="submit"
               className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
             >
-              <Plus className="w-4 h-4" /> Crea {count}× Pedina
+              <Plus className="w-4 h-4" /> Crea {count}× Pedina Personalizzata
             </button>
           </div>
         </form>
@@ -638,10 +808,12 @@ export const ArenaZoneViewerModal: React.FC<{
               return (
                 <div
                   key={item.uid}
-                  className="rounded-xl bg-slate-900/90 border border-slate-700 p-2 flex flex-col items-center justify-center aspect-[5/7] text-center text-[11px] text-slate-400"
+                  className="relative rounded-xl overflow-hidden border border-slate-700 aspect-[5/7] shadow-lg"
                 >
-                  <Sparkles className="w-5 h-5 mb-1 text-slate-500" />
-                  Esiliata coperta
+                  <MtgCardBack label="Carta esiliata coperta" />
+                  <span className="absolute inset-x-2 bottom-2 py-0.5 rounded bg-black/80 border border-white/15 text-center text-[10px] font-semibold text-amber-100">
+                    Esiliata coperta
+                  </span>
                 </div>
               );
             }
@@ -771,12 +943,30 @@ export const ArenaCardZoomModal: React.FC<{
     >
       <div className="w-full max-w-2xl rounded-2xl vault-panel border border-indigo-500/40 p-5 grid grid-cols-1 sm:grid-cols-[240px_1fr] gap-5">
         <div className="space-y-2">
-          <img
-            src={imgUrl}
-            alt={card.name}
-            onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
-            className="w-full aspect-[5/7] object-cover rounded-xl shadow-xl border border-slate-700"
-          />
+          {isPerm && item.faceDown && card.name === 'Carta a faccia in giù' ? (
+            <div className="w-full aspect-[5/7] rounded-xl overflow-hidden shadow-xl border border-amber-500/35">
+              <MtgCardBack label="Carta a faccia in giù" />
+            </div>
+          ) : isPerm && item.isToken && !card.image ? (
+            <div className="w-full aspect-[5/7] rounded-xl overflow-hidden shadow-xl border border-slate-700">
+              <MtgCustomTokenFallback
+                name={card.name}
+                typeLine={card.typeLine}
+                colors={card.colors}
+                oracleText={card.oracleText}
+                power={stats?.isCreature ? String(stats.power) : card.power}
+                toughness={stats?.isCreature ? String(stats.toughness) : card.toughness}
+                large
+              />
+            </div>
+          ) : (
+            <img
+              src={imgUrl}
+              alt={card.name}
+              onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
+              className="w-full aspect-[5/7] object-cover rounded-xl shadow-xl border border-slate-700"
+            />
+          )}
           {hasBack && (
             <button
               type="button"

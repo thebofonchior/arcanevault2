@@ -7,7 +7,6 @@ import {
   Crown,
   Dices,
   Eye,
-  EyeOff,
   Flag,
   Flame,
   Maximize2,
@@ -52,6 +51,7 @@ import { ManaCost, ManaPip } from '../ManaSymbol';
 import { ConfirmModal } from '../ConfirmModal';
 import { ArenaCardMenu, type ArenaCardMenuTarget } from './ArenaCardMenu';
 import { ArenaHoverZoom, type ArenaHoverZoomTarget } from './ArenaHoverZoom';
+import { MtgCardBack, MtgCustomTokenFallback } from './MtgCardBack';
 import {
   ArenaCardZoomModal,
   ArenaDiceModal,
@@ -578,38 +578,43 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                     ? 'border-sky-400 ring-2 ring-sky-400/50 -translate-y-1'
                     : perm.isCommander
                       ? 'border-amber-400/80 hover:border-amber-300'
-                      : perm.isToken
-                        ? 'border-emerald-400/60 hover:border-emerald-300'
-                        : 'border-slate-700/80 hover:border-sky-400'
+                      : 'border-slate-700/85 hover:border-sky-400'
           } ${perm.tapped ? 'rotate-[16deg] opacity-80 scale-95' : ''}`}
         >
           {perm.faceDown ? (
-            <div className="w-full h-full bg-gradient-to-br from-slate-800 via-indigo-950 to-slate-950 flex flex-col items-center justify-center p-2 text-center">
-              <EyeOff className="w-6 h-6 text-indigo-300 mb-1" />
-              <span className="text-[10px] font-bold text-indigo-100">2/2 Coperta</span>
+            <div className="relative w-full h-full">
+              <MtgCardBack label={displayName} />
               {isMine && (
-                <span className="text-[9px] text-slate-400 truncate w-full mt-0.5">{perm.card.name}</span>
+                <div className="absolute inset-x-1 bottom-6 px-1.5 py-0.5 rounded bg-black/80 border border-amber-400/35 text-[8px] font-semibold text-amber-200 truncate text-center pointer-events-none">
+                  {perm.card.name}
+                </div>
               )}
             </div>
           ) : perm.isToken && !perm.card.image ? (
-            <div className="w-full h-full bg-gradient-to-br from-emerald-950 via-slate-900 to-indigo-950 p-2 flex flex-col justify-between text-left">
-              <span className="text-[9px] font-bold uppercase text-emerald-300">Pedina</span>
-              <div className="text-[11px] font-display font-bold text-white leading-tight line-clamp-2">
-                {perm.card.name}
-              </div>
-              <div className="text-[9px] text-slate-300 line-clamp-2">
-                {perm.card.oracleText || perm.card.typeLine.replace('Token ', '')}
-              </div>
-            </div>
-          ) : (
-            <img
-              src={showingBack && perm.card.imageBack ? perm.card.imageBack : getCardImageUrl(perm.card)}
-              alt={perm.card.name}
-              loading="lazy"
-              decoding="async"
-              onError={(e) => handleCardImgError(e, perm.card.name, perm.card.scryfallId)}
-              className="w-full h-full object-cover"
+            <MtgCustomTokenFallback
+              name={perm.card.name}
+              typeLine={perm.card.typeLine}
+              colors={perm.card.colors}
+              oracleText={perm.card.oracleText}
+              compact={compact}
+              showCenterBadge={!atkInfo && !blkInfo}
             />
+          ) : (
+            <>
+              <img
+                src={showingBack && perm.card.imageBack ? perm.card.imageBack : getCardImageUrl(perm.card)}
+                alt={perm.card.name}
+                loading="lazy"
+                decoding="async"
+                onError={(e) => handleCardImgError(e, perm.card.name, perm.card.scryfallId)}
+                className="w-full h-full object-cover"
+              />
+              {perm.isToken && !atkInfo && !blkInfo && (
+                <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 px-2.5 py-0.5 rounded-md bg-black/80 border border-white/15 text-white text-[10px] font-bold tracking-wide shadow-md pointer-events-none">
+                  Token
+                </span>
+              )}
+            </>
           )}
 
           {/* Top-left badges */}
@@ -1316,25 +1321,31 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                           : 'bg-slate-900/90 border-slate-700'
                       }`}
                     >
-                      {item.cardInstance && !item.faceDown && (
-                        <button
-                          type="button"
-                          onClick={() => setZoomItem(item.cardInstance!)}
-                          className="shrink-0 cursor-pointer"
-                        >
-                          <img
-                            src={getCardImageUrl(item.cardInstance.card)}
-                            alt={item.label}
-                            onError={(e) =>
-                              handleCardImgError(
-                                e,
-                                item.cardInstance!.card.name,
-                                item.cardInstance!.card.scryfallId
-                              )
-                            }
-                            className="w-10 h-14 object-cover rounded-lg"
-                          />
-                        </button>
+                      {item.cardInstance && (
+                        item.faceDown ? (
+                          <div className="w-10 h-14 rounded-lg overflow-hidden border border-slate-700 shrink-0 shadow">
+                            <MtgCardBack label="Magia a faccia in giù" />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setZoomItem(item.cardInstance!)}
+                            className="shrink-0 cursor-pointer"
+                          >
+                            <img
+                              src={getCardImageUrl(item.cardInstance.card)}
+                              alt={item.label}
+                              onError={(e) =>
+                                handleCardImgError(
+                                  e,
+                                  item.cardInstance!.card.name,
+                                  item.cardInstance!.card.scryfallId
+                                )
+                              }
+                              className="w-10 h-14 object-cover rounded-lg"
+                            />
+                          </button>
+                        )
                       )}
                       <div className="min-w-0">
                         <div className="font-bold text-white flex items-center gap-1.5">
@@ -1958,19 +1969,19 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                       setLibraryMenuOpen(true);
                     }}
                   >
-                    {/* Subtle physical deck stack depth layers */}
+                    {/* Realistic physical deck stack depth layers */}
                     {me.libraryCount > 4 && (
-                      <div className="absolute inset-0 translate-x-[3px] translate-y-[3px] rounded-lg bg-slate-800/70 border border-slate-700/60 pointer-events-none" />
+                      <div className="absolute inset-0 translate-x-[3.5px] translate-y-[3.5px] rounded-lg bg-[#1a1008] border border-[#4a2e16]/75 pointer-events-none" />
                     )}
                     {me.libraryCount > 1 && (
-                      <div className="absolute inset-0 translate-x-[1.5px] translate-y-[1.5px] rounded-lg bg-slate-700/60 border border-slate-600/60 pointer-events-none" />
+                      <div className="absolute inset-0 translate-x-[1.75px] translate-y-[1.75px] rounded-lg bg-[#26160a] border border-[#5e3b1c]/75 pointer-events-none" />
                     )}
 
                     <button
                       type="button"
                       onClick={() => onAction({ type: 'draw_cards', count: 1 })}
                       title="Clicca per pescare 1 carta · Tasto destro o ⋮ per Scry, Tutor, Mescola"
-                      className="relative w-full h-full rounded-lg overflow-hidden border border-slate-600/80 hover:border-sky-400 transition shadow-lg cursor-pointer block bg-slate-950"
+                      className="relative w-full h-full rounded-lg overflow-hidden border border-slate-700/90 hover:border-sky-400 transition shadow-lg cursor-pointer block bg-slate-950"
                     >
                       {me.libraryCount === 0 ? (
                         <div className="w-full h-full bg-[#090b14] flex flex-col items-center justify-center text-slate-600 text-[11px] font-semibold">
@@ -1991,17 +2002,14 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                           </span>
                         </>
                       ) : (
-                        /* Sleek Arcane Vault Card Sleeve Back */
-                        <div className="w-full h-full bg-gradient-to-br from-[#1b2240] via-[#12172b] to-[#0b0e1b] p-2 flex flex-col items-center justify-center relative">
-                          <div className="inset-1.5 absolute rounded-md border border-indigo-400/30 pointer-events-none" />
-                          <div className="w-10 h-14 rounded-full border border-amber-400/40 bg-indigo-500/15 flex items-center justify-center shadow-inner">
-                            <Sparkles className="w-5 h-5 text-amber-300/90" />
-                          </div>
-                          <span className="mt-2 font-mono text-[11px] font-bold text-indigo-200/90">
-                            {me.libraryCount}
+                        /* Classic Realistic Magic Card Back */
+                        <div className="relative w-full h-full">
+                          <MtgCardBack label={`Mazzo (${me.libraryCount} carte)`} />
+                          <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/80 border border-sky-400/40 text-sky-200 text-[9px] font-bold opacity-0 group-hover:opacity-100 transition pointer-events-none">
+                            Pesca
                           </span>
-                          <span className="text-[9px] text-slate-400 group-hover:text-sky-300 transition">
-                            Clic = Pesca
+                          <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 border border-amber-400/40 text-amber-100 font-mono text-[10px] font-extrabold pointer-events-none">
+                            {me.libraryCount}
                           </span>
                         </div>
                       )}
@@ -2132,9 +2140,14 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                             </span>
                           </>
                         ) : (
-                          <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-center text-[10px] text-slate-400 gap-1">
-                            <EyeOff className="w-5 h-5" />
-                            <span>Coperta ({me.exile.length})</span>
+                          <div className="relative w-full h-full">
+                            <MtgCardBack label={`Carta esiliata coperta (${me.exile.length})`} />
+                            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded bg-black/80 border border-white/15 text-[9px] font-bold text-slate-100 pointer-events-none">
+                              Coperta
+                            </span>
+                            <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/85 border border-sky-400/40 text-sky-200 font-mono text-[10px] font-bold pointer-events-none">
+                              {me.exile.length}
+                            </span>
                           </div>
                         )
                       ) : (
