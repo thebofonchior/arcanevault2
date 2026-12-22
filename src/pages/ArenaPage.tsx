@@ -6,7 +6,6 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  Crown,
   Flame,
   Layers,
   Link2,
@@ -36,7 +35,7 @@ import {
   normalizeArenaRoomCode,
 } from '../lib/arenaEngine';
 import { getOtherFriendName, getOtherFriendUid } from '../lib/tradeMatch';
-import { formatShortDate, getCardImageUrl, handleCardImgError } from '../lib/mtgUtils';
+import { formatShortDate, handleCardImgError } from '../lib/mtgUtils';
 import { ColorIdentityPips } from '../components/ManaSymbol';
 import { ArenaTabletop } from '../components/arena/ArenaTabletop';
 import type { DeckFormat, DeckRecord } from '../types/mtg';
