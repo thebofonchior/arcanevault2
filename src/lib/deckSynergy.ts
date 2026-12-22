@@ -300,21 +300,30 @@ const IT_THEME_ALIASES: Array<[RegExp, SynergyThemeKey]> = [
   [/\b(mill|macina)\b/i, 'mill'],
 ];
 
+const CREATURE_OR_TRIBAL_RE = /\b(creature|kindred|tribal)\b/;
+const NON_ALPHA_RE = /[^a-zA-Z]/g;
+const CHANGELING_RE = /\bchangeling\b/i;
+const CHOOSE_CREATURE_TYPE_RE = /choose a creature type/i;
+
 function extractCreatureSubtypes(typeLine?: string): string[] {
   if (!typeLine) return [];
+  if (!typeLine.includes('—') && !typeLine.includes('–') && !typeLine.includes('-')) return [];
   const out: string[] = [];
-  for (const face of typeLine.split('//')) {
+  const faces = typeLine.includes('//') ? typeLine.split('//') : [typeLine];
+  for (let f = 0; f < faces.length; f++) {
+    const face = faces[f];
     const parts = face.split(/[—–-]/);
     if (parts.length < 2) continue;
     const left = parts[0].toLowerCase();
-    if (!/\b(creature|kindred|tribal)\b/.test(left)) continue;
-    const rightTokens = parts
-      .slice(1)
-      .join(' ')
-      .trim()
-      .split(/\s+/)
-      .map((tok) => tok.replace(/[^a-zA-Z]/g, '').toLowerCase())
-      .filter(Boolean);
+    if (!CREATURE_OR_TRIBAL_RE.test(left)) continue;
+    const rightStr = parts.length === 2 ? parts[1].trim() : parts.slice(1).join(' ').trim();
+    if (!rightStr) continue;
+    const rawTokens = rightStr.split(/\s+/);
+    const rightTokens: string[] = [];
+    for (let t = 0; t < rawTokens.length; t++) {
+      const cleaned = rawTokens[t].replace(NON_ALPHA_RE, '').toLowerCase();
+      if (cleaned) rightTokens.push(cleaned);
+    }
     for (let i = 0; i < rightTokens.length; i++) {
       if (i + 1 < rightTokens.length) {
         const pair = `${rightTokens[i]} ${rightTokens[i + 1]}`;
@@ -408,27 +417,39 @@ function stripAntiTribeHateClauses(text: string): string {
  */
 function stripCardSelfName(text: string, cardName?: string): string {
   if (!text || !cardName) return text;
-  let out = text;
-  const candidates: string[] = [];
   const full = cardName.trim();
-  if (full.length >= 3) candidates.push(full);
+  if (full.length < 3) return text;
+  const textLower = text.toLowerCase();
+  const candidates: string[] = [];
+  if (textLower.includes(full.toLowerCase())) {
+    candidates.push(full);
+  }
   if (full.includes('//')) {
     for (const part of full.split('//')) {
       const p = part.trim();
-      if (p.length >= 3 && !candidates.includes(p)) candidates.push(p);
+      if (p.length >= 3 && !candidates.includes(p) && textLower.includes(p.toLowerCase())) {
+        candidates.push(p);
+      }
     }
   }
-  const front = full.split('//')[0].trim();
+  const front = full.includes('//') ? full.split('//')[0].trim() : full;
   const commaIdx = front.indexOf(',');
   if (commaIdx > 0) {
     const shortTitle = front.slice(0, commaIdx).trim();
-    if (shortTitle.length >= 3 && !TRIBE_MAP_LOWER.has(shortTitle.toLowerCase()) && !candidates.includes(shortTitle)) {
+    if (
+      shortTitle.length >= 3 &&
+      !TRIBE_MAP_LOWER.has(shortTitle.toLowerCase()) &&
+      !candidates.includes(shortTitle) &&
+      textLower.includes(shortTitle.toLowerCase())
+    ) {
       candidates.push(shortTitle);
     }
   }
-  candidates.sort((a, b) => b.length - a.length);
-  for (const name of candidates) {
-    out = out.replace(new RegExp(`\\b${escapeRegExp(name)}\\b`, 'gi'), ' ');
+  if (candidates.length === 0) return text;
+  if (candidates.length > 1) candidates.sort((a, b) => b.length - a.length);
+  let out = text;
+  for (let i = 0; i < candidates.length; i++) {
+    out = out.replace(new RegExp(`\\b${escapeRegExp(candidates[i])}\\b`, 'gi'), ' ');
   }
   return out;
 }
@@ -632,24 +653,29 @@ export function scoreCardSynergyWithProfile(
   const matchedLabels: string[] = [];
   const tl = card.typeLine || '';
   const oracle = card.oracleText || '';
-  const combined = `${tl} ${oracle}`;
 
-  // Tribe synergy (O(primaryTribes) using precompiled regexes + anti-tribe hate stripping!)
+  // Tribe synergy (O(primaryTribes) using precompiled regexes + lazy anti-tribe hate stripping!)
   if (profile.primaryTribes.length > 0) {
-    const isChangeling = Boolean(oracle && /\bchangeling\b/i.test(oracle));
     const subtypes = extractCreatureSubtypes(tl);
-    const cleanedOracleForTribes = oracle
-      ? stripAntiTribeHateClauses(stripCardSelfName(oracle, card.name))
-      : '';
+    const isChangeling = Boolean(oracle && CHANGELING_RE.test(oracle));
+    let cleanedOracleForTribes: string | null = null;
     for (let i = 0; i < profile.primaryTribes.length; i++) {
       const tribe = profile.primaryTribes[i];
       const weight = i === 0 ? 1 : 0.7;
       if (subtypes.includes(tribe) || isChangeling) {
         score += Math.round(14 * weight);
         matchedLabels.push(`Tribale ${tribe}`);
-      } else if (cleanedOracleForTribes && EN_TRIBE_REGEX_BY_CANONICAL.get(tribe)?.test(cleanedOracleForTribes)) {
-        score += Math.round(16 * weight);
-        matchedLabels.push(`Supporto ${tribe}`);
+      } else if (oracle) {
+        const tribeRegex = EN_TRIBE_REGEX_BY_CANONICAL.get(tribe);
+        if (tribeRegex && tribeRegex.test(oracle)) {
+          if (cleanedOracleForTribes === null) {
+            cleanedOracleForTribes = stripAntiTribeHateClauses(stripCardSelfName(oracle, card.name));
+          }
+          if (cleanedOracleForTribes && tribeRegex.test(cleanedOracleForTribes)) {
+            score += Math.round(16 * weight);
+            matchedLabels.push(`Supporto ${tribe}`);
+          }
+        }
       }
     }
   }
@@ -672,7 +698,11 @@ export function scoreCardSynergyWithProfile(
   }
 
   // Subtle bonus for flexible utility lands matching tribe/theme
-  if (isLandCard(tl) && profile.primaryTribes.length > 0 && /choose a creature type/i.test(combined)) {
+  if (
+    profile.primaryTribes.length > 0 &&
+    isLandCard(tl) &&
+    (CHOOSE_CREATURE_TYPE_RE.test(oracle) || CHOOSE_CREATURE_TYPE_RE.test(tl))
+  ) {
     score += 12;
     if (!matchedLabels.includes(`Tribale ${profile.primaryTribes[0]}`)) {
       matchedLabels.push(`Tribale ${profile.primaryTribes[0]}`);
