@@ -2,7 +2,11 @@ import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'r
 import { X, Package, Search, Globe, Loader2 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
-import { fetchSingleSetCardCount } from '../lib/scryfall';
+import {
+  fetchScryfallSets,
+  fetchSingleSetCardCount,
+  normalizeCollectorNumberForLookup,
+} from '../lib/scryfall';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -72,8 +76,13 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
       }
       const entry = map.get(code)!;
       if (c.setName && entry.name === code) entry.name = c.setName;
-      const normName = normalizeCardName(c.name);
-      entry.uniqueNames.add(normName);
+      const cnNorm = normalizeCollectorNumberForLookup(
+        (c.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+      );
+      // Key by collectorNumber when available (matches Scryfall's set.card_count printings denominator),
+      // falling back to normalized card name when collectorNumber is missing
+      const uniqueKey = cnNorm ? `#${cnNorm}` : normalizeCardName(c.name);
+      entry.uniqueNames.add(uniqueKey);
       const qty = c.qty || 1;
       entry.totalCopies += qty;
       entry.totalValue += (c.priceEur || 0) * qty;
@@ -105,7 +114,14 @@ export const SetTrackerModal: React.FC<SetTrackerModalProps> = ({ open, onClose 
       return next;
     });
     try {
-      const info = await fetchSingleSetCardCount(code);
+      // Reuse global cached Scryfall sets catalog first to avoid redundant per-set HTTP requests
+      const cachedSets = await fetchScryfallSets();
+      if (!mountedRef.current) return;
+      const hit = cachedSets.find((s) => s.code.toUpperCase() === code.toUpperCase());
+      const info =
+        hit && typeof hit.card_count === 'number' && hit.card_count > 0
+          ? { name: hit.name, cardCount: hit.card_count }
+          : await fetchSingleSetCardCount(code);
       if (!mountedRef.current) return;
       if (info) {
         setTotalsBySet((prev) => ({ ...prev, [code]: info }));

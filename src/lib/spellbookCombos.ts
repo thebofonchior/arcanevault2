@@ -6,7 +6,7 @@ import {
   normalizeCardName,
   sanitizeExternalUrl,
 } from './mtgUtils';
-import { getDeckColorIdentity, type LiveBracketComboInput } from './analytics';
+import { getDeckColorIdentity, isCompanionCard, type LiveBracketComboInput } from './analytics';
 import { registerSessionCleanupHook } from './sessionCleanup';
 
 export interface SpellbookComboCard {
@@ -206,7 +206,7 @@ const LOCAL_CURATED_COMBOS: CuratedLocalCombo[] = [
   { id: 'loc_foodchain_squee', cards: ['Food Chain', 'Squee, the Immortal'], identity: ['R', 'G'], results: ['Mana infinito per creature', 'ETB / Cast infiniti'], manaNeeded: '{2}{G}', bracketTag: 'R', steps: 'Esilia Squee con Food Chain per 4 mana di un colore, rilancialo dall’esilio pagando {1}{R}{R} generando +1 mana ad ogni ciclo.' },
   { id: 'loc_foodchain_griffin', cards: ['Food Chain', 'Misthollow Griffin'], identity: ['U', 'G'], results: ['Mana infinito per creature'], manaNeeded: '{2}{G}', bracketTag: 'R', steps: 'Esilia Misthollow Griffin con Food Chain per 5 mana e rilancialo dall’esilio generando +1 mana per creature ad ogni iterazione.' },
   { id: 'loc_isochron_dramatic', cards: ['Isochron Scepter', 'Dramatic Reversal'], identity: ['U'], results: ['Mana infinito', 'Stappaggi infiniti', 'Storm infinito'], manaNeeded: '{2}', bracketTag: 'R', steps: 'Con Dramatic Reversal impresso su Isochron Scepter e mana rock/dork che producono almeno 3 mana, attiva lo Scettro per stappare tutto all’infinito.' },
-  { id: 'loc_kinnan_basalt', cards: ['Kinnan, Bonder Prodigy', 'Basalt Monolith'], identity: ['U', 'G'], results: ['Mana incolore infinito'], manaNeeded: '{3}', bracketTag: 'R', steps: 'Tappa Basalt Monolith per 4 mana incolore (grazie a Kinnan), paga {3} per stapparlo: +1 mana incolore infinito.' },
+  { id: 'loc_kinnan_basalt', cards: ['Kinnan, Bonder Prodigy', 'Basalt Monolith'], identity: ['U', 'G'], results: ['Mana incolore infinito'], manaNeeded: '{0}', bracketTag: 'R', steps: 'Tappa Basalt Monolith per 4 mana incolore (grazie a Kinnan), paga {3} per stapparlo: +1 mana incolore infinito.' },
   { id: 'loc_basalt_rings', cards: ['Basalt Monolith', 'Rings of Brighthearth'], identity: [], results: ['Mana incolore infinito'], manaNeeded: '{2}', bracketTag: 'S', steps: 'Tappa Basalt Monolith per {C}{C}{C}, attiva lo stappaggio e copia l’abilità con Rings of Brighthearth pagando {2}: ottieni 6 mana spendendone 5.' },
   { id: 'loc_basalt_forsaken', cards: ['Basalt Monolith', 'Forsaken Monument'], identity: [], results: ['Mana incolore infinito'], bracketTag: 'S', steps: 'Tappa Basalt Monolith per 4 mana incolore (grazie a Forsaken Monument) e stappalo pagando {3} all’infinito.' },
   { id: 'loc_devoted_swift', cards: ['Devoted Druid', 'Swift Reconfiguration'], identity: ['W', 'G'], results: ['Mana verde infinito'], manaNeeded: '{W}', bracketTag: 'R', steps: 'Incanta Devoted Druid con Swift Reconfiguration (diventa un Veicolo non creatura): puoi mettere infiniti segnalini -1/-1 per stapparlo e generare mana verde infinito.' },
@@ -333,7 +333,7 @@ export function getCachedLiveCombosForBracket(deck: DeckRecord): LiveBracketComb
 }
 
 export function getDeckComboSignature(deck: DeckRecord): string {
-  const companionCards = (deck.sideboard || []).filter((c) => /\bcompanion\s*[—-]/i.test(c.oracleText || ''));
+  const companionCards = (deck.sideboard || []).filter((c) => isCompanionCard(c));
   const parts = [
     deck.commander ? `C:${normalizeCardName(deck.commander.name)}` : '',
     deck.partnerCommander ? `P:${normalizeCardName(deck.partnerCommander.name)}` : '',
@@ -403,7 +403,7 @@ export function getSpellbookEndpoints(): Array<{ url: string; usingProxy: boolea
   return list;
 }
 
-function mapSpellbookVariant(v: unknown, deckNames: Set<string>): DetectedDeckCombo | null {
+function mapSpellbookVariant(v: unknown, deckCounts: Map<string, number>): DetectedDeckCombo | null {
   if (!v || typeof v !== 'object') return null;
   const obj = v as Record<string, unknown>;
   const uses = Array.isArray(obj.uses) ? obj.uses : [];
@@ -412,14 +412,20 @@ function mapSpellbookVariant(v: unknown, deckNames: Set<string>): DetectedDeckCo
   const cards: SpellbookComboCard[] = uses
     .map((u: unknown) => {
       if (!u || typeof u !== 'object') return null;
-      const cardObj = (u as { card?: { name?: string; imageUriFrontNormal?: string } }).card;
+      const useObj = u as {
+        quantity?: number;
+        card?: { name?: string; imageUriFrontNormal?: string };
+      };
+      const cardObj = useObj.card;
       const name = String(cardObj?.name || '').trim();
       if (!name) return null;
+      const requiredQty = Math.max(1, Math.round(Number(useObj.quantity) || 1));
       const norm = normalizeCardName(name);
-      const frontNorm = name.includes('//') ? normalizeCardName(name.split('//')[0]) : norm;
-      const inDeck = deckNames.has(norm) || deckNames.has(frontNorm);
+      const frontNorm = getFrontFaceLookupKey(name);
+      const ownedQty = Math.max(deckCounts.get(norm) || 0, deckCounts.get(frontNorm) || 0);
+      const inDeck = ownedQty >= requiredQty;
       return {
-        name,
+        name: requiredQty > 1 ? `${requiredQty}x ${name}` : name,
         image: sanitizeExternalUrl(cardObj?.imageUriFrontNormal),
         inDeck,
       };
@@ -467,7 +473,7 @@ function mapSpellbookVariant(v: unknown, deckNames: Set<string>): DetectedDeckCo
 
 function detectLocalFallbackCombos(
   deck: DeckRecord,
-  deckNames: Set<string>,
+  deckCounts: Map<string, number>,
   corsBlocked: boolean,
   notice: string
 ): DeckComboScanResult {
@@ -478,8 +484,8 @@ function detectLocalFallbackCombos(
   for (const combo of LOCAL_CURATED_COMBOS) {
     const cards: SpellbookComboCard[] = combo.cards.map((name) => {
       const norm = normalizeCardName(name);
-      const frontNorm = name.includes('//') ? normalizeCardName(name.split('//')[0]) : norm;
-      const inDeck = deckNames.has(norm) || deckNames.has(frontNorm);
+      const frontNorm = getFrontFaceLookupKey(name);
+      const inDeck = (deckCounts.get(norm) || 0) >= 1 || (deckCounts.get(frontNorm) || 0) >= 1;
       return {
         name,
         image: getCardImageUrl({ name }),
@@ -544,17 +550,23 @@ export async function findDeckCombosSpellbook(
   if (deck.commander) commanders.push({ card: deck.commander.name, quantity: 1 });
   if (deck.partnerCommander) commanders.push({ card: deck.partnerCommander.name, quantity: 1 });
 
-  const companionCards = (deck.sideboard || []).filter((c) => /\bcompanion\s*[—-]/i.test(c.oracleText || ''));
-  const main = [
-    ...deck.mainboard.map((c) => ({
-      card: c.name,
-      quantity: c.qty || 1,
-    })),
-    ...companionCards.map((c) => ({
-      card: c.name,
-      quantity: 1,
-    })),
-  ];
+  const companionCards = (deck.sideboard || []).filter((c) => isCompanionCard(c));
+  // Deduplicate mainboard rows by normalized card name so multi-printing stacks sum quantities cleanly for Spellbook API
+  const mainAgg = new Map<string, { card: string; quantity: number }>();
+  for (const c of deck.mainboard) {
+    const k = normalizeCardName(c.name);
+    if (!k) continue;
+    const prev = mainAgg.get(k);
+    const q = Math.max(1, Math.round(Number(c.qty) || 1));
+    if (prev) prev.quantity += q;
+    else mainAgg.set(k, { card: c.name, quantity: q });
+  }
+  for (const c of companionCards) {
+    const k = normalizeCardName(c.name);
+    if (!k) continue;
+    if (!mainAgg.has(k)) mainAgg.set(k, { card: c.name, quantity: 1 });
+  }
+  const main = Array.from(mainAgg.values());
 
   if (commanders.length === 0 && main.length === 0) {
     return { included: [], almostIncluded: [], scannedAt: Date.now(), source: 'spellbook-live' };
@@ -573,18 +585,18 @@ export async function findDeckCombosSpellbook(
 
   const run = (async (): Promise<DeckComboScanResult> => {
 
-    const deckNames = new Set<string>();
-    for (const c of [
-      ...(deck.commander ? [deck.commander] : []),
-      ...(deck.partnerCommander ? [deck.partnerCommander] : []),
-      ...companionCards,
-      ...deck.mainboard,
-    ]) {
+    const deckCounts = new Map<string, number>();
+    const addDeckCount = (c: { name: string; layout?: string; qty?: number }, fixedQty?: number) => {
+      const q = fixedQty ?? Math.max(1, Math.round(Number(c.qty) || 1));
       const n = normalizeCardName(c.name);
-      deckNames.add(n);
+      if (n) deckCounts.set(n, (deckCounts.get(n) || 0) + q);
       const front = getFrontFaceLookupKey(c.name, c.layout);
-      if (front && front !== n) deckNames.add(front);
-    }
+      if (front && front !== n) deckCounts.set(front, (deckCounts.get(front) || 0) + q);
+    };
+    if (deck.commander) addDeckCount(deck.commander, 1);
+    if (deck.partnerCommander) addDeckCount(deck.partnerCommander, 1);
+    for (const c of companionCards) addDeckCount(c, 1);
+    for (const c of deck.mainboard) addDeckCount(c);
 
     const endpoints = getSpellbookEndpoints();
     let lastError: unknown = null;
@@ -638,7 +650,7 @@ export async function findDeckCombosSpellbook(
             : deckCi.size === 0 || comboIdentity.every((col) => deckCi.has(col));
 
         const included = rawIncluded
-          .map((v: unknown) => mapSpellbookVariant(v, deckNames))
+          .map((v: unknown) => mapSpellbookVariant(v, deckCounts))
           .filter((x: DetectedDeckCombo | null): x is DetectedDeckCombo => x !== null && x.missingCards.length === 0)
           .sort(
             (a: DetectedDeckCombo, b: DetectedDeckCombo) =>
@@ -646,7 +658,7 @@ export async function findDeckCombosSpellbook(
           );
 
         const almostIncluded = rawAlmost
-          .map((v: unknown) => mapSpellbookVariant(v, deckNames))
+          .map((v: unknown) => mapSpellbookVariant(v, deckCounts))
           .filter(
             (x: DetectedDeckCombo | null): x is DetectedDeckCombo =>
               x !== null &&
@@ -706,7 +718,7 @@ export async function findDeckCombosSpellbook(
       ? `Commander Spellbook ha risposto con errore (${effectiveMsg.replace('HTTP_', 'HTTP ')}). Mostro intanto le combo rilevate dal database locale integrato.`
       : `Servizio Commander Spellbook temporaneamente non raggiungibile (${effectiveUrl}). Mostro intanto le combo rilevate dal database locale integrato.`;
 
-    return detectLocalFallbackCombos(deck, deckNames, isCorsLikely, notice);
+    return detectLocalFallbackCombos(deck, deckCounts, isCorsLikely, notice);
   })();
 
   inFlightScans.set(sig, run);

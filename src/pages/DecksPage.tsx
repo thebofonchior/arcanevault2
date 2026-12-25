@@ -56,6 +56,7 @@ import {
 } from '../lib/spellbookCombos';
 import { parseImportContentAuto } from '../lib/parsers';
 import {
+  extractScryfallPriceEur,
   findResolvedCard,
   isAbortError,
   resolveScryfallEntriesBatch,
@@ -109,7 +110,14 @@ export const DecksPage: React.FC = () => {
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [gcSet, setGcSet] = useState<Set<string> | undefined>(undefined);
   const [liveCombosBySig, setLiveCombosBySig] = useState<Record<string, LiveBracketComboInput[]>>({});
+  const createDeckAbortRef = useRef<AbortController | null>(null);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
+
+  useEffect(() => {
+    return () => {
+      createDeckAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -570,7 +578,11 @@ export const DecksPage: React.FC = () => {
       if (initialListText.trim()) {
         const parsed = parseImportContentAuto(initialListText, initialListFilename);
         if (parsed.entries.length > 0) {
-          const lookup = await resolveScryfallEntriesBatch(parsed.entries);
+          const controller = new AbortController();
+          createDeckAbortRef.current?.abort();
+          createDeckAbortRef.current = controller;
+          const lookup = await resolveScryfallEntriesBatch(parsed.entries, { signal: controller.signal });
+          if (controller.signal.aborted) return;
           const pushOrMerge = (list: DeckCard[], card: DeckCard) => {
             const key = normalizeCardName(card.name);
             const idx = list.findIndex((c) => normalizeCardName(c.name) === key);
@@ -580,7 +592,7 @@ export const DecksPage: React.FC = () => {
               );
               list[idx] = {
                 ...list[idx],
-                qty: (list[idx].qty || 1) + (card.qty || 1),
+                qty: Math.min(999, (list[idx].qty || 1) + (card.qty || 1)),
                 customGroups: mergedGroups.length ? mergedGroups : list[idx].customGroups,
                 customGroup: mergedGroups[0] || list[idx].customGroup,
               };
@@ -591,11 +603,17 @@ export const DecksPage: React.FC = () => {
 
           for (const p of parsed.entries) {
             const sc = findResolvedCard(p, lookup);
-            const item: DeckCard = sc
+            const baseCard = sc ? scryfallToDeckCard(sc, p.qty, priceSettings) : null;
+            const foilAwarePrice =
+              sc && p.foil
+                ? extractScryfallPriceEur(sc, true, priceSettings) || baseCard?.priceEur || 0
+                : baseCard?.priceEur || 0;
+            const item: DeckCard = baseCard
               ? {
-                  ...scryfallToDeckCard(sc, p.qty, priceSettings),
+                  ...baseCard,
                   id: generateId('dc'),
                   foil: p.foil,
+                  priceEur: foilAwarePrice,
                   customGroups: p.customGroups,
                   customGroup: p.customGroups?.[0],
                 }
@@ -610,29 +628,31 @@ export const DecksPage: React.FC = () => {
                 };
             p.customGroups?.forEach((g) => groupSet.add(g));
 
+            const normItem = normalizeCardName(item.name);
+            const samePrimary = Boolean(commander && normalizeCardName(commander.name) === normItem);
+            const samePartner = Boolean(
+              partnerCommander && normalizeCardName(partnerCommander.name) === normItem
+            );
+
             if (p.zone === 'commander') {
               if (!supportsCommander) {
                 pushOrMerge(mainboard, item);
+              } else if (samePrimary || samePartner) {
+                // Already picked via modal or duplicate line in list — avoid promoting to Partner
+              } else if (!commander) {
+                commander = { ...item, qty: 1, isCommander: true };
+              } else if (supportsPartnerSlot && !partnerCommander) {
+                partnerCommander = { ...item, qty: 1, isCommander: true };
               } else {
-                const normItem = normalizeCardName(item.name);
-                const samePrimary = commander && normalizeCardName(commander.name) === normItem;
-                const samePartner =
-                  partnerCommander && normalizeCardName(partnerCommander.name) === normItem;
-                if (samePrimary || samePartner) {
-                  // Already picked via modal or duplicate line in list — avoid promoting to Partner
-                } else if (!commander) {
-                  commander = { ...item, qty: 1, isCommander: true };
-                } else if (supportsPartnerSlot && !partnerCommander) {
-                  partnerCommander = { ...item, qty: 1, isCommander: true };
-                } else {
-                  pushOrMerge(mainboard, item);
-                }
+                pushOrMerge(mainboard, item);
               }
             } else if (p.zone === 'sideboard') {
               pushOrMerge(sideboard, item);
             } else if (p.zone === 'maybeboard') {
               pushOrMerge(maybeboard, item);
             } else {
+              // Avoid duplicating picked commander/partner inside mainboard on Commander-like formats
+              if (supportsCommander && (samePrimary || samePartner)) continue;
               pushOrMerge(mainboard, item);
             }
           }
@@ -1089,7 +1109,7 @@ export const DecksPage: React.FC = () => {
                           className="px-2 py-0.5 rounded-md bg-black/75 border text-[10px] font-bold flex items-center gap-1"
                           style={{ borderColor: bracket.accentColor, color: bracket.accentColor }}
                         >
-                          <Trophy className="w-2.5 h-2.5" /> B{bracket.bracket}
+                          <Trophy className="w-2.5 h-2.5" /> {bracket.isIllegal ? 'Non Legale' : `B${bracket.bracket}`}
                         </span>
                       )}
                       {d.isPublic && (

@@ -118,6 +118,9 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Lista Amici, Codice Amico e condivisioni playgroup (Opt-In):</strong> se utilizzi la sezione Amici, viene generato un Codice Amico casuale e rigenerabile (senza mai esporre il tuo indirizzo email). Tutte le condivisioni verso gli amici accettati (mazzi abilitati, Trade Binder, Wishlist, bio e formati preferiti) sono disattivate per impostazione predefinita: vengono create e sincronizzate solo se attivate esplicitamente e rimosse subito alla disattivazione o alla cancellazione dell’account (art. 17 GDPR).
                   </li>
                   <li>
+                    <strong>Arena Online Multiplayer (tavoli WebSocket e inviti amici):</strong> quando crei o accedi a una stanza online, lo stato temporaneo della partita (nickname, mazzo selezionato, azioni di gioco, chat ed emote di tavolo) viene gestito in un Cloudflare SQLite Durable Object isolato per stanza e cancellato automaticamente dopo 6 ore di inattività. Gli inviti di sfida tra amici accettati sono salvati nella raccolta Firestore <code className="text-indigo-300">arena_invites</code> con scadenza automatica TTL di 24 ore e vengono eliminati alla cancellazione dell’account (art. 17 GDPR).
+                  </li>
+                  <li>
                     <strong>Diagnostica e presenza live (strettamente Opt-In — art. 6(1)(a) GDPR):</strong> disattivata per impostazione predefinita. Solo se attivi volontariamente l’opzione nelle impostazioni <em>Account &amp; Privacy</em> vengono registrati nelle raccolte <code className="text-indigo-300">user_presence</code> e <code className="text-indigo-300">activity_logs</code> per il monitoraggio amministrativo il tuo indirizzo <code className="text-indigo-300">email</code>, l’eventuale avatar Google (<code className="text-indigo-300">photoUrl</code>, se presente), i conteggi di carte in collezione, mazzi e wishlist, lo stato di sessione e log tecnici minimizzati (senza query di ricerca né titoli di mazzi privati), conservati per un massimo di 14 giorni tramite policy di scadenza TTL e con rimozione immediata dello stato presenza alla revoca.
                   </li>
                 </ul>
@@ -141,7 +144,7 @@ export const LegalPage: React.FC<{ initialTab?: LegalTab }> = ({ initialTab }) =
                     <strong>Google Firebase (Google LLC / Google Ireland Ltd):</strong> autenticazione e database cloud Firestore.
                   </li>
                   <li>
-                    <strong>Cloudflare, Inc.:</strong> distribuzione dell’applicazione web (CDN/Workers) e proxy API server-side.
+                    <strong>Cloudflare, Inc.:</strong> distribuzione dell’applicazione web (CDN/Workers), proxy API server-side e stanze multiplayer temporanee Arena Online su Durable Objects (cancellazione automatica dopo 6h di inattività).
                   </li>
                   <li>
                     <strong>Google Gemini API:</strong> elaborazione on-demand delle richieste AI.

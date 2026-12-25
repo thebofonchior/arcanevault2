@@ -8,6 +8,7 @@ import {
   isLandCard,
   isModalDfcLandHeuristic,
 } from '../lib/mtgUtils';
+import { isCompanionCard } from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
 
 /**
@@ -41,12 +42,14 @@ interface GoldfishState {
   battlefield: GoldfishPermanent[];
   graveyard: GoldfishCardInstance[];
   commandZone: GoldfishCardInstance[];
+  companion: GoldfishCardInstance | null;
   mulligans: number;
   /** London Mulligan (CR 103.5): cards remaining to place on bottom of library before starting play */
   pendingBottomCount: number;
   /** Commander / Signature Spell cast counts for +2 Commander Tax tracking (CR 903.8) */
   commandCastCounts: Record<string, number>;
   turn: number;
+  t1MultiplayerDrew: boolean;
   landPlayedCountThisTurn: number;
 }
 
@@ -86,16 +89,23 @@ function buildInitialState(deck: DeckRecord, mullCount: number): GoldfishState {
     });
   }
 
+  const companionCard = (deck.sideboard || []).find((c) => isCompanionCard(c)) || null;
+  const companion: GoldfishCardInstance | null = companionCard
+    ? { uid: `comp_${companionCard.id}`, card: companionCard }
+    : null;
+
   return {
     hand: expanded.slice(0, drawSize),
     library: expanded.slice(drawSize).map((x) => x.card),
     battlefield: [],
     graveyard: [],
     commandZone,
+    companion,
     mulligans: safeMull,
     pendingBottomCount,
     commandCastCounts: {},
     turn: 1,
+    t1MultiplayerDrew: false,
     landPlayedCountThisTurn: 0,
   };
 }
@@ -133,16 +143,26 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
     setSim(nextState);
   };
 
-  const drawOne = () => {
+  const drawOne = (isT1MultiplayerDraw = false) => {
+    if (sim.pendingBottomCount > 0) {
+      addToast(
+        `Completa prima il London Mulligan: metti ${sim.pendingBottomCount} ${
+          sim.pendingBottomCount === 1 ? 'carta' : 'carte'
+        } in fondo al grimorio.`,
+        'warning'
+      );
+      return;
+    }
     if (!sim.library.length) {
       addToast('Grimorio esaurito!', 'warning');
       return;
     }
     setSim((prev) => {
-      if (!prev.library.length) return prev;
+      if (prev.pendingBottomCount > 0 || !prev.library.length) return prev;
       const nextCard = prev.library[0];
       return {
         ...prev,
+        ...(isT1MultiplayerDraw ? { t1MultiplayerDrew: true } : {}),
         library: prev.library.slice(1),
         hand: [
           ...prev.hand,
@@ -150,6 +170,24 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         ],
       };
     });
+  };
+
+  const pullCompanionToHand = () => {
+    if (sim.pendingBottomCount > 0) {
+      addToast('Completa prima il London Mulligan.', 'warning');
+      return;
+    }
+    if (!sim.companion) return;
+    const compName = sim.companion.card.name;
+    setSim((prev) => {
+      if (!prev.companion || prev.pendingBottomCount > 0) return prev;
+      return {
+        ...prev,
+        companion: null,
+        hand: [...prev.hand, prev.companion],
+      };
+    });
+    addToast(`"${compName}" aggiunto in mano pagando {3} (Companion).`, 'info');
   };
 
   const nextTurn = () => {
@@ -347,22 +385,28 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
       const target = prev.battlefield.find((p) => p.uid === uid);
       if (!target) return prev;
       const nextBf = prev.battlefield.filter((p) => p.uid !== uid);
-      if (target.isCommander) {
-        return {
-          ...prev,
-          battlefield: nextBf,
-          commandZone: [...prev.commandZone, { uid: target.uid, card: target.card, isCommander: true }],
-        };
-      }
       return {
         ...prev,
         battlefield: nextBf,
-        graveyard: [{ uid: target.uid, card: target.card }, ...prev.graveyard],
+        graveyard: [{ uid: target.uid, card: target.card, isCommander: target.isCommander }, ...prev.graveyard],
       };
     });
   };
 
-  const { library, hand, battlefield, graveyard, commandZone, mulligans, pendingBottomCount, commandCastCounts, turn } = sim;
+  const returnCommanderToHand = (uid: string) => {
+    setSim((prev) => {
+      const target = prev.battlefield.find((p) => p.uid === uid);
+      if (!target) return prev;
+      const nextBf = prev.battlefield.filter((p) => p.uid !== uid);
+      return {
+        ...prev,
+        battlefield: nextBf,
+        hand: [...prev.hand, { uid: target.uid, card: target.card, isCommander: target.isCommander }],
+      };
+    });
+  };
+
+  const { library, hand, battlefield, graveyard, commandZone, companion, mulligans, pendingBottomCount, commandCastCounts, turn, t1MultiplayerDrew } = sim;
   const freeFirstMull = hasFreeFirstMulligan(deck.format);
   const landsOnBoard = battlefield.filter((p) => p.playedAsLand).length;
   const nonLandsOnBoard = battlefield.length - landsOnBoard;
@@ -413,11 +457,28 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
             </button>
             <button
               type="button"
-              onClick={drawOne}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
+              disabled={pendingBottomCount > 0}
+              title={
+                pendingBottomCount > 0
+                  ? 'Completa prima il London Mulligan mettendo le carte in fondo al grimorio'
+                  : undefined
+              }
+              onClick={() => drawOne(false)}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Pesca Carta
             </button>
+            {turn === 1 && !t1MultiplayerDrew && freeFirstMull && (
+              <button
+                type="button"
+                disabled={pendingBottomCount > 0 || library.length === 0}
+                title="In Commander Multiplayer anche il primo giocatore pesca al Turno 1 (8ª carta)"
+                onClick={() => drawOne(true)}
+                className="px-3 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 disabled:opacity-45 disabled:cursor-not-allowed border border-sky-400/40 text-sky-200 font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> Pesca T1 (8ª)
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -451,16 +512,16 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         </div>
       </div>
 
-      {/* Command Zone */}
-      {commandZone.length > 0 && (
+      {/* Command Zone & Companion */}
+      {(commandZone.length > 0 || companion) && (
         <section className="vault-panel rounded-2xl p-4 border border-amber-500/30 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-bold uppercase text-amber-300 flex items-center gap-1.5">
-              <Crown className="w-3.5 h-3.5" /> Zona di Comando ({commandZone.length})
+              <Crown className="w-3.5 h-3.5" /> Zona di Comando ({commandZone.length}{companion ? ' + Companion' : ''})
             </h3>
             <span className="text-[11px] text-slate-400">
-              <span className="mobile-tablet:hidden">Clicca per lanciare il Comandante</span>
-              <span className="hidden mobile-tablet:inline">Tocca per lanciare il Comandante</span>
+              <span className="mobile-tablet:hidden">Clicca per lanciare il Comandante o prendere il Companion</span>
+              <span className="hidden mobile-tablet:inline">Tocca per lanciare il Comandante o prendere il Companion</span>
             </span>
           </div>
           <div className="flex flex-wrap gap-2.5">
@@ -491,6 +552,28 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                 </span>
               </button>
             ))}
+            {companion && (
+              <button
+                key={companion.uid}
+                type="button"
+                disabled={pendingBottomCount > 0}
+                title="Paga {3} per aggiungere il Companion in mano"
+                onClick={pullCompanionToHand}
+                className="w-28 group text-left rounded-xl bg-fuchsia-500/10 border border-fuchsia-400/40 hover:border-fuchsia-300 disabled:opacity-45 disabled:cursor-not-allowed p-1.5 transition flex flex-col gap-1 cursor-pointer"
+              >
+                <img
+                  src={getCardImageUrl(companion.card)}
+                  alt={companion.card.name}
+                  loading="lazy"
+                  decoding="async"
+                  onError={(e) => handleCardImgError(e, companion.card.name, companion.card.scryfallId)}
+                  className="w-full aspect-[5/7] object-cover rounded-lg group-hover:scale-[1.03] transition"
+                />
+                <span className="text-[10px] font-semibold text-fuchsia-200 truncate w-full text-center">
+                  Companion ({`{3}`})
+                </span>
+              </button>
+            )}
           </div>
         </section>
       )}
@@ -609,17 +692,26 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
                   >
                     {perm.isCommander ? <Crown className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5 text-amber-300" /> : <Undo2 className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" />}
                   </button>
-                  {!perm.isCommander && (
+                  {perm.isCommander && (
                     <button
                       type="button"
-                      aria-label="Manda al Cimitero"
-                      title="Manda al Cimitero"
-                      onClick={() => sendToGraveyard(perm.uid)}
-                      className="p-1 mobile-tablet:p-2 rounded-md bg-black/80 text-purple-300 hover:text-white cursor-pointer"
+                      aria-label="Riprendi Comandante in mano"
+                      title="Riprendi Comandante in mano"
+                      onClick={() => returnCommanderToHand(perm.uid)}
+                      className="p-1 mobile-tablet:p-2 rounded-md bg-black/80 text-slate-200 hover:text-white cursor-pointer"
                     >
-                      <Skull className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" />
+                      <Undo2 className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" />
                     </button>
                   )}
+                  <button
+                    type="button"
+                    aria-label="Manda al Cimitero"
+                    title="Manda al Cimitero"
+                    onClick={() => sendToGraveyard(perm.uid)}
+                    className="p-1 mobile-tablet:p-2 rounded-md bg-black/80 text-purple-300 hover:text-white cursor-pointer"
+                  >
+                    <Skull className="w-3 h-3 mobile-tablet:w-3.5 mobile-tablet:h-3.5" />
+                  </button>
                 </div>
                 <span className="text-[10px] text-slate-300 truncate w-full text-center">
                   {perm.tapped ? '↻ ' : ''}

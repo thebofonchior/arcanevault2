@@ -15,6 +15,7 @@ import {
   buildSafeScryfallNameQuery,
   extractScryfallBackImage,
   extractScryfallImage,
+  extractScryfallManaCost,
   extractScryfallPriceEur,
   fetchScryfallSets,
   isAbortError,
@@ -52,7 +53,8 @@ const FORMAT_OPTIONS = [
   { value: 'pauper', label: 'Pauper' },
   { value: 'legacy', label: 'Legacy' },
   { value: 'vintage', label: 'Vintage' },
-  { value: 'brawl', label: 'Brawl' },
+  { value: 'standardbrawl', label: 'Standard Brawl' },
+  { value: 'brawl', label: 'Historic Brawl' },
   { value: 'historic', label: 'Historic' },
   { value: 'timeless', label: 'Timeless' },
   { value: 'alchemy', label: 'Alchemy' },
@@ -254,6 +256,7 @@ export const SearchPage: React.FC = () => {
   const searchAbortRef = useRef<AbortController | null>(null);
   const lastQueryRef = useRef('');
   const lastItalianOnlyRef = useRef(false);
+  const lastMultilingualRef = useRef(false);
   const lastNameRef = useRef('');
   const lastHasExtraFiltersRef = useRef(false);
   const resultsAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -337,11 +340,27 @@ export const SearchPage: React.FC = () => {
   const liveQuery = useMemo(() => {
     const parts: string[] = ['game:paper'];
     if (name.trim()) parts.push(buildSafeScryfallNameQuery(name));
-    if (oracle.trim()) parts.push(`o:"${oracle.trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
+    if (oracle.trim()) {
+      const oTrim = oracle.trim();
+      if (oTrim.length >= 3 && oTrim.startsWith('"') && oTrim.endsWith('"')) {
+        parts.push(`o:"${oTrim.slice(1, -1).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
+      } else {
+        // Split multi-word oracle input into individual o: tokens so "draw treasure" matches cards mentioning both anywhere
+        const oTokens = oTrim.split(/\s+/).filter(Boolean);
+        for (const tok of oTokens) {
+          const negated = tok.startsWith('-') && tok.length > 1;
+          const body = (negated ? tok.slice(1) : tok).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+          if (!body) continue;
+          const safe = /[^a-zA-Z0-9'+-]/.test(body) ? `"${body}"` : body;
+          parts.push(`${negated ? '-o:' : 'o:'}${safe}`);
+        }
+      }
+    }
     for (const t of selectedTypes) parts.push(`t:${t}`);
     for (const st of subtypes.split(/[\s,]+/).filter(Boolean)) {
-      const clean = st.replace(/[^a-zA-Z0-9'-]/g, '');
-      if (clean) parts.push(`t:${clean}`);
+      const negated = st.startsWith('-') && st.length > 1;
+      const clean = (negated ? st.slice(1) : st).replace(/[^a-zA-Z0-9'-]/g, '');
+      if (clean) parts.push(`${negated ? '-t:' : 't:'}${clean}`);
     }
 
     const setCode = (manualSetCode.trim() || selectedSet.trim())
@@ -366,11 +385,11 @@ export const SearchPage: React.FC = () => {
     if (rarities.length === 1) parts.push(`r:${rarities[0]}`);
     else if (rarities.length > 1) parts.push(`(${rarities.map((r) => `r:${r}`).join(' or ')})`);
 
-    const safeNumeric = (val: string): string => {
+    const safeNumeric = (val: string, allowNegative = false): string => {
       const t = val.trim().replace(',', '.');
       if (!t) return '';
       const n = Number(t);
-      return Number.isFinite(n) && n >= 0 ? String(n) : '';
+      return Number.isFinite(n) && (allowNegative || n >= 0) ? String(n) : '';
     };
     const safeCmcMin = safeNumeric(cmcMin);
     const safeCmcMax = safeNumeric(cmcMax);
@@ -381,12 +400,14 @@ export const SearchPage: React.FC = () => {
       if (safeCmcMax) parts.push(`mv<=${safeCmcMax}`);
     }
 
-    const cleanMana = manaSymbols.trim().replace(/[^a-zA-Z0-9{}/]/g, '');
-    if (cleanMana) parts.push(`m:${cleanMana}`);
+    const rawManaTrim = manaSymbols.trim();
+    const manaExact = rawManaTrim.startsWith('=');
+    const cleanMana = (manaExact ? rawManaTrim.slice(1) : rawManaTrim).replace(/[^a-zA-Z0-9{}/]/g, '');
+    if (cleanMana) parts.push(`${manaExact ? 'm=' : 'm:'}${cleanMana}`);
     const safePriceMin = safeNumeric(priceMin);
     const safePriceMax = safeNumeric(priceMax);
-    const safePowerMin = safeNumeric(powerMin);
-    const safeToughnessMin = safeNumeric(toughnessMin);
+    const safePowerMin = safeNumeric(powerMin, true);
+    const safeToughnessMin = safeNumeric(toughnessMin, true);
     if (safePriceMin) parts.push(`eur>=${safePriceMin}`);
     if (safePriceMax) parts.push(`eur<=${safePriceMax}`);
     if (safePowerMin) parts.push(`pow>=${safePowerMin}`);
@@ -399,7 +420,7 @@ export const SearchPage: React.FC = () => {
 
     if (flagCommander) parts.push('is:commander');
     if (flagFoil) parts.push('is:foil');
-    if (flagFullArt) parts.push('is:fullart');
+    if (flagFullArt) parts.push('(is:fullart or border:borderless)');
     if (flagDfc) parts.push('is:dfc');
     if (flagItalianOnly) parts.push('lang:it');
 
@@ -455,6 +476,7 @@ export const SearchPage: React.FC = () => {
     if (!append) {
       lastQueryRef.current = queryToRun;
       lastItalianOnlyRef.current = italianOnlyToRun;
+      lastMultilingualRef.current = false;
       lastNameRef.current = nameToRun;
       lastHasExtraFiltersRef.current = hasExtraFilters;
       setFlippedIds(new Set());
@@ -463,14 +485,14 @@ export const SearchPage: React.FC = () => {
     setError(null);
     setHasSearched(true);
     try {
-      // Default to fast English index (includeMultilingual: false) to avoid 9s+ Scryfall latency & non-EN N/D price pollution.
-      // Automatically fall back to multilingual search ONLY when searching by name returns 0 English results (e.g. Italian card name).
+      // Reuse multilingual flag on pagination/re-sort after an Italian-name fallback so page 2+ never returns 0 results!
+      const useMultilingualInitial = (append || reuseLastQuery) && lastMultilingualRef.current;
       let res = await searchScryfall(queryToRun, {
         page: nextPage,
         order: sDef.order,
         dir: sDef.dir,
         unique: 'cards',
-        includeMultilingual: false,
+        includeMultilingual: useMultilingualInitial,
         signal: controller.signal,
       });
       if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
@@ -482,6 +504,7 @@ export const SearchPage: React.FC = () => {
       if (
         !append &&
         !italianOnlyToRun &&
+        !useMultilingualInitial &&
         pageData.length === 0 &&
         nameToRun.trim().length >= 2
       ) {
@@ -498,9 +521,12 @@ export const SearchPage: React.FC = () => {
         pageData = multiRes.data;
         total = multiRes.total_cards;
         more = multiRes.has_more;
+        if (pageData.length > 0) {
+          lastMultilingualRef.current = true;
+        }
       }
 
-      // Smart fallback & exact-match ranking when searching by card name on page 1
+      // Smart fallback & exact-match rescue/ranking when searching by card name on page 1
       if (!append && nameToRun.trim().length >= 2) {
         if (pageData.length === 0 && !hasExtraFilters) {
           const fallbackCards = await searchCardsByName(nameToRun, {
@@ -513,6 +539,29 @@ export const SearchPage: React.FC = () => {
           total = fallbackCards.length;
           more = false;
         } else if (pageData.length > 0 && activeSortKey === 'edhrec') {
+          const normNeedle = normalizeCardName(nameToRun);
+          const hasExactOnPage = pageData.some(
+            (c) =>
+              normalizeCardName(c.name) === normNeedle ||
+              (c.printed_name ? normalizeCardName(c.printed_name) === normNeedle : false)
+          );
+          if (!hasExactOnPage && more) {
+            try {
+              const escaped = nameToRun.trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+              const exactRes = await searchScryfall(`!"${escaped}" game:paper`, {
+                unique: 'cards',
+                includeMultilingual: lastMultilingualRef.current || italianOnlyToRun,
+                signal: controller.signal,
+              });
+              if (mountedRef.current && reqId === searchReqIdRef.current && exactRes.data.length > 0) {
+                const seenIds = new Set(pageData.map((c) => c.id));
+                const rescued = exactRes.data.filter((c) => !seenIds.has(c.id));
+                if (rescued.length > 0) pageData = [...rescued, ...pageData];
+              }
+            } catch (rescueErr) {
+              if (isAbortError(rescueErr)) throw rescueErr;
+            }
+          }
           pageData = rankCardSearchResults(pageData, nameToRun);
         }
       }
@@ -554,6 +603,7 @@ export const SearchPage: React.FC = () => {
     searchReqIdRef.current++;
     lastQueryRef.current = '';
     lastItalianOnlyRef.current = false;
+    lastMultilingualRef.current = false;
     setName('');
     setOracle('');
     setSelectedTypes([]);
@@ -738,7 +788,13 @@ export const SearchPage: React.FC = () => {
               <select
                 aria-label="Modalità filtro colore"
                 value={colorMode}
-                onChange={(e) => setColorMode(e.target.value as typeof colorMode)}
+                onChange={(e) => {
+                  const nextMode = e.target.value as typeof colorMode;
+                  setColorMode(nextMode);
+                  if (nextMode === 'multicolor') {
+                    setColors((prev) => prev.filter((x) => x !== 'C'));
+                  }
+                }}
                 className="bg-transparent text-slate-200 text-[11px] focus:outline-none"
               >
                 <option value="commanderId">Identità Commander (≤)</option>
@@ -1109,6 +1165,7 @@ export const SearchPage: React.FC = () => {
           return (
             <div
               key={c.id}
+              style={{ contentVisibility: 'auto', containIntrinsicSize: '210px 360px' }}
               className="vault-panel rounded-2xl p-2.5 flex flex-col gap-2 hover:border-indigo-500/50 transition"
             >
               <div className="relative rounded-xl overflow-hidden group">
@@ -1119,6 +1176,8 @@ export const SearchPage: React.FC = () => {
                 >
                   <img
                     key={`${c.id}-${isFlipped}`}
+                    width={240}
+                    height={336}
                     src={
                       isFlipped && backImg
                         ? backImg
@@ -1169,7 +1228,7 @@ export const SearchPage: React.FC = () => {
                 </button>
                 <div className="text-[10px] text-slate-400 truncate">{c.type_line}</div>
                 <div className="flex items-center justify-between text-[11px]">
-                  <ManaCost cost={c.mana_cost || c.card_faces?.[0]?.mana_cost} size="xs" />
+                  <ManaCost cost={extractScryfallManaCost(c)} size="xs" />
                   <span className="text-emerald-300 font-bold">
                     {price > 0 ? formatEur(price) : 'N/D'}
                   </span>
@@ -1181,7 +1240,16 @@ export const SearchPage: React.FC = () => {
                   </span>
                   <span className="flex items-center gap-1.5 shrink-0">
                     <a
-                      href={sanitizeDomainHttpsUrl(c.purchase_uris?.cardmarket, ['cardmarket.com']) || buildCardmarketSearchUrl(c.name)}
+                      href={
+                        sanitizeDomainHttpsUrl(c.purchase_uris?.cardmarket, ['cardmarket.com']) ||
+                        buildCardmarketSearchUrl(
+                          c.name,
+                          c.set_name,
+                          c.layout,
+                          mapScryfallLang(c.lang, 'EN'),
+                          c.set
+                        )
+                      }
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={`Apri ${c.name} su Cardmarket`}

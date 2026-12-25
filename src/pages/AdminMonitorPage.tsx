@@ -1055,7 +1055,7 @@ export const AdminMonitorPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="overflow-y-auto mobile-tablet:overflow-visible divide-y divide-slate-800/70 flex-1" aria-live="polite">
+            <div className="overflow-y-auto mobile-tablet:overflow-visible divide-y divide-slate-800/70 flex-1">
               {filteredLogs.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-400">
                   Nessuna attività corrisponde ai filtri selezionati.

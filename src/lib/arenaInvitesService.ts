@@ -4,6 +4,7 @@ import {
   doc,
   getDocs,
   getDocsFromServer,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -20,7 +21,7 @@ import {
   ARENA_ALLOWED_FORMATS,
   isValidArenaRoomCode,
   normalizeArenaRoomCode,
-} from './arenaEngine';
+} from './arenaRoomCode';
 import type { ArenaInviteRecord } from '../types/arena';
 import type { DeckFormat } from '../types/mtg';
 
@@ -83,7 +84,7 @@ export function subscribeIncomingArenaInvites(
   onData: (invites: ArenaInviteRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'arena_invites'), where('recipientUid', '==', uid));
+  const q = query(collection(db, 'arena_invites'), where('recipientUid', '==', uid), limit(50));
   return onSnapshot(
     q,
     (snap) => {
@@ -109,7 +110,7 @@ export function subscribeOutgoingArenaInvites(
   onData: (invites: ArenaInviteRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'arena_invites'), where('hostUid', '==', uid));
+  const q = query(collection(db, 'arena_invites'), where('hostUid', '==', uid), limit(50));
   return onSnapshot(
     q,
     (snap) => {
@@ -206,24 +207,33 @@ export async function deleteArenaInvite(inviteId: string): Promise<void> {
  */
 export async function deleteUserArenaInvites(uid: string): Promise<void> {
   if (!uid) return;
-  const ids = new Set<string>();
-  const [sentSnap, recvSnap] = await Promise.all([
-    getDocsPreferServer(query(collection(db, 'arena_invites'), where('hostUid', '==', uid))).catch(() => null),
-    getDocsPreferServer(query(collection(db, 'arena_invites'), where('recipientUid', '==', uid))).catch(() => null),
-  ]);
-  if (sentSnap) {
-    for (const d of sentSnap.docs) ids.add(d.id);
-  }
-  if (recvSnap) {
-    for (const d of recvSnap.docs) ids.add(d.id);
-  }
-  const allIds = Array.from(ids);
-  const CHUNK = 400;
-  for (let i = 0; i < allIds.length; i += CHUNK) {
-    const batch = writeBatch(db);
-    for (const id of allIds.slice(i, i + CHUNK)) {
-      batch.delete(doc(db, 'arena_invites', id));
+  const ignoreNotFound = (err: unknown) => {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'not-found') return null;
+    throw err;
+  };
+  for (let page = 0; page < 20; page++) {
+    const ids = new Set<string>();
+    const [sentSnap, recvSnap] = await Promise.all([
+      getDocsPreferServer(query(collection(db, 'arena_invites'), where('hostUid', '==', uid), limit(400))).catch(ignoreNotFound),
+      getDocsPreferServer(query(collection(db, 'arena_invites'), where('recipientUid', '==', uid), limit(400))).catch(ignoreNotFound),
+    ]);
+    if (sentSnap) {
+      for (const d of sentSnap.docs) ids.add(d.id);
     }
-    await batch.commit();
+    if (recvSnap) {
+      for (const d of recvSnap.docs) ids.add(d.id);
+    }
+    const allIds = Array.from(ids);
+    if (allIds.length === 0) break;
+    const CHUNK = 400;
+    for (let i = 0; i < allIds.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const id of allIds.slice(i, i + CHUNK)) {
+        batch.delete(doc(db, 'arena_invites', id));
+      }
+      await batch.commit();
+    }
+    if ((sentSnap?.docs.length || 0) < 400 && (recvSnap?.docs.length || 0) < 400) break;
   }
 }

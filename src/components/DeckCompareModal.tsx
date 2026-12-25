@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Scale } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { formatEur, inferCardStrategicRoles, isLandCard, normalizeCardName } from '../lib/mtgUtils';
+import { formatEur, getFrontFaceLookupKey, inferCardStrategicRoles, isLandCard } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import type { DeckRecord } from '../types/mtg';
@@ -31,7 +31,7 @@ function summarizeDeck(deck?: DeckRecord) {
   let value = 0;
   for (const c of mainAll) {
     const q = c.qty || 1;
-    const k = normalizeCardName(c.name);
+    const k = getFrontFaceLookupKey(c.name, c.layout);
     if (!map.has(k)) map.set(k, { name: c.name, qty: 0 });
     map.get(k)!.qty += q;
     value += (c.priceEur || 0) * q;
@@ -46,7 +46,7 @@ function summarizeDeck(deck?: DeckRecord) {
   for (const c of sideAll) {
     const q = c.qty || 1;
     sideTotal += q;
-    const k = `sb|${normalizeCardName(c.name)}`;
+    const k = `sb|${getFrontFaceLookupKey(c.name, c.layout)}`;
     if (!map.has(k)) map.set(k, { name: `${c.name} [SB]`, qty: 0 });
     map.get(k)!.qty += q;
     value += (c.priceEur || 0) * q;

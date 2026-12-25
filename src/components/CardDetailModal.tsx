@@ -17,7 +17,11 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import type { CardCondition, CardRecord, DeckCard, WishlistRecord } from '../types/mtg';
-import { getCardLegalityIssues, getMaxAllowedCopiesForCard } from '../lib/analytics';
+import {
+  getCardLegalityIssues,
+  getKnownGameChangersSet,
+  getMaxAllowedCopiesForCard,
+} from '../lib/analytics';
 import { useVaultStore } from '../store/useVaultStore';
 import { flattenFolderTreeOptions } from '../lib/folderTree';
 import {
@@ -40,7 +44,11 @@ import {
   computePriceFromSnapshot,
   extractPricesSnapshot,
   extractScryfallBackImage,
+  extractScryfallCmc,
+  extractScryfallColors,
   extractScryfallImage,
+  extractScryfallManaCost,
+  extractScryfallOracleText,
   extractScryfallPriceEur,
   fetchCardPrintings,
   sanitizePricesSnapshot,
@@ -128,6 +136,18 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [activeCardmarketUrl, setActiveCardmarketUrl] = useState<string | undefined>(undefined);
   const [activeEdhrecUrl, setActiveEdhrecUrl] = useState<string | undefined>(undefined);
   const [activeLegalities, setActiveLegalities] = useState<Record<string, string> | undefined>(undefined);
+  const [activeHydratedMeta, setActiveHydratedMeta] = useState<{
+    typeLine?: string;
+    manaCost?: string;
+    cmc?: number;
+    colors?: string[];
+    colorIdentity?: string[];
+    oracleText?: string;
+    power?: string;
+    toughness?: string;
+    loyalty?: string;
+    layout?: string;
+  } | null>(null);
   const [modalTab, setModalTab] = useState<'edit' | 'rulings'>('edit');
   const [rulingsCount, setRulingsCount] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
@@ -143,6 +163,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       return;
     }
     setModalTab('edit');
+    setActiveHydratedMeta(null);
     setRulingsCount(null);
     setFlipped(false);
     setQty(active.qty || 1);
@@ -359,13 +380,21 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
 
   const handleToggleFoil = (nextFoil: boolean) => {
     setFoil(nextFoil);
+    if (priceLocked) return;
     if (activeSnap) {
       const recalculated = computePriceFromSnapshot(activeSnap, nextFoil, priceSettings);
-      if (recalculated > 0) setPriceEur(recalculated.toFixed(2));
+      if (recalculated > 0) {
+        priceDirtyRef.current = true;
+        setPriceEur(recalculated.toFixed(2));
+      }
     } else if (activeScryfallId && printings.length) {
       const match = printings.find((p) => p.id === activeScryfallId);
       if (match) {
-        setPriceEur(extractScryfallPriceEur(match, nextFoil, priceSettings).toFixed(2));
+        const recalculated = extractScryfallPriceEur(match, nextFoil, priceSettings);
+        if (recalculated > 0) {
+          priceDirtyRef.current = true;
+          setPriceEur(recalculated.toFixed(2));
+        }
       }
     }
   };
@@ -410,6 +439,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       if (card) {
         await updateCard({
           ...card,
+          ...(activeHydratedMeta || {}),
           qty: safeQty,
           foil,
           condition,
@@ -435,6 +465,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
       } else if (wishlistItem) {
         await updateWishlistItem({
           ...wishlistItem,
+          ...(activeHydratedMeta || {}),
           qty: safeQty,
           foil,
           condition,
@@ -615,6 +646,14 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                 {rarInfo && (
                   <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${rarInfo.bg} ${rarInfo.color}`}>
                     {rarInfo.label}
+                  </span>
+                )}
+                {getKnownGameChangersSet().has(normalizeCardName(active.name)) && (
+                  <span
+                    title="Game Changer ufficiale Commander (WotC)"
+                    className="px-2 py-0.5 rounded-full bg-fuchsia-500/20 border border-fuchsia-400/45 text-fuchsia-200 text-[10px] font-bold"
+                  >
+                    ⚡ Game Changer
                   </span>
                 )}
                 {isWishlist && (
@@ -931,6 +970,7 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                     const val = e.target.value;
                     if (val === '__keep__') {
                       setFlipped(false);
+                      setActiveHydratedMeta(null);
                       setActiveScryfallId(active.scryfallId);
                       setActiveSet(active.setCode || '???');
                       setActiveSetName(active.setName || '');
@@ -961,6 +1001,21 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                       setActiveCardmarketUrl(sanitizeDomainHttpsUrl(chosen.purchase_uris?.cardmarket, ['cardmarket.com']) || activeCardmarketUrl);
                       setActiveEdhrecUrl(sanitizeDomainHttpsUrl(chosen.related_uris?.edhrec, ['edhrec.com']) || activeEdhrecUrl);
                       setActiveLegalities(chosen.legalities || activeLegalities);
+                      setActiveHydratedMeta({
+                        typeLine: chosen.type_line || active.typeLine,
+                        manaCost: extractScryfallManaCost(chosen) || active.manaCost,
+                        cmc: extractScryfallCmc(chosen),
+                        colors: extractScryfallColors(chosen),
+                        colorIdentity: chosen.color_identity || active.colorIdentity,
+                        oracleText: extractScryfallOracleText(chosen) || active.oracleText,
+                        power: chosen.power ?? chosen.card_faces?.[0]?.power ?? active.power,
+                        toughness: chosen.toughness ?? chosen.card_faces?.[0]?.toughness ?? active.toughness,
+                        loyalty:
+                          chosen.loyalty ??
+                          chosen.card_faces?.[0]?.loyalty ??
+                          ('loyalty' in active ? active.loyalty : undefined),
+                        layout: chosen.layout || active.layout,
+                      });
                       if (nextPrice > 0 && !priceLocked) {
                         priceDirtyRef.current = true;
                         setPriceEur(nextPrice.toFixed(2));

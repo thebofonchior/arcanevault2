@@ -4,6 +4,7 @@ import type { DeckRecord } from '../types/mtg';
 import {
   computeDeckPlayabilityReport,
   computeInteractiveFloodScrew,
+  recommendedSourcesForPips,
   type DeckPlayabilityReport,
 } from '../lib/analytics';
 import { getDeckComboSignature } from '../lib/spellbookCombos';
@@ -141,14 +142,14 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
     () =>
       computeInteractiveFloodScrew(
         report.totalDeckCards,
-        report.totalLandsInLibrary,
+        report.manaProducingLandsInLibrary,
         screwTolerance,
         targetLands,
         floodTolerance,
         targetLands,
         onTheDraw
       ),
-    [report.totalDeckCards, report.totalLandsInLibrary, screwTolerance, targetLands, floodTolerance, onTheDraw]
+    [report.totalDeckCards, report.manaProducingLandsInLibrary, screwTolerance, targetLands, floodTolerance, onTheDraw]
   );
 
   const filteredRows = useMemo(() => {
@@ -328,13 +329,20 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
               🌊 Simulatore Interattivo Mana Screw vs Flood
             </h2>
             <p className="text-[11px] text-slate-400">
-              Calcolato su <strong>{report.totalLandsInLibrary} terre (incl. MDFC)</strong> e{' '}
-              <strong>{Math.max(0, report.totalDeckCards - report.totalLandsInLibrary)} magie</strong> nel grimorio (formula EDHPowerLevel).
+              Calcolato su <strong>{report.manaProducingLandsInLibrary} terre produttrici di mana (incl. MDFC)</strong>
+              {report.totalLandsInLibrary > report.manaProducingLandsInLibrary
+                ? ` (${report.totalLandsInLibrary - report.manaProducingLandsInLibrary} terre utility senza mana escluse)`
+                : ''}{' '}
+              e <strong>{Math.max(0, report.totalDeckCards - report.manaProducingLandsInLibrary)} altre carte</strong> nel grimorio.
             </p>
           </div>
           <div className="text-xs text-slate-400">
             Mano 7 tenibile (2–4 terre):{' '}
-            <strong className="text-emerald-300">{report.probKeepableOpening}%</strong> • 3 terre T3:{' '}
+            <strong className="text-emerald-300">{report.probKeepableOpening}%</strong>{' '}
+            <span className="text-slate-500">
+              (con 1° Mulligan free: <strong className="text-emerald-200">{report.probKeepableWithFreeMulligan}%</strong>)
+            </span>{' '}
+            • 3 terre T3:{' '}
             <strong className="text-sky-300">{report.prob3LandsByT3}%</strong>
           </div>
         </div>
@@ -591,10 +599,16 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
                   const karstenForC = (pips: number, turn: number) => {
                     const p = Math.ceil(pips);
                     if (p <= 0) return 0;
-                    const scale = Math.max(1, report.totalDeckCards) / 60;
-                    const base =
-                      p === 1 ? (turn <= 1 ? 14 : turn === 2 ? 13 : 11) : p === 2 ? (turn <= 2 ? 20 : 18) : 23;
-                    return Math.max(1, Math.round(base * scale));
+                    const effectiveSize = Math.max(
+                      deck.format === 'Commander' ||
+                        deck.format === 'Historic Brawl' ||
+                        deck.format === 'Duel Commander' ||
+                        deck.format === 'Pauper Commander'
+                        ? 99
+                        : 60,
+                      report.totalDeckCards
+                    );
+                    return recommendedSourcesForPips(p, turn, effectiveSize);
                   };
                   return (
                     <tr key={r.id} className="hover:bg-white/5">

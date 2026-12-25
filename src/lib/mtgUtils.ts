@@ -402,6 +402,8 @@ const KNOWN_DRAW_NAMES = new Set([
   'preordain',
   'expressive iteration',
   "jeska's will",
+  'ad nauseam',
+  "bolas's citadel",
 ]);
 
 const KNOWN_RAMP_NAMES = new Set([
@@ -454,6 +456,15 @@ const KNOWN_RAMP_NAMES = new Set([
   'sapphire medallion',
   'jet medallion',
   'pearl medallion',
+  "mirari's wake",
+  'zendikar resurgent',
+  'nyxbloom ancient',
+  'mana reflection',
+  'caged sun',
+  'extraplanar lens',
+  'gauntlet of power',
+  'regal behemoth',
+  'virtue of strength',
 ]);
 
 const KNOWN_PROTECTION_NAMES = new Set([
@@ -527,26 +538,28 @@ export function inferCardStrategicRoles(card: {
     return Array.from(roles);
   }
 
-  // For MDFC lands, inspect ONLY front-face spell text for ramp/mana so the back land face never triggers false `ramp`!
+  // For MDFC lands, inspect ONLY front-face spell text across ALL roles so back-face land text never leaks!
   const spellText = isMdfcLand ? text.split(/\n\s*(?:---|\/\/)\s*\n|\s*\/\/\s*/)[0] : text;
 
   // 1. Board Wipes
   if (
+    normName === "chandra's ignition" ||
     /(destroy|exile|return) all (creatures|nonland permanents|artifacts|enchantments|permanents|non-?[a-z]+ creatures)/.test(
-      text
+      spellText
     ) ||
-    /put all creatures on the bottom of their owners' libraries/.test(text) ||
-    /return all nonland permanents target player controls to their owner's hand/.test(text) ||
-    /(?:each player|then) sacrifices all creatures they control/.test(text) ||
-    /(each|all) creatures? get[s]? -[x\d]+\/-[x\d]+/.test(text) ||
-    /put (?:x|\d+) -1\/-1 counters? on each creature/.test(text) ||
-    /deals (\d+|x) damage to each creature/.test(text) ||
+    /put all creatures on the bottom of their owners' libraries/.test(spellText) ||
+    /return all nonland permanents target player controls to their owner's hand/.test(spellText) ||
+    /(?:each player|then) sacrifices all creatures they control/.test(spellText) ||
+    /(each|all) creatures? get[s]? -[x\d]+\/-[x\d]+/.test(spellText) ||
+    /put (?:x|\d+) -1\/-1 counters? on each creature/.test(spellText) ||
+    /deals (\d+|x) damage to each creature/.test(spellText) ||
+    /deals damage equal to its power to each other creature/.test(spellText) ||
     /each player sacrifices (all|half|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|x|\d+) /.test(
-      text
+      spellText
     ) ||
-    /choose one or more —[^]*exile all/.test(text) ||
-    (/overload/.test(text) &&
-      (/(return|destroy|exile) target/.test(text) || /deals (?:\d+|x) damage to target creature/.test(text)))
+    /choose one or more —[^]*exile all/.test(spellText) ||
+    (/overload/.test(spellText) &&
+      (/(return|destroy|exile) target/.test(spellText) || /deals (?:\d+|x) damage to target creature/.test(spellText)))
   ) {
     roles.add('wipe');
   }
@@ -554,46 +567,46 @@ export function inferCardStrategicRoles(card: {
   // 2. Counterspells / Stack interaction
   if (
     /counter target (spell|activated|triggered|noncreature|creature|instant|sorcery|artifact|enchantment|ability)/.test(
-      text
+      spellText
     ) ||
-    /exile target spell/.test(text) ||
-    /exile (?:any number of target|all other) spells/.test(text) ||
-    /for each spell(?: and ability)?[^.\n]*counter it/.test(text) ||
-    /return target [^.\n]{0,40}spell to its owner's hand/.test(text) ||
+    /exile target spell/.test(spellText) ||
+    /exile (?:any number of target|all other) spells/.test(spellText) ||
+    /for each spell(?: and ability)?[^.\n]*counter it/.test(spellText) ||
+    /return target [^.\n]{0,40}spell to its owner's hand/.test(spellText) ||
     /target [a-z ]*spell[\s\S]{0,80}puts? it on (?:the )?(?:top|bottom) of (?:its|their) (?:owner's )?library/.test(
-      text
+      spellText
     ) ||
-    /change the target(s)? of target spell/.test(text)
+    /change the target(s)? of target spell/.test(spellText)
   ) {
     roles.add('counter');
   }
 
   // 3. Single-target Removal / Disruption (exclude self-blink/flicker spells like Ephemerate/Cloudshift)
   const isSelfBlinkOnly =
-    /exile target (creature|permanent) you control[^.\n]*then return (it|that card) to the battlefield/.test(text);
+    /exile target (creature|permanent) you control[^.\n]*then return (it|that card) to the battlefield/.test(spellText);
   const isPhaseOutRemoval =
-    /(?:target creature|enchanted (?:permanent|creature)) phases out until /.test(text) || normName === 'oubliette';
+    /(?:target creature|enchanted (?:permanent|creature)) phases out until /.test(spellText) || normName === 'oubliette';
   if (
     normName === 'song of the dryads' ||
     isPhaseOutRemoval ||
     (!isSelfBlinkOnly &&
-      /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(text)) ||
+      /(destroy|exile) target (creature|artifact|enchantment|permanent|nonland|planeswalker|battle)/.test(spellText)) ||
     (!isSelfBlinkOnly &&
       /(destroy|exile) up to (one|two|three|\d+) target (creature|artifact|enchantment|permanent|nonland|planeswalker)/.test(
-        text
+        spellText
       )) ||
-    /target creature gets -[x\d]+\/-[x\d]+/.test(text) ||
-    /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]{0,80} to its owner's hand/.test(text) ||
-    /(?:target [^.\n]{0,80}|owner of target [^.\n]{0,80})shuffles? it into (?:its|their)(?: owner's)? library/.test(text) ||
-    /put target [^.\n]{0,80} on (top|the bottom) of its owner's library/.test(text) ||
-    /target (opponent|player) sacrifices (a|an|two) (creature|permanent|nonland)/.test(text) ||
-    /each opponent sacrifices (a|an) (creature|permanent|nonland)/.test(text) ||
+    /target creature gets -[x\d]+\/-[x\d]+/.test(spellText) ||
+    /return target (nonland |creature|artifact|enchantment|permanent)[^.\n]{0,80} to its owner's hand/.test(spellText) ||
+    /(?:target [^.\n]{0,80}|owner of target [^.\n]{0,80})shuffles? it into (?:its|their)(?: owner's)? library/.test(spellText) ||
+    /put target [^.\n]{0,80} on (top|the bottom) of its owner's library/.test(spellText) ||
+    /target (opponent|player) sacrifices (a|an|two) (creature|permanent|nonland)/.test(spellText) ||
+    /each opponent sacrifices (a|an) (creature|permanent|nonland)/.test(spellText) ||
     /deals (\d+|x) damage to (any target|target creature|target planeswalker|target creature or planeswalker)/.test(
-      text
+      spellText
     ) ||
-    /fights target creature|deals damage equal to its power to target creature/.test(text) ||
-    (/enchant (?:creature|permanent)/.test(text) &&
-      /loses all abilities|can't attack or block|is a (?:colorless )?forest land/.test(text))
+    /fights target creature|deals damage equal to its power to target creature/.test(spellText) ||
+    (/enchant (?:creature|permanent)/.test(spellText) &&
+      /loses all abilities|can't attack or block|is a (?:colorless )?forest land/.test(spellText))
   ) {
     roles.add('removal');
   }
@@ -603,10 +616,12 @@ export function inferCardStrategicRoles(card: {
     /add \{|add (?:up to )?(one|two|three|x|\d+) mana of any|any color in your commander|any color among|adds? an additional/.test(
       spellText
     );
-  const reducesSpellCost =
-    /(spells|creature spells|instant and sorcery spells|artifact spells|enchantment spells) you cast cost \{\d+\} less to cast/.test(
+  const isManaDoubler =
+    /whenever you tap a [^.\n]{0,30}land for mana[^.\n]*add an additional|tap a permanent for mana[^.\n]*produces (?:twice|three times) as much/.test(
       spellText
     );
+  const reducesSpellCost =
+    /(?:[a-z'-]+ ){0,3}spells you cast cost \{\d+\} less to cast/.test(spellText);
   const extraLandDrop =
     /you may play an additional land|play (an )?additional lands?/.test(spellText) ||
     /put a(n)? (basic )?land card from your hand onto the battlefield/.test(spellText);
@@ -623,7 +638,8 @@ export function inferCardStrategicRoles(card: {
 
   if (
     KNOWN_RAMP_NAMES.has(normName) ||
-    (type === 'Artefatti' && producesManaText && (cmc <= 4 || /add \{.\}\{.\}|three mana/.test(text))) ||
+    isManaDoubler ||
+    (type === 'Artefatti' && producesManaText && (cmc <= 4 || /add \{.\}\{.\}|three mana/.test(spellText))) ||
     (producesManaText && cmc <= 3) ||
     landRampSearch ||
     extraLandDrop ||
@@ -635,23 +651,23 @@ export function inferCardStrategicRoles(card: {
 
   // 5. Card Draw / Card Advantage
   const standardDraw =
-    (/draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(text) &&
+    (/draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(spellText) &&
       !/\b(?:an? opponent|each opponent|target opponent|opponents?) draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(
-        text
+        spellText
       )) ||
-    /whenever [^.\n]* draw a card/.test(text) ||
-    /at the beginning of [^.\n]* draw (a|two|\d+) card/.test(text) ||
-    /you may draw (a|two|three|x|\d+) card/.test(text) ||
-    /draw (a card|cards) (equal|for each)/.test(text) ||
-    /deals combat damage to a player[^.\n]*draw a card/.test(text);
+    /whenever [^.\n]* draw a card/.test(spellText) ||
+    /at the beginning of [^.\n]* draw (a|two|\d+) card/.test(spellText) ||
+    /you may draw (a|two|three|x|\d+) card/.test(spellText) ||
+    /draw (a card|cards) (equal|for each)/.test(spellText) ||
+    /deals combat damage to a player[^.\n]*draw a card/.test(spellText);
   const impulseDraw =
     /exile the top (card|two|three|four|x|\d+)[^.\n]*of your library[^.\n]*(you may play|you may cast)/.test(
-      text
+      spellText
     );
   const cantripOrFilter =
-    (/look at the top (three|four|five|\d+) cards of your library/.test(text) &&
-      /put (one|two|up to two|any number)[^.\n]*into your hand/.test(text)) ||
-    (/reveal the top [^.\n]{0,80}put [^.\n]{0,80}into your hand/.test(text) && cmc <= 4);
+    (/look at the top (three|four|five|\d+) cards of your library/.test(spellText) &&
+      /put (one|two|up to two|any number)[^.\n]*into your hand/.test(spellText)) ||
+    (/reveal the top [^.\n]{0,80}put [^.\n]{0,80}into your hand/.test(spellText) && cmc <= 4);
 
   if (KNOWN_DRAW_NAMES.has(normName) || standardDraw || impulseDraw || cantripOrFilter) {
     roles.add('draw');
@@ -661,17 +677,17 @@ export function inferCardStrategicRoles(card: {
   if (
     KNOWN_PROTECTION_NAMES.has(normName) ||
     isSelfBlinkOnly ||
-    /gain(s)? (hexproof|indestructible|shroud|protection from)/.test(text) ||
-    (/phases out/.test(text) && !isPhaseOutRemoval) ||
-    /prevent all (combat )?damage that would be dealt to/.test(text) ||
-    /(equipped|enchanted) creature has (hexproof|shroud|indestructible)/.test(text) ||
-    /can't be the target of spells or abilities your opponents control/.test(text)
+    /gain(s)? (hexproof|indestructible|shroud|protection from)/.test(spellText) ||
+    (/phases out/.test(spellText) && !isPhaseOutRemoval) ||
+    /prevent all (combat )?damage that would be dealt to/.test(spellText) ||
+    /(equipped|enchanted) creature has (hexproof|shroud|indestructible)/.test(spellText) ||
+    /can't be the target of spells or abilities your opponents control/.test(spellText)
   ) {
     roles.add('protection');
   }
 
   // 7. Non-land Tutors (clause-level so cards with BOTH a basic-land search and a creature/nonland search like Traverse the Ulvenwald still qualify, while Tithe / Boreas Charger do not!)
-  const tutorClauses = text.split(/(?:\r?\n|\.(?:\s+|$))/);
+  const tutorClauses = spellText.split(/(?:\r?\n|\.(?:\s+|$))/);
   const hasNonLandTutorClause = tutorClauses.some((clause) => {
     if (!/search your library for (?:a|an|up to|any|two|three|four|five|\d+) /.test(clause)) return false;
     const isLandOnlySearch =
@@ -686,9 +702,9 @@ export function inferCardStrategicRoles(card: {
 
   // 8. Graveyard Recursion
   if (
-    /return target [^.\n]*card from your graveyard to (your hand|the battlefield)/.test(text) ||
-    /return up to [^.\n]*from your graveyard to (your hand|the battlefield)/.test(text) ||
-    /you may cast [^.\n]*from your graveyard/.test(text)
+    /return target [^.\n]*card from your graveyard to (your hand|the battlefield)/.test(spellText) ||
+    /return up to [^.\n]*from your graveyard to (your hand|the battlefield)/.test(spellText) ||
+    /you may cast [^.\n]*from your graveyard/.test(spellText)
   ) {
     roles.add('recursion');
   }

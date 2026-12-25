@@ -72,6 +72,7 @@ export const HomePage: React.FC = () => {
 
   const [cardPool, setCardPool] = useState<DailyCardItem[]>([]);
   const [comboPool, setComboPool] = useState<DailyComboItem[]>([]);
+  const [comboPoolReady, setComboPoolReady] = useState(false);
   const [cardOffset, setCardOffset] = useState(0);
   const [comboOffset, setComboOffset] = useState(0);
   const [dailyCardFlipped, setDailyCardFlipped] = useState(false);
@@ -107,7 +108,10 @@ export const HomePage: React.FC = () => {
       .then((pool) => {
         if (alive) setComboPool(pool);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setComboPoolReady(true);
+      });
     return () => {
       alive = false;
       ctrl.abort();
@@ -122,6 +126,7 @@ export const HomePage: React.FC = () => {
   }, [dailyCard.id]);
 
   useEffect(() => {
+    if (!comboPoolReady) return;
     let alive = true;
     const ctrl = new AbortController();
     setHydratingCombo(true);
@@ -139,7 +144,7 @@ export const HomePage: React.FC = () => {
       ctrl.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rawCombo, priceSettings.priceSource, priceSettings.usdToEurRate]);
+  }, [comboPoolReady, rawCombo, priceSettings.priceSource, priceSettings.usdToEurRate]);
 
   const ownedQtyByName = useMemo(() => {
     const m = new Map<string, number>();
@@ -498,9 +503,11 @@ export const HomePage: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 phone:grid-cols-2 gap-3">
-              <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 min-w-0">
                 <div className="text-[11px] text-slate-400">Valore Collezione</div>
-                <div className="text-lg font-bold text-emerald-300 mt-1">{formatEur(collectionKpi.totalValue)}</div>
+                <div className="text-base xl:text-lg font-bold text-emerald-300 mt-1 tabular-nums truncate">
+                  {formatEur(collectionKpi.totalValue)}
+                </div>
                 <div
                   className={`text-[10px] font-semibold ${
                     collectionKpi.delta > 0.01 ? 'text-emerald-400' : collectionKpi.delta < -0.01 ? 'text-rose-400' : 'text-slate-500'
@@ -530,9 +537,11 @@ export const HomePage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 min-w-0">
                 <div className="text-[11px] text-slate-400">Wishlist</div>
-                <div className="text-lg font-bold text-amber-300 mt-1">{formatEur(wishlistKpi.wishlistValue)}</div>
+                <div className="text-base xl:text-lg font-bold text-amber-300 mt-1 tabular-nums truncate">
+                  {formatEur(wishlistKpi.wishlistValue)}
+                </div>
                 <div className="text-[10px] text-slate-500">{wishlistKpi.wishlistCopies} carte desiderate</div>
               </div>
             </div>
@@ -559,6 +568,8 @@ export const HomePage: React.FC = () => {
                     >
                       <div className={`relative rounded-lg overflow-hidden ${c.foil ? 'foil-shimmer' : ''}`}>
                         <img
+                          width={200}
+                          height={280}
                           src={getCardImageUrl(c)}
                           alt={c.name}
                           onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
@@ -712,6 +723,8 @@ export const HomePage: React.FC = () => {
                 >
                   <img
                     key={`${dailyCard.id}-${dailyCard.name}-${dailyCardFlipped}`}
+                    width={165}
+                    height={231}
                     src={
                       dailyCardFlipped && sanitizeScryfallImageUrl(dailyCard.imageBack)
                         ? sanitizeScryfallImageUrl(dailyCard.imageBack)
@@ -743,7 +756,7 @@ export const HomePage: React.FC = () => {
 
               <div className="space-y-2.5 min-w-0">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="font-display text-lg font-bold text-white leading-tight">
                       {dailyCard.printedName || dailyCard.name}
                     </h3>
@@ -751,7 +764,9 @@ export const HomePage: React.FC = () => {
                       {dailyCard.typeLine} • {dailyCard.setName}
                     </div>
                   </div>
-                  <ManaCost cost={dailyCard.manaCost} />
+                  <div className="shrink-0 whitespace-nowrap">
+                    <ManaCost cost={dailyCard.manaCost} />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-xs">

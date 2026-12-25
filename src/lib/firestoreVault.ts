@@ -230,10 +230,20 @@ async function commitSanitizedSubcollectionBatches<T>(
     onProgress?.(Math.min(items.length, committed + failedIds.length), items.length);
   }
 
-  if (failedIds.length > 0 && committed === 0) {
-    throw lastBisectError instanceof Error
-      ? lastBisectError
-      : new Error('Errore salvataggio batch su Cloud Firestore.');
+  if (failedIds.length > 0) {
+    if (committed === 0) {
+      throw lastBisectError instanceof Error
+        ? lastBisectError
+        : new Error('Errore salvataggio batch su Cloud Firestore.');
+    }
+    const partialErr = new Error(
+      `Salvataggio parziale su Cloud Firestore (${committed} salvati, ${failedIds.length} non salvati).`
+    ) as Error & { partialCommit?: boolean; failedIds?: string[]; committedCount?: number; cause?: unknown };
+    partialErr.partialCommit = true;
+    partialErr.failedIds = failedIds;
+    partialErr.committedCount = committed;
+    partialErr.cause = lastBisectError;
+    throw partialErr;
   }
 }
 
@@ -309,12 +319,14 @@ function clampPricesSnapshotForFirestore(raw: unknown): CardRecord['pricesSnapsh
     eurFoil: clampVal(snap.eurFoil),
     usd: clampVal(snap.usd),
     usdFoil: clampVal(snap.usdFoil),
+    usdEtched: clampVal(snap.usdEtched),
   };
   if (
     out.eur === undefined &&
     out.eurFoil === undefined &&
     out.usd === undefined &&
-    out.usdFoil === undefined
+    out.usdFoil === undefined &&
+    out.usdEtched === undefined
   ) {
     return undefined;
   }
@@ -493,9 +505,25 @@ export function sanitizeDeckForFirestore(deck: DeckRecord): DeckRecord {
         .filter((v) => Boolean(v && typeof v === 'object'))
         .slice(0, 20)
         .map((v) => ({
-          ...v,
-          label: clampOptionalString(v.label, 80),
-          note: clampOptionalString(v.note, 300),
+          id: sanitizeFirestoreDocId(v.id, 'ver'),
+          versionNumber: Math.max(1, Math.min(10_000, Math.round(Number(v.versionNumber) || 1))),
+          createdAt: clampFiniteNonNeg(v.createdAt, MAX_EPOCH_MS, Date.now()),
+          label: clampOptionalString(v.label, 80) || 'Snapshot',
+          note: clampOptionalString(v.note, 300) || '',
+          commander: v.commander ? sanitizeDeckCardEntry(v.commander) : null,
+          partnerCommander: v.partnerCommander ? sanitizeDeckCardEntry(v.partnerCommander) : null,
+          mainboard: Array.isArray(v.mainboard) ? v.mainboard.slice(0, 500).map(sanitizeDeckCardEntry) : [],
+          sideboard: Array.isArray(v.sideboard) ? v.sideboard.slice(0, 150).map(sanitizeDeckCardEntry) : [],
+          maybeboard: Array.isArray(v.maybeboard) ? v.maybeboard.slice(0, 300).map(sanitizeDeckCardEntry) : [],
+          totalValueEur: clampFiniteNonNeg(v.totalValueEur, 10_000_000, 0),
+          summary: v.summary && typeof v.summary === 'object'
+            ? {
+                totalCards: Math.max(0, Math.min(10_000, Math.round(Number(v.summary.totalCards) || 0))),
+                added: clampStringList(v.summary.added, 200, 120) || [],
+                removed: clampStringList(v.summary.removed, 200, 120) || [],
+                changed: clampStringList(v.summary.changed, 200, 120) || [],
+              }
+            : { totalCards: 0, added: [], removed: [], changed: [] },
         }))
     : [];
   return compactDeckForStorage({
@@ -861,6 +889,13 @@ export function compactDeckForStorage(deck: DeckRecord): DeckRecord {
         maybeboard: candidate.maybeboard.map(ultraSlimCard),
         sideboard: candidate.sideboard.map(ultraSlimCard),
       };
+      if (measureDeckWireBytes(candidate) > MAX_DOC_BYTES) {
+        // Pass 7: extreme mainboard fallback (e.g. 500-card mainboard with heavy customGroups/URLs)
+        candidate = {
+          ...candidate,
+          mainboard: candidate.mainboard.map(ultraSlimCard),
+        };
+      }
     }
   }
   return candidate;
@@ -2574,23 +2609,36 @@ export async function deleteUserProfileAndAccountData(
     if (code !== 'not-found') throw err;
   }
 
-  // Also query `public_decks` owned by this user directly so orphaned shares (e.g. after a previous partial Art. 17 retry)
+  // Also query `public_decks` owned by this user directly (paginated until empty) so >500 or orphaned shares
   // are always discovered and deleted even when `users/{uid}/decks` was already cleared.
   if (typeof where === 'function' && typeof query === 'function') {
-    try {
-      const ownedPublicSnap = await fetchDocs(
-        query(collection(db, 'public_decks'), where('ownerUid', '==', uid), limit(500))
-      );
-      for (const pubDoc of ownedPublicSnap.docs) {
-        if (pubDoc.id) shareIds.add(pubDoc.id);
+    for (let page = 0; page < 20; page++) {
+      let ownedPublicSnap;
+      try {
+        ownedPublicSnap = await fetchDocs(
+          query(collection(db, 'public_decks'), where('ownerUid', '==', uid), limit(400))
+        );
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'not-found' || code === 'failed-precondition') break;
+        throw err;
       }
-    } catch {
-      // Best-effort discovery (e.g. rules or index unavailable); deck-derived shareIds still processed below
+      if (!ownedPublicSnap || ownedPublicSnap.docs.length === 0) break;
+      const batch = writeBatch(db);
+      for (const pubDoc of ownedPublicSnap.docs) {
+        batch.delete(pubDoc.ref);
+        shareIds.delete(pubDoc.id);
+      }
+      await batch.commit();
+      if (ownedPublicSnap.docs.length < 400) break;
     }
   }
 
-  for (const sid of shareIds) {
-    await deletePublicDeckShareDoc(sid, true);
+  const remainingShareIds = Array.from(shareIds);
+  for (let i = 0; i < remainingShareIds.length; i += 400) {
+    for (const sid of remainingShareIds.slice(i, i + 400)) {
+      await deletePublicDeckShareDoc(sid, true);
+    }
   }
 
   await clearUserSubcollection(uid, 'cards');

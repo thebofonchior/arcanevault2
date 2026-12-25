@@ -334,10 +334,11 @@ export const FriendsPage: React.FC = () => {
     void loadFriendBundle(selectedFriendUid);
   }, [isVerified, selectedFriendUid, loadFriendBundle]);
 
-  // Preload accepted friends' bundles when opening Friends or Trade Match tabs
+  // Preload accepted friends' bundles ONLY when opening Trade Match tab (Friends tab loads selected friend on demand)
+  const [tradeMatchVisibleCount, setTradeMatchVisibleCount] = useState(12);
   useEffect(() => {
     if (!isVerified || !myUid || !acceptedFriendships.length) return;
-    if (activeTab === 'trades' || activeTab === 'friends') {
+    if (activeTab === 'trades') {
       void loadAllAcceptedFriendBundles(myUid);
     }
   }, [isVerified, myUid, activeTab, acceptedFriendships.length, loadAllAcceptedFriendBundles]);
@@ -1750,9 +1751,10 @@ export const FriendsPage: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-4">
-                {filteredTradeMatches.map((m) => (
+                {filteredTradeMatches.slice(0, tradeMatchVisibleCount).map((m) => (
                   <article
                     key={m.friendUid}
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: '1px 320px' }}
                     className={`vault-panel rounded-2xl p-4 sm:p-5 space-y-4 border ${
                       m.isMutualMatch ? 'border-emerald-500/45' : 'border-slate-800'
                     }`}
@@ -1801,7 +1803,7 @@ export const FriendsPage: React.FC = () => {
                           <p className="text-[11px] text-slate-500 py-2">Nessuna carta corrispondente.</p>
                         ) : (
                           <ul className="space-y-2 max-h-72 overflow-y-auto">
-                            {m.friendHasForMe.map((item) => (
+                            {m.friendHasForMe.slice(0, 40).map((item) => (
                               <li
                                 key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
                                 className="flex items-center justify-between gap-2"
@@ -1846,7 +1848,7 @@ export const FriendsPage: React.FC = () => {
                           <p className="text-[11px] text-slate-500 py-2">Nessuna carta corrispondente.</p>
                         ) : (
                           <ul className="space-y-2 max-h-72 overflow-y-auto">
-                            {m.iHaveForFriend.map((item) => (
+                            {m.iHaveForFriend.slice(0, 40).map((item) => (
                               <li
                                 key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
                                 className="flex items-center justify-between gap-2"
@@ -1883,6 +1885,17 @@ export const FriendsPage: React.FC = () => {
                     </div>
                   </article>
                 ))}
+                {filteredTradeMatches.length > tradeMatchVisibleCount && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setTradeMatchVisibleCount((n) => n + 12)}
+                      className="px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                    >
+                      Mostra altri amici ({filteredTradeMatches.length - tradeMatchVisibleCount} rimanenti)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

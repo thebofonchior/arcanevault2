@@ -1298,20 +1298,20 @@ export async function verifySwapsWithScryfall(
   }
 
   const gcSet = verifyContext?.gcSet;
-  // Index BOTH full norm and front-face DFC alias so cutting "Tergrid, God of Fright" matches
-  // "Tergrid, God of Fright // Tergrid's Lantern" and decrements the Game Changer counter accurately!
+  // Index BOTH full norm and front-face DFC alias against an IMMUTABLE baseline set so each swap card
+  // is evaluated independently (users apply individual swaps in any order, not sequentially all-or-nothing!).
   const gcCanonByKey = new Map<string, string>();
-  const runningGcSet = new Set<string>();
-  const runningFastManaGcSet = new Set<string>();
+  const baselineGcSet = new Set<string>();
+  const baselineFastManaGcSet = new Set<string>();
   for (const rawGc of verifyContext?.existingGameChangers || []) {
     const canon = normalizeCardName(rawGc);
     if (!canon) continue;
-    runningGcSet.add(canon);
+    baselineGcSet.add(canon);
     gcCanonByKey.set(canon, canon);
     const front = getFrontFaceLookupKey(rawGc);
     if (front && front !== canon) gcCanonByKey.set(front, canon);
     if (isPermanentFastManaGameChanger(rawGc)) {
-      runningFastManaGcSet.add(canon);
+      baselineFastManaGcSet.add(canon);
     }
   }
   const targetBracket = verifyContext?.goal === 'bracket' ? verifyContext?.targetBracket : undefined;
@@ -1319,6 +1319,10 @@ export async function verifySwapsWithScryfall(
     deck.format === 'Commander' && targetBracket
       ? getBracketGameChangerLimits(targetBracket)
       : { maxTotal: Infinity, maxFastMana: Infinity };
+  const deckRule = FORMAT_RULES[deck.format] || FORMAT_RULES.Casual;
+  const deckColorsForConstructed = new Set(
+    getDeckColorIdentity(deck).filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c))
+  );
 
   const seenAddNorms = new Set<string>();
   const out: VerifiedAiSwap[] = [];
@@ -1367,9 +1371,41 @@ export async function verifySwapsWithScryfall(
         deck,
         { isCommanderSlot: false }
       );
+      let constructedColorViolation = false;
+      if (!deckRule.requiresCommander && deckColorsForConstructed.size > 0) {
+        if (isLandCard(addDeckCard.typeLine)) {
+          const landCi = getCardColorIdentityLoose(addDeckCard);
+          constructedColorViolation = landCi.some((col) => !deckColorsForConstructed.has(col));
+        } else {
+          const frontCost =
+            addDeckCard.manaCost &&
+            addDeckCard.manaCost.includes('//') &&
+            addDeckCard.layout !== 'split' &&
+            addDeckCard.layout !== 'room'
+              ? addDeckCard.manaCost.split('//')[0]
+              : addDeckCard.manaCost;
+          const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
+          const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
+          const isTransformOrMdfc = addDeckCard.layout === 'transform' || addDeckCard.layout === 'modal_dfc';
+          const spellColors = new Set<string>(
+            isTransformOrMdfc && hasFrontManaCost
+              ? []
+              : (addDeckCard.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
+          );
+          for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
+            if (pips[col] > 0) spellColors.add(col);
+          }
+          constructedColorViolation = Array.from(spellColors).some(
+            (col) => !deckColorsForConstructed.has(col)
+          );
+        }
+      }
       if (issues.colorViolation) {
         legalityOk = false;
         legalityWarning = 'Fuori identità colore del Comandante';
+      } else if (constructedColorViolation) {
+        legalityOk = false;
+        legalityWarning = 'Fuori dai colori del mazzo';
       } else if (issues.banned) {
         legalityOk = false;
         legalityWarning = `Bandita in ${deck.format}`;
@@ -1417,18 +1453,18 @@ export async function verifySwapsWithScryfall(
     const isAddFastManaGc = isPermanentFastManaGameChanger(finalAddName, addDeckCard?.layout);
     const cutGcCanon =
       cutCard && cutNorm ? gcCanonByKey.get(cutNorm) || gcCanonByKey.get(cutFront) : undefined;
-    const cutIsGc = Boolean(cutGcCanon && runningGcSet.has(cutGcCanon));
-    const cutIsFastManaGc = Boolean(cutGcCanon && runningFastManaGcSet.has(cutGcCanon));
+    const cutIsGc = Boolean(cutGcCanon && baselineGcSet.has(cutGcCanon));
+    const cutIsFastManaGc = Boolean(cutGcCanon && baselineFastManaGcSet.has(cutGcCanon));
     const addGcCanon = gcCanonByKey.get(addNorm) || gcCanonByKey.get(addFront) || addNorm;
 
     if (deck.format === 'Commander' && targetBracket) {
       const projectedFast =
-        runningFastManaGcSet.size +
-        (isAddFastManaGc && !runningFastManaGcSet.has(addGcCanon) ? 1 : 0) -
+        baselineFastManaGcSet.size +
+        (isAddFastManaGc && !baselineFastManaGcSet.has(addGcCanon) ? 1 : 0) -
         (cutIsFastManaGc ? 1 : 0);
       const projectedTotal =
-        runningGcSet.size +
-        (isAddGc && !runningGcSet.has(addGcCanon) ? 1 : 0) -
+        baselineGcSet.size +
+        (isAddGc && !baselineGcSet.has(addGcCanon) ? 1 : 0) -
         (cutIsGc ? 1 : 0);
 
       if (isAddFastManaGc && Number.isFinite(bracketLimits.maxFastMana) && projectedFast > bracketLimits.maxFastMana) {
@@ -1438,30 +1474,11 @@ export async function verifySwapsWithScryfall(
             : `Permanent Fast Mana Game Changer: supera il tetto del Bracket ${targetBracket} (max ${bracketLimits.maxFastMana})`;
       } else if (isAddGc && Number.isFinite(bracketLimits.maxTotal) && projectedTotal > bracketLimits.maxTotal) {
         bracketWarning = `Game Changer WotC: supera il tetto del Bracket ${targetBracket} (max ${bracketLimits.maxTotal})`;
-      } else if (legalityOk && !alreadyInDeck) {
-        if (cutIsGc && cutGcCanon) {
-          runningGcSet.delete(cutGcCanon);
-          runningFastManaGcSet.delete(cutGcCanon);
-        }
-        if (isAddGc) {
-          runningGcSet.add(addGcCanon);
-          gcCanonByKey.set(addNorm, addGcCanon);
-          if (addFront && addFront !== addNorm) gcCanonByKey.set(addFront, addGcCanon);
-        }
-        if (isAddFastManaGc) {
-          runningFastManaGcSet.add(addGcCanon);
-        }
       }
-    } else {
-      if (cutIsGc && cutGcCanon && legalityOk) {
-        runningGcSet.delete(cutGcCanon);
-        runningFastManaGcSet.delete(cutGcCanon);
-      }
-      if (isAddGc && deck.format === 'Commander') {
-        bracketWarning = isAddFastManaGc
-          ? 'Permanent Fast Mana Game Changer WotC (Bracket 4–5)'
-          : 'Game Changer WotC (verifica coerenza Bracket)';
-      }
+    } else if (isAddGc && deck.format === 'Commander') {
+      bracketWarning = isAddFastManaGc
+        ? 'Permanent Fast Mana Game Changer WotC (Bracket 4–5)'
+        : 'Game Changer WotC (verifica coerenza Bracket)';
     }
 
     let comboWarning: string | undefined;

@@ -65,6 +65,16 @@ async function buildAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+class ArenaApiError extends Error {
+  status: number;
+  code: string;
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function parseApiJson<T>(res: Response): Promise<T> {
   let json: Record<string, unknown> | null = null;
   try {
@@ -73,11 +83,12 @@ async function parseApiJson<T>(res: Response): Promise<T> {
     json = null;
   }
   if (!res.ok) {
+    const code = typeof json?.error === 'string' ? json.error : `HTTP_${res.status}`;
     const msg =
       (typeof json?.message === 'string' && json.message) ||
       (typeof json?.error === 'string' && json.error) ||
       `Errore server Arena (HTTP ${res.status}).`;
-    throw new Error(msg);
+    throw new ArenaApiError(msg, res.status, code);
   }
   return json as T;
 }
@@ -104,6 +115,7 @@ export async function requestArenaJoinTicket(params: {
   roomCode: string;
   name: string;
   deck?: ArenaDeckInput | null;
+  signal?: AbortSignal;
 }): Promise<ArenaTicketResponse> {
   const headers = await buildAuthHeaders();
   const base = getArenaBaseOrigin();
@@ -111,6 +123,7 @@ export async function requestArenaJoinTicket(params: {
   const res = await fetch(`${base}/api/arena/rooms/${encodeURIComponent(code)}/ticket`, {
     method: 'POST',
     headers,
+    signal: params.signal,
     body: JSON.stringify({
       name: params.name,
       deck: params.deck || null,
@@ -153,6 +166,8 @@ export class ArenaRoomSocket {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectAbort: AbortController | null = null;
+  private onlineHandler: (() => void) | null = null;
   private pendingQueue: ArenaActionPayload[] = [];
 
   constructor(roomCode: string, displayName: string, callbacks: ArenaSocketCallbacks) {
@@ -164,7 +179,19 @@ export class ArenaRoomSocket {
   connectWithTicket(ticket: string): void {
     this.closedByUser = false;
     this.clearTimers();
-    this.callbacks.onStatusChange(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
+    this.detachOnlineListener();
+    // Always close any prior socket before opening a new connection
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      try {
+        prev.close(1000, 'Reconnecting');
+      } catch {
+        // ignore
+      }
+    }
+    const isReconnect = this.reconnectAttempts > 0;
+    this.callbacks.onStatusChange(isReconnect ? 'reconnecting' : 'connecting');
 
     const url = buildArenaWsUrl(this.roomCode, ticket);
     let socket: WebSocket;
@@ -183,10 +210,13 @@ export class ArenaRoomSocket {
       this.reconnectAttempts = 0;
       this.callbacks.onStatusChange('connected');
       this.startHeartbeat();
-      // Flush any actions queued while reconnecting
+      // Only flush safe non-mutating actions on reconnect (never replay stale pass_turn/combat actions onto a changed turn!)
+      const SAFE_REPLAY_TYPES = new Set(['send_chat', 'ping_target', 'leave_room']);
       const queued = this.pendingQueue.splice(0);
       for (const action of queued) {
-        this.sendAction(action);
+        if (!isReconnect || SAFE_REPLAY_TYPES.has(action.type)) {
+          this.sendAction(action);
+        }
       }
     };
 
@@ -220,7 +250,7 @@ export class ArenaRoomSocket {
       if (this.ws !== socket) return;
       this.stopHeartbeat();
       this.ws = null;
-      if (this.closedByUser || ev.code === 4001) {
+      if (this.closedByUser || ev.code === 4001 || ev.code === 4003) {
         this.callbacks.onStatusChange('disconnected');
         return;
       }
@@ -234,11 +264,17 @@ export class ArenaRoomSocket {
       try {
         this.ws.send(JSON.stringify({ type: 'action', action }));
       } catch {
-        this.pendingQueue.push(action);
+        if (action.type === 'send_chat' || action.type === 'ping_target' || action.type === 'leave_room') {
+          this.pendingQueue.push(action);
+        }
       }
       return;
     }
-    if (this.pendingQueue.length < 20) {
+    // Queue only safe actions while disconnected (drop gameplay mutations that can become stale)
+    if (
+      this.pendingQueue.length < 20 &&
+      (action.type === 'send_chat' || action.type === 'ping_target' || action.type === 'leave_room')
+    ) {
       this.pendingQueue.push(action);
     }
   }
@@ -246,6 +282,7 @@ export class ArenaRoomSocket {
   close(): void {
     this.closedByUser = true;
     this.clearTimers();
+    this.detachOnlineListener();
     this.pendingQueue = [];
     if (this.ws) {
       const sock = this.ws;
@@ -285,6 +322,28 @@ export class ArenaRoomSocket {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.reconnectAbort) {
+      this.reconnectAbort.abort();
+      this.reconnectAbort = null;
+    }
+  }
+
+  private detachOnlineListener(): void {
+    if (this.onlineHandler && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
+  }
+
+  private attachOnlineRecovery(): void {
+    if (typeof window === 'undefined' || this.onlineHandler || this.closedByUser) return;
+    this.onlineHandler = () => {
+      this.detachOnlineListener();
+      if (this.closedByUser || this.ws) return;
+      this.reconnectAttempts = 0;
+      this.scheduleReconnect();
+    };
+    window.addEventListener('online', this.onlineHandler, { once: true });
   }
 
   private scheduleReconnect(): void {
@@ -292,6 +351,7 @@ export class ArenaRoomSocket {
     if (this.reconnectAttempts >= 8) {
       this.callbacks.onStatusChange('disconnected');
       this.callbacks.onError('Connessione persa. Ricarica o rientra nella stanza con il codice.');
+      this.attachOnlineRecovery();
       return;
     }
     this.reconnectAttempts += 1;
@@ -299,24 +359,41 @@ export class ArenaRoomSocket {
     const delayMs = Math.min(12_000, 900 * Math.pow(1.6, this.reconnectAttempts - 1));
     this.reconnectTimer = setTimeout(async () => {
       if (this.closedByUser) return;
+      const ctrl = new AbortController();
+      this.reconnectAbort = ctrl;
+      const timeoutId = setTimeout(() => ctrl.abort(), 12_000);
       try {
         const ticketRes = await requestArenaJoinTicket({
           roomCode: this.roomCode,
           name: this.displayName,
+          signal: ctrl.signal,
         });
         if (this.closedByUser) return;
         this.callbacks.onState(ticketRes.state);
         this.connectWithTicket(ticketRes.wsTicket);
       } catch (err) {
         if (this.closedByUser) return;
+        const status = err instanceof ArenaApiError ? err.status : 0;
+        const code = err instanceof ArenaApiError ? err.code : '';
         const msg = err instanceof Error ? err.message : 'Riconnessione fallita.';
-        if (msg.toLowerCase().includes('non trovata') || msg.toLowerCase().includes('scaduta')) {
+        const isPermanent =
+          status === 403 ||
+          status === 404 ||
+          status === 409 ||
+          code === 'JOIN_REJECTED' ||
+          code === 'ROOM_NOT_FOUND' ||
+          msg.toLowerCase().includes('non trovata') ||
+          msg.toLowerCase().includes('scaduta');
+        if (isPermanent) {
           this.closedByUser = true;
           this.callbacks.onStatusChange('disconnected');
           this.callbacks.onError(msg);
           return;
         }
         this.scheduleReconnect();
+      } finally {
+        clearTimeout(timeoutId);
+        if (this.reconnectAbort === ctrl) this.reconnectAbort = null;
       }
     }, delayMs);
   }

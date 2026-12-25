@@ -25,6 +25,7 @@ export interface PricesSnapshot {
   eurFoil?: number;
   usd?: number;
   usdFoil?: number;
+  usdEtched?: number;
 }
 
 export interface CardRecord {

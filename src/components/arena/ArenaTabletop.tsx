@@ -49,7 +49,7 @@ import {
   isLandTypeLine,
   isMdfcLandCard,
 } from '../../lib/arenaEngine';
-import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
+import { getCardImageUrl, handleCardImgError, sanitizeScryfallImageUrl } from '../../lib/mtgUtils';
 import { ManaCost, ManaPip } from '../ManaSymbol';
 import { ConfirmModal } from '../ConfirmModal';
 import { ArenaCardMenu, type ArenaCardMenuTarget } from './ArenaCardMenu';
@@ -89,6 +89,8 @@ const COMMAND_ZONE_FORMATS = new Set([
   'Oathbreaker',
 ]);
 
+let sharedArenaAudioCtx: AudioContext | null = null;
+
 function playArenaChime(kind: 'turn' | 'ping' | 'spell', muted: boolean): void {
   if (muted || typeof window === 'undefined') return;
   try {
@@ -96,7 +98,13 @@ function playArenaChime(kind: 'turn' | 'ping' | 'spell', muted: boolean): void {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedArenaAudioCtx || sharedArenaAudioCtx.state === 'closed') {
+      sharedArenaAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedArenaAudioCtx;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.connect(gain);
@@ -126,9 +134,6 @@ function playArenaChime(kind: 'turn' | 'ping' | 'spell', muted: boolean): void {
       osc.start(now);
       osc.stop(now + 0.15);
     }
-    setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 350);
   } catch {
     // Audio playback optional
   }
@@ -140,6 +145,22 @@ function formatClock(seconds: number): string {
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
+
+/** Isolated 1Hz leaf clock so the full 2900-line Arena tabletop never re-renders every second */
+const ArenaElapsedClock: React.FC<{ startedAt?: number | null; turnStartedAt?: number | null }> = React.memo(
+  ({ startedAt, turnStartedAt }) => {
+    const [now, setNow] = useState(() => Date.now());
+    useEffect(() => {
+      if (!startedAt && !turnStartedAt) return;
+      const id = window.setInterval(() => setNow(Date.now()), 1000);
+      return () => window.clearInterval(id);
+    }, [startedAt, turnStartedAt]);
+    const matchSec = startedAt ? Math.max(0, (now - startedAt) / 1000) : 0;
+    const turnSec = turnStartedAt ? Math.max(0, (now - turnStartedAt) / 1000) : 0;
+    return <>⏱️ {formatClock(matchSec)} · T {formatClock(turnSec)}</>;
+  }
+);
+ArenaElapsedClock.displayName = 'ArenaElapsedClock';
 
 function isFineHoverPointer(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
@@ -246,12 +267,26 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
   const [attackDefenderUid, setAttackDefenderUid] = useState<string>('');
   const [selectedAttackerForBlock, setSelectedAttackerForBlock] = useState<string | null>(null);
 
-  // Live clock tick
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  // Schedule ping expiry tick ONLY when active pings exist (zero idle 1Hz re-renders!)
+  const [pingNow, setPingNow] = useState(() => Date.now());
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
   }, []);
+
+  useEffect(() => {
+    const now = Date.now();
+    setPingNow(now);
+    const futureExpiries = state.pings.map((p) => p.expiresAt).filter((ts) => ts > now);
+    if (futureExpiries.length === 0) return;
+    const nextExpiry = Math.min(...futureExpiries);
+    const delayMs = Math.max(50, nextExpiry - now + 40);
+    const t = window.setTimeout(() => setPingNow(Date.now()), delayMs);
+    return () => window.clearTimeout(t);
+  }, [state.pings, pingNow]);
 
   // Reset historySaved on rematch
   useEffect(() => {
@@ -304,7 +339,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
   // Close dock popover on click-outside or Escape
   useEffect(() => {
     if (!dockPopover) return;
-    const onDocDown = (e: MouseEvent) => {
+    const onDocDown = (e: PointerEvent) => {
       const targetNode = e.target as Node;
       if (dockPopoverRef.current && !dockPopoverRef.current.contains(targetNode)) {
         const trigger = (e.target as HTMLElement | null)?.closest?.('[data-dock-popover-trigger="true"]');
@@ -316,10 +351,10 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
         setDockPopover(null);
       }
     };
-    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('pointerdown', onDocDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('pointerdown', onDocDown);
       window.removeEventListener('keydown', onKey);
     };
   }, [dockPopover]);
@@ -520,12 +555,12 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
   const activePingMap = useMemo(() => {
     const map = new Map<string, (typeof state.pings)[number]>();
     for (const p of state.pings) {
-      if (p.expiresAt > nowTick) {
+      if (p.expiresAt > pingNow) {
         map.set(`${p.targetType}:${p.targetId}`, p);
       }
     }
     return map;
-  }, [state.pings, nowTick]);
+  }, [state.pings, pingNow]);
 
   const attackersByUid = useMemo(() => {
     const m = new Map<string, (typeof state.combat.attackers)[number]>();
@@ -544,8 +579,28 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
     return computeCombatOutcome(state);
   }, [state]);
 
-  const matchElapsedSec = state.startedAt ? Math.max(0, (nowTick - state.startedAt) / 1000) : 0;
-  const turnElapsedSec = state.turnStartedAt ? Math.max(0, (nowTick - state.turnStartedAt) / 1000) : 0;
+  // Derive live ArenaCardMenu target from current room state so +1/-1 counters update immediately while menu stays open
+  const liveMenuTarget = useMemo<ArenaCardMenuTarget | null>(() => {
+    if (!menuState) return null;
+    const t = menuState.target;
+    if (t.kind === 'battlefield') {
+      for (const pl of state.players) {
+        const livePerm = pl.battlefield.find((p) => p.uid === t.perm.uid);
+        if (livePerm) {
+          return { kind: 'battlefield', perm: livePerm, isMine: livePerm.controllerUid === myUid };
+        }
+      }
+      return null;
+    }
+    const mePlayer = state.players.find((p) => p.uid === myUid);
+    if (!mePlayer) return null;
+    if (t.kind === 'hand') {
+      const liveCard = mePlayer.hand.find((c) => c.uid === t.cardInst.uid);
+      return liveCard && 'card' in liveCard ? { kind: 'hand', cardInst: liveCard } : null;
+    }
+    const liveCmd = mePlayer.commandZone.find((c) => c.uid === t.cardInst.uid);
+    return liveCmd ? { kind: 'command', cardInst: liveCmd } : null;
+  }, [menuState, state.players, myUid]);
 
   const zoneViewerPlayer = zoneViewer
     ? state.players.find((p) => p.uid === zoneViewer.playerUid) || null
@@ -624,14 +679,17 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
     e: React.PointerEvent<HTMLDivElement>,
     perm: ArenaPermanent,
     coords: { x: number; y: number; z: number },
-    containerEl: HTMLDivElement | null,
+    getContainerEl: () => HTMLDivElement | null,
     displayName: string
   ) => {
+    const containerEl = getContainerEl();
     if (e.button !== 0 || !containerEl) return;
     if ((e.target as HTMLElement | null)?.closest?.('[data-card-menu-trigger="true"]')) return;
 
     const rect = containerEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+
+    activeDragCleanupRef.current?.();
 
     const startClientX = e.clientX;
     const startClientY = e.clientY;
@@ -661,7 +719,11 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      if (activeDragCleanupRef.current === cleanup) {
+        activeDragCleanupRef.current = null;
+      }
     };
+    activeDragCleanupRef.current = cleanup;
 
     const onUp = () => {
       cleanup();
@@ -702,7 +764,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
     ownerIsDummy = false,
     freeCanvas?: {
       coords: { x: number; y: number; z: number };
-      containerEl: HTMLDivElement | null;
+      getContainerEl: () => HTMLDivElement | null;
       canDrag: boolean;
     }
   ) => {
@@ -712,7 +774,8 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
     const stats = getPermanentEffectiveStats(perm);
     const kws = extractCardKeywords(perm.card, perm.faceDown, perm.note);
     const counterEntries = Object.entries(perm.counters || {}).filter(([, v]) => v > 0);
-    const showingBack = perm.flipped && Boolean(perm.card.imageBack);
+    const safeBackUrl = sanitizeScryfallImageUrl(perm.card.imageBack);
+    const showingBack = perm.flipped && Boolean(safeBackUrl);
     const faceDownHidden = perm.faceDown && !isMine;
     const displayName = perm.faceDown
       ? isMine
@@ -745,7 +808,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
         style={wrapperStyle}
         onPointerDown={
           freeCanvas?.canDrag && effectiveCoords
-            ? (e) => startPermanentDrag(e, perm, effectiveCoords, freeCanvas.containerEl, displayName)
+            ? (e) => startPermanentDrag(e, perm, effectiveCoords, freeCanvas.getContainerEl, displayName)
             : undefined
         }
         onMouseEnter={(e) => {
@@ -857,7 +920,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
           ) : (
             <>
               <img
-                src={showingBack && perm.card.imageBack ? perm.card.imageBack : getCardImageUrl(perm.card)}
+                src={showingBack && safeBackUrl ? safeBackUrl : getCardImageUrl(perm.card)}
                 alt={perm.card.name}
                 loading="lazy"
                 decoding="async"
@@ -933,7 +996,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
             const r = e.currentTarget.getBoundingClientRect();
             openMenuAt({ kind: 'battlefield', perm, isMine }, r.left, r.bottom + 4);
           }}
-          className="absolute top-1 right-1 z-10 w-6 h-6 rounded-lg bg-black/80 hover:bg-indigo-600 text-slate-200 hover:text-white flex items-center justify-center shadow border border-white/15 cursor-pointer"
+          className="absolute top-1 right-1 z-10 w-6 h-6 touch-device:w-7 touch-device:h-7 touch-device:opacity-100 rounded-lg bg-black/80 hover:bg-indigo-600 text-slate-200 hover:text-white flex items-center justify-center shadow border border-white/15 cursor-pointer"
         >
           <MoreHorizontal className="w-3.5 h-3.5" />
         </button>
@@ -1186,7 +1249,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
             {opp.battlefield.map((perm, idx) =>
               renderPermanentCard(perm, false, false, Boolean(opp.isDummy), {
                 coords: resolvePermanentCoords(perm, idx, opp.battlefield),
-                containerEl: oppPlaymatRefs.current[opp.uid] || null,
+                getContainerEl: () => oppPlaymatRefs.current[opp.uid] || null,
                 canDrag: Boolean(state.soloMode && opp.isDummy),
               })
             )}
@@ -1339,7 +1402,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
           </span>
 
           <span className="hidden xl:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-800 font-mono text-[11px] text-slate-400">
-            ⏱️ {formatClock(matchElapsedSec)} · T {formatClock(turnElapsedSec)}
+            <ArenaElapsedClock startedAt={state.startedAt} turnStartedAt={state.turnStartedAt} />
           </span>
         </div>
 
@@ -1962,7 +2025,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
                 {me.battlefield.map((perm, idx) =>
                   renderPermanentCard(perm, true, false, false, {
                     coords: resolvePermanentCoords(perm, idx, me.battlefield),
-                    containerEl: myPlaymatRef.current,
+                    getContainerEl: () => myPlaymatRef.current,
                     canDrag: true,
                   })
                 )}
@@ -2807,8 +2870,8 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
       {/* OVERLAYS & MODALS                                                 */}
       {/* ================================================================ */}
       <ArenaCardMenu
-        target={menuState?.target || null}
-        anchorPoint={menuState?.anchor || null}
+        target={liveMenuTarget}
+        anchorPoint={liveMenuTarget ? menuState?.anchor || null : null}
         players={state.players}
         myUid={myUid}
         onAction={onAction}

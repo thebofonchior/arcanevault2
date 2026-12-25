@@ -86,6 +86,43 @@ function getCardNameKeys(name: string): string[] {
   return [full];
 }
 
+function normalizeCnForSync(cn?: string): string {
+  const raw = (cn || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '');
+  return raw.replace(/^0+(?=\d)/, '');
+}
+
+function mergeStackCardMetadata(target: CardRecord, incoming: CardRecord, addQty: number, now: number): CardRecord {
+  const targetQty = Math.max(1, target.qty || 1);
+  const nextQty = Math.min(9999, targetQty + addQty);
+  const mergedTags =
+    target.tags?.length || incoming.tags?.length
+      ? Array.from(new Set([...(target.tags || []), ...(incoming.tags || [])])).slice(0, 50)
+      : undefined;
+  const targetNote = (target.notes || '').trim();
+  const incomingNote = (incoming.notes || '').trim();
+  const mergedNotes =
+    targetNote && incomingNote && targetNote !== incomingNote
+      ? `${targetNote} | ${incomingNote}`.slice(0, 2000)
+      : targetNote || incomingNote || undefined;
+  let mergedInitialPrice = target.initialPrice;
+  if (incoming.initialPrice !== undefined && Number.isFinite(incoming.initialPrice)) {
+    const baseInit =
+      target.initialPrice !== undefined && Number.isFinite(target.initialPrice)
+        ? target.initialPrice
+        : target.priceEur || 0;
+    mergedInitialPrice =
+      Math.round(((baseInit * targetQty + incoming.initialPrice * addQty) / (targetQty + addQty)) * 100) / 100;
+  }
+  return {
+    ...target,
+    qty: nextQty,
+    ...(mergedTags ? { tags: mergedTags } : {}),
+    ...(mergedNotes ? { notes: mergedNotes } : {}),
+    ...(mergedInitialPrice !== undefined ? { initialPrice: mergedInitialPrice } : {}),
+    updatedAt: now,
+  };
+}
+
 function printingMatchScore(
   owned: CardRecord,
   wanted: DeckCard,
@@ -98,8 +135,8 @@ function printingMatchScore(
   const sameScryfall = Boolean(wanted.scryfallId && owned.scryfallId && wanted.scryfallId === owned.scryfallId);
   const wantedSet = (wanted.setCode || '').trim().toUpperCase();
   const ownedSet = (owned.setCode || '').trim().toUpperCase();
-  const wantedCn = (wanted.collectorNumber || '').trim().toLowerCase();
-  const ownedCn = (owned.collectorNumber || '').trim().toLowerCase();
+  const wantedCn = normalizeCnForSync(wanted.collectorNumber);
+  const ownedCn = normalizeCnForSync(owned.collectorNumber);
   const sameFoil = wanted.foil !== undefined ? Boolean(owned.foil) === Boolean(wanted.foil) : !owned.foil;
 
   if (sameScryfall) {
@@ -159,7 +196,7 @@ function sameStackKey(c: CardRecord, albumId: string): string {
     normalizeCardName(c.name),
     c.scryfallId || '',
     (c.setCode || '').trim().toUpperCase(),
-    (c.collectorNumber || '').trim().toLowerCase(),
+    normalizeCnForSync(c.collectorNumber),
     c.foil ? '1' : '0',
     (c.condition || 'NM').toUpperCase(),
     (c.language || 'EN').trim().toUpperCase(),
@@ -362,11 +399,7 @@ export function planDeckAssemblyFromCollection(
           if (existingTargetStack && existingTargetStack.id !== owned.id) {
             // Merge whole moved row into the identical stack already in target album & delete absorbed source row atomically
             const latestTarget = mutatedById.get(existingTargetStack.id) || existingTargetStack;
-            const mergedTarget: CardRecord = {
-              ...latestTarget,
-              qty: Math.min(9999, (latestTarget.qty || 1) + take),
-              updatedAt: now,
-            };
+            const mergedTarget = mergeStackCardMetadata(latestTarget, originalRecord, take, now);
             mutatedById.delete(owned.id);
             deletedIds.add(owned.id);
             mutatedById.set(mergedTarget.id, mergedTarget);
@@ -393,11 +426,7 @@ export function planDeckAssemblyFromCollection(
 
           if (existingTargetStack) {
             const latestTarget = mutatedById.get(existingTargetStack.id) || existingTargetStack;
-            const mergedTarget: CardRecord = {
-              ...latestTarget,
-              qty: Math.min(9999, (latestTarget.qty || 1) + take),
-              updatedAt: now,
-            };
+            const mergedTarget = mergeStackCardMetadata(latestTarget, originalRecord, take, now);
             mutatedById.set(mergedTarget.id, mergedTarget);
             targetStackByKey.set(sk, mergedTarget);
             atomicEdges.push([decrementedSource.id, mergedTarget.id]);
@@ -501,11 +530,7 @@ export function planDisassembleMerge(
     const existingDest = destStackByKey.get(sk);
     if (existingDest && existingDest.id !== src.id) {
       const latestDest = mutatedById.get(existingDest.id) || existingDest;
-      const merged: CardRecord = {
-        ...latestDest,
-        qty: Math.min(9999, (latestDest.qty || 1) + qty),
-        updatedAt: now,
-      };
+      const merged = mergeStackCardMetadata(latestDest, src, qty, now);
       mutatedById.set(merged.id, merged);
       destStackByKey.set(sk, merged);
       deletedIds.add(src.id);

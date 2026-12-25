@@ -403,11 +403,11 @@ function toCompanionCloudPayload(s: CompanionBoardState, updatedAt: number): Com
       id: p.id,
       name: p.name,
       color: p.color,
-      life: p.life,
-      poison: p.poison,
-      energy: p.energy,
-      experience: p.experience,
-      commanderTax: p.commanderTax,
+      life: Math.max(-9999, Math.min(9999, Math.round(safeNum(p.life, s.startingLife)))),
+      poison: Math.max(0, Math.min(999, Math.round(safeNum(p.poison, 0)))),
+      energy: Math.max(0, Math.min(999, Math.round(safeNum(p.energy, 0)))),
+      experience: Math.max(0, Math.min(999, Math.round(safeNum(p.experience, 0)))),
+      commanderTax: Math.max(0, Math.min(99, Math.round(safeNum(p.commanderTax, 0)))),
       commanderTaxB: Math.max(0, Math.min(99, Math.round(safeNum(p.commanderTaxB, 0)))),
       // Sync global turn storm count via active player's `storm` field for full Firestore rules compatibility
       storm: idx === clampedActiveIdx ? globalStorm : 0,
@@ -655,6 +655,17 @@ export const CompanionPage: React.FC = () => {
   const [timerRunning, setTimerRunning] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const prevStorageKeyRef = useRef(storageKey);
+  const pendingHydrateBoardRef = useRef<CompanionBoardState | null>(null);
+
+  // Lock background page scroll while tabletop fullscreen overlay is active
+  useEffect(() => {
+    if (!fullscreen || typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [fullscreen]);
 
   // Sync Player 1 default name once Firestore profile hydrates
   useEffect(() => {
@@ -848,6 +859,7 @@ export const CompanionPage: React.FC = () => {
       prevStorageKeyRef.current = storageKey;
       latestKeyRef.current = storageKey;
       latestStateRef.current = nextBoard;
+      pendingHydrateBoardRef.current = nextBoard;
       hasHydratedCloudRef.current = (nextBoard.updatedAt || 0) > 0;
       lastAppliedCloudTsRef.current = nextBoard.updatedAt || 0;
       lastSyncedCloudSigRef.current = serializeCompanionCloudSignature(nextBoard);
@@ -860,6 +872,11 @@ export const CompanionPage: React.FC = () => {
 
   // Persist on real gameplay mutations ONLY (decoupled from 1Hz timer ticks and StrictMode-safe!)
   useEffect(() => {
+    // Guard against same-commit account-switch race where `storageKey` changed but `state` is still User A's board
+    if (pendingHydrateBoardRef.current !== null) {
+      if (state !== pendingHydrateBoardRef.current) return;
+      pendingHydrateBoardRef.current = null;
+    }
     const targetKey = storageKey;
     const currentCloudSig = serializeCompanionCloudSignature(state);
     const isInitialOrRemote = currentCloudSig === lastSyncedCloudSigRef.current;

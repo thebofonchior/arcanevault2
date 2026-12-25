@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { FocusTrapDialog } from '../FocusTrapDialog';
 import { ManaCost, ManaPip, OracleText } from '../ManaSymbol';
-import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
+import { getCardImageUrl, handleCardImgError, sanitizeScryfallImageUrl } from '../../lib/mtgUtils';
 import {
   ARENA_KEYWORD_LABELS,
   ARENA_TOKEN_PRESETS,
@@ -102,9 +102,9 @@ export const ArenaScryModal: React.FC<{
       <div className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl vault-panel border border-indigo-500/40 p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
               <Eye className="w-5 h-5 text-indigo-400" /> {title}
-            </h1>
+            </h2>
             <p className="text-xs text-slate-400">
               Solo tu puoi vedere queste carte. Scegli per ognuna se rimetterla in cima, in fondo
               {isSurveil ? ' o al cimitero' : ''}.
@@ -375,9 +375,9 @@ export const ArenaTutorModal: React.FC<{
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
               <Search className="w-5 h-5 text-sky-400" /> Cerca nel Mazzo / Tutor ({filtered.length} / {pending.cards.length})
-            </h1>
+            </h2>
             <p className="text-xs text-slate-400">
               Cerca per nome, tipo o testo abilità. Doppio clic per spostare subito nella destinazione scelta.
             </p>
@@ -674,9 +674,9 @@ export const ArenaTokenModal: React.FC<{
         {/* Header + Global Quantity / Tapped Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+            <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-emerald-400" /> Crea Pedina (Token Ufficiali MTG)
-            </h1>
+            </h2>
             <p className="text-xs text-slate-400">
               Cerca qualsiasi token ufficiale con artwork Scryfall, oppure scegli tra i preset rapidi.
             </p>
@@ -983,14 +983,14 @@ export const ArenaZoneViewerModal: React.FC<{
     >
       <div className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-2xl vault-panel border border-purple-500/35 p-5 gap-3.5">
         <div className="flex items-center justify-between gap-2">
-          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+          <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
             {zone === 'graveyard' ? (
               <Skull className="w-5 h-5 text-purple-400" />
             ) : (
               <Sparkles className="w-5 h-5 text-sky-400" />
             )}
             {zone === 'graveyard' ? 'Cimitero' : 'Esilio'} di {player.name} ({rawList.length})
-          </h1>
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -1129,12 +1129,17 @@ export const ArenaCardZoomModal: React.FC<{
   const titleId = useId();
   const [showBack, setShowBack] = useState(false);
 
+  useEffect(() => {
+    setShowBack(false);
+  }, [item?.uid]);
+
   if (!item) return null;
   const isPerm = 'controllerUid' in item;
   const card = item.card;
-  const hasBack = Boolean(card.imageBack);
+  const safeImageBack = sanitizeScryfallImageUrl(card.imageBack);
+  const hasBack = Boolean(safeImageBack);
   const showingBack = (isPerm && item.flipped) !== showBack;
-  const imgUrl = showingBack && card.imageBack ? card.imageBack : getCardImageUrl(card);
+  const imgUrl = showingBack && safeImageBack ? safeImageBack : getCardImageUrl(card);
   const kws = extractCardKeywords(card, isPerm ? item.faceDown : false, isPerm ? item.note : '');
   const stats = isPerm ? getPermanentEffectiveStats(item) : null;
 
@@ -1189,9 +1194,9 @@ export const ArenaCardZoomModal: React.FC<{
           <div className="space-y-2.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <h1 id={titleId} className="font-display text-lg font-bold text-white leading-tight">
+                <h2 id={titleId} className="font-display text-lg font-bold text-white leading-tight">
                   {card.printedName || card.name}
-                </h1>
+                </h2>
                 {card.printedName && card.printedName !== card.name && (
                   <div className="text-xs text-slate-400">{card.name}</div>
                 )}
@@ -1311,9 +1316,9 @@ export const ArenaPlayerCountersModal: React.FC<{
     >
       <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl vault-panel border border-amber-500/35 p-5 space-y-4">
         <div className="flex items-center justify-between">
-          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+          <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
             <Crown className="w-5 h-5 text-amber-400" /> Segnalini &amp; Comandante — {targetPlayer.name}
-          </h1>
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -1519,9 +1524,9 @@ export const ArenaDiceModal: React.FC<{
     >
       <div className="w-full max-w-md rounded-2xl vault-panel border border-indigo-500/40 p-5 space-y-4">
         <div className="flex items-center justify-between">
-          <h1 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
+          <h2 id={titleId} className="font-display text-lg font-bold text-white flex items-center gap-2">
             <Dices className="w-5 h-5 text-indigo-400" /> Dadi, Moneta &amp; Sorteggio
-          </h1>
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -1609,9 +1614,9 @@ export const ArenaStackAbilityModal: React.FC<{
         }}
       >
         <div className="flex items-center justify-between">
-          <h1 id={titleId} className="font-display text-base font-bold text-white flex items-center gap-2">
+          <h2 id={titleId} className="font-display text-base font-bold text-white flex items-center gap-2">
             <Flame className="w-4 h-4 text-amber-400" /> Aggiungi Abilità in Pila
-          </h1>
+          </h2>
           <button
             type="button"
             onClick={onClose}
@@ -1724,9 +1729,9 @@ export const ArenaMatchSummaryModal: React.FC<{
           <Trophy className="w-7 h-7 text-amber-300" />
         </div>
         <div className="space-y-1">
-          <h1 id={titleId} className="font-display text-2xl font-bold text-white">
+          <h2 id={titleId} className="font-display text-2xl font-bold text-white">
             {state.winnerName ? `Vince ${state.winnerName}!` : 'Partita Terminata'}
-          </h1>
+          </h2>
           <p className="text-xs text-slate-400">
             {state.settings.format} · {state.turnNumber} turni · {Math.floor(durationSeconds / 60)}m{' '}
             {durationSeconds % 60}s

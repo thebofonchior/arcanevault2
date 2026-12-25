@@ -231,12 +231,23 @@ function buildDeckCountsMap(deck: DeckRecord): Map<string, number> {
 function getCardCastableColors(card: {
   colors?: string[];
   manaCost?: string;
+  layout?: string;
 }): string[] {
   const set = new Set<string>();
-  for (const c of card.colors || []) {
-    if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
+  const frontCost =
+    card.manaCost && card.manaCost.includes('//') && card.layout !== 'split' && card.layout !== 'room'
+      ? card.manaCost.split('//')[0]
+      : card.manaCost;
+  const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
+  const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
+  const isTransformOrMdfc = card.layout === 'transform' || card.layout === 'modal_dfc';
+  // For Transform/MDFC with a printed front-face mana cost, rely on front-face castable pips so back-face colors
+  // (e.g. Archangel Avacyn // Avacyn, the Purifier) don't falsely disqualify front-castable Constructed spells
+  if (!(isTransformOrMdfc && hasFrontManaCost)) {
+    for (const c of card.colors || []) {
+      if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
+    }
   }
-  const pips = parseColoredManaPips(card.manaCost);
   for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
     if (pips[k] > 0) set.add(k);
   }
@@ -621,6 +632,7 @@ export async function fetchScryfallSuggestionPageForNeed(
   let rawCards: ScryfallCard[] = [];
   let hasMore = false;
   let resolvedStage: 0 | 1 | 2 = preferredStage;
+  let hadNetworkError = false;
   const cached = scryfallSuggestionCache.get(cacheKey);
   const cacheTtl = cached && cached.data.length === 0 ? SUGGESTION_NEGATIVE_CACHE_TTL_MS : SUGGESTION_CACHE_TTL_MS;
   if (cached && now - cached.ts < cacheTtl) {
@@ -640,6 +652,7 @@ export async function fetchScryfallSuggestionPageForNeed(
         hasMore = Boolean(res.has_more);
       } catch (err) {
         if (options?.signal?.aborted) throw err;
+        hadNetworkError = true;
         rawCards = [];
         hasMore = false;
       }
@@ -655,8 +668,10 @@ export async function fetchScryfallSuggestionPageForNeed(
         });
         rawCards = fbRes.data || [];
         hasMore = Boolean(fbRes.has_more);
+        if (rawCards.length > 0) hadNetworkError = false;
       } catch (err) {
         if (options?.signal?.aborted) throw err;
+        hadNetworkError = true;
         rawCards = [];
         hasMore = false;
       }
@@ -672,13 +687,16 @@ export async function fetchScryfallSuggestionPageForNeed(
         });
         rawCards = fbRes2.data || [];
         hasMore = Boolean(fbRes2.has_more);
+        if (rawCards.length > 0) hadNetworkError = false;
       } catch (err) {
         if (options?.signal?.aborted) throw err;
+        hadNetworkError = true;
         rawCards = [];
         hasMore = false;
       }
     }
-    if (!options?.signal?.aborted) {
+    // Never negative-cache transient Scryfall 5xx / network failures for 60s
+    if (!options?.signal?.aborted && !(rawCards.length === 0 && hadNetworkError)) {
       if (scryfallSuggestionCache.size >= MAX_SUGGESTION_CACHE) {
         const oldest = scryfallSuggestionCache.keys().next().value;
         if (oldest) scryfallSuggestionCache.delete(oldest);

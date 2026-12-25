@@ -2,7 +2,13 @@ import React, { useDeferredValue, useEffect, useId, useMemo, useRef, useState } 
 import { X, BookOpen, Upload, Loader2 } from 'lucide-react';
 import type { Album, CardRecord } from '../types/mtg';
 import { useVaultStore } from '../store/useVaultStore';
-import { ACCENT_COLORS, generateId, resolveColorHex } from '../lib/mtgUtils';
+import {
+  ACCENT_COLORS,
+  generateId,
+  isNonEnglishVintagePricingMismatch,
+  mapScryfallLangToCardLanguage,
+  resolveColorHex,
+} from '../lib/mtgUtils';
 import { flattenFolderTreeOptions } from '../lib/folderTree';
 import { parseImportContentAuto } from '../lib/parsers';
 import { findResolvedCard, resolveScryfallEntriesBatch, scryfallToCardBase } from '../lib/scryfall';
@@ -165,18 +171,34 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
         });
         const records: CardRecord[] = liveImport.entries.map((p) => {
           const sc = findResolvedCard(p, lookup);
+          const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
+          const safeNotes = p.notes?.trim().slice(0, 2000) || undefined;
+          const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
           if (sc) {
+            const resolvedLang = p.language || mapScryfallLangToCardLanguage(sc.lang);
+            const resolvedSet = (sc.set || p.setCode || '???').toUpperCase();
+            const lockVintagePrice =
+              isNonEnglishVintagePricingMismatch(resolvedSet, resolvedLang) &&
+              typeof p.priceEur === 'number' &&
+              p.priceEur > 0;
             const base = scryfallToCardBase(sc, Boolean(p.foil), priceSettings);
-            const finalPrice = base.priceEur > 0 ? base.priceEur : p.priceEur || 0;
+            const finalPrice = lockVintagePrice
+              ? p.priceEur!
+              : base.priceEur > 0
+              ? base.priceEur
+              : p.priceEur || 0;
             return {
               ...base,
               id: generateId('card'),
               condition: p.condition || 'NM',
-              language: p.language || 'IT',
-              qty: p.qty,
+              language: resolvedLang,
+              qty: safeQty,
               priceEur: finalPrice,
               initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
+              ...(lockVintagePrice ? { priceLocked: true } : {}),
               albumId: targetId,
+              ...(safeNotes ? { notes: safeNotes } : {}),
+              ...(tags ? { tags } : {}),
               addedAt: Date.now(),
             };
           }
@@ -187,13 +209,13 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
             collectorNumber: p.collectorNumber,
             foil: Boolean(p.foil),
             condition: p.condition || 'NM',
-            language: p.language || 'IT',
-            qty: Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1))),
+            language: p.language || 'EN',
+            qty: safeQty,
             priceEur: p.priceEur || 0,
             initialPrice: p.priceEur || 0,
             albumId: targetId,
-            ...(p.notes?.trim() ? { notes: p.notes.trim().slice(0, 2000) } : {}),
-            ...(p.customGroups?.length ? { tags: p.customGroups.slice(0, 50) } : {}),
+            ...(safeNotes ? { notes: safeNotes } : {}),
+            ...(tags ? { tags } : {}),
             addedAt: Date.now(),
           };
         });

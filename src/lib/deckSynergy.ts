@@ -404,8 +404,11 @@ const ANTI_TRIBE_HATE_PATTERNS: RegExp[] = [
 ];
 
 function stripAntiTribeHateClauses(text: string): string {
+  // Preserve modal tribal-protective sweepers like Crux of Fate ("Destroy all Dragon creatures. / Destroy all non-Dragon creatures.")
+  const hasProtectiveNonTribeChoice = /\b(?:destroy|exile) (?:all|each) non-[a-z]+\b/i.test(text);
   let cleaned = text;
   for (let i = 0; i < ANTI_TRIBE_HATE_PATTERNS.length; i++) {
+    if (hasProtectiveNonTribeChoice && i === ANTI_TRIBE_HATE_PATTERNS.length - 1) continue;
     cleaned = cleaned.replace(ANTI_TRIBE_HATE_PATTERNS[i], ' ');
   }
   return cleaned;

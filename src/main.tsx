@@ -9,6 +9,15 @@ if (typeof window !== 'undefined') {
     ev.preventDefault();
     attemptSafeChunkReload();
   });
+  // Load Google Fonts stylesheet non-blockingly after initial HTML parse (100% CSP-compliant, zero render-blocking on FCP/LCP)
+  if (!document.querySelector('link[data-av-fonts="1"]')) {
+    const fontLink = document.createElement('link');
+    fontLink.rel = 'stylesheet';
+    fontLink.dataset.avFonts = '1';
+    fontLink.href =
+      'https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap';
+    document.head.appendChild(fontLink);
+  }
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
@@ -49,8 +58,13 @@ if (import.meta.env.PROD && typeof window !== 'undefined' && 'serviceWorker' in 
     );
   };
 
+  // Track whether a Service Worker already controlled this page at boot.
+  // On a brand-new first visit, clients.claim() fires `controllerchange` for the initial SW install —
+  // that is NOT an update and must never show a false update banner or block future updates!
+  const hadControllerAtBoot = Boolean(navigator.serviceWorker.controller);
   let controllerChangeHandled = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadControllerAtBoot) return;
     if (controllerChangeHandled) return;
     controllerChangeHandled = true;
     if (navigator.onLine === false) return;

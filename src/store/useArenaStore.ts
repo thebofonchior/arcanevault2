@@ -1,18 +1,8 @@
 import { create } from 'zustand';
 import { waitForFirestoreReady } from '../lib/firebase';
-import {
-  applyArenaAction,
-  convertDeckRecordToArenaDeck,
-  createArenaRoomState,
-  normalizeArenaRoomCode,
-  projectArenaStateForViewer,
-  type ArenaInternalState,
-} from '../lib/arenaEngine';
-import {
-  ArenaRoomSocket,
-  createArenaOnlineRoom,
-  requestArenaJoinTicket,
-} from '../lib/arenaClient';
+import { normalizeArenaRoomCode } from '../lib/arenaRoomCode';
+import type { ArenaInternalState } from '../lib/arenaEngine';
+import type { ArenaRoomSocket } from '../lib/arenaClient';
 import {
   respondToArenaInvite,
   sendArenaChallengeInvite,
@@ -90,22 +80,31 @@ interface ArenaStoreState {
     startingLife?: number;
     deck: DeckRecordForArena;
     withDummyOpponent?: boolean;
-  }) => string;
+  }) => Promise<string>;
   dispatchAction: (action: ArenaActionPayload) => { ok: boolean; error?: string };
   leaveRoom: (sendLeaveAction?: boolean) => void;
   clearError: () => void;
   reset: () => void;
 }
 
+type ArenaEngineModule = typeof import('../lib/arenaEngine');
+
 let invitesSessionGen = 0;
+let pendingInvitesAttachUid: string | null = null;
+let roomReqGen = 0;
 let activeSocket: ArenaRoomSocket | null = null;
 let soloEngineState: ArenaInternalState | null = null;
+let soloEngineMod: ArenaEngineModule | null = null;
 let soloViewerUid = 'solo_host';
 
-function teardownActiveRoom(): void {
-  if (activeSocket) {
-    activeSocket.close();
+function teardownActiveRoom(gracefulSocket?: ArenaRoomSocket | null): void {
+  roomReqGen++;
+  const sockToClose = gracefulSocket ?? activeSocket;
+  if (activeSocket === sockToClose) {
     activeSocket = null;
+  }
+  if (sockToClose) {
+    sockToClose.close();
   }
   soloEngineState = null;
 }
@@ -126,9 +125,12 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   startInvitesListening: (uid) => {
     const cur = get();
-    if (cur.invitesListeningUid === uid && cur._invitesUnsub) return;
+    if (cur.invitesListeningUid === uid && (cur._invitesUnsub || pendingInvitesAttachUid === uid)) {
+      return;
+    }
     cur._invitesUnsub?.();
     const gen = ++invitesSessionGen;
+    pendingInvitesAttachUid = uid;
     set({
       invitesListeningUid: uid,
       incomingInvites: [],
@@ -137,6 +139,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
     });
 
     void waitForFirestoreReady().finally(() => {
+      if (pendingInvitesAttachUid === uid) pendingInvitesAttachUid = null;
       if (invitesSessionGen !== gen || get().invitesListeningUid !== uid) return;
       const unsubIn = subscribeIncomingArenaInvites(
         uid,
@@ -144,7 +147,10 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
           if (invitesSessionGen !== gen || get().invitesListeningUid !== uid) return;
           set({ incomingInvites });
         },
-        () => {}
+        (err) => {
+          if (invitesSessionGen !== gen) return;
+          console.warn('[ArcaneVault ArenaInvites] incoming listener error:', err?.message);
+        }
       );
       const unsubOut = subscribeOutgoingArenaInvites(
         uid,
@@ -152,7 +158,10 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
           if (invitesSessionGen !== gen || get().invitesListeningUid !== uid) return;
           set({ outgoingInvites });
         },
-        () => {}
+        (err) => {
+          if (invitesSessionGen !== gen) return;
+          console.warn('[ArcaneVault ArenaInvites] outgoing listener error:', err?.message);
+        }
       );
       set({
         _invitesUnsub: () => {
@@ -165,6 +174,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   stopInvitesListening: () => {
     invitesSessionGen++;
+    pendingInvitesAttachUid = null;
     const prev = get()._invitesUnsub;
     if (prev) prev();
     set({
@@ -185,7 +195,9 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
   },
 
   sendChallengeInvite: async (params) => {
+    const gen = invitesSessionGen;
     const created = await sendArenaChallengeInvite(params);
+    if (invitesSessionGen !== gen) return created;
     set((s) => ({
       outgoingInvites: [created, ...s.outgoingInvites.filter((x) => x.id !== created.id)].slice(0, 25),
     }));
@@ -193,21 +205,27 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
   },
 
   acceptInvite: async (inviteId) => {
+    const gen = invitesSessionGen;
     await respondToArenaInvite(inviteId, 'accepted');
+    if (invitesSessionGen !== gen) return;
     set((s) => ({
       incomingInvites: s.incomingInvites.filter((i) => i.id !== inviteId),
     }));
   },
 
   declineInvite: async (inviteId) => {
+    const gen = invitesSessionGen;
     await respondToArenaInvite(inviteId, 'declined');
+    if (invitesSessionGen !== gen) return;
     set((s) => ({
       incomingInvites: s.incomingInvites.filter((i) => i.id !== inviteId),
     }));
   },
 
   cancelInvite: async (inviteId) => {
+    const gen = invitesSessionGen;
     await respondToArenaInvite(inviteId, 'cancelled');
+    if (invitesSessionGen !== gen) return;
     set((s) => ({
       outgoingInvites: s.outgoingInvites.map((i) =>
         i.id === inviteId ? { ...i, status: 'cancelled' } : i
@@ -217,8 +235,12 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   createOnlineMatch: async ({ hostName, format, startingLife, maxPlayers, cmdDamageReducesLife, deck }) => {
     teardownActiveRoom();
+    const reqGen = ++roomReqGen;
     set({ busy: true, lastError: null, connectionStatus: 'connecting' });
     try {
+      const [{ convertDeckRecordToArenaDeck }, { ArenaRoomSocket: SocketCtor, createArenaOnlineRoom }] =
+        await Promise.all([import('../lib/arenaEngine'), import('../lib/arenaClient')]);
+      if (roomReqGen !== reqGen) return '';
       const hostDeck = deck ? convertDeckRecordToArenaDeck(deck) : null;
       const res = await createArenaOnlineRoom({
         hostName,
@@ -228,19 +250,24 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
         cmdDamageReducesLife,
         hostDeck,
       });
+      if (roomReqGen !== reqGen) return res.roomCode;
 
-      const socket = new ArenaRoomSocket(res.roomCode, hostName, {
+      const socket = new SocketCtor(res.roomCode, hostName, {
         onState: (nextState) => {
+          if (activeSocket !== socket) return;
           set({ roomState: nextState, lastError: null });
         },
         onError: (message) => {
+          if (activeSocket !== socket) return;
           set({ lastError: message });
         },
         onStatusChange: (status) => {
+          if (activeSocket !== socket) return;
           set({ connectionStatus: status });
         },
         onKicked: (message) => {
-          teardownActiveRoom();
+          if (activeSocket !== socket) return;
+          teardownActiveRoom(socket);
           set({
             mode: 'idle',
             roomCode: null,
@@ -261,6 +288,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       socket.connectWithTicket(res.wsTicket);
       return res.roomCode;
     } catch (err) {
+      if (roomReqGen !== reqGen) throw err;
       const msg = err instanceof Error ? err.message : 'Impossibile creare la stanza Arena.';
       set({
         mode: 'idle',
@@ -277,27 +305,36 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
   joinOnlineMatch: async ({ roomCode, displayName, deck }) => {
     const normCode = normalizeArenaRoomCode(roomCode);
     teardownActiveRoom();
+    const reqGen = ++roomReqGen;
     set({ busy: true, lastError: null, connectionStatus: 'connecting' });
     try {
+      const [{ convertDeckRecordToArenaDeck }, { ArenaRoomSocket: SocketCtor, requestArenaJoinTicket }] =
+        await Promise.all([import('../lib/arenaEngine'), import('../lib/arenaClient')]);
+      if (roomReqGen !== reqGen) return normCode;
       const arenaDeck = deck ? convertDeckRecordToArenaDeck(deck) : null;
       const res = await requestArenaJoinTicket({
         roomCode: normCode,
         name: displayName,
         deck: arenaDeck,
       });
+      if (roomReqGen !== reqGen) return res.roomCode;
 
-      const socket = new ArenaRoomSocket(res.roomCode, displayName, {
+      const socket = new SocketCtor(res.roomCode, displayName, {
         onState: (nextState) => {
+          if (activeSocket !== socket) return;
           set({ roomState: nextState, lastError: null });
         },
         onError: (message) => {
+          if (activeSocket !== socket) return;
           set({ lastError: message });
         },
         onStatusChange: (status) => {
+          if (activeSocket !== socket) return;
           set({ connectionStatus: status });
         },
         onKicked: (message) => {
-          teardownActiveRoom();
+          if (activeSocket !== socket) return;
+          teardownActiveRoom(socket);
           set({
             mode: 'idle',
             roomCode: null,
@@ -318,6 +355,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       socket.connectWithTicket(res.wsTicket);
       return res.roomCode;
     } catch (err) {
+      if (roomReqGen !== reqGen) throw err;
       const msg = err instanceof Error ? err.message : 'Impossibile entrare nella stanza Arena.';
       set({
         mode: 'idle',
@@ -331,13 +369,18 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
     }
   },
 
-  startSoloPractice: ({ hostUid, hostName, format, startingLife, deck, withDummyOpponent = true }) => {
+  startSoloPractice: async ({ hostUid, hostName, format, startingLife, deck, withDummyOpponent = true }) => {
     teardownActiveRoom();
+    const reqGen = ++roomReqGen;
+    set({ busy: true, lastError: null });
+    const engine = soloEngineMod || (await import('../lib/arenaEngine'));
+    soloEngineMod = engine;
+    if (roomReqGen !== reqGen) return '';
     const uid = hostUid || 'solo_host';
     soloViewerUid = uid;
-    const arenaDeck = convertDeckRecordToArenaDeck(deck);
+    const arenaDeck = engine.convertDeckRecordToArenaDeck(deck);
     const now = Date.now();
-    const internal = createArenaRoomState(
+    const internal = engine.createArenaRoomState(
       {
         format,
         startingLife,
@@ -350,11 +393,11 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       now
     );
     if (withDummyOpponent) {
-      applyArenaAction(internal, uid, { type: 'add_dummy_opponent', name: 'Avversario Allenamento' }, now);
+      engine.applyArenaAction(internal, uid, { type: 'add_dummy_opponent', name: 'Avversario Allenamento' }, now);
     }
-    applyArenaAction(internal, uid, { type: 'start_game' }, now);
+    engine.applyArenaAction(internal, uid, { type: 'start_game' }, now);
     soloEngineState = internal;
-    const projected = projectArenaStateForViewer(internal, uid, now);
+    const projected = engine.projectArenaStateForViewer(internal, uid, now);
     set({
       mode: 'solo',
       roomCode: projected.roomCode,
@@ -368,15 +411,15 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   dispatchAction: (action) => {
     const cur = get();
-    if (cur.mode === 'solo' && soloEngineState) {
+    if (cur.mode === 'solo' && soloEngineState && soloEngineMod) {
       const now = Date.now();
-      const res = applyArenaAction(soloEngineState, soloViewerUid, action, now);
+      const res = soloEngineMod.applyArenaAction(soloEngineState, soloViewerUid, action, now);
       if (!res.ok) {
         set({ lastError: res.error || 'Azione non valida.' });
         return res;
       }
       set({
-        roomState: projectArenaStateForViewer(soloEngineState, soloViewerUid, now),
+        roomState: soloEngineMod.projectArenaStateForViewer(soloEngineState, soloViewerUid, now),
         lastError: null,
       });
       return { ok: true };
@@ -390,10 +433,17 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   leaveRoom: (sendLeaveAction = true) => {
     const cur = get();
-    if (sendLeaveAction && cur.mode === 'online' && activeSocket) {
-      activeSocket.sendAction({ type: 'leave_room' });
+    const sock = activeSocket;
+    roomReqGen++;
+    activeSocket = null;
+    soloEngineState = null;
+    if (sendLeaveAction && cur.mode === 'online' && sock) {
+      sock.sendAction({ type: 'leave_room' });
+      // Allow the leave_room WS frame to flush before sending the Close frame
+      setTimeout(() => sock.close(), 60);
+    } else if (sock) {
+      sock.close();
     }
-    teardownActiveRoom();
     set({
       mode: 'idle',
       roomCode: null,

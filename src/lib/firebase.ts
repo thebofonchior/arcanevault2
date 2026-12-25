@@ -161,17 +161,17 @@ export async function waitForFirestoreReady(): Promise<void> {
   }
 }
 
-async function terminateWithTimeout(instance: Firestore, timeoutMs = 1500): Promise<void> {
+async function terminateWithTimeout(instance: Firestore, timeoutMs = 3000): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const termPromise = terminate(instance).then(
-    () => undefined,
-    () => undefined
+    () => true,
+    () => true
   );
   try {
-    await Promise.race([
+    return await Promise.race([
       termPromise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
       }),
     ]);
   } finally {
@@ -251,8 +251,13 @@ export async function terminateFirestoreForCrossTabCleanup(): Promise<void> {
   runPromise = (async () => {
     try {
       const prevDb = db;
+      let terminated = false;
       try {
-        await terminateWithTimeout(prevDb, 1500);
+        terminated = await terminateWithTimeout(prevDb, 3000);
+        if (!terminated) {
+          // Give IndexedDB lock release one extra brief window so createFirestoreInstance never re-binds a terminating handle
+          await new Promise<void>((resolve) => setTimeout(resolve, 600));
+        }
       } finally {
         // Brief yield so the deleting tab can finish deleteDatabase before this tab re-opens a fresh handle
         await new Promise<void>((resolve) => setTimeout(resolve, 400));
@@ -293,8 +298,11 @@ export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
       }
       const prevDb = db;
       try {
-        await terminateWithTimeout(prevDb, 1500);
-        // Race clearIndexedDbPersistence against a hard 1200ms timeout so cross-tab onblocked NEVER deadlocks!
+        const terminated = await terminateWithTimeout(prevDb, 3000);
+        if (!terminated) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 600));
+        }
+        // Race clearIndexedDbPersistence against a hard 1500ms timeout so cross-tab onblocked NEVER deadlocks!
         let clearTimer: ReturnType<typeof setTimeout> | null = null;
         const clearOutcome = await Promise.race<'completed' | 'error' | 'timeout'>([
           clearIndexedDbPersistence(prevDb).then(
@@ -302,7 +310,7 @@ export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
             () => 'error' as const
           ),
           new Promise<'timeout'>((resolve) => {
-            clearTimer = setTimeout(() => resolve('timeout'), 1200);
+            clearTimer = setTimeout(() => resolve('timeout'), 1500);
           }),
         ]);
         if (clearTimer !== null) clearTimeout(clearTimer);

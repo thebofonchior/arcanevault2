@@ -3,6 +3,7 @@ import { X, Copy, Sparkles, BookMarked } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import type { CardRecord } from '../types/mtg';
 import { formatEur, normalizeCardName } from '../lib/mtgUtils';
+import { normalizeCollectorNumberForLookup } from '../lib/scryfall';
 import { getFolderPathLabel } from '../lib/folderTree';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
@@ -50,14 +51,18 @@ export const DuplicatesModal: React.FC<DuplicatesModalProps> = ({ open, onClose 
     const byNameAlbums = new Map<string, { displayName: string; totalQty: number; albums: Map<string, number> }>();
 
     for (const c of collection) {
+      const cnNorm = normalizeCollectorNumberForLookup(
+        (c.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+      );
       const exactKey = [
         normalizeCardName(c.name),
         (c.setCode || '').toUpperCase(),
-        (c.collectorNumber || '').trim().toLowerCase(),
+        cnNorm,
         c.foil ? '1' : '0',
         c.condition || 'NM',
         (c.language || 'IT').toUpperCase(),
         c.albumId || 'album_main',
+        c.priceLocked ? '1' : '0',
       ].join('|');
       if (!exactMap.has(exactKey)) exactMap.set(exactKey, []);
       exactMap.get(exactKey)!.push(c);

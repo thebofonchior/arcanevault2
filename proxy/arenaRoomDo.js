@@ -22,10 +22,20 @@ import {
 } from '../shared/arenaEngine.js';
 
 const ROOM_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const ALARM_THROTTLE_MS = 30 * 60 * 1000; // Re-arm cleanup alarm at most once every 30 min
 const TICKET_TTL_MS = 90 * 1000; // 90 seconds single-use WS ticket
 const MAX_WS_DECK_BYTES = 220 * 1024;
 const MAX_WS_ACTION_BYTES = 16 * 1024;
 const MAX_WS_MSGS_PER_10S = 80;
+const WS_TEXT_ENCODER = new TextEncoder();
+
+function safeWsSend(ws, payload) {
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+    // Ignore closed/broken socket
+  }
+}
 
 function generateOpaqueTicket() {
   const bytes = new Uint8Array(24);
@@ -42,10 +52,7 @@ export class ArenaRoom extends DurableObject {
     super(ctx, env);
     this.schemaInitialized = false;
     this.cachedState = null;
-    this.socketRates = new Map();
-    ctx.blockConcurrencyWhile(async () => {
-      this.ensureSchema();
-    });
+    this.lastAlarmTargetMs = 0;
   }
 
   ensureSchema() {
@@ -68,14 +75,30 @@ export class ArenaRoom extends DurableObject {
     this.schemaInitialized = true;
   }
 
-  loadState() {
-    this.ensureSchema();
-    if (this.cachedState) return this.cachedState;
-    const rows = this.ctx.storage.sql
-      .exec('SELECT state_json FROM room_state WHERE id = 1')
-      .toArray();
-    if (rows.length === 0) return null;
+  hasRoomSchema() {
+    if (this.schemaInitialized) return true;
     try {
+      const rows = this.ctx.storage.sql
+        .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'room_state'")
+        .toArray();
+      if (rows.length > 0) {
+        this.schemaInitialized = true;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  loadState() {
+    if (this.cachedState) return this.cachedState;
+    if (!this.hasRoomSchema()) return null;
+    try {
+      const rows = this.ctx.storage.sql
+        .exec('SELECT state_json FROM room_state WHERE id = 1')
+        .toArray();
+      if (rows.length === 0) return null;
       this.cachedState = JSON.parse(String(rows[0].state_json));
       return this.cachedState;
     } catch {
@@ -95,14 +118,20 @@ export class ArenaRoom extends DurableObject {
     this.scheduleCleanupAlarm(nowMs);
   }
 
-  scheduleCleanupAlarm(nowMs = Date.now()) {
+  scheduleCleanupAlarm(nowMs = Date.now(), force = false) {
     if (typeof this.ctx?.storage?.setAlarm !== 'function') return;
     const target = nowMs + ROOM_IDLE_TTL_MS;
+    if (!force && this.lastAlarmTargetMs > nowMs && target - this.lastAlarmTargetMs < ALARM_THROTTLE_MS) {
+      return;
+    }
+    this.lastAlarmTargetMs = target;
     try {
-      const p = Promise.resolve(this.ctx.storage.setAlarm(target)).catch(() => {});
+      const p = Promise.resolve(this.ctx.storage.setAlarm(target)).catch(() => {
+        this.lastAlarmTargetMs = 0;
+      });
       if (typeof this.ctx?.waitUntil === 'function') this.ctx.waitUntil(p);
     } catch {
-      // non-fatal
+      this.lastAlarmTargetMs = 0;
     }
   }
 
@@ -122,22 +151,26 @@ export class ArenaRoom extends DurableObject {
   }
 
   consumeTicket(ticket, nowMs = Date.now()) {
-    this.ensureSchema();
     if (typeof ticket !== 'string' || !/^[a-f0-9]{48}$/.test(ticket)) {
       return null;
     }
-    const rows = this.ctx.storage.sql
-      .exec('SELECT uid, name, expires_at FROM ws_tickets WHERE ticket = ?', ticket)
-      .toArray();
-    // Delete unconditionally (single-use)
-    this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE ticket = ?', ticket);
-    if (rows.length === 0) return null;
-    const row = rows[0];
-    if (Number(row.expires_at) <= nowMs) return null;
-    return {
-      uid: String(row.uid),
-      name: String(row.name || 'Giocatore'),
-    };
+    if (!this.hasRoomSchema()) return null;
+    try {
+      const rows = this.ctx.storage.sql
+        .exec('SELECT uid, name, expires_at FROM ws_tickets WHERE ticket = ?', ticket)
+        .toArray();
+      // Delete unconditionally (single-use)
+      this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE ticket = ?', ticket);
+      if (rows.length === 0) return null;
+      const row = rows[0];
+      if (Number(row.expires_at) <= nowMs) return null;
+      return {
+        uid: String(row.uid),
+        name: String(row.name || 'Giocatore'),
+      };
+    } catch {
+      return null;
+    }
   }
 
   broadcastState(state, nowMs = Date.now()) {
@@ -286,22 +319,12 @@ export class ArenaRoom extends DurableObject {
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, [auth.uid]);
     if (typeof server.serializeAttachment === 'function') {
-      server.serializeAttachment({ uid: auth.uid, name: auth.name });
+      server.serializeAttachment({ uid: auth.uid, name: auth.name, rateTimes: [] });
     }
 
     setArenaPlayerConnection(state, auth.uid, true, now);
     this.saveState(state, now);
-
-    try {
-      server.send(
-        JSON.stringify({
-          type: 'state',
-          state: projectArenaStateForViewer(state, auth.uid, now),
-        })
-      );
-    } catch {
-      // ignore
-    }
+    // broadcastState iterates ctx.getWebSockets() (including `server`), avoiding duplicate snapshot send
     this.broadcastState(state, now);
 
     return new Response(null, { status: 101, webSocket: client });
@@ -319,54 +342,64 @@ export class ArenaRoom extends DurableObject {
       return;
     }
 
-    const rawText = typeof message === 'string' ? message : new TextDecoder().decode(message);
-    if (rawText.length > MAX_WS_DECK_BYTES) {
-      ws.send(JSON.stringify({ type: 'error', error: 'Messaggio troppo grande.' }));
+    const byteLen =
+      typeof message === 'string'
+        ? WS_TEXT_ENCODER.encode(message).byteLength
+        : message instanceof ArrayBuffer
+          ? message.byteLength
+          : ArrayBuffer.isView(message)
+            ? message.byteLength
+            : 0;
+    if (byteLen > MAX_WS_DECK_BYTES) {
+      safeWsSend(ws, { type: 'error', error: 'Messaggio troppo grande.' });
       return;
     }
+    const rawText = typeof message === 'string' ? message : new TextDecoder().decode(message);
 
-    // Per-socket sliding burst rate limiter (80 msgs / 10s)
-    const bucket = this.socketRates.get(meta.uid) || [];
-    const fresh = bucket.filter((t) => now - t < 10_000);
+    // Hibernation-safe sliding burst rate limiter stored on WebSocket attachment (80 msgs / 10s)
+    const prevTimes = Array.isArray(meta.rateTimes) ? meta.rateTimes : [];
+    const fresh = prevTimes.filter((t) => now - t < 10_000);
     if (fresh.length >= MAX_WS_MSGS_PER_10S) {
-      ws.send(JSON.stringify({ type: 'error', error: 'Troppe azioni ravvicinate. Rallenta un attimo.' }));
+      safeWsSend(ws, { type: 'error', error: 'Troppe azioni ravvicinate. Rallenta un attimo.' });
       return;
     }
     fresh.push(now);
-    this.socketRates.set(meta.uid, fresh);
+    if (typeof ws.serializeAttachment === 'function') {
+      ws.serializeAttachment({ uid: meta.uid, name: meta.name, rateTimes: fresh });
+    }
 
     let parsed;
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      ws.send(JSON.stringify({ type: 'error', error: 'Formato JSON non valido.' }));
+      safeWsSend(ws, { type: 'error', error: 'Formato JSON non valido.' });
       return;
     }
 
     if (parsed?.type === 'ping') {
-      ws.send(JSON.stringify({ type: 'pong', ts: now }));
+      safeWsSend(ws, { type: 'pong', ts: now });
       return;
     }
 
     if (parsed?.type !== 'action' || !parsed.action || typeof parsed.action !== 'object') {
-      ws.send(JSON.stringify({ type: 'error', error: 'Tipo messaggio non supportato.' }));
+      safeWsSend(ws, { type: 'error', error: 'Tipo messaggio non supportato.' });
       return;
     }
 
-    if (parsed.action.type !== 'select_deck' && rawText.length > MAX_WS_ACTION_BYTES) {
-      ws.send(JSON.stringify({ type: 'error', error: 'Payload azione troppo grande.' }));
+    if (parsed.action.type !== 'select_deck' && byteLen > MAX_WS_ACTION_BYTES) {
+      safeWsSend(ws, { type: 'error', error: 'Payload azione troppo grande.' });
       return;
     }
 
     const state = this.loadState();
     if (!state) {
-      ws.send(JSON.stringify({ type: 'error', error: 'Stanza scaduta o chiusa.' }));
+      safeWsSend(ws, { type: 'error', error: 'Stanza scaduta o chiusa.' });
       return;
     }
 
     const res = applyArenaAction(state, meta.uid, parsed.action, now);
     if (!res.ok) {
-      ws.send(JSON.stringify({ type: 'error', error: res.error || 'Azione rifiutata.' }));
+      safeWsSend(ws, { type: 'error', error: res.error || 'Azione rifiutata.' });
       return;
     }
 
@@ -377,8 +410,8 @@ export class ArenaRoom extends DurableObject {
     if (parsed.action.type === 'kick_player' && parsed.action.targetUid) {
       const kickedSockets = this.ctx.getWebSockets(parsed.action.targetUid);
       for (const ks of kickedSockets) {
+        safeWsSend(ks, { type: 'kicked', error: 'Sei stato rimosso dalla lobby dall’host.' });
         try {
-          ks.send(JSON.stringify({ type: 'kicked', error: 'Sei stato rimosso dalla lobby dall’host.' }));
           ks.close(4001, 'Kicked by host');
         } catch {
           // ignore
@@ -387,36 +420,46 @@ export class ArenaRoom extends DurableObject {
     }
   }
 
+  handleSocketDisconnect(ws, nowMs = Date.now()) {
+    const meta = typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null;
+    if (!meta?.uid) return;
+    const remainingForUid =
+      typeof this.ctx?.getWebSockets === 'function'
+        ? this.ctx.getWebSockets(meta.uid).filter((s) => s !== ws)
+        : [];
+    if (remainingForUid.length === 0) {
+      const state = this.loadState();
+      if (state && setArenaPlayerConnection(state, meta.uid, false, nowMs)) {
+        this.saveState(state, nowMs);
+        this.broadcastState(state, nowMs);
+      }
+    }
+  }
+
   async webSocketClose(ws, code, reason) {
     const now = Date.now();
-    const meta = typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null;
     try {
       ws.close(code || 1000, reason || 'Closed');
     } catch {
       // ignore
     }
-    if (!meta?.uid) return;
-    const remainingForUid = this.ctx.getWebSockets(meta.uid).filter((s) => s !== ws);
-    if (remainingForUid.length === 0) {
-      const state = this.loadState();
-      if (state && setArenaPlayerConnection(state, meta.uid, false, now)) {
-        this.saveState(state, now);
-        this.broadcastState(state, now);
-      }
-    }
+    this.handleSocketDisconnect(ws, now);
   }
 
   async webSocketError(ws) {
+    const now = Date.now();
     try {
       ws.close(1011, 'WebSocket error');
     } catch {
       // ignore
     }
+    this.handleSocketDisconnect(ws, now);
   }
 
   async alarm() {
-    this.ensureSchema();
+    if (!this.hasRoomSchema()) return;
     const now = Date.now();
+    this.lastAlarmTargetMs = 0;
     this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE expires_at <= ?', now);
     const activeSockets = typeof this.ctx?.getWebSockets === 'function' ? this.ctx.getWebSockets() : [];
     const state = this.loadState();
@@ -424,12 +467,11 @@ export class ArenaRoom extends DurableObject {
     if (activeSockets.length === 0 && (!state || now - lastUpdated >= ROOM_IDLE_TTL_MS)) {
       this.cachedState = null;
       this.schemaInitialized = false;
-      this.socketRates.clear();
       if (typeof this.ctx?.storage?.deleteAll === 'function') {
         await this.ctx.storage.deleteAll();
       }
       return;
     }
-    this.scheduleCleanupAlarm(now);
+    this.scheduleCleanupAlarm(now, true);
   }
 }

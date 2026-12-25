@@ -12,6 +12,7 @@ import {
   getMaxAllowedCopiesForCard,
   isCardEligibleAsCommander,
   isPermanentFastManaGameChanger,
+  validatePartnerPairing,
 } from './analytics';
 import {
   DEFAULT_CLIENT_GEMINI_MODELS,
@@ -1342,13 +1343,18 @@ function hasConstructedColorViolation(
     return ci.some((col) => !allowedColors.has(col as 'W' | 'U' | 'B' | 'R' | 'G'));
   }
   // For non-land spells in Constructed, check BOTH `colors` AND manaCost pips (catches Devoid spells whose `colors` is []!)
+  // For Transform/MDFC cards with a printed front-face manaCost, rely on front-face pips so back-face colors (e.g. Archangel Avacyn) don't falsely reject front-castable cards
   const frontCost =
     card.manaCost && card.manaCost.includes('//') && card.layout !== 'split' && card.layout !== 'room'
       ? card.manaCost.split('//')[0]
       : card.manaCost;
   const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
+  const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
+  const isTransformOrMdfc = card.layout === 'transform' || card.layout === 'modal_dfc';
   const castableColors = new Set<string>(
-    (card.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
+    isTransformOrMdfc && hasFrontManaCost
+      ? []
+      : (card.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
   );
   for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
     if (pips[col] > 0) castableColors.add(col);
@@ -1533,10 +1539,17 @@ export async function generateVerifiedAiDeck(params: {
   // On 60/40-card formats, a selected "Carta Chiave / Build-Around" goes into mainboard instead.
   let commander: DeckCard | null =
     rule.requiresCommander && params.commander ? { ...params.commander, qty: 1, isCommander: true } : null;
-  const partnerCommander: DeckCard | null =
+  let partnerCommander: DeckCard | null =
     rule.requiresCommander && params.partnerCommander
       ? { ...params.partnerCommander, qty: 1, isCommander: true }
       : null;
+
+  if (commander && partnerCommander) {
+    const pairErr = validatePartnerPairing(commander, partnerCommander, params.format);
+    if (pairErr) {
+      partnerCommander = null;
+    }
+  }
 
   if (!commander && rule.requiresCommander && data.commanderName) {
     const cmdSc = findResolvedCard({ name: data.commanderName }, lookup);
@@ -1802,7 +1815,7 @@ export async function generateVerifiedAiDeck(params: {
       Sinergia: 0,
     };
     for (const c of mainByNorm.values()) {
-      if (isLandCard(c.typeLine) || isModalDfcLandHeuristic(c) || c.customGroup === 'Terre') {
+      if (isLandCard(c.typeLine) || isModalDfcLandHeuristic(c)) {
         currentLandCount += c.qty;
       } else {
         const g = c.customGroup || 'Sinergia';
@@ -2071,7 +2084,10 @@ export async function generateVerifiedAiDeck(params: {
       autoFilledBasics += b.qty;
     }
   } else if (diff < 0) {
-    // Trim excess down to exact target (reduce basics first, then last added non-mustInclude cards)
+    // Trim excess down to exact target while preserving the target land count (never slash basics down to 1!):
+    // Pass A: trim excess basic lands ONLY above params.slots.lands
+    // Pass B: trim trailing non-mustInclude non-land spells
+    // Pass C: fallback trim remaining entries if still over target
     let toCut = -diff;
     const mustSet = new Set(params.mustInclude.map((c) => getCanonicalDeckCardKey(c.name)));
     if (!rule.requiresCommander && params.commander?.name) {
@@ -2079,27 +2095,34 @@ export async function generateVerifiedAiDeck(params: {
       if (buildAroundKey) mustSet.add(buildAroundKey);
     }
     const entries = Array.from(mainByNorm.entries());
+    let totalLandsNow = entries.reduce(
+      (s, [, c]) => s + (isLandCard(c.typeLine) || isModalDfcLandHeuristic(c) ? c.qty : 0),
+      0
+    );
+    let excessLands = Math.max(0, totalLandsNow - Math.max(1, params.slots.lands));
 
-    // Pass A: trim basics above 1
+    // Pass A: trim basics only down to params.slots.lands
     for (const [k, c] of entries) {
-      if (toCut <= 0) break;
+      if (toCut <= 0 || excessLands <= 0) break;
       if (isBasicLandName(c.name) && c.qty > 1) {
-        const take = Math.min(toCut, c.qty - 1);
+        const take = Math.min(toCut, excessLands, c.qty - 1);
         c.qty -= take;
         toCut -= take;
+        excessLands -= take;
+        totalLandsNow -= take;
         if (c.qty <= 0) mainByNorm.delete(k);
       }
     }
-    // Pass B: trim trailing non-essential cards
+    // Pass B: trim trailing non-essential non-land spells first
     for (const [k, c] of [...entries].reverse()) {
       if (toCut <= 0) break;
-      if (mustSet.has(k) || isBasicLandName(c.name)) continue;
+      if (mustSet.has(k) || isLandCard(c.typeLine) || isModalDfcLandHeuristic(c)) continue;
       const take = Math.min(toCut, c.qty);
       c.qty -= take;
       toCut -= take;
       if (c.qty <= 0) mainByNorm.delete(k);
     }
-    // Pass C: if still over target, trim any remaining cards (basics to 0, then remaining entries)
+    // Pass C: if still over target, trim excess non-basic lands / remaining cards
     if (toCut > 0) {
       for (const [k, c] of Array.from(mainByNorm.entries()).reverse()) {
         if (toCut <= 0) break;
@@ -2286,11 +2309,11 @@ export async function refineDraftDeckWithAi(params: {
   const appliedChanges: Array<{ remove: string; add: string; reason: string }> = [];
   let skippedCount = 0;
 
-  const matchesCardName = (cardName: string, targetNorm: string) => {
-    const cn = normalizeCardName(cardName);
+  const matchesCardName = (card: Pick<DeckCard, 'name' | 'layout'>, targetNorm: string, targetLayout?: string) => {
+    const cn = normalizeCardName(card.name);
     if (cn === targetNorm) return true;
-    const cFront = cn.includes('//') ? cn.split('//')[0].trim() : cn;
-    const tFront = targetNorm.includes('//') ? targetNorm.split('//')[0].trim() : targetNorm;
+    const cFront = getFrontFaceLookupKey(card.name, card.layout);
+    const tFront = getFrontFaceLookupKey(targetNorm, targetLayout);
     return cFront === tFront;
   };
 
@@ -2302,7 +2325,7 @@ export async function refineDraftDeckWithAi(params: {
       continue;
     }
 
-    const remIdx = nextMain.findIndex((c) => matchesCardName(c.name, remNorm));
+    const remIdx = nextMain.findIndex((c) => matchesCardName(c, remNorm));
     const sc = lookup ? findResolvedCard({ name: addRaw }, lookup) : undefined;
     if (remIdx < 0 || !sc) {
       skippedCount++;
@@ -2311,9 +2334,9 @@ export async function refineDraftDeckWithAi(params: {
 
     const addDeckCard = { ...scryfallToDeckCard(sc, 1, priceSettings), id: generateId('dc') };
     const addNorm = normalizeCardName(addDeckCard.name);
-    const addFront = addNorm.includes('//') ? addNorm.split('//')[0].trim() : addNorm;
+    const addFront = getFrontFaceLookupKey(addDeckCard.name, addDeckCard.layout);
     // Skip meaningless self-swap (removing and adding the same card)
-    if (matchesCardName(addDeckCard.name, remNorm)) {
+    if (matchesCardName(addDeckCard, remNorm)) {
       skippedCount++;
       continue;
     }
@@ -2331,6 +2354,22 @@ export async function refineDraftDeckWithAi(params: {
       continue;
     }
 
+    // Check copy headroom FIRST so `moveQty` and `willFullyRemoveRem` reflect the exact quantity moved
+    const existingAddIdx = nextMain.findIndex((c) => matchesCardName(c, addNorm, addDeckCard.layout));
+    const rawMaxAllowed = getMaxAllowedCopiesForCard(addDeckCard, params.deck.format);
+    const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
+    const sbQty = Math.max(sideboardQtyByNorm.get(addNorm) || 0, sideboardQtyByNorm.get(addFront) || 0);
+    const currentAddQty = (existingAddIdx >= 0 ? nextMain[existingAddIdx].qty : 0) + sbQty;
+    const headroom = maxAllowed - currentAddQty;
+    if (headroom <= 0) {
+      skippedCount++;
+      continue;
+    }
+
+    const parsedRepQty = Number(rep.qty);
+    const requestedQty = Number.isFinite(parsedRepQty) && parsedRepQty >= 1 ? Math.round(parsedRepQty) : 1;
+    const moveQty = Math.max(1, Math.min(nextMain[remIdx].qty, requestedQty, headroom));
+
     // Enforce Dec 14, 2026 targetBracket Game Changer + Permanent Fast Mana GC ceilings & budgetTier cap
     const addGcKey = getCanonicalDeckCardKey(addDeckCard.name, addDeckCard.layout) || addNorm;
     const addIsGc = knownGcSet.has(addNorm) || knownGcSet.has(addFront) || knownGcSet.has(addGcKey);
@@ -2338,8 +2377,7 @@ export async function refineDraftDeckWithAi(params: {
     const remKey = getCanonicalDeckCardKey(nextMain[remIdx].name, nextMain[remIdx].layout);
     const remIsGc = activeGcSet.has(remKey);
     const remIsFastManaGc = activeFastManaGcSet.has(remKey);
-    const requestedRemQty = Math.max(1, Math.min(nextMain[remIdx].qty, Math.round(Number(rep.qty) || 1)));
-    const willFullyRemoveRem = nextMain[remIdx].qty <= requestedRemQty;
+    const willFullyRemoveRem = nextMain[remIdx].qty <= moveQty;
     if (Number.isFinite(refineFastManaGcCap) && addIsFastManaGc && !activeFastManaGcSet.has(addGcKey)) {
       const projectedFast = activeFastManaGcSet.size + 1 - (willFullyRemoveRem && remIsFastManaGc ? 1 : 0);
       if (projectedFast > refineFastManaGcCap) {
@@ -2366,20 +2404,6 @@ export async function refineDraftDeckWithAi(params: {
       continue;
     }
 
-    const existingAddIdx = nextMain.findIndex((c) => matchesCardName(c.name, addNorm));
-    const rawMaxAllowed = getMaxAllowedCopiesForCard(addDeckCard, params.deck.format);
-    const maxAllowed = Number.isFinite(rawMaxAllowed) ? rawMaxAllowed : 60;
-    const sbQty = Math.max(sideboardQtyByNorm.get(addNorm) || 0, sideboardQtyByNorm.get(addFront) || 0);
-    const currentAddQty = (existingAddIdx >= 0 ? nextMain[existingAddIdx].qty : 0) + sbQty;
-    const headroom = maxAllowed - currentAddQty;
-    if (headroom <= 0) {
-      skippedCount++;
-      continue;
-    }
-
-    const parsedRepQty = Number(rep.qty);
-    const requestedQty = Number.isFinite(parsedRepQty) && parsedRepQty >= 1 ? Math.round(parsedRepQty) : 1;
-    const moveQty = Math.max(1, Math.min(nextMain[remIdx].qty, requestedQty, headroom));
     const removedName = nextMain[remIdx].name;
     if (nextMain[remIdx].qty > moveQty) {
       nextMain[remIdx] = { ...nextMain[remIdx], qty: nextMain[remIdx].qty - moveQty };
@@ -2392,7 +2416,7 @@ export async function refineDraftDeckWithAi(params: {
     if (addIsFastManaGc && Number.isFinite(refineFastManaGcCap)) activeFastManaGcSet.add(addGcKey);
 
     const roleLabel = normalizeRoleLabel(rep.role);
-    const afterIdx = nextMain.findIndex((c) => matchesCardName(c.name, addNorm));
+    const afterIdx = nextMain.findIndex((c) => matchesCardName(c, addNorm, addDeckCard.layout));
     if (afterIdx >= 0) {
       nextMain[afterIdx] = { ...nextMain[afterIdx], qty: nextMain[afterIdx].qty + moveQty };
     } else {

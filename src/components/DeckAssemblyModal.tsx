@@ -206,6 +206,12 @@ export const DeckAssemblyModal: React.FC<DeckAssemblyModalProps> = ({
     if (selectedExistingAlbum.id === 'album_main') {
       return `Attenzione: stai collegando il mazzo direttamente a "${selectedExistingAlbum.name}". Se in futuro userai "Smonta Mazzo", sposterai tutte le carte presenti in questo album. Ti consigliamo invece di creare una cartella dedicata per il mazzo.`;
     }
+    const otherLinkedDeck = decks.find(
+      (d) => d.id !== deck.id && d.linkedAlbumId === selectedExistingAlbum.id
+    );
+    if (otherLinkedDeck) {
+      return `Attenzione: "${selectedExistingAlbum.name}" è già collegata al mazzo "${otherLinkedDeck.name}". Collegarla anche a questo mazzo mescolerà le loro carte fisiche nella stessa cartella.`;
+    }
     if (tradeBinderAlbumId && selectedExistingAlbum.id === tradeBinderAlbumId) {
       return `Attenzione: "${selectedExistingAlbum.name}" è il tuo Trade Binder condiviso con gli Amici. Spostare qui le carte del mazzo le renderà visibili come carte scambiabili.`;
     }
@@ -213,7 +219,7 @@ export const DeckAssemblyModal: React.FC<DeckAssemblyModalProps> = ({
       return `Questa cartella contiene già ${unrelatedCardsInExistingAlbum} copie estranee al mazzo: un futuro "Smonta Mazzo" sposterebbe tutte le carte contenute nell’album.`;
     }
     return null;
-  }, [selectedExistingAlbum, tradeBinderAlbumId, unrelatedCardsInExistingAlbum, deck.linkedAlbumId]);
+  }, [selectedExistingAlbum, decks, deck.id, tradeBinderAlbumId, unrelatedCardsInExistingAlbum, deck.linkedAlbumId]);
 
   const fromOtherDecksCount = useMemo(
     () => (plan ? plan.moves.filter((m) => m.fromOtherDeckAlbum).reduce((s, m) => s + m.moveQty, 0) : 0),

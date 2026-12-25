@@ -28,6 +28,7 @@ import {
   Shield,
   Users,
   RefreshCw,
+  ChevronDown,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
@@ -193,16 +194,19 @@ export const Layout: React.FC = () => {
 
   const [addOpen, setAddOpen] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [desktopMoreOpen, setDesktopMoreOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [dealsModalOpen, setDealsModalOpen] = useState(false);
   const [editNicknameOpen, setEditNicknameOpen] = useState(false);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement | null>(null);
+  const desktopMoreRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLDialogElement | null>(null);
   const drawerScrollerRef = useRef<HTMLDivElement | null>(null);
   const drawerSheetRef = useRef<HTMLElement | null>(null);
   const drawerOpeningRef = useRef(false);
   const drawerTimerRef = useRef<number | null>(null);
+  const drawerCloseFallbackRef = useRef<number | null>(null);
   const { isCompactViewport } = useDeviceMode();
 
   const openDrawer = () => {
@@ -239,6 +243,9 @@ export const Layout: React.FC = () => {
       if (drawerTimerRef.current !== null) {
         window.clearTimeout(drawerTimerRef.current);
       }
+      if (drawerCloseFallbackRef.current !== null) {
+        window.clearTimeout(drawerCloseFallbackRef.current);
+      }
     };
   }, []);
 
@@ -250,6 +257,10 @@ export const Layout: React.FC = () => {
       window.clearTimeout(drawerTimerRef.current);
       drawerTimerRef.current = null;
     }
+    if (drawerCloseFallbackRef.current !== null) {
+      window.clearTimeout(drawerCloseFallbackRef.current);
+      drawerCloseFallbackRef.current = null;
+    }
     if (!dialog || !dialog.open) {
       setMobileMenu(false);
       return;
@@ -260,6 +271,14 @@ export const Layout: React.FC = () => {
       return;
     }
     scroller.scrollTo({ left: 0, behavior: 'auto' });
+    // Safety fallback in case IntersectionObserver doesn't fire under reduced motion or rapid layout shifts
+    drawerCloseFallbackRef.current = window.setTimeout(() => {
+      drawerCloseFallbackRef.current = null;
+      if (dialog.open) {
+        dialog.close();
+      }
+      setMobileMenu(false);
+    }, 260);
   };
 
   const needsFirstNickname = !isDemo && Boolean(user) && metaHydrated && !nicknameConfirmed;
@@ -293,7 +312,26 @@ export const Layout: React.FC = () => {
 
   useEffect(() => {
     closeDrawer(true);
+    setDesktopMoreOpen(false);
   }, [location.pathname]);
+
+  useEffect(() => {
+    if (!desktopMoreOpen) return;
+    const onDocDown = (e: PointerEvent) => {
+      if (desktopMoreRef.current && !desktopMoreRef.current.contains(e.target as Node)) {
+        setDesktopMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDesktopMoreOpen(false);
+    };
+    document.addEventListener('pointerdown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [desktopMoreOpen]);
 
   useEffect(() => {
     if (!isCompactViewport) {
@@ -412,6 +450,17 @@ export const Layout: React.FC = () => {
         : NAV_ITEMS,
     [isAdmin]
   );
+  // At lg (1024-1279px), show 7 primary tabs inline + group secondary tabs into an accessible "Altro" dropdown so nothing clips;
+  // at xl (>= 1280px), show every tab inline.
+  const desktopPrimaryNavItems = useMemo(() => navItems.slice(0, 7), [navItems]);
+  const desktopSecondaryNavItems = useMemo(() => navItems.slice(7), [navItems]);
+  const isSecondaryNavActive = useMemo(
+    () =>
+      desktopSecondaryNavItems.some(({ to }) =>
+        to === '/' ? location.pathname === '/' : location.pathname.startsWith(to)
+      ),
+    [desktopSecondaryNavItems, location.pathname]
+  );
 
   const handleLogout = async () => {
     try {
@@ -495,15 +544,39 @@ export const Layout: React.FC = () => {
             </div>
           </div>
 
-          {/* Desktop Nav */}
-          <nav className="hidden lg:flex items-center gap-0.5 2xl:gap-1 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden py-1">
-            {navItems.map(({ to, label, icon: Icon, end }) => (
+          {/* Desktop Nav: 7 primary tabs + "Altro" dropdown at lg (1024–1279px), all tabs inline at xl (≥1280px) */}
+          <nav aria-label="Navigazione principale" className="hidden lg:flex items-center gap-0.5 xl:gap-1 min-w-0 py-1">
+            {desktopPrimaryNavItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `px-1.5 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                  `px-2 xl:px-2 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                    isActive
+                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
+                  }`
+                }
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                {label}
+                {to === '/arena' && pendingArenaChallenges > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold">
+                    {pendingArenaChallenges}
+                  </span>
+                )}
+              </NavLink>
+            ))}
+
+            {/* Inline secondary links on xl+ (>=1280px) */}
+            {desktopSecondaryNavItems.map(({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={({ isActive }) =>
+                  `hidden xl:flex px-2 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
                     isActive
                       ? to === '/admin'
                         ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
@@ -526,17 +599,66 @@ export const Layout: React.FC = () => {
                     <span className="hidden 2xl:inline">{label}</span>
                   </>
                 ) : (
-                  <>
-                    {label}
-                    {to === '/arena' && pendingArenaChallenges > 0 && (
-                      <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold">
-                        {pendingArenaChallenges}
-                      </span>
-                    )}
-                  </>
+                  label
                 )}
               </NavLink>
             ))}
+
+            {/* Compact "Altro" dropdown on lg only (1024–1279px) so Stats, Import & Live are never clipped */}
+            {desktopSecondaryNavItems.length > 0 && (
+              <div ref={desktopMoreRef} className="relative xl:hidden">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={desktopMoreOpen}
+                  onClick={() => setDesktopMoreOpen((v) => !v)}
+                  className={`px-2 py-2 rounded-xl text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    isSecondaryNavActive || desktopMoreOpen
+                      ? location.pathname.startsWith('/admin')
+                        ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                        : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  <span>Altro</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 shrink-0 transition-transform ${desktopMoreOpen ? 'rotate-180' : ''}`}
+                    aria-hidden="true"
+                  />
+                </button>
+                {desktopMoreOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Altre sezioni"
+                    className="absolute right-0 mt-1.5 w-48 rounded-2xl bg-[#121521] border border-slate-700/80 shadow-2xl p-1.5 z-50 flex flex-col gap-0.5"
+                  >
+                    {desktopSecondaryNavItems.map(({ to, label, icon: Icon, end }) => (
+                      <NavLink
+                        key={to}
+                        to={to}
+                        end={end}
+                        role="menuitem"
+                        onClick={() => setDesktopMoreOpen(false)}
+                        className={({ isActive }) =>
+                          `px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition ${
+                            isActive
+                              ? to === '/admin'
+                                ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                                : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                              : to === '/admin'
+                                ? 'text-emerald-300/85 hover:text-emerald-200 hover:bg-emerald-500/10 border border-transparent'
+                                : 'text-slate-300 hover:text-white hover:bg-white/5 border border-transparent'
+                          }`
+                        }
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </NavLink>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </nav>
 
           {/* Actions */}

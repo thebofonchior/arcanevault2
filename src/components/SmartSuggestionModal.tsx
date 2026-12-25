@@ -240,10 +240,11 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
     setCutDestination('maybeboard');
 
     let alive = true;
+    const controller = new AbortController();
     setLoadingPrints(true);
-    fetchCardPrintings(suggestion.name)
+    fetchCardPrintings(suggestion.name, controller.signal)
       .then((list) => {
-        if (!alive || printReqIdRef.current !== reqId) return;
+        if (!alive || controller.signal.aborted || printReqIdRef.current !== reqId) return;
         setPrintings(list);
         if (list.length > 0) {
           const matched =
@@ -275,14 +276,15 @@ export const SmartSuggestionModal: React.FC<SmartSuggestionModalProps> = ({
         }
       })
       .catch(() => {
-        if (alive && printReqIdRef.current === reqId) setPrintings([]);
+        if (alive && !controller.signal.aborted && printReqIdRef.current === reqId) setPrintings([]);
       })
       .finally(() => {
-        if (alive && printReqIdRef.current === reqId) setLoadingPrints(false);
+        if (alive && !controller.signal.aborted && printReqIdRef.current === reqId) setLoadingPrints(false);
       });
 
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [suggestion?.id]);
 

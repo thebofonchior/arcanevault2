@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getCardImageUrl, handleCardImgError } from '../../lib/mtgUtils';
+import { getCardImageUrl, handleCardImgError, sanitizeScryfallImageUrl } from '../../lib/mtgUtils';
 import {
   ARENA_KEYWORD_LABELS,
   extractCardKeywords,
@@ -114,10 +114,11 @@ export const ArenaHoverZoom: React.FC<ArenaHoverZoomProps> = ({ target, onDismis
     top = Math.max(pad, Math.min(centerY - totalH / 2, viewport.h - totalH - pad));
   }
 
+  const safeImageBack = sanitizeScryfallImageUrl(card.imageBack);
   const primaryUrl =
-    perm?.flipped && card.imageBack ? card.imageBack : getCardImageUrl(card);
+    perm?.flipped && safeImageBack ? safeImageBack : getCardImageUrl(card);
   const secondaryUrl =
-    perm?.flipped && card.imageBack ? getCardImageUrl(card) : card.imageBack;
+    perm?.flipped && safeImageBack ? getCardImageUrl(card) : safeImageBack;
 
   return (
     <div

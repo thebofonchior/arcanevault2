@@ -13,6 +13,7 @@ import {
   CheckSquare,
   Loader2,
   AlertTriangle,
+  Search,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
@@ -27,6 +28,7 @@ import {
   handleCardImgError,
   isNonEnglishVintagePricingMismatch,
   mapScryfallLangToCardLanguage,
+  matchesSearchQuery,
   resolveColorHex,
   sanitizeCardmarketUrl,
 } from '../lib/mtgUtils';
@@ -68,6 +70,8 @@ export const WishlistPage: React.FC = () => {
   const addToast = useVaultStore((s) => s.addToast);
 
   const [activeList, setActiveList] = useState<string>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'added_desc' | 'price_desc' | 'price_asc' | 'name_asc' | 'priority'>('added_desc');
   const [visibleCount, setVisibleCount] = useState(60);
   const [movingIds, setMovingIds] = useState<Set<string>>(() => new Set());
   const [savingWl, setSavingWl] = useState(false);
@@ -148,10 +152,32 @@ export const WishlistPage: React.FC = () => {
     onConfirm: () => void;
   } | null>(null);
 
-  const filtered = useMemo(
-    () => wishlist.filter((w) => activeList === 'ALL' || w.wishlistId === activeList),
-    [wishlist, activeList]
-  );
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim();
+    const prioRank: Record<string, number> = { alta: 3, high: 3, media: 2, medium: 2, bassa: 1, low: 1 };
+    const list = wishlist.filter((w) => {
+      if (activeList !== 'ALL' && w.wishlistId !== activeList) return false;
+      if (q) {
+        const hay = `${w.name} ${w.printedName || ''} ${w.setCode || ''} ${w.setName || ''} ${w.notes || ''} ${(w.tags || []).join(' ')}`;
+        if (!matchesSearchQuery(hay, q)) return false;
+      }
+      return true;
+    });
+    return list.sort((a, b) => {
+      switch (sortBy) {
+        case 'price_desc':
+          return (b.priceEur || 0) - (a.priceEur || 0);
+        case 'price_asc':
+          return (a.priceEur || 0) - (b.priceEur || 0);
+        case 'name_asc':
+          return a.name.localeCompare(b.name);
+        case 'priority':
+          return (prioRank[b.priority || 'media'] || 2) - (prioRank[a.priority || 'media'] || 2) || (b.priceEur || 0) - (a.priceEur || 0);
+        default:
+          return (b.addedAt || 0) - (a.addedAt || 0);
+      }
+    });
+  }, [wishlist, activeList, searchQuery, sortBy]);
 
   const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
 
@@ -213,14 +239,14 @@ export const WishlistPage: React.FC = () => {
       });
       if (controller.signal.aborted) return;
       const wlId =
-        activeList !== 'ALL'
-          ? activeList
-          : bulkTargetWlId || wishlists[0]?.id || 'wish_main';
+        bulkTargetWlId ||
+        (activeList !== 'ALL' ? activeList : wishlists[0]?.id || 'wish_main');
       const now = Date.now();
       const items: WishlistRecord[] = parsed.entries.map((p) => {
         const detail = findResolvedCardDetailed(p, lookup);
         const sc = detail.card;
         const safeQty = Math.max(1, Math.min(9999, Math.round(Number(p.qty) || 1)));
+        const tags = p.customGroups?.length ? p.customGroups.slice(0, 50) : undefined;
         if (sc) {
           const resolvedLang = p.language || mapScryfallLangToCardLanguage(sc.lang);
           const resolvedSet = (sc.set || p.setCode || '').toUpperCase();
@@ -243,6 +269,7 @@ export const WishlistPage: React.FC = () => {
             priceEur: finalPrice,
             initialPrice: p.priceEur && p.priceEur > 0 ? p.priceEur : finalPrice,
             ...(lockVintagePrice ? { priceLocked: true } : {}),
+            ...(tags ? { tags } : {}),
             priority: bulkPriority,
             notes: p.notes?.trim().slice(0, 2000) || undefined,
             addedAt: now,
@@ -261,6 +288,7 @@ export const WishlistPage: React.FC = () => {
           priceEur: p.priceEur || 0,
           initialPrice: p.priceEur || 0,
           wishlistId: wlId,
+          ...(tags ? { tags } : {}),
           priority: bulkPriority,
           notes: p.notes?.trim().slice(0, 2000) || undefined,
           addedAt: now,
@@ -384,6 +412,35 @@ export const WishlistPage: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {/* Local Wishlist Search & Sort */}
+        {wishlist.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+              <input
+                type="text"
+                aria-label="Cerca nella Wishlist"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cerca carta, set, tag o note nella Wishlist..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+              />
+            </div>
+            <select
+              aria-label="Ordina carte Wishlist"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200"
+            >
+              <option value="added_desc">Più recenti</option>
+              <option value="price_desc">Prezzo ↓</option>
+              <option value="price_asc">Prezzo ↑</option>
+              <option value="priority">Priorità ↓</option>
+              <option value="name_asc">Nome A–Z</option>
+            </select>
+          </div>
+        )}
 
         {/* Bulk Actions Bar (Multi-select OR Quick Whole-Wishlist Actions) */}
         {filtered.length > 0 && (
@@ -556,6 +613,8 @@ export const WishlistPage: React.FC = () => {
                         {previews.map((p) => (
                           <img
                             key={p.id}
+                            width={32}
+                            height={44}
                             src={getCardImageUrl(p)}
                             alt={p.name}
                             loading="lazy"
@@ -676,6 +735,8 @@ export const WishlistPage: React.FC = () => {
                 >
                   <div className={`relative w-20 h-28 rounded-xl overflow-hidden shrink-0 ${item.foil ? 'foil-shimmer' : ''}`}>
                     <img
+                      width={240}
+                      height={336}
                       src={getCardImageUrl(item)}
                       alt={item.name}
                       onError={(e) => handleCardImgError(e, item.name, item.scryfallId)}

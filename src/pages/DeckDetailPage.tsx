@@ -52,6 +52,7 @@ import {
   getCardCustomGroups,
   getCardImageUrl,
   getFallbackCardSvg,
+  getFrontFaceLookupKey,
   getPrimaryCardTypeLabel,
   handleCardImgError,
   inferCardStrategicRole,
@@ -86,6 +87,7 @@ import {
   extractScryfallPriceEur,
   findResolvedCard,
   isAbortError,
+  normalizeCollectorNumberForLookup,
   resolveScryfallEntriesBatch,
   scryfallToDeckCard,
   searchCardsByName,
@@ -172,14 +174,34 @@ interface OwnedCardLocation {
   scryfallId?: string;
 }
 
+function lookupOwnedQty(
+  ownedByName: Map<string, number>,
+  name: string,
+  layout?: string
+): number {
+  const full = normalizeCardName(name);
+  const direct = ownedByName.get(full);
+  if (direct !== undefined && direct > 0) return direct;
+  const front = getFrontFaceLookupKey(name, layout);
+  if (front && front !== full) return ownedByName.get(front) || 0;
+  return 0;
+}
+
 function ownedLocationMatchesDeckCard(loc: OwnedCardLocation, dc: DeckCard): boolean {
+  if (dc.foil !== undefined && Boolean(loc.foil) !== Boolean(dc.foil)) {
+    return false;
+  }
   if (dc.scryfallId && loc.scryfallId && dc.scryfallId === loc.scryfallId) {
     return true;
   }
   const dcSet = (dc.setCode || '').toUpperCase();
   if (dcSet && loc.setCode === dcSet) {
-    const dcCn = (dc.collectorNumber || '').trim().toLowerCase();
-    const locCn = (loc.collectorNumber || '').trim().toLowerCase();
+    const dcCn = normalizeCollectorNumberForLookup(
+      (dc.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+    );
+    const locCn = normalizeCollectorNumberForLookup(
+      (loc.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+    );
     if (!dcCn || !locCn) return true;
     return dcCn === locCn;
   }
@@ -232,6 +254,8 @@ const DeckStickyCardPreview: React.FC<{
         <>
           <img
             key={`${previewTarget.id}-${flipped ? 'b' : 'f'}`}
+            width={240}
+            height={336}
             src={flipped && safePreviewBack ? safePreviewBack : getCardImageUrl(previewTarget)}
             alt={previewTarget.name}
             decoding="async"
@@ -248,7 +272,7 @@ const DeckStickyCardPreview: React.FC<{
               <span className="text-slate-400">
                 In Vault:{' '}
                 <strong className="text-white">
-                  {ownedByName.get(normalizeCardName(previewTarget.name)) || 0}x
+                  {lookupOwnedQty(ownedByName, previewTarget.name, previewTarget.layout)}x
                 </strong>
               </span>
               <span className="text-emerald-300 font-bold">{formatEur(previewTarget.priceEur)}</span>
@@ -348,7 +372,14 @@ const DECK_TAB_LABELS: Record<DeckTab, string> = {
 type GroupCriterion = 'type' | 'cmc' | 'color' | 'rarity' | 'role' | 'owned' | 'custom';
 type SortCriterion = 'cmc_asc' | 'cmc_desc' | 'name_asc' | 'price_desc' | 'price_asc' | 'rarity_desc';
 
-const RARITY_RANK: Record<string, number> = { mythic: 4, rare: 3, uncommon: 2, common: 1 };
+const RARITY_RANK: Record<string, number> = {
+  mythic: 4,
+  special: 4,
+  bonus: 4,
+  rare: 3,
+  uncommon: 2,
+  common: 1,
+};
 const FORMATS: DeckFormat[] = [
   'Commander',
   'Historic Brawl',
@@ -423,7 +454,6 @@ export const DeckDetailPage: React.FC = () => {
   const [wishlistBusy, setWishlistBusy] = useState(false);
   const [deckBusy, setDeckBusy] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
-  const [bulkCopyNonce, setBulkCopyNonce] = useState(0);
 
   const activeDeckIdRef = useRef<string | undefined>(deck?.id);
   useEffect(() => {
@@ -733,7 +763,8 @@ export const DeckDetailPage: React.FC = () => {
       .slice(0, 8);
   }, [collection, addQuery, addSource]);
 
-  // Owned quantities, exact album/edition locations & contention across ALL decks
+  // Owned quantities, exact album/edition locations & contention across ALL decks (reactively subscribed to decks!)
+  const allDecks = useVaultStore((s) => s.decks);
   const { ownedByName, ownedDetailsByName, deckUsageMap } = useMemo(() => {
     const albumMap = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
     const owned = new Map<string, number>();
@@ -762,15 +793,12 @@ export const DeckDetailPage: React.FC = () => {
       };
       owned.set(k, (owned.get(k) || 0) + qty);
       pushDetail(k, loc);
-      if (k.includes('//')) {
-        const front = k.split('//')[0].trim();
-        if (front && front !== k) {
-          owned.set(front, (owned.get(front) || 0) + qty);
-          pushDetail(front, loc);
-        }
+      const front = getFrontFaceLookupKey(c.name, c.layout);
+      if (front && front !== k) {
+        owned.set(front, (owned.get(front) || 0) + qty);
+        pushDetail(front, loc);
       }
     }
-    const allDecks = useVaultStore.getState().decks;
     const usage = new Map<string, { total: number; decks: Array<{ id: string; name: string; qty: number }> }>();
     for (const d of allDecks) {
       const all = [
@@ -783,6 +811,10 @@ export const DeckDetailPage: React.FC = () => {
       for (const dc of all) {
         const k = normalizeCardName(dc.name);
         perDeck.set(k, (perDeck.get(k) || 0) + (dc.qty || 1));
+        const f = getFrontFaceLookupKey(dc.name, dc.layout);
+        if (f && f !== k) {
+          perDeck.set(f, (perDeck.get(f) || 0) + (dc.qty || 1));
+        }
       }
       for (const [k, q] of perDeck) {
         if (!usage.has(k)) usage.set(k, { total: 0, decks: [] });
@@ -792,15 +824,14 @@ export const DeckDetailPage: React.FC = () => {
       }
     }
     return { ownedByName: owned, ownedDetailsByName: details, deckUsageMap: usage };
-  }, [collection, albums, deck, bulkCopyNonce]);
+  }, [collection, albums, allDecks]);
 
   const otherDecksForBulkCopy = useMemo(() => {
     if (!selectMode || !deck) return [];
-    return useVaultStore
-      .getState()
-      .decks.filter((d) => d.id !== deck.id)
+    return allDecks
+      .filter((d) => d.id !== deck.id)
       .map((d) => ({ id: d.id, name: d.name }));
-  }, [selectMode, deck, bulkCopyNonce]);
+  }, [selectMode, deck, allDecks]);
 
   // Defer heavy synchronous analytics on edits to the active deck so inputs/filters stay responsive
   const deferredDeck = useDeferredValue(deck);
@@ -860,9 +891,17 @@ export const DeckDetailPage: React.FC = () => {
       const p = c.priceEur || 0;
       total += p * q;
       const k = normalizeCardName(c.name);
-      const avail = remainingOwned.get(k) || 0;
+      const front = getFrontFaceLookupKey(c.name, c.layout);
+      const ownedKey = remainingOwned.has(k) ? k : front && remainingOwned.has(front) ? front : k;
+      const avail = remainingOwned.get(ownedKey) || 0;
       const usedOwned = Math.min(q, avail);
-      remainingOwned.set(k, Math.max(0, avail - usedOwned));
+      remainingOwned.set(ownedKey, Math.max(0, avail - usedOwned));
+      if (front && front !== ownedKey && remainingOwned.has(front)) {
+        remainingOwned.set(front, Math.max(0, (remainingOwned.get(front) || 0) - usedOwned));
+      }
+      if (k !== ownedKey && remainingOwned.has(k)) {
+        remainingOwned.set(k, Math.max(0, (remainingOwned.get(k) || 0) - usedOwned));
+      }
       const miss = q - usedOwned;
       ownedEur += p * usedOwned;
       missingEur += p * miss;
@@ -912,7 +951,7 @@ export const DeckDetailPage: React.FC = () => {
         if (!primaryMatch && !multiMatch) return false;
       }
       if (filterOwned !== 'all') {
-        const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
+        const owned = lookupOwnedQty(ownedByName, c.name, c.layout);
         if (filterOwned === 'owned' && owned < (c.qty || 1)) return false;
         if (filterOwned === 'missing' && owned >= (c.qty || 1)) return false;
       }
@@ -978,7 +1017,7 @@ export const DeckDetailPage: React.FC = () => {
           return [`${ROLE_LABELS[r].icon} ${ROLE_LABELS[r].label}`];
         }
         case 'owned': {
-          const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
+          const owned = lookupOwnedQty(ownedByName, c.name, c.layout);
           return [owned >= (c.qty || 1) ? '✓ Possedute in Vault' : '🛒 Mancanti'];
         }
         case 'custom': {
@@ -1368,16 +1407,25 @@ export const DeckDetailPage: React.FC = () => {
         const sc = findResolvedCard(c, lookup);
         if (!sc) return c;
         const base = scryfallToDeckCard(sc, c.qty, priceSettings);
+        const cSet = (c.setCode || '').trim().toUpperCase();
+        const scSet = (sc.set || '').trim().toUpperCase();
+        const cCn = normalizeCollectorNumberForLookup((c.collectorNumber || '').toLowerCase());
+        const scCn = normalizeCollectorNumberForLookup((sc.collector_number || '').toLowerCase());
+        const isExactPrint =
+          (!c.scryfallId && (!cSet || cSet === '???')) ||
+          (Boolean(c.scryfallId) && c.scryfallId === sc.id) ||
+          (Boolean(cSet && cSet !== '???') && cSet === scSet && (!cCn || !scCn || cCn === scCn));
         const foilAwarePrice = c.foil
           ? extractScryfallPriceEur(sc, true, priceSettings)
           : base.priceEur;
         return {
           ...c,
-          scryfallId: base.scryfallId,
-          setCode: c.setCode || base.setCode,
-          setName: c.setName || base.setName,
+          scryfallId: isExactPrint ? base.scryfallId : c.scryfallId,
+          setCode: isExactPrint ? base.setCode || c.setCode : c.setCode,
+          setName: isExactPrint ? base.setName || c.setName : c.setName,
+          collectorNumber: isExactPrint ? base.collectorNumber || c.collectorNumber : c.collectorNumber,
+          rarity: isExactPrint ? base.rarity || c.rarity : c.rarity || base.rarity,
           typeLine: base.typeLine || c.typeLine,
-          rarity: base.rarity || c.rarity,
           manaCost: base.manaCost || c.manaCost,
           cmc: base.cmc,
           colors: base.colors,
@@ -1385,13 +1433,13 @@ export const DeckDetailPage: React.FC = () => {
           oracleText: base.oracleText || c.oracleText,
           power: base.power ?? c.power,
           toughness: base.toughness ?? c.toughness,
-          image: c.image || base.image,
-          imageBack: c.imageBack || base.imageBack,
+          image: isExactPrint ? c.image || base.image : c.image || base.image,
+          imageBack: isExactPrint ? c.imageBack || base.imageBack : c.imageBack || base.imageBack,
           legalities: base.legalities,
-          cardmarketUrl: base.cardmarketUrl || c.cardmarketUrl,
+          cardmarketUrl: isExactPrint ? base.cardmarketUrl || c.cardmarketUrl : c.cardmarketUrl || base.cardmarketUrl,
           edhrecUrl: base.edhrecUrl || c.edhrecUrl,
-          priceEur: foilAwarePrice && foilAwarePrice > 0 ? foilAwarePrice : c.priceEur,
-          priceUsd: base.priceUsd ?? c.priceUsd,
+          priceEur: isExactPrint && foilAwarePrice && foilAwarePrice > 0 ? foilAwarePrice : c.priceEur,
+          priceUsd: isExactPrint ? base.priceUsd ?? c.priceUsd : c.priceUsd,
           edhrecRank: base.edhrecRank ?? c.edhrecRank,
           reserved: base.reserved ?? c.reserved,
           producedMana: base.producedMana ?? c.producedMana,
@@ -1435,14 +1483,31 @@ export const DeckDetailPage: React.FC = () => {
           id: generateId('wl'),
           scryfallId: m.card.scryfallId,
           name: m.card.name,
+          printedName: m.card.printedName,
           setCode: m.card.setCode,
           setName: m.card.setName,
+          collectorNumber: m.card.collectorNumber,
+          rarity: m.card.rarity,
           typeLine: m.card.typeLine,
           manaCost: m.card.manaCost,
           cmc: m.card.cmc,
+          colors: m.card.colors,
+          colorIdentity: m.card.colorIdentity,
+          oracleText: m.card.oracleText,
+          power: m.card.power,
+          toughness: m.card.toughness,
+          layout: m.card.layout,
           image: m.card.image,
+          imageBack: m.card.imageBack,
+          foil: Boolean(m.card.foil),
+          condition: 'NM' as const,
+          language: 'EN',
           qty: m.missingQty,
           priceEur: m.card.priceEur || 0,
+          initialPrice: m.card.priceEur || 0,
+          cardmarketUrl: m.card.cardmarketUrl,
+          edhrecUrl: m.card.edhrecUrl,
+          legalities: m.card.legalities,
           wishlistId: targetWl,
           priority: 'alta' as const,
           addedAt: now,
@@ -1489,9 +1554,18 @@ export const DeckDetailPage: React.FC = () => {
       const k = normalizeCardName(item.name);
       const idx = out.findIndex((c) => normalizeCardName(c.name) === k);
       if (idx >= 0) {
-        out[idx] = { ...out[idx], qty: (out[idx].qty || 1) + (item.qty || 1) };
+        const mergedGroups = Array.from(
+          new Set([...getCardCustomGroups(out[idx]), ...getCardCustomGroups(item)])
+        );
+        out[idx] = {
+          ...out[idx],
+          qty: Math.min(999, Math.max(1, (out[idx].qty || 1) + (item.qty || 1))),
+          ...(mergedGroups.length
+            ? { customGroups: mergedGroups, customGroup: mergedGroups[0] }
+            : {}),
+        };
       } else {
-        out.push(item);
+        out.push({ ...item, qty: Math.min(999, Math.max(1, item.qty || 1)) });
       }
     }
     return out;
@@ -1792,7 +1866,7 @@ export const DeckDetailPage: React.FC = () => {
                     backgroundColor: 'rgba(0,0,0,0.35)',
                   }}
                 >
-                  <Trophy className="w-3 h-3" /> Bracket {bracketReport.bracket}
+                  <Trophy className="w-3 h-3" /> {bracketReport.isIllegal ? 'Non Legale' : `Bracket ${bracketReport.bracket}`}
                 </button>
               )}
             </div>
@@ -2234,6 +2308,8 @@ export const DeckDetailPage: React.FC = () => {
                             >
                               <div className="flex items-center gap-2 min-w-0">
                                 <img
+                                  width={32}
+                                  height={44}
                                   src={extractScryfallImage(sc, 'thumb') || getFallbackCardSvg(sc.name)}
                                   alt={sc.name}
                                   loading="lazy"
@@ -2267,6 +2343,8 @@ export const DeckDetailPage: React.FC = () => {
                             >
                               <div className="flex items-center gap-2 min-w-0">
                                 <img
+                                  width={32}
+                                  height={44}
                                   src={getCardImageUrl(c)}
                                   alt={c.name}
                                   loading="lazy"
@@ -2746,7 +2824,6 @@ export const DeckDetailPage: React.FC = () => {
                                   ...destDeck,
                                   [bulkDupZone]: mergeCardsIntoZone(destDeck[bulkDupZone] || [], chosen),
                                 });
-                                if (mountedRef.current) setBulkCopyNonce((n) => n + 1);
                                 addToast(`${chosen.length} carte copiate in "${destDeck.name}"!`, 'success');
                               } catch (err) {
                                 addToast((err as Error).message || 'Errore copia carte nel mazzo.', 'error');
@@ -2909,6 +2986,8 @@ export const DeckDetailPage: React.FC = () => {
                         className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                       >
                         <img
+                          width={48}
+                          height={68}
                           src={getCardImageUrl(card!)}
                           alt={card!.name}
                           loading="lazy"
@@ -2997,6 +3076,8 @@ export const DeckDetailPage: React.FC = () => {
                                 }`}
                               >
                                 <img
+                                  width={240}
+                                  height={336}
                                   src={getCardImageUrl(c)}
                                   alt={c.name}
                                   onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
@@ -3040,6 +3121,8 @@ export const DeckDetailPage: React.FC = () => {
                               }`}
                             >
                               <img
+                                width={240}
+                                height={336}
                                 src={getCardImageUrl(c)}
                                 alt={c.name}
                                 onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
@@ -4208,6 +4291,8 @@ export const DeckDetailPage: React.FC = () => {
               </div>
               <img
                 key={`${commanderPreview.id}-${commanderPreviewFlipped && backUrl ? 'b' : 'f'}`}
+                width={260}
+                height={364}
                 src={commanderPreviewFlipped && backUrl ? backUrl : getCardImageUrl(commanderPreview)}
                 alt={commanderPreview.name}
                 decoding="async"
@@ -4222,7 +4307,7 @@ export const DeckDetailPage: React.FC = () => {
                 <span className="text-slate-400">
                   In Vault:{' '}
                   <strong className="text-white">
-                    {ownedByName.get(normalizeCardName(commanderPreview.name)) || 0}x
+                    {lookupOwnedQty(ownedByName, commanderPreview.name, commanderPreview.layout)}x
                   </strong>
                 </span>
                 <span className="text-emerald-300 font-bold">{formatEur(commanderPreview.priceEur)}</span>

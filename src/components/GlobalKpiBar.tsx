@@ -74,8 +74,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
     setNowTick(Date.now());
   }, [priceSettings.lastSyncedAt]);
 
-  // 2-hour auto-sync background scheduler + live countdown ticker with failure backoff
+  // 2-hour auto-sync background scheduler + live countdown ticker (idle 0-timer when auto-sync is disabled!)
   useEffect(() => {
+    if (!priceSettings.autoSyncEnabled) return;
     const id = setInterval(() => {
       const now = Date.now();
       setNowTick(now);
@@ -90,7 +91,7 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
       }
     }, 60_000);
     return () => clearInterval(id);
-  }, []);
+  }, [priceSettings.autoSyncEnabled]);
 
   const metrics = useMemo(() => {
     let totalVal = 0;

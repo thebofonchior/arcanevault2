@@ -165,10 +165,13 @@ export function isAlwaysTappedLand(card: Pick<DeckCard, 'name' | 'typeLine' | 'o
     return !tapsForMana && fetchesTappedOnly;
   }
 
-  // Also check explicit "as ~ enters, you may pay 2 life / reveal..." clauses (shock/reveal/bolt MDFC lands)
-  // or optional copy lands (Vesuva: "you may have ~ enter as a copy...")
-  const hasAsEntersUntappedClause = sentences.some((s) =>
-    /you may pay [23] life|as .{0,60} enters.{0,60}reveal|you may have .{0,60} enter (?:untapped|as a copy)/.test(s)
+  // Also check explicit "as ~ enters, you may pay 2 life / reveal..." clauses (shock/reveal/bolt MDFC lands),
+  // optional copy lands (Vesuva), or Crumbling Vestige-style lands that generate immediate mana on ETB!
+  const hasAsEntersUntappedClause = sentences.some(
+    (s) =>
+      /you may pay [23] life|as .{0,60} enters.{0,60}reveal|you may have .{0,60} enter (?:untapped|as a copy)/.test(
+        s
+      ) || /when .{0,60} enters(?: the battlefield)?, add (?:one mana|\{[wubrgc]\})/.test(s)
   );
   if (hasAsEntersUntappedClause) return false;
 

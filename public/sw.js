@@ -31,7 +31,9 @@ function isSafeCacheableResponse(response, allowHtml) {
 }
 
 async function precacheUrl(cache, url) {
-  const res = await fetch(new Request(url, { cache: 'reload' }));
+  // Content-hashed /assets/* bundles are immutable: allow HTTP cache hit so first visit doesn't download them twice!
+  const cacheMode = url.startsWith('/assets/') ? 'default' : 'reload';
+  const res = await fetch(new Request(url, { cache: cacheMode }));
   if (!isSafeCacheableResponse(res, url === '/')) {
     throw new Error(`Unsafe or non-cacheable response for ${url} (status=${res ? res.status : 'none'})`);
   }

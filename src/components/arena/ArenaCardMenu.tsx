@@ -27,6 +27,7 @@ import {
   isLandTypeLine,
   isMdfcLandCard,
 } from '../../lib/arenaEngine';
+import { useModalFocusTrap } from '../../lib/useModalFocusTrap';
 import type {
   ArenaActionPayload,
   ArenaCardInstance,
@@ -95,24 +96,18 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
     return () => cancelAnimationFrame(raf);
   }, [target, anchorPoint, noteMode]);
 
+  useModalFocusTrap(Boolean(target && anchorPoint), menuRef, { onEscape: onClose });
+
   useEffect(() => {
     if (!target) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
-    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
     return () => {
-      window.removeEventListener('keydown', onKey);
-      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('pointerdown', onPointerDown);
     };
   }, [target, onClose]);
 
@@ -140,6 +135,7 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
     <div
       ref={menuRef}
       role="dialog"
+      aria-modal="true"
       aria-label={`Azioni per ${title}`}
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       className="fixed z-[95] w-64 max-h-[82vh] overflow-y-auto rounded-2xl bg-[#101322]/98 border border-slate-700/90 shadow-2xl shadow-black/70 backdrop-blur-md text-xs text-slate-100 p-2 space-y-1.5"

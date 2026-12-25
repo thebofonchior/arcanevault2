@@ -224,16 +224,9 @@ export const AiDeckBuilderPage: React.FC = () => {
   const [touchPreviewCard, setTouchPreviewCard] = useState<DeckCard | null>(null);
   const [touchPreviewFlipped, setTouchPreviewFlipped] = useState(false);
   const touchPreviewRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(Boolean(touchPreviewCard && isCompactViewport), touchPreviewRef);
-
-  useEffect(() => {
-    if (!touchPreviewCard || !isCompactViewport) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTouchPreviewCard(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [touchPreviewCard, isCompactViewport]);
+  useModalFocusTrap(Boolean(touchPreviewCard && isCompactViewport), touchPreviewRef, {
+    onEscape: () => setTouchPreviewCard(null),
+  });
   const user = useVaultStore((s) => s.user);
   const isDemo = useVaultStore((s) => s.isDemo);
   const authRefreshNonce = useVaultStore((s) => s.authRefreshNonce);
@@ -1010,8 +1003,8 @@ export const AiDeckBuilderPage: React.FC = () => {
           <section className="vault-panel rounded-2xl p-5 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
               <div className="space-y-2">
-                <label className="font-bold text-slate-200 block">Formato del Mazzo</label>
-                <div className="flex flex-wrap gap-1.5">
+                <span id="ai-format-label" className="font-bold text-slate-200 block">Formato del Mazzo</span>
+                <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="ai-format-label">
                   {FORMATS.map((f) => (
                     <button
                       key={f}
@@ -1051,10 +1044,10 @@ export const AiDeckBuilderPage: React.FC = () => {
               </div>
 
               <div className="space-y-2">
-                <label className="font-bold text-slate-200 block">
+                <span id="ai-colors-label" className="font-bold text-slate-200 block">
                   Colori Preferiti <span className="text-slate-500 font-normal">(opzionali se hai un Comandante)</span>
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
+                </span>
+                <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="ai-colors-label">
                   {(['W', 'U', 'B', 'R', 'G'] as const).map((col) => {
                     const on = colors.includes(col);
                     return (
@@ -1095,7 +1088,7 @@ export const AiDeckBuilderPage: React.FC = () => {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
               {/* Commander / Key Card Picker */}
               <div className="space-y-2.5">
-                <label className="font-bold text-slate-200 flex items-center gap-1.5">
+                <label htmlFor="ai-commander-search" className="font-bold text-slate-200 flex items-center gap-1.5">
                   <Crown className="w-4 h-4 text-amber-300" />
                   {FORMAT_RULES[format]?.requiresCommander
                     ? format === 'Oathbreaker'
@@ -1203,6 +1196,7 @@ export const AiDeckBuilderPage: React.FC = () => {
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="ai-commander-search"
                     type="text"
                     value={cmdQuery}
                     onChange={(e) => setCmdQuery(e.target.value)}
@@ -1289,10 +1283,11 @@ export const AiDeckBuilderPage: React.FC = () => {
 
               {/* Theme / Idea Description */}
               <div className="space-y-2.5">
-                <label className="font-bold text-slate-200 block">
+                <label htmlFor="ai-deck-theme" className="font-bold text-slate-200 block">
                   Tema, Strategia o Idea del Mazzo
                 </label>
                 <textarea
+                  id="ai-deck-theme"
                   rows={3}
                   value={theme}
                   onChange={(e) => setTheme(e.target.value)}
@@ -1407,8 +1402,8 @@ export const AiDeckBuilderPage: React.FC = () => {
           <section className="vault-panel rounded-2xl p-5 space-y-4 text-xs">
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               <div className="space-y-1.5">
-                <label className="font-bold text-slate-200 block">Archetipo</label>
-                <div className="grid grid-cols-2 gap-1.5">
+                <span id="ai-archetype-label" className="font-bold text-slate-200 block">Archetipo</span>
+                <div className="grid grid-cols-2 gap-1.5" role="group" aria-labelledby="ai-archetype-label">
                   {(Object.keys(ARCHETYPE_LABELS) as DeckArchetype[]).map((a) => (
                     <button
                       key={a}
@@ -1427,8 +1422,8 @@ export const AiDeckBuilderPage: React.FC = () => {
               </div>
 
               <div className="space-y-1.5">
-                <label className="font-bold text-slate-200 block">Fascia di Budget</label>
-                <div className="grid grid-cols-2 gap-1.5">
+                <span id="ai-budget-label" className="font-bold text-slate-200 block">Fascia di Budget</span>
+                <div className="grid grid-cols-2 gap-1.5" role="group" aria-labelledby="ai-budget-label">
                   {(Object.keys(BUDGET_TIER_LABELS) as BudgetTier[]).map((b) => (
                     <button
                       key={b}
@@ -1450,10 +1445,11 @@ export const AiDeckBuilderPage: React.FC = () => {
               <div className="space-y-3">
                 {format === 'Commander' && (
                   <div className="space-y-1">
-                    <label className="font-bold text-slate-200 flex items-center gap-1">
+                    <label htmlFor="ai-target-bracket" className="font-bold text-slate-200 flex items-center gap-1">
                       <Trophy className="w-3.5 h-3.5 text-amber-300" /> Commander Bracket Target
                     </label>
                     <select
+                      id="ai-target-bracket"
                       value={targetBracket}
                       onChange={(e) => setTargetBracket(Number(e.target.value) as 1 | 2 | 3 | 4 | 5)}
                       className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
@@ -1468,10 +1464,11 @@ export const AiDeckBuilderPage: React.FC = () => {
                 )}
 
                 <div className="space-y-1">
-                  <label className="font-bold text-slate-200 flex items-center gap-1">
+                  <label htmlFor="ai-vault-mode" className="font-bold text-slate-200 flex items-center gap-1">
                     <Package className="w-3.5 h-3.5 text-emerald-400" /> Uso della tua Collezione ({collection.length} carte)
                   </label>
                   <select
+                    id="ai-vault-mode"
                     value={vaultMode}
                     onChange={(e) => setVaultMode(e.target.value as VaultUsageMode)}
                     className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
@@ -1487,11 +1484,12 @@ export const AiDeckBuilderPage: React.FC = () => {
             {/* Must Include + Extra Notes */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-800">
               <div className="space-y-2">
-                <label className="font-bold text-slate-200 block">
+                <label htmlFor="ai-must-include" className="font-bold text-slate-200 block">
                   Carte obbligatorie da includere <span className="text-slate-500 font-normal">(opzionale)</span>
                 </label>
                 <div className="relative">
                   <input
+                    id="ai-must-include"
                     type="text"
                     value={mustQuery}
                     onChange={(e) => setMustQuery(e.target.value)}
@@ -1547,10 +1545,11 @@ export const AiDeckBuilderPage: React.FC = () => {
               </div>
 
               <div className="space-y-2">
-                <label className="font-bold text-slate-200 block">
+                <label htmlFor="ai-extra-notes" className="font-bold text-slate-200 block">
                   Vincoli o Note Libere <span className="text-slate-500 font-normal">(es. "niente stax", "solo creature tribali")</span>
                 </label>
                 <input
+                  id="ai-extra-notes"
                   type="text"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
@@ -1637,8 +1636,9 @@ export const AiDeckBuilderPage: React.FC = () => {
             )}
 
             <div className="space-y-1.5">
-              <label className="font-semibold text-slate-300 block">Nome del Mazzo</label>
+              <label htmlFor="ai-deck-name" className="font-semibold text-slate-300 block">Nome del Mazzo</label>
               <input
+                id="ai-deck-name"
                 type="text"
                 maxLength={150}
                 value={deckName}
@@ -1649,8 +1649,9 @@ export const AiDeckBuilderPage: React.FC = () => {
 
             {folders.length > 0 && (
               <div className="space-y-1.5">
-                <label className="font-semibold text-slate-300 block">Cartella di Destinazione</label>
+                <label htmlFor="ai-deck-folder" className="font-semibold text-slate-300 block">Cartella di Destinazione</label>
                 <select
+                  id="ai-deck-folder"
                   value={folderId}
                   onChange={(e) => setFolderId(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
@@ -1666,8 +1667,9 @@ export const AiDeckBuilderPage: React.FC = () => {
             )}
 
             <div className="space-y-1.5">
-              <label className="font-semibold text-slate-300 block">Piano di Vittoria / Strategia</label>
+              <label htmlFor="ai-win-condition" className="font-semibold text-slate-300 block">Piano di Vittoria / Strategia</label>
               <textarea
+                id="ai-win-condition"
                 rows={3}
                 value={winCondition}
                 onChange={(e) => setWinCondition(e.target.value)}
@@ -1726,9 +1728,9 @@ export const AiDeckBuilderPage: React.FC = () => {
               {slotMeta.map((m) => (
                 <div key={m.key} className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-200">
+                    <label htmlFor={`ai-slot-${m.key}`} className="font-semibold text-slate-200">
                       {m.icon} {m.label}
-                    </span>
+                    </label>
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1754,7 +1756,9 @@ export const AiDeckBuilderPage: React.FC = () => {
                     </div>
                   </div>
                   <input
+                    id={`ai-slot-${m.key}`}
                     type="range"
+                    aria-label={`Slot ${m.label}`}
                     min={m.min}
                     max={m.max}
                     value={Math.min(m.max, Math.max(m.min, slots[m.key]))}

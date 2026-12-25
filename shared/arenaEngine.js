@@ -421,31 +421,45 @@ export function classifyPermanentRow(card, playedAsLand, faceDown) {
 }
 
 const KEYWORD_PATTERNS = [
-  ['flying', /\b(flying|volare)\b/i],
-  ['reach', /\b(reach|raggiungere)\b/i],
-  ['double_strike', /\b(double strike|doppio attacco)\b/i],
-  ['first_strike', /\b(first strike|attacco improvviso)\b/i],
-  ['deathtouch', /\b(deathtouch|tocco letale)\b/i],
-  ['lifelink', /\b(lifelink|legame vitale)\b/i],
-  ['trample', /\b(trample|travolgere)\b/i],
-  ['vigilance', /\b(vigilance|cautela)\b/i],
-  ['haste', /\b(haste|rapidit[àa])\b/i],
-  ['indestructible', /\b(indestructible|indistruttibile)\b/i],
-  ['menace', /\b(menace|minaccia)\b/i],
-  ['defender', /\b(defender|difensore)\b/i],
-  ['hexproof', /\b(hexproof|anti-malocchio)\b/i],
-  ['ward', /\b(ward|egida)\b/i],
-  ['flash', /\b(flash|lampo)\b/i],
+  ['flying', /^(flying|volare)$/i],
+  ['reach', /^(reach|raggiungere)$/i],
+  ['double_strike', /^(double strike|doppio attacco)$/i],
+  ['first_strike', /^(first strike|attacco improvviso)$/i],
+  ['deathtouch', /^(deathtouch|tocco letale)$/i],
+  ['lifelink', /^(lifelink|legame vitale)$/i],
+  ['trample', /^(trample|travolgere)$/i],
+  ['vigilance', /^(vigilance|cautela)$/i],
+  ['haste', /^(haste|rapidit[àa])$/i],
+  ['indestructible', /^(indestructible|indistruttibile)$/i],
+  ['menace', /^(menace|minaccia)$/i],
+  ['defender', /^(defender|difensore)$/i],
+  ['hexproof', /^(hexproof|anti-malocchio)(\s+from\b.*)?$/i],
+  ['ward', /^(ward|egida)(\s*[\{—–-].*|\s+\d+.*)?$/i],
+  ['flash', /^(flash|lampo)$/i],
 ];
 
-export function extractCardKeywords(card, faceDown = false, note = '') {
+/**
+ * Extracts standalone MTG keyword abilities from oracle text only (ignoring reminder text
+ * and mid-sentence references like "Each creature you control with defender..." or
+ * "loses indestructible", and never trusting arbitrary user notes for combat rules).
+ */
+export function extractCardKeywords(card, faceDown = false, _note = '') {
   if (faceDown) return [];
-  const text = `${String(card?.oracleText || '')}\n${String(note || '')}`;
-  const out = [];
-  for (const [kw, re] of KEYWORD_PATTERNS) {
-    if (re.test(text)) out.push(kw);
+  const raw = String(card?.oracleText || '').replace(/\([^)]*\)/g, '');
+  const found = new Set();
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.length > 140) continue;
+    // Split standalone keyword lines on commas/semicolons (e.g. "Flying, first strike, lifelink")
+    const segments = line.split(/[,;]+/).map((s) => s.trim().replace(/\.$/, '')).filter(Boolean);
+    if (segments.length === 0) continue;
+    for (const seg of segments) {
+      for (const [kw, re] of KEYWORD_PATTERNS) {
+        if (re.test(seg)) found.add(kw);
+      }
+    }
   }
-  return out;
+  return Array.from(found);
 }
 
 export function parseNumericStat(raw) {
@@ -701,7 +715,8 @@ function applyDeckToPlayer(player, cleanDeck) {
   player.deckName = cleanDeck.name;
   player.deckFormat = cleanDeck.format;
   player.commanderName = cleanDeck.commander?.name || undefined;
-  player.commanderImage = cleanDeck.commander?.image || cleanDeck.mainboard[0]?.image || undefined;
+  // Never expose mainboard[0] artwork in Constructed formats (Fog-of-War!)
+  player.commanderImage = cleanDeck.commander?.image || undefined;
   player.deckCardCount =
     (cleanDeck.commander ? 1 : 0) +
     (cleanDeck.partnerCommander ? 1 : 0) +
@@ -1018,28 +1033,35 @@ export function computeCombatOutcome(state) {
 
       let attackerPool = !atkDead && attackerStrikes ? atkStats.power : 0;
       let trampleToPlayer = 0;
+      let actualDamageDealt = 0;
 
       if (attackerPool > 0) {
-        for (const bs of blockerStates) {
-          if (bs.dead || attackerPool <= 0) continue;
+        const aliveBlockers = blockerStates.filter((bs) => !bs.dead);
+        for (const bs of aliveBlockers) {
+          if (attackerPool <= 0) continue;
           const remainingTough = Math.max(0, bs.stats.toughness - bs.damageTaken);
           const lethalNeeded = atkKws.has('deathtouch') ? 1 : remainingTough;
           const assign = Math.min(attackerPool, Math.max(lethalNeeded, 0));
           bs.damageTaken += assign;
+          actualDamageDealt += assign;
           if (assign > 0 && atkKws.has('deathtouch')) bs.deathtouchHit = true;
           attackerPool -= assign;
         }
         if (attackerPool > 0) {
           if (atkKws.has('trample')) {
             trampleToPlayer += attackerPool;
-          } else if (blockerStates.length > 0) {
-            const lastAlive = blockerStates.find((bs) => !bs.dead) || blockerStates[blockerStates.length - 1];
+            actualDamageDealt += attackerPool;
+          } else if (aliveBlockers.length > 0) {
+            // CR 510.1c / 702.4b: Only assign leftover damage if a blocker is still alive;
+            // if all blockers died in First Strike and attacker lacks Trample, 0 damage is dealt!
+            const lastAlive = aliveBlockers[aliveBlockers.length - 1];
             lastAlive.damageTaken += attackerPool;
+            actualDamageDealt += attackerPool;
             if (atkKws.has('deathtouch')) lastAlive.deathtouchHit = true;
           }
         }
-        if (atkKws.has('lifelink')) {
-          addLife(attacker.controllerUid, atkStats.power);
+        if (atkKws.has('lifelink') && actualDamageDealt > 0) {
+          addLife(attacker.controllerUid, actualDamageDealt);
         }
         if (trampleToPlayer > 0) {
           addLife(defender.uid, -trampleToPlayer);
@@ -1175,6 +1197,7 @@ function advanceToNextActivePlayer(state, nowMs) {
   }
   active.landPlayedThisTurn = 0;
   active.storm = 0;
+  active.autoDrewThisTurn = false;
   for (const p of state.players) {
     p.manaPool = createEmptyManaPool();
   }
@@ -1193,6 +1216,8 @@ function advanceToNextActivePlayer(state, nowMs) {
 }
 
 function performAutoDrawIfEligible(state, activePlayer, nowMs) {
+  if (activePlayer.autoDrewThisTurn) return;
+  activePlayer.autoDrewThisTurn = true;
   // CR 103.8a: Starting player skips Turn 1 draw in 1v1; multiplayer (3+ players) draws on Turn 1.
   const isSkippedFirstTurnDraw =
     state.turnNumber === 1 &&
@@ -1213,6 +1238,7 @@ function performAutoDrawIfEligible(state, activePlayer, nowMs) {
     return;
   }
   if (activePlayer.isDummy) return;
+  activePlayer.pendingReveal = null;
   if (activePlayer.library.length === 0) {
     appendLog(
       state,
@@ -1280,7 +1306,6 @@ export function joinArenaRoom(state, { uid, name, deck }, nowMs = Date.now()) {
 
   const existing = findPlayer(state, cleanUid);
   if (existing) {
-    existing.connected = true;
     if (cleanName) existing.name = cleanName;
     if (deck && state.status === 'lobby') {
       const cleanDeck = sanitizeArenaDeckInput(deck);
@@ -1299,11 +1324,16 @@ export function joinArenaRoom(state, { uid, name, deck }, nowMs = Date.now()) {
   }
 
   const player = createEmptyPlayer(cleanUid, cleanName, state.players.length, state.settings.startingLife, false);
+  // Mark connected only when an actual WebSocket upgrades in ArenaRoom.fetch (solo rooms have no WS)
+  player.connected = Boolean(state.soloMode);
   if (deck) {
     const cleanDeck = sanitizeArenaDeckInput(deck);
     if (cleanDeck) applyDeckToPlayer(player, cleanDeck);
   }
   state.players.push(player);
+  if (!state.hostUid || !findPlayer(state, state.hostUid)) {
+    state.hostUid = cleanUid;
+  }
   appendLog(
     state,
     {
@@ -1448,8 +1478,8 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           p.seatIndex = idx;
           p.color = ARENA_PLAYER_COLORS[idx % ARENA_PLAYER_COLORS.length];
         });
-        if (state.hostUid === actor.uid && state.players.length > 0) {
-          state.hostUid = state.players[0].uid;
+        if (state.hostUid === actor.uid) {
+          state.hostUid = state.players.length > 0 ? state.players[0].uid : '';
         }
         appendLog(state, { kind: 'system', text: `${actor.name} ha lasciato la lobby.` }, nowMs);
       } else if (state.status === 'playing' && !actor.eliminated) {
@@ -1525,6 +1555,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
       for (const p of state.players) {
         buildLibraryAndDealForPlayer(p, state.settings, 0, nowMs);
+        p.autoDrewThisTurn = false;
       }
 
       state.status = 'playing';
@@ -1568,6 +1599,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       if (actor.mulligans >= maxMulls) return { ok: false, error: 'Numero massimo di Mulligan raggiunto.' };
       const nextMull = actor.mulligans + 1;
       // Return hand to library, reshuffle, draw 7
+      actor.pendingReveal = null;
       actor.library = shuffleInPlace([...actor.library, ...actor.hand.map((c) => ({ ...c, revealed: false }))]);
       const drawSize = Math.min(actor.library.length, 7);
       actor.hand = actor.library.slice(0, drawSize);
@@ -1611,6 +1643,14 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           },
           nowMs
         );
+        // CR 103.8c: Starting player draws on Turn 1 in multiplayer (3+ players) once mulligan resolves
+        if (
+          state.turnNumber === 1 &&
+          state.players.length >= 3 &&
+          state.players[state.activeSeatIndex]?.uid === actor.uid
+        ) {
+          performAutoDrawIfEligible(state, actor, nowMs);
+        }
       }
       touch();
       return { ok: true };
@@ -1637,6 +1677,14 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           },
           nowMs
         );
+        // CR 103.8c: Starting player draws on Turn 1 in multiplayer (3+ players) once opening hand is kept
+        if (
+          state.turnNumber === 1 &&
+          state.players.length >= 3 &&
+          state.players[state.activeSeatIndex]?.uid === actor.uid
+        ) {
+          performAutoDrawIfEligible(state, actor, nowMs);
+        }
       }
       touch();
       return { ok: true };
@@ -1644,12 +1692,32 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'next_phase': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      const curActive = state.players[state.activeSeatIndex];
+      const canControlTurn =
+        curActive?.uid === actor.uid || (state.soloMode && curActive?.isDummy);
+      if (!canControlTurn) {
+        return { ok: false, error: 'Solo il giocatore di turno può avanzare le fasi.' };
+      }
       const curIdx = ARENA_PHASES.indexOf(state.phase);
       if (curIdx === -1 || curIdx === ARENA_PHASES.length - 1) {
         advanceToNextActivePlayer(state, nowMs);
-        // Automatically step from untap -> upkeep -> draw -> main1? Keep at untap or step to upkeep/draw:
-        // Stepping straight from Untap to Draw or Main1 on next_phase keeps flow snappy; on end -> next player's main1 after auto-untap+draw!
-        const nextActive = state.players[state.activeSeatIndex];
+        let nextActive = state.players[state.activeSeatIndex];
+        if (nextActive && nextActive.isDummy && state.soloMode) {
+          appendLog(
+            state,
+            {
+              kind: 'system',
+              actorUid: nextActive.uid,
+              actorName: nextActive.name,
+              actorColor: nextActive.color,
+              text: `🤖 ${nextActive.name} STAPpa e passa il turno.`,
+            },
+            nowMs
+          );
+          advanceToNextActivePlayer(state, nowMs);
+          nextActive = state.players[state.activeSeatIndex];
+        }
         if (nextActive) {
           enterPhase(state, 'draw', nowMs);
           enterPhase(state, 'main1', nowMs);
@@ -1668,6 +1736,13 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'set_phase': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      const curActive = state.players[state.activeSeatIndex];
+      const canControlTurn =
+        curActive?.uid === actor.uid || (state.soloMode && curActive?.isDummy);
+      if (!canControlTurn) {
+        return { ok: false, error: 'Solo il giocatore di turno può cambiare fase.' };
+      }
       if (!ARENA_PHASES.includes(action.phase)) return { ok: false, error: 'Fase non valida.' };
       enterPhase(state, action.phase, nowMs);
       touch();
@@ -1676,6 +1751,13 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'pass_turn': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      const curActive = state.players[state.activeSeatIndex];
+      const canControlTurn =
+        curActive?.uid === actor.uid || (state.soloMode && curActive?.isDummy);
+      if (!canControlTurn) {
+        return { ok: false, error: 'Solo il giocatore di turno può passare il turno.' };
+      }
       advanceToNextActivePlayer(state, nowMs);
       const nextActive = state.players[state.activeSeatIndex];
       if (nextActive) {
@@ -1805,7 +1887,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             isCommander: cardInst.isCommander,
             tapped: false,
             summoningSick: row === 'creatures' && !kws.includes('haste'),
-            flipped: false,
+            flipped: asLand && isMdfcLandCard(cardInst.card),
             faceDown,
             playedAsLand: asLand,
             row,
@@ -1942,7 +2024,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             isCommander: ci.isCommander,
             tapped: false,
             summoningSick: row === 'creatures' && !kws.includes('haste'),
-            flipped: false,
+            flipped: asLand && isMdfcLandCard(cardInst.card),
             faceDown,
             playedAsLand: false,
             row,
@@ -2002,6 +2084,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'toggle_attacker': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      const curActive = state.players[state.activeSeatIndex];
+      if (curActive?.uid !== actor.uid) {
+        return { ok: false, error: 'Puoi dichiarare attaccanti solo durante il tuo turno.' };
+      }
       const existingIdx = state.combat.attackers.findIndex((a) => a.attackerUid === action.permanentUid);
       if (existingIdx !== -1 && (!action.defenderUid || state.combat.attackers[existingIdx].defenderUid === action.defenderUid)) {
         state.combat.attackers.splice(existingIdx, 1);
@@ -2014,10 +2101,17 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       if (!found || found.perm.controllerUid !== actor.uid) {
         return { ok: false, error: 'Puoi dichiarare attaccanti solo le tue creature.' };
       }
+      const stats = getPermanentEffectiveStats(found.perm);
+      if (!stats.isCreature) {
+        return { ok: false, error: 'Solo le creature possono attaccare.' };
+      }
       if (found.perm.tapped) {
         return { ok: false, error: 'Una creatura TAPpata non può attaccare.' };
       }
       const kws = extractCardKeywords(found.perm.card, found.perm.faceDown, found.perm.note);
+      if (found.perm.summoningSick && !kws.includes('haste')) {
+        return { ok: false, error: 'Una creatura con debolezza da evocazione senza Rapidità non può attaccare.' };
+      }
       if (kws.includes('defender')) {
         return { ok: false, error: 'Una creatura con Difensore non può attaccare.' };
       }
@@ -2058,6 +2152,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'clear_attackers': {
+      if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      if (state.players[state.activeSeatIndex]?.uid !== actor.uid) {
+        return { ok: false, error: 'Solo il giocatore attaccante può annullare gli attaccanti.' };
+      }
       clearCombat(state);
       touch();
       return { ok: true };
@@ -2065,6 +2164,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'assign_blocker': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const found = findPermanentAnywhere(state, action.blockerUid);
       if (!found) return { ok: false, error: 'Creatura bloccante non trovata.' };
       const canControlBlocker =
@@ -2074,11 +2174,29 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       }
       state.combat.blockers = state.combat.blockers.filter((b) => b.blockerUid !== action.blockerUid);
       if (action.attackerUid) {
+        const blkStats = getPermanentEffectiveStats(found.perm);
+        if (!blkStats.isCreature) {
+          return { ok: false, error: 'Solo le creature possono bloccare.' };
+        }
         if (found.perm.tapped) {
           return { ok: false, error: 'Una creatura TAPpata non può bloccare.' };
         }
         const atk = state.combat.attackers.find((a) => a.attackerUid === action.attackerUid);
         if (!atk) return { ok: false, error: 'Attaccante non valido.' };
+        if (atk.defenderUid !== found.perm.controllerUid) {
+          return { ok: false, error: 'Puoi bloccare solo le creature che stanno attaccando te.' };
+        }
+        const atkFound = findPermanentAnywhere(state, action.attackerUid);
+        if (atkFound) {
+          const atkKws = extractCardKeywords(atkFound.perm.card, atkFound.perm.faceDown, atkFound.perm.note);
+          const blkKws = extractCardKeywords(found.perm.card, found.perm.faceDown, found.perm.note);
+          if (atkKws.includes('flying') && !blkKws.includes('flying') && !blkKws.includes('reach')) {
+            return {
+              ok: false,
+              error: 'Una creatura senza Volare o Raggiungere non può bloccare una creatura con Volare.',
+            };
+          }
+        }
         const existingForAtk = state.combat.blockers.filter((b) => b.attackerUid === action.attackerUid).length;
         state.combat.blockers.push({
           blockerUid: found.perm.uid,
@@ -2086,7 +2204,6 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           attackerUid: action.attackerUid,
           order: existingForAtk,
         });
-        const atkFound = findPermanentAnywhere(state, action.attackerUid);
         appendLog(
           state,
           {
@@ -2107,10 +2224,26 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'apply_combat_damage': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      if (state.players[state.activeSeatIndex]?.uid !== actor.uid) {
+        return { ok: false, error: 'Solo il giocatore di turno può applicare i danni da combattimento.' };
+      }
+      if (!state.soloMode && state.phase === 'combat_attackers') {
+        return { ok: false, error: 'Passa prima alla fase Dichiarazione Bloccanti per consentire la difesa.' };
+      }
       if (state.combat.attackers.length === 0) {
         enterPhase(state, 'main2', nowMs);
         touch();
         return { ok: true };
+      }
+      // Ensure non-vigilant attackers are tapped even in soloMode direct damage application
+      if (state.phase === 'combat_attackers') {
+        for (const atk of state.combat.attackers) {
+          const found = findPermanentAnywhere(state, atk.attackerUid);
+          if (!found) continue;
+          const kws = extractCardKeywords(found.perm.card, found.perm.faceDown, found.perm.note);
+          if (!kws.includes('vigilance')) found.perm.tapped = true;
+        }
       }
       const outcome = computeCombatOutcome(state);
       for (const [uid, delta] of Object.entries(outcome.lifeDeltas)) {
@@ -2157,6 +2290,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'skip_combat_damage': {
+      if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+      if (state.players[state.activeSeatIndex]?.uid !== actor.uid) {
+        return { ok: false, error: 'Solo il giocatore di turno può saltare i danni da combattimento.' };
+      }
       clearCombat(state);
       state.phase = 'main2';
       appendLog(
@@ -2176,6 +2314,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'draw_cards': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      actor.pendingReveal = null;
       const count = clampInt(action.count ?? 1, 1, 20, 1);
       const drawnCount = Math.min(count, actor.library.length);
       for (let i = 0; i < drawnCount; i++) {
@@ -2201,6 +2340,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'mill_cards': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      actor.pendingReveal = null;
       const count = clampInt(action.count ?? 1, 1, 30, 1);
       const milled = [];
       for (let i = 0; i < count && actor.library.length > 0; i++) {
@@ -2229,6 +2369,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'shuffle_library': {
+      actor.pendingReveal = null;
       shuffleInPlace(actor.library);
       appendLog(
         state,
@@ -2351,10 +2492,27 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
                 : fromZone === 'library'
                   ? actor.library
                   : null;
+      const VALID_TO_ZONES = new Set([
+        'battlefield',
+        'battlefield_tapped',
+        'hand',
+        'graveyard',
+        'exile',
+        'exile_face_down',
+        'command',
+        'library_top',
+        'library_bottom',
+      ]);
+      if (!VALID_TO_ZONES.has(toZone)) {
+        return { ok: false, error: 'Zona di destinazione non valida.' };
+      }
       if (!sourceArr) return { ok: false, error: 'Zona di origine non valida.' };
       const idx = sourceArr.findIndex((c) => c.uid === cardUid);
       if (idx === -1) return { ok: false, error: 'Carta non trovata.' };
       const [inst] = sourceArr.splice(idx, 1);
+      if (fromZone === 'library' || toZone === 'library_top' || toZone === 'library_bottom') {
+        actor.pendingReveal = null;
+      }
 
       if (toZone === 'battlefield' || toZone === 'battlefield_tapped') {
         if (actor.battlefield.length >= MAX_BATTLEFIELD_PER_PLAYER) {
@@ -2373,7 +2531,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           isCommander: inst.isCommander,
           tapped: toZone === 'battlefield_tapped',
           summoningSick: row === 'creatures' && !kws.includes('haste'),
-          flipped: false,
+          flipped: asLand && isMdfcLandCard(inst.card),
           faceDown: false,
           playedAsLand: asLand,
           row,
@@ -2398,10 +2556,14 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         actor.library.push({ ...inst, revealed: false, faceDown: false });
       }
 
-      const hideName =
-        (fromZone === 'hand' || fromZone === 'library') &&
-        (toZone === 'library_top' || toZone === 'library_bottom' || toZone === 'exile_face_down') &&
-        !action.revealed;
+      // Strict Fog-of-War: hide card name when moving from a secret zone/face-down exile to a non-public zone
+      const fromSecret = fromZone === 'hand' || fromZone === 'library' || Boolean(inst.faceDown);
+      const toSecret =
+        toZone === 'hand' ||
+        toZone === 'library_top' ||
+        toZone === 'library_bottom' ||
+        toZone === 'exile_face_down';
+      const hideName = fromSecret && toSecret && !action.revealed;
 
       appendLog(
         state,
@@ -2482,6 +2644,8 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     case 'set_permanent_note': {
       const found = findPermanentAnywhere(state, action.permanentUid);
       if (!found) return { ok: false, error: 'Permanente non trovato.' };
+      const allowed = found.perm.controllerUid === actor.uid || (state.soloMode && found.player.isDummy);
+      if (!allowed) return { ok: false, error: 'Puoi modificare le note solo sui tuoi permanenti.' };
       found.perm.note = clampStr(action.note, 60) || undefined;
       touch();
       return { ok: true };
@@ -2491,6 +2655,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       const found = findPermanentAnywhere(state, action.permanentUid);
       if (!found) return { ok: false, error: 'Permanente non trovato.' };
       if (found.perm.controllerUid !== actor.uid) return { ok: false, error: 'Puoi girare solo i tuoi permanenti.' };
+      if (found.perm.faceDown) {
+        return { ok: false, error: 'Scopri prima la carta a faccia in giù per trasformarla.' };
+      }
       found.perm.flipped = !found.perm.flipped;
       appendLog(
         state,
@@ -2533,10 +2700,25 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'change_controller': {
+      if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const found = findPermanentAnywhere(state, action.permanentUid);
       const nextCtrl = findPlayer(state, action.newControllerUid);
       if (!found || !nextCtrl) return { ok: false, error: 'Permanente o giocatore non trovato.' };
+      // Prevent Fog-of-War theft: only current controller/owner (or host in soloMode) can hand over control
+      const canTransfer =
+        found.perm.controllerUid === actor.uid ||
+        found.perm.ownerUid === actor.uid ||
+        (state.soloMode && found.player.isDummy);
+      if (!canTransfer) {
+        return { ok: false, error: 'Solo il controllore attuale può cedere il controllo di questo permanente.' };
+      }
       if (found.perm.controllerUid === nextCtrl.uid) return { ok: true };
+      // Remove from active combat on controller change (CR 506.4)
+      state.combat.attackers = state.combat.attackers.filter((a) => a.attackerUid !== found.perm.uid);
+      state.combat.blockers = state.combat.blockers.filter(
+        (b) => b.blockerUid !== found.perm.uid && b.attackerUid !== found.perm.uid
+      );
       found.player.battlefield.splice(found.index, 1);
       found.perm.controllerUid = nextCtrl.uid;
       found.perm.summoningSick = found.perm.row === 'creatures';
@@ -2709,8 +2891,10 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         return { ok: false, error: 'Nessuna azione Scry/Surveil attiva.' };
       }
       const mode = actor.pendingReveal.mode;
-      const expected = actor.pendingReveal.cards;
-      const byUid = new Map(expected.map((c) => [c.uid, c]));
+      // Only allow resolving cards that are STILL present in actor.library (prevents card cloning!)
+      const liveLibByUid = new Map(actor.library.map((c) => [c.uid, c]));
+      const expected = actor.pendingReveal.cards.filter((c) => liveLibByUid.has(c.uid));
+      const byUid = new Map(expected.map((c) => [c.uid, liveLibByUid.get(c.uid)]));
       const topUids = Array.isArray(action.topUids) ? action.topUids : [];
       const bottomUids = Array.isArray(action.bottomUids) ? action.bottomUids : [];
       const graveyardUids = mode === 'surveil' && Array.isArray(action.graveyardUids) ? action.graveyardUids : [];
@@ -2875,8 +3059,12 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'adjust_life': {
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const target = findPlayer(state, action.targetUid || actor.uid);
       if (!target) return { ok: false, error: 'Giocatore non trovato.' };
+      if (target.uid !== actor.uid && !(state.soloMode && target.isDummy)) {
+        return { ok: false, error: 'Puoi modificare solo i tuoi punti vita.' };
+      }
       const delta = clampInt(action.delta, -500, 500, 0);
       if (!delta) return { ok: true };
       target.life = clampInt(target.life + delta, -9999, 9999, target.life);
@@ -2897,8 +3085,12 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'set_life': {
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const target = findPlayer(state, action.targetUid || actor.uid);
       if (!target) return { ok: false, error: 'Giocatore non trovato.' };
+      if (target.uid !== actor.uid && !(state.soloMode && target.isDummy)) {
+        return { ok: false, error: 'Puoi impostare solo i tuoi punti vita.' };
+      }
       target.life = clampInt(action.life, -9999, 9999, target.life);
       appendLog(
         state,
@@ -2917,8 +3109,12 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'adjust_player_counter': {
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const target = findPlayer(state, action.targetUid || actor.uid);
       if (!target) return { ok: false, error: 'Giocatore non trovato.' };
+      if (target.uid !== actor.uid && !(state.soloMode && target.isDummy)) {
+        return { ok: false, error: 'Puoi modificare solo i tuoi segnalini giocatore.' };
+      }
       const allowedCounters = ['poison', 'energy', 'experience', 'rad', 'storm'];
       if (!allowedCounters.includes(action.counter)) return { ok: false, error: 'Segnalino non valido.' };
       const delta = clampInt(action.delta, -99, 99, 0);
@@ -2929,8 +3125,12 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'adjust_commander_damage': {
+      if (actor.eliminated) return { ok: false, error: 'Sei stato eliminato dalla partita.' };
       const target = findPlayer(state, action.targetUid || actor.uid);
       if (!target) return { ok: false, error: 'Giocatore non trovato.' };
+      if (target.uid !== actor.uid && !(state.soloMode && target.isDummy)) {
+        return { ok: false, error: 'Puoi modificare solo i danni da comandante subiti da te.' };
+      }
       const sourceKey = clampStr(action.sourceKey, 160);
       if (!sourceKey) return { ok: false, error: 'Comandante sorgente mancante.' };
       const delta = clampInt(action.delta, -99, 99, 0);
@@ -3161,8 +3361,15 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'declare_winner': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      if (actor.eliminated && actor.uid !== state.hostUid) {
+        return { ok: false, error: 'Un giocatore eliminato non può dichiarare un vincitore.' };
+      }
       const winner = findPlayer(state, action.winnerUid);
       if (!winner) return { ok: false, error: 'Vincitore non trovato.' };
+      // Non-host players can only concede victory to an opponent, never self-declare victory
+      if (!state.soloMode && actor.uid !== state.hostUid && winner.uid === actor.uid) {
+        return { ok: false, error: 'Solo l’host (o gli avversari) possono dichiararti vincitore.' };
+      }
       state.status = 'finished';
       state.winnerUid = winner.uid;
       state.winnerName = winner.name;
@@ -3281,8 +3488,8 @@ export function projectArenaStateForViewer(state, viewerUid, nowMs = Date.now())
       connected: p.connected,
       ready: p.ready,
       isDummy: p.isDummy || false,
-      deckId: p.deckId,
-      deckName: p.deckName,
+      deckId: isSelf || state.status === 'finished' ? p.deckId : undefined,
+      deckName: isSelf || state.status === 'finished' ? p.deckName : p.deckName ? 'Mazzo Segreto' : undefined,
       deckFormat: p.deckFormat,
       commanderName: p.commanderName,
       commanderImage: p.commanderImage,

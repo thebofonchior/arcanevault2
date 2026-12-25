@@ -362,6 +362,10 @@ describe('30. Online Magic Arena Engine, Fog-of-War, Combat, DO & Security', () 
     );
     joinArenaRoom(state, { uid: 'u2', name: 'Bob', deck: makeSampleDeck('Bob', 'Commander') }, now);
     applyArenaAction(state, 'u1', { type: 'start_game' }, now);
+    // Ensure deterministic active turn for Alice (u1) regardless of random d20 high-roll
+    if (state.players[state.activeSeatIndex]?.uid !== 'u1') {
+      applyArenaAction(state, state.players[state.activeSeatIndex].uid, { type: 'pass_turn' }, now);
+    }
 
     // Place Alice's Commander (6/6 Flying Lifelink Haste) & First Strike Deathtouch 1/1 & Trample 5/5 on battlefield
     const alice = (state as any).players[0];
@@ -703,6 +707,10 @@ describe('30. Online Magic Arena Engine, Fog-of-War, Combat, DO & Security', () 
     );
     joinArenaRoom(state, { uid: 'u2', name: 'Bob', deck: makeSampleDeck('Bob', 'Commander') }, now);
     applyArenaAction(state, 'u1', { type: 'start_game' }, now);
+    // Ensure deterministic active turn for Alice (u1) regardless of random d20 high-roll
+    if (state.players[state.activeSeatIndex]?.uid !== 'u1') {
+      applyArenaAction(state, state.players[state.activeSeatIndex].uid, { type: 'pass_turn' }, now);
+    }
 
     // Create 3 identical Treasure tokens + 1 Creature token -> verify auto positions & stacking
     applyArenaAction(

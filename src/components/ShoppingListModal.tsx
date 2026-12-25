@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, ShoppingCart, Copy, Download } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { downloadTextFile, formatEur, isBasicLandName, normalizeCardName } from '../lib/mtgUtils';
+import { downloadTextFile, formatEur, getFrontFaceLookupKey, isBasicLandName } from '../lib/mtgUtils';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -52,8 +52,7 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
     if (!open) return [];
     const ownedByFront = new Map<string, number>();
     for (const c of collection) {
-      const k = normalizeCardName(c.name);
-      const front = k.includes('//') ? k.split('//')[0].trim() : k;
+      const front = getFrontFaceLookupKey(c.name, c.layout);
       const q = c.qty || 1;
       ownedByFront.set(front, (ownedByFront.get(front) || 0) + q);
     }
@@ -73,8 +72,7 @@ export const ShoppingListModal: React.FC<ShoppingListModalProps> = ({
       ];
       for (const c of all) {
         if (excludeBasics && isBasicLandName(c.name)) continue;
-        const k = normalizeCardName(c.name);
-        const canonicalKey = k.includes('//') ? k.split('//')[0].trim() : k;
+        const canonicalKey = getFrontFaceLookupKey(c.name, c.layout);
         if (!neededMap.has(canonicalKey)) {
           neededMap.set(canonicalKey, {
             name: c.name,

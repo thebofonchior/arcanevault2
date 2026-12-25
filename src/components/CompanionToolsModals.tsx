@@ -54,20 +54,14 @@ export const TabletopToolsModal: React.FC<{
   const [chosenStarterIdx, setChosenStarterIdx] = useState<number | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, { onEscape: onClose });
 
   useEffect(() => {
     if (!open) {
       setHighRolls([]);
       setChosenStarterIdx(null);
-      return;
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -342,16 +336,7 @@ export const QuickCardLookupModal: React.FC<{
   const [flipped, setFlipped] = useState(false);
   const { isMobileOrTablet, isTouchDevice } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  useModalFocusTrap(open, panelRef, { onEscape: onClose });
 
   useEffect(() => {
     if (!open) {
@@ -569,7 +554,11 @@ export const SaveMatchModal: React.FC<{
   const [saveError, setSaveError] = useState<string | null>(null);
   const { isMobileOrTablet } = useDeviceMode();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap(open, panelRef);
+  useModalFocusTrap(open, panelRef, {
+    onEscape: () => {
+      if (!saving) onClose();
+    },
+  });
 
   useEffect(() => {
     if (!open || !players.length) return;
@@ -585,15 +574,6 @@ export const SaveMatchModal: React.FC<{
     // Initialize only when modal opens so live match timer ticks never wipe user input
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, saving, onClose]);
 
   if (!open) return null;
 
@@ -674,8 +654,8 @@ export const SaveMatchModal: React.FC<{
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-slate-400 font-semibold">Chi ha vinto la partita?</label>
-            <div className="space-y-1.5">
+            <span id="save-match-winner-label" className="block text-slate-400 font-semibold">Chi ha vinto la partita?</span>
+            <div className="space-y-1.5" role="group" aria-labelledby="save-match-winner-label">
               {players.map((p) => {
                 const isSel = p.id === winner?.id;
                 return (
@@ -709,8 +689,9 @@ export const SaveMatchModal: React.FC<{
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1">Note serata / Carta MVP (opzionale)</label>
+            <label htmlFor="save-match-notes" className="block text-slate-400 mb-1">Note serata / Carta MVP (opzionale)</label>
             <textarea
+              id="save-match-notes"
               rows={2}
               maxLength={500}
               value={notes}

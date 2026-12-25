@@ -47,6 +47,7 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
       return;
     }
     let alive = true;
+    const controller = new AbortController();
     lastRetryRef.current = retryToken;
     if (loadedKeyRef.current !== targetKey) {
       setRulings([]);
@@ -54,9 +55,9 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
     setLoading(true);
     setError(null);
 
-    fetchCardRulings(scryfallId, cardName)
+    fetchCardRulings(scryfallId, cardName, controller.signal)
       .then((list) => {
-        if (!alive) return;
+        if (!alive || controller.signal.aborted) return;
         loadedKeyRef.current = targetKey;
         rulingsCountRef.current = list.length;
         setRulings(list);
@@ -64,15 +65,16 @@ export const CardRulingsPanel: React.FC<CardRulingsPanelProps> = ({
         onCountLoaded?.(list.length);
       })
       .catch(() => {
-        if (!alive) return;
+        if (!alive || controller.signal.aborted) return;
         setError('Impossibile contattare Scryfall per i ruling. Controlla la connessione e riprova.');
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (alive && !controller.signal.aborted) setLoading(false);
       });
 
     return () => {
       alive = false;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, scryfallId, cardName, targetKey, retryToken]);

@@ -1233,7 +1233,16 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
           const cf = cn.includes('//') ? cn.split('//')[0].trim() : cn;
           return cn === cutNorm || cf === cutFront;
         });
-        if (cutIdx >= 0) {
+        if (cutIdx < 0) {
+          const rule = FORMAT_RULES[liveDeck.format] || FORMAT_RULES.Casual;
+          if (rule.exactMain) {
+            onNotify(
+              `"${swap.cutName}" non è più nel Mainboard: impossibile completare lo swap 1-per-1 senza superare il limite di ${rule.exactMain} carte.`,
+              'warning'
+            );
+            return;
+          }
+        } else {
           const target = nextMain[cutIdx];
           actualCutName = target.name;
           if ((target.qty || 1) > 1) {

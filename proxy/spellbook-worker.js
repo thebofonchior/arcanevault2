@@ -146,6 +146,12 @@ export class AiQuotaLimiter extends DurableObject {
         this.schemaInitialized = false;
         this.scheduledAlarmMs = 0;
         await this.ctx.storage.deleteAll();
+      } else if (activeCount > 0 && typeof this.ctx?.storage?.setAlarm === 'function') {
+        // Yesterday's preserved slot (currentSlot - 1) must be cleaned up on the next UTC day roll
+        // so idle DOs never leak SQLite storage permanently.
+        const nextAlarm = (currentSlot + 1) * DAY_WINDOW_MS + 60_000;
+        this.scheduledAlarmMs = nextAlarm;
+        await this.ctx.storage.setAlarm(nextAlarm);
       }
     } catch (err) {
       logWorkerEvent('warn', 'do_alarm_cleanup_error', {
@@ -1068,6 +1074,14 @@ async function verifyFirebaseIdToken(request, env) {
     const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
     if (!valid) {
       return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Firma token non valida.' };
+    }
+    if (claims.firebase?.sign_in_provider === 'anonymous') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'ANONYMOUS_NOT_ALLOWED',
+        error: 'Accesso anonimo non consentito per questa funzionalità.',
+      };
     }
     const allowUnverified = String(env?.ALLOW_UNVERIFIED_EMAIL_AI || '').toLowerCase() === 'true';
     if (!allowUnverified && claims.email_verified !== true) {
@@ -4393,6 +4407,20 @@ async function proxyFirebaseAuthHelper(request, url, env) {
       { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, HEAD, POST' }
     );
   }
+  if (request.method === 'POST') {
+    const postOrigin = request.headers.get('Origin') || '';
+    if (
+      postOrigin &&
+      !isOriginAllowed(postOrigin, url, env) &&
+      !/^https:\/\/(accounts\.google\.com|appleid\.apple\.com|[a-z0-9-]+\.firebaseapp\.com)$/i.test(postOrigin)
+    ) {
+      return jsonResponse(
+        { error: 'Forbidden origin' },
+        403,
+        { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+      );
+    }
+  }
   const authRl = await checkEdgeBurstLimit(env, 'AUTH_PROXY_LIMITER', getClientIp(request, url, env), 60, 60_000);
   if (!authRl.allowed) {
     return jsonResponse(
@@ -4603,14 +4631,16 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
           // ignore
         }
       } else {
+        const raceWithTimeout = (p, ms) =>
+          Promise.race([p, new Promise((resolve) => setTimeout(resolve, ms))]);
         try {
-          await writeChain;
+          await raceWithTimeout(writeChain, 2500);
         } catch {
           // ignore
         }
         closed = true;
         try {
-          await writer.close();
+          await raceWithTimeout(writer.close(), 2000);
         } catch {
           try {
             await writer.abort();
@@ -4760,7 +4790,7 @@ function getArenaRoomStub(env, roomCode) {
 
 async function consumeAiQuotaGate(env, authRes, clientIp, corsHeaders) {
   const rlUid = await checkEdgeBurstLimit(env, 'AI_BURST_LIMITER', `uid:${authRes.uid}`, 12, 60_000);
-  const rlIp = checkInMemoryRateLimit(`ai:ip:${clientIp}`, 20, 60_000);
+  const rlIp = await checkEdgeBurstLimit(env, 'AI_PREAUTH_LIMITER', `ai-ip:${clientIp}`, 20, 60_000);
   if (!rlUid.allowed || !rlIp.allowed) {
     const retryAfter = Math.max(rlUid.retryAfterSec, rlIp.retryAfterSec);
     return {
@@ -4936,6 +4966,22 @@ export default {
         const gate = await authenticateArenaGate(request, url, env, corsHeaders);
         if (!gate.ok) return gate.response;
 
+        // Per-UID room creation burst limit (prevents DO SQLite creation DoS)
+        const createRl = await checkEdgeBurstLimit(
+          env,
+          'AI_BURST_LIMITER',
+          `arena-create:${gate.authRes.uid}`,
+          6,
+          60_000
+        );
+        if (!createRl.allowed) {
+          return jsonResponse(
+            { error: 'RATE_LIMITED', message: 'Troppe stanze create ravvicinate. Riprova tra un minuto.' },
+            429,
+            { ...corsHeaders, 'Retry-After': String(createRl.retryAfterSec) }
+          );
+        }
+
         const bodyRes = await readBodyWithLimit(request, MAX_AI_BODY_BYTES);
         if (!bodyRes.ok) {
           return jsonResponse({ error: bodyRes.error }, bodyRes.status, corsHeaders);
@@ -5003,6 +5049,15 @@ export default {
           }
           if (!env?.ARENA_ROOM_DO) {
             return jsonResponse({ error: 'ARENA_UNAVAILABLE' }, 503, corsHeaders);
+          }
+          // Pre-validate ticket format before instantiating Durable Object stub (CRIT-02 DoS protection)
+          const wsTicketParam = url.searchParams.get('ticket') || '';
+          if (!/^[a-f0-9]{48}$/.test(wsTicketParam)) {
+            return jsonResponse(
+              { error: 'INVALID_TICKET', message: 'Ticket WebSocket mancante o non valido.' },
+              401,
+              { ...corsHeaders, 'Cache-Control': 'no-store' }
+            );
           }
           const wsRl = await checkEdgeBurstLimit(
             env,
@@ -5084,7 +5139,13 @@ export default {
         if (request.method !== 'GET') {
           return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
         }
-        const statusRl = checkInMemoryRateLimit(`ai:status:${getClientIp(request, url, env)}`, 60, 60_000);
+        const statusRl = await checkEdgeBurstLimit(
+          env,
+          'AI_PREAUTH_LIMITER',
+          `ai-status:${getClientIp(request, url, env)}`,
+          60,
+          60_000
+        );
         if (!statusRl.allowed) {
           return jsonResponse(
             { error: 'RATE_LIMITED' },

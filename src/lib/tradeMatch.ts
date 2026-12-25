@@ -1,3 +1,4 @@
+import { getSubtreeIds } from './folderTree';
 import { normalizeCardName, sanitizeScryfallImageUrl } from './mtgUtils';
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
@@ -240,9 +241,10 @@ export function buildTradeBinderPayload(
   }
   const effectiveAlbumId = explicitAlbum?.id || requestedId;
   const albumName = (explicitAlbum?.name || 'Trade Binder').trim().slice(0, 80) || 'Trade Binder';
+  const tradeAlbumTree = albums.length > 0 ? getSubtreeIds(albums, effectiveAlbumId) : new Set([effectiveAlbumId]);
 
   const matching = collection
-    .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
+    .filter((c) => tradeAlbumTree.has(c.albumId || '') && (c.qty || 0) > 0)
     .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0) || a.name.localeCompare(b.name));
 
   const items: FriendSharedCard[] = [];
@@ -432,7 +434,10 @@ export function buildDecksIndexPayload(
       }
     }
     const rawUpdated = Number(d.updatedAt);
-    const safeUpdatedAt = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? rawUpdated : Date.now();
+    const safeUpdatedAt =
+      Number.isFinite(rawUpdated) && rawUpdated >= 0
+        ? Math.min(8_640_000_000_000_000, Math.round(rawUpdated))
+        : Date.now();
     const safeFormat: DeckFormat = d.format
       ? ALLOWED_FRIEND_FORMATS.includes(d.format)
         ? d.format
@@ -482,8 +487,9 @@ function isExactPrintMatch(
   if (!wishSet || wishSet === '???' || !cardSet || cardSet === '???') return false;
   if (wishSet !== cardSet) return false;
   if (wish.foil !== undefined && Boolean(wish.foil) !== Boolean(card.foil)) return false;
-  const wishCn = (wish.collectorNumber || '').trim().toLowerCase();
-  const cardCn = (card.collectorNumber || '').trim().toLowerCase();
+  const normCn = (v?: string) => (v || '').trim().toLowerCase().replace(/^0+(?=\d)/, '').replace(/[★☆†‡]+$/, '');
+  const wishCn = normCn(wish.collectorNumber);
+  const cardCn = normCn(card.collectorNumber);
   if (wishCn && cardCn && wishCn !== cardCn) return false;
   return true;
 }

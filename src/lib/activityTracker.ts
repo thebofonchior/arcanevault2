@@ -82,6 +82,7 @@ function parseFirestoreMillis(val: unknown): number {
 
 let tabSessionId = generateId('sess');
 let tabSessionStartedAt = Date.now();
+let presenceServerStampedSessionKey = '';
 let lastPresenceSnapshot: UserPresenceRecord | null = null;
 let lastActivitySignature = '';
 let lastActivitySignatureAt = 0;
@@ -113,18 +114,31 @@ async function writePresenceDocGuarded(
   touchLastActionAt = false
 ): Promise<void> {
   if (!telemetryConsentEnabled || presenceRevokeGen !== gen || !uid) return;
+  const sessionKey = `${uid}|${snapshot.sessionId}`;
+  const isFirstForSession = presenceServerStampedSessionKey !== sessionKey;
   try {
-    await setDoc(
-      doc(db, 'user_presence', uid),
-      stripUndefined({
-        ...snapshot,
-        ...(touchLastActionAt && snapshot.lastActionAt !== undefined
-          ? { lastActionAt: serverTimestamp() }
-          : {}),
-        lastSeenAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
+    // Use serverTimestamp() for sessionStartedAt (first write per session) and lastActionAt (when touched),
+    // and merge on subsequent heartbeats so slightly skewed device clocks (> +5m) never hit permission-denied!
+    const {
+      sessionStartedAt: _clientSessionStart,
+      lastActionAt: _clientLastActionAt,
+      ...restSnapshot
+    } = snapshot;
+    const wirePayload = stripUndefined({
+      ...restSnapshot,
+      ...(isFirstForSession ? { sessionStartedAt: serverTimestamp() } : {}),
+      ...(touchLastActionAt && snapshot.lastActionAt !== undefined
+        ? { lastActionAt: serverTimestamp() }
+        : {}),
+      lastSeenAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (isFirstForSession) {
+      await setDoc(doc(db, 'user_presence', uid), wirePayload);
+      presenceServerStampedSessionKey = sessionKey;
+    } else {
+      await setDoc(doc(db, 'user_presence', uid), wirePayload, { merge: true });
+    }
     // If consent was revoked or deleteOwnUserPresence ran while this write was on the wire,
     // immediately remove the document so an in-flight write can NEVER resurrect user_presence/{uid}.
     if (presenceRevokeGen !== gen && !telemetryConsentEnabled) {
@@ -140,6 +154,7 @@ export function setTelemetryConsentRuntime(enabled: boolean): void {
   telemetryConsentEnabled = next;
   if (!next) {
     presenceRevokeGen++;
+    presenceServerStampedSessionKey = '';
     lastPresenceSnapshot = null;
     liveDetailOverride = null;
   }
@@ -156,6 +171,7 @@ export function getTabSessionId(): string {
 export function resetTabSession(): void {
   tabSessionId = generateId('sess');
   tabSessionStartedAt = Date.now();
+  presenceServerStampedSessionKey = '';
   lastPresenceSnapshot = null;
   lastActivitySignature = '';
   lastActivitySignatureAt = 0;
@@ -394,7 +410,7 @@ export function buildSafePresencePayload(
   const normalizedPath = normalizeTelemetryPath(input.currentPath);
   return {
     uid: clampString(input.uid, 128),
-    email: clampString(input.email, 200),
+    email: clampString(input.email, 254),
     displayName:
       clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100) ||
       'Collezionista',
@@ -422,7 +438,7 @@ export function buildSafePresencePayload(
 }
 
 let lastPresenceWriteAt = 0;
-const PRESENCE_SYNC_MIN_INTERVAL_MS = 3000;
+const PRESENCE_SYNC_MIN_INTERVAL_MS = 20_000;
 
 export async function writeUserPresence(input: PresenceWriteInput): Promise<void> {
   if (!telemetryConsentEnabled || !input.uid) return;
@@ -487,7 +503,7 @@ export function buildSafeActivityPayload(
   return {
     id: clampString(eventId, 80),
     uid: clampString(input.uid, 128),
-    email: clampString(input.email, 200),
+    email: clampString(input.email, 254),
     displayName:
       clampString(input.displayName || input.email?.split('@')[0] || 'Collezionista', 100) ||
       'Collezionista',
@@ -530,10 +546,12 @@ export async function logUserActivity(input: LogActivityInput): Promise<void> {
   }
 
   try {
-    // Use serverTimestamp() for live Firestore writes to prevent clock-skew permission-denied and future-pinning
+    // GDPR data minimization: omit plaintext email on live activity_logs writes (optional in firestore.rules)
+    // and use serverTimestamp() to prevent clock-skew permission-denied and future-pinning
+    const { email: _omittedEmail, ...minimizedPayload } = payload;
     await setDoc(
       doc(db, 'activity_logs', payload.id),
-      stripUndefined({ ...payload, timestamp: serverTimestamp() })
+      stripUndefined({ ...minimizedPayload, timestamp: serverTimestamp() })
     );
   } catch {
     // Non-fatal: e.g. unverified email or offline

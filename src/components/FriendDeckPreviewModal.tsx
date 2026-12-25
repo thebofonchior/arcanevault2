@@ -251,7 +251,7 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                     className="px-2 py-0.5 rounded-md bg-black/60 border text-[11px] font-bold inline-flex items-center gap-1"
                     style={{ borderColor: bracket.accentColor, color: bracket.accentColor }}
                   >
-                    <Trophy className="w-3 h-3" aria-hidden="true" /> Bracket {bracket.bracket}
+                    <Trophy className="w-3 h-3" aria-hidden="true" /> {bracket.isIllegal ? 'Non Legale' : `Bracket ${bracket.bracket}`}
                   </span>
                 )}
                 {deck.colorIdentity && deck.colorIdentity.length > 0 && (

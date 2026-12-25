@@ -38,7 +38,6 @@ import {
   normalizeFriendCode,
   selectEligibleFriendSharedDecks,
 } from './tradeMatch';
-import { deleteUserArenaInvites } from './arenaInvitesService';
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
   FriendBundleData,
@@ -688,8 +687,15 @@ export async function syncFriendShareSnapshots(params: {
       const toSafeFriendDeckId = (rawId: unknown): string => {
         const base = sanitizeFirestoreDocId(rawId, 'deck');
         if (/^[A-Za-z0-9_-]{1,128}$/.test(base)) return base;
-        const cleaned = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128);
-        return cleaned || sanitizeFirestoreDocId('', 'deck');
+        // Append deterministic 32-bit FNV-1a suffix so distinct raw IDs (e.g. "deck.1" vs "deck 1") never collide
+        let h = 2166136261;
+        for (let i = 0; i < base.length; i++) {
+          h ^= base.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        const suffix = `_${(h >>> 0).toString(36)}`;
+        const cleaned = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128 - suffix.length);
+        return cleaned ? `${cleaned}${suffix}` : sanitizeFirestoreDocId('', 'deck');
       };
       const eligible = selectEligibleFriendSharedDecks(decks).map((d) => ({
         ...d,
@@ -1333,5 +1339,6 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
   }
 
   // 6. GDPR Art. 17: delete all online Arena challenge invites sent or received by this user
+  const { deleteUserArenaInvites } = await import('./arenaInvitesService');
   await deleteUserArenaInvites(uid);
 }

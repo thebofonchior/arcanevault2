@@ -646,7 +646,7 @@ export const StatsPage: React.FC = () => {
       .sort((a, b) => (b.priceEur || 0) - (a.priceEur || 0))
       .slice(0, 5);
 
-    const albumBreakdown = flattenFolderTreeOptions(albums).map(({ item: a, pathLabel }) => {
+    const albumBreakdown = flattenFolderTreeOptions(albums).map(({ item: a, depth, pathLabel }) => {
       const subtree = getSubtreeIds(albums, a.id);
       let unique = 0;
       let copies = 0;
@@ -660,7 +660,9 @@ export const StatsPage: React.FC = () => {
         }
       }
       return {
-        album: { ...a, name: pathLabel },
+        album: { ...a, name: depth > 0 ? a.name : pathLabel },
+        depth,
+        pathLabel,
         unique,
         copies,
         value,
@@ -669,6 +671,8 @@ export const StatsPage: React.FC = () => {
     if (orphanStats.unique > 0) {
       albumBreakdown.push({
         album: { id: '__orphaned__', name: 'Altri / Non assegnati', color: '#64748b' },
+        depth: 0,
+        pathLabel: 'Altri / Non assegnati',
         unique: orphanStats.unique,
         copies: orphanStats.totalQty,
         value: orphanStats.value,
@@ -877,17 +881,29 @@ export const StatsPage: React.FC = () => {
         <section className="vault-panel rounded-2xl p-4 space-y-2.5">
           <h3 className="font-display text-sm font-bold text-indigo-300">📚 Valore per Album</h3>
           <div className="divide-y divide-slate-800/70">
-            {analytics.albumBreakdown.map(({ album, copies, value }) => (
-              <div key={album.id} className="py-2 flex items-center justify-between gap-2">
-                <span className="flex items-center gap-2 truncate text-slate-200">
+            {analytics.albumBreakdown.map(({ album, depth, pathLabel, copies, value }) => (
+              <div
+                key={album.id}
+                title={pathLabel}
+                className="py-2 flex items-center justify-between gap-2"
+                style={depth > 0 ? { paddingLeft: `${Math.min(depth, 4) * 12}px` } : undefined}
+              >
+                <span className="flex items-center gap-1.5 truncate text-slate-200 min-w-0">
+                  {depth > 0 && (
+                    <span className="text-slate-500 text-[10px] shrink-0" aria-hidden="true">
+                      ↳
+                    </span>
+                  )}
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
                     style={{ backgroundColor: resolveColorHex(album.color) }}
                   />
-                  <span className="truncate">{album.name}</span>
-                  <span className="text-[10px] text-slate-500">({copies})</span>
+                  <span className={`truncate ${depth > 0 ? 'text-slate-300' : 'text-slate-100'}`}>
+                    {album.name}
+                  </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">({copies})</span>
                 </span>
-                <span className="font-bold text-emerald-300 shrink-0">{formatEur(value)}</span>
+                <span className="font-bold text-emerald-300 shrink-0 tabular-nums">{formatEur(value)}</span>
               </div>
             ))}
           </div>

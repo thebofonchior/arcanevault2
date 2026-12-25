@@ -35,11 +35,12 @@ import {
   normalizeArenaRoomCode,
 } from '../lib/arenaEngine';
 import { getOtherFriendName, getOtherFriendUid } from '../lib/tradeMatch';
-import { formatShortDate, handleCardImgError } from '../lib/mtgUtils';
+import { formatShortDate, handleCardImgError, sanitizeScryfallImageUrl } from '../lib/mtgUtils';
 import { ColorIdentityPips } from '../components/ManaSymbol';
 import { ArenaTabletop } from '../components/arena/ArenaTabletop';
-import type { DeckFormat, DeckRecord } from '../types/mtg';
+import type { DeckFormat, DeckRecord, MatchHistoryEntry } from '../types/mtg';
 
+const EMPTY_MATCH_HISTORY: MatchHistoryEntry[] = [];
 const FORMAT_LIST: DeckFormat[] = Array.from(ARENA_ALLOWED_FORMATS) as DeckFormat[];
 
 function getDeckTotalCards(deck: DeckRecord): number {
@@ -60,7 +61,8 @@ export const ArenaPage: React.FC = () => {
   const isDemo = useVaultStore((s) => s.isDemo);
   const decks = useVaultStore((s) => s.decks);
   const metaDisplayName = useVaultStore((s) => s.meta.displayName);
-  const matchHistory = useVaultStore((s) => s.meta.matchHistory || []);
+  const rawMatchHistory = useVaultStore((s) => s.meta.matchHistory);
+  const matchHistory = rawMatchHistory ?? EMPTY_MATCH_HISTORY;
   const recordMatchHistory = useVaultStore((s) => s.recordMatchHistory);
   const addToast = useVaultStore((s) => s.addToast);
 
@@ -314,12 +316,12 @@ export const ArenaPage: React.FC = () => {
     }
   };
 
-  const handleStartSolo = () => {
+  const handleStartSolo = async () => {
     if (!selectedDeck) {
       addToast('Seleziona un mazzo con almeno una carta per iniziare la pratica.', 'warning');
       return;
     }
-    const code = startSoloPractice({
+    const code = await startSoloPractice({
       hostUid: myUid,
       hostName: myName,
       format,
@@ -327,7 +329,7 @@ export const ArenaPage: React.FC = () => {
       deck: selectedDeck,
       withDummyOpponent: withDummyBot,
     });
-    navigate(`/arena/${encodeURIComponent(code)}`);
+    if (code) navigate(`/arena/${encodeURIComponent(code)}`);
   };
 
   const handleCopyText = async (text: string, which: 'code' | 'link') => {
@@ -476,9 +478,9 @@ export const ArenaPage: React.FC = () => {
                   className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-3.5 flex items-center justify-between gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {p.commanderImage ? (
+                    {sanitizeScryfallImageUrl(p.commanderImage) ? (
                       <img
-                        src={p.commanderImage}
+                        src={sanitizeScryfallImageUrl(p.commanderImage)}
                         alt={p.commanderName || p.deckName || 'Mazzo'}
                         className="w-11 h-14 object-cover rounded-lg border border-slate-700 shrink-0"
                       />
@@ -534,10 +536,11 @@ export const ArenaPage: React.FC = () => {
           {/* My Deck Picker inside Lobby */}
           <div className="pt-3 border-t border-slate-800 flex flex-wrap items-end justify-between gap-3">
             <div className="flex-1 min-w-[220px] space-y-1">
-              <label className="text-xs font-semibold text-slate-300 block">
+              <label htmlFor="arena-lobby-deck" className="text-xs font-semibold text-slate-300 block">
                 Il tuo Mazzo per questa partita:
               </label>
               <select
+                id="arena-lobby-deck"
                 value={meSeated?.deckId || selectedDeckId}
                 onChange={(e) => {
                   setSelectedDeckId(e.target.value);
@@ -767,7 +770,7 @@ export const ArenaPage: React.FC = () => {
           ) : (
             <>
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-300 block">
+                <label htmlFor="arena-join-deck" className="text-xs font-semibold text-slate-300 block">
                   Scegli il tuo Mazzo dal Vault:
                 </label>
                 {playableDecks.length === 0 ? (
@@ -779,6 +782,7 @@ export const ArenaPage: React.FC = () => {
                   </p>
                 ) : (
                   <select
+                    id="arena-join-deck"
                     value={selectedDeckId}
                     onChange={(e) => setSelectedDeckId(e.target.value)}
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"

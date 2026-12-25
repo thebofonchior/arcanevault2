@@ -573,12 +573,24 @@ export const AreaLineChart: React.FC<{
   const minV = rawMin < 0 ? rawMin - padVal : Math.max(0, rawMin - padVal);
   const maxV = rawMax + padVal;
   const ySpan = Math.max(1e-6, maxV - minV);
+  // Choose one uniform Y-axis scale for all ticks so adjacent labels never mix "9.800,00 €" and "10.7k"
+  const axisMaxAbs = Math.max(Math.abs(minV), Math.abs(maxV));
+  const sampleFormatted = valueFormatter(0);
+  const isEurAxis = sampleFormatted.includes('€');
+  const useMillionsAxis = axisMaxAbs >= 1_000_000;
+  const useThousandsAxis = !useMillionsAxis && axisMaxAbs >= 10_000;
   const formatCompactY = (val: number): string => {
-    const formatted = valueFormatter(val);
-    if (formatted.length <= 9) return formatted;
-    if (Math.abs(val) >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
-    if (Math.abs(val) >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
-    return formatted;
+    if (useMillionsAxis) {
+      const sign = val < 0 ? '-' : '';
+      const num = (Math.abs(val) / 1_000_000).toFixed(1).replace('.', ',');
+      return isEurAxis ? `${sign}${num}M €` : `${sign}${num}M`;
+    }
+    if (useThousandsAxis) {
+      const sign = val < 0 ? '-' : '';
+      const num = (Math.abs(val) / 1_000).toFixed(1).replace('.', ',');
+      return isEurAxis ? `${sign}${num}k €` : `${sign}${num}k`;
+    }
+    return valueFormatter(val);
   };
   const maxYLabelLen = Math.max(
     ...[0, 0.5, 1].map((frac) => {
@@ -587,7 +599,7 @@ export const AreaLineChart: React.FC<{
       return formatCompactY(displayV).length;
     })
   );
-  const padL = Math.max(64, Math.min(92, maxYLabelLen * (isPhone ? 7.2 : 6.2) + 12));
+  const padL = Math.max(64, Math.min(96, maxYLabelLen * (isPhone ? 7.2 : 6.2) + 14));
   const padR = 18;
   const padT = 18;
   const padB = 26;

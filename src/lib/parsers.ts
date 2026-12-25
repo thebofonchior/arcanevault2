@@ -23,6 +23,7 @@ export interface UnifiedImportParseResult {
   entries: ParsedCardEntry[];
   isCsv: boolean;
   recognizedCols: string[];
+  rejectedReason?: string;
 }
 
 /**
@@ -48,9 +49,11 @@ export function parseCsvMatrix(
 
   const firstNonEmptyLine =
     clean.split(/\r\n|\r|\n/).find((l) => l.trim().length > 0) || clean;
-  const commaCount = (firstNonEmptyLine.match(/,/g) || []).length;
-  const semiCount = (firstNonEmptyLine.match(/;/g) || []).length;
-  const tabCount = (firstNonEmptyLine.match(/\t/g) || []).length;
+  // Strip quoted segments before counting delimiters so commas inside quoted headers/names never skew delimiter detection
+  const unquotedHeader = firstNonEmptyLine.replace(/"(?:""|[^"])*"/g, '');
+  const commaCount = (unquotedHeader.match(/,/g) || []).length;
+  const semiCount = (unquotedHeader.match(/;/g) || []).length;
+  const tabCount = (unquotedHeader.match(/\t/g) || []).length;
   const delimiter =
     forcedDelimiter ||
     (tabCount > commaCount && tabCount > semiCount ? '\t' : semiCount > commaCount ? ';' : ',');
@@ -159,14 +162,13 @@ function normalizeCondition(raw?: string): CardCondition {
   ) {
     return 'NM';
   }
-  if (up === 'EX' || up.includes('EXCELLENT')) return 'EX';
+  if (up === 'EX' || up.includes('EXCELLENT') || up.includes('ECCELLENT')) return 'EX';
   if (
     up === 'LP' ||
     up === 'SP' ||
     up.includes('SLIGHTLY') ||
     up.includes('LIGHT') ||
     up.includes('OTTIM') ||
-    up.includes('ECCELLENT') ||
     up.includes('LEGGERMENTE GIOCAT')
   ) {
     return 'LP';
@@ -283,6 +285,9 @@ const KNOWN_VARIANT_SUFFIX_RE = new RegExp(
 
 /** Common Dragon Shield / Sorted / Deckbox / MTGO set code aliases -> Scryfall set codes */
 const SET_CODE_ALIASES: Record<string, string> = {
+  DAR: 'DOM',
+  CONF: 'CON',
+  NEM: 'NMS',
   FBB: '3ED',
   FWB: '3ED',
   '4BB': '4BB',
@@ -321,6 +326,8 @@ const SET_CODE_ALIASES: Record<string, string> = {
   XTDM: 'TDM',
   XFIN: 'FIN',
   XEOE: 'EOE',
+  XSPM: 'SPM',
+  XTLA: 'TLA',
   XCMM: 'CMM',
   XLTR: 'LTR',
   X2X2: '2X2',
@@ -473,11 +480,25 @@ export function parseCsvImport(
     const rawLangCell = langIdx >= 0 ? (cols[langIdx] || '').trim() : '';
     const language = rawLangCell ? normalizeLanguage(rawLangCell) : undefined;
     const currencyRaw = currencyIdx >= 0 ? (cols[currencyIdx] || '').trim() : undefined;
+    const priceHeader = priceIdx >= 0 ? headersNorm[priceIdx] : '';
+    const currencyHeader = currencyIdx >= 0 ? headersNorm[currencyIdx] : '';
+    // Never apply `Purchase price currency` (e.g. USD) to an explicit EUR column or unrelated market price column
+    const priceCurrencyHint =
+      priceHeader === 'priceeur' || priceHeader === 'eur'
+        ? undefined
+        : currencyHeader === 'purchasepricecurrency' &&
+          purchasePriceIdx >= 0 &&
+          priceIdx !== purchasePriceIdx
+        ? undefined
+        : currencyRaw;
     const parsedCurrentPrice =
-      priceIdx >= 0 ? parsePrice(cols[priceIdx], currencyRaw, options?.usdToEurRate) : undefined;
+      priceIdx >= 0 ? parsePrice(cols[priceIdx], priceCurrencyHint, options?.usdToEurRate) : undefined;
+    // When ManaBox/Dragon Shield exports only `Purchase price`, `priceIdx === purchasePriceIdx`: still preserve `purchasePriceEur`!
     const parsedPurchasePrice =
-      purchasePriceIdx >= 0 && purchasePriceIdx !== priceIdx
-        ? parsePrice(cols[purchasePriceIdx], currencyRaw, options?.usdToEurRate)
+      purchasePriceIdx >= 0
+        ? purchasePriceIdx === priceIdx
+          ? parsedCurrentPrice
+          : parsePrice(cols[purchasePriceIdx], currencyRaw, options?.usdToEurRate)
         : undefined;
     const priceEur =
       parsedCurrentPrice !== undefined && parsedCurrentPrice > 0
@@ -776,11 +797,17 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     }
 
     const applyArchidektCategories = (rawCatsStr: string) => {
-      const rawCats = rawCatsStr
+      const tokens = rawCatsStr
         .split(',')
-        .map((s) => s.replace(/\{[^}]*\}/g, '').trim())
+        .map((s) => s.trim())
         .filter(Boolean);
-      for (const cat of rawCats) {
+      for (const rawTok of tokens) {
+        const hasNoDeckFlag = /\{noDeck\}/i.test(rawTok);
+        const cat = rawTok.replace(/\{[^}]*\}/g, '').trim();
+        if (hasNoDeckFlag && lineZone === 'mainboard') {
+          lineZone = 'maybeboard';
+        }
+        if (!cat) continue;
         const lc = cat.toLowerCase();
         if (lc === 'commander' || lc === 'comandante') lineZone = 'commander';
         else if (lc === 'sideboard') lineZone = 'sideboard';
@@ -819,10 +846,10 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       }
     }
 
-    // Match: "2x Sol Ring (CMM) 410", "100 Island", or "1 Atraxa, Praetors' Voice [2XM] 190★" or Phyrexian "415φ"
+    // Match: "2x Sol Ring (CMM) 410", "100 Island", "1 Lightning Bolt (M10) 146/249", or "1 Atraxa [2XM] 190★"
     // Require matching bracket delimiters ((SET) or [SET]) and explicit `x` for 4+ digit quantities so "1996 World Champion" stays intact.
     const match = body.match(
-      /^(?:(?:(\d+)\s*[xX×]|(\d{1,3}))\s+)?(.+?)(?:\s+(?:\(([A-Za-z0-9]{2,6})\)|\[([A-Za-z0-9]{2,6})\])(?:\s+([A-Za-z0-9★☆†‡φ+\-]+))?)?$/
+      /^(?:(?:(\d+)\s*[xX×]|(\d{1,3}))\s+)?(.+?)(?:\s+(?:\(([A-Za-z0-9]{2,6})\)|\[([A-Za-z0-9]{2,6})\])(?:\s+([A-Za-z0-9★☆†‡φ+\-/]+))?)?$/
     );
     if (!match) continue;
 
@@ -832,8 +859,41 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
     // Normalize single-slash or triple-slash split/DFC cards (e.g. "Fire / Ice" or "Fire /// Ice" -> "Fire // Ice")
     const name = match[3].trim().replace(/\s+\/{1,3}\s+/g, ' // ');
     const rawSet = match[4] || match[5];
-    const setCode = rawSet ? rawSet.toUpperCase() : undefined;
-    const collectorNumber = match[6] ? match[6].trim() : undefined;
+    const NON_SET_PAREN_TAGS = new Set([
+      'PROMO',
+      'LIST',
+      'RETRO',
+      'ANIME',
+      'SURGE',
+      'HALO',
+      'ALT',
+      'FULL',
+      'FOIL',
+      'ETCHED',
+      'IT',
+      'EN',
+      'DE',
+      'FR',
+      'ES',
+      'JP',
+      'PT',
+      'RU',
+      'KR',
+      'CN',
+    ]);
+    const upperSet = rawSet ? rawSet.toUpperCase() : undefined;
+    const isVariantOrLangTag = Boolean(upperSet && NON_SET_PAREN_TAGS.has(upperSet));
+    const setCode =
+      upperSet && !isVariantOrLangTag
+        ? Object.hasOwn(SET_CODE_ALIASES, upperSet)
+          ? SET_CODE_ALIASES[upperSet]
+          : upperSet
+        : undefined;
+    const collectorNumber = !isVariantOrLangTag && match[6] ? match[6].trim() : undefined;
+    const detectedLangFromTag =
+      isVariantOrLangTag && upperSet && ['IT', 'EN', 'DE', 'FR', 'ES', 'JP', 'PT', 'RU', 'KR', 'CN'].includes(upperSet)
+        ? upperSet
+        : undefined;
 
     if (!name) continue;
     if (lineZone === 'commander') seenCommanderCards = true;
@@ -853,7 +913,7 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       setCode,
       collectorNumber,
       foil,
-      language: 'IT',
+      language: detectedLangFromTag,
       condition: 'NM',
       zone: lineZone,
       customGroups: customGroups.length ? customGroups : undefined,
@@ -865,12 +925,39 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
 
 /**
  * Safely auto-detects CSV vs TXT (NEVER breaks on TXT lines containing commas in card names!).
+ * Rejects JSON objects/arrays explicitly so backup JSON files aren't misparsed as TXT card names.
  */
 export function parseImportContentAuto(
   rawText: string,
   filename = '',
   options?: { usdToEurRate?: number }
 ): UnifiedImportParseResult {
+  const trimmed = rawText.replace(/^\uFEFF/, '').trim();
+  if (/\.json$/i.test(filename) || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          entries: [],
+          isCsv: false,
+          recognizedCols: [],
+          rejectedReason:
+            'Hai incollato o caricato un contenuto in formato JSON. Per ripristinare un backup Arcane Vault, usa la sezione "Ripristino Backup JSON" qui sotto.',
+        };
+      }
+    } catch {
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        return {
+          entries: [],
+          isCsv: false,
+          recognizedCols: [],
+          rejectedReason:
+            'Il testo sembra un oggetto JSON non valido come lista CSV/TXT. Usa il formato lista carte o la sezione Ripristino Backup JSON.',
+        };
+      }
+    }
+  }
+
   const isExplicitTxt = /\.(txt|dec|mwdeck)$/i.test(filename);
   if (!isExplicitTxt) {
     const { rows } = parseCsvMatrix(rawText);

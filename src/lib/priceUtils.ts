@@ -47,6 +47,8 @@ function roundSafePrice(val: number): number {
 export function sanitizePricesSnapshot(raw: unknown): PricesSnapshot | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
+  const usdEtchedVal =
+    parseSafePositivePrice(obj.usdEtched) ?? parseSafePositivePrice(obj.usd_etched);
   // Evaluate each candidate individually so 0 / "" / "0.00" never short-circuit Foil-Etched fallback
   const snap: PricesSnapshot = {
     eur: parseSafePositivePrice(obj.eur),
@@ -59,10 +61,10 @@ export function sanitizePricesSnapshot(raw: unknown): PricesSnapshot | undefined
     usdFoil:
       parseSafePositivePrice(obj.usdFoil) ??
       parseSafePositivePrice(obj.usd_foil) ??
-      parseSafePositivePrice(obj.usdEtched) ??
-      parseSafePositivePrice(obj.usd_etched),
+      usdEtchedVal,
+    ...(usdEtchedVal !== undefined ? { usdEtched: usdEtchedVal } : {}),
   };
-  if (!snap.eur && !snap.eurFoil && !snap.usd && !snap.usdFoil) return undefined;
+  if (!snap.eur && !snap.eurFoil && !snap.usd && !snap.usdFoil && !snap.usdEtched) return undefined;
   return snap;
 }
 
@@ -82,10 +84,7 @@ export function computePriceFromSnapshot(
     if (cmVal) return roundSafePrice(cmVal);
     // Many Foil-Etched printings only expose usd_etched on Scryfall (no eur/eur_foil):
     // allow converted usd_etched fallback when card has an etched price only.
-    const rawObj = snap && typeof snap === 'object' ? (snap as Record<string, unknown>) : undefined;
-    const rawUsdEtched =
-      parseSafePositivePrice(rawObj?.usdEtched) ?? parseSafePositivePrice(rawObj?.usd_etched);
-    if (rawUsdEtched) return roundSafePrice(rawUsdEtched * rate);
+    if (clean.usdEtched) return roundSafePrice(clean.usdEtched * rate);
     return 0;
   }
   if (mode === 'tcgplayer') {

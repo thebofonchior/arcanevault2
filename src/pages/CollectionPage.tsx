@@ -44,6 +44,7 @@ import {
   getFallbackCardSvg,
   getPrimaryCardTypeLabel,
   handleCardImgError,
+  isLandCard,
   isNonEnglishVintagePricingMismatch,
   mapScryfallLangToCardLanguage,
   normalizeCardName,
@@ -55,6 +56,7 @@ import {
   extractScryfallImage,
   extractScryfallPriceEur,
   isAbortError,
+  normalizeCollectorNumberForLookup,
   scryfallToCardBase,
   searchCardsByName,
   type ScryfallCard,
@@ -76,7 +78,59 @@ import {
 } from '../lib/folderTree';
 
 type ViewMode = 'grid' | 'table' | 'binder';
-const RARITY_RANK: Record<string, number> = { mythic: 4, rare: 3, uncommon: 2, common: 1 };
+const RARITY_RANK: Record<string, number> = {
+  mythic: 4,
+  special: 4,
+  bonus: 4,
+  rare: 3,
+  uncommon: 2,
+  common: 1,
+};
+
+interface NormalizedCardHaystack {
+  primary: string;
+  primaryWords: string[];
+  secondary: string;
+  secondaryWords: string[];
+  hasSecondary: boolean;
+}
+const cardHaystackCache = new WeakMap<CardRecord, NormalizedCardHaystack>();
+
+function getCardSearchHaystack(c: CardRecord): NormalizedCardHaystack {
+  const hit = cardHaystackCache.get(c);
+  if (hit) return hit;
+  const primary = normalizeSearchText(
+    `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.collectorNumber || ''} ${c.typeLine || ''}`
+  );
+  const hasSecondary = Boolean(c.oracleText || c.notes || (c.tags && c.tags.length));
+  const secondary = hasSecondary
+    ? normalizeSearchText(`${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`)
+    : '';
+  const entry: NormalizedCardHaystack = {
+    primary,
+    primaryWords: primary ? primary.split(' ') : [],
+    secondary,
+    secondaryWords: secondary ? secondary.split(' ') : [],
+    hasSecondary,
+  };
+  cardHaystackCache.set(c, entry);
+  return entry;
+}
+
+function matchesAllTokensWordPrefix(words: string[], tokens: string[]): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    let found = false;
+    for (let j = 0; j < words.length; j++) {
+      if (words[j].startsWith(t)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
 const COLOR_FILTER_LABELS: Record<'W' | 'U' | 'B' | 'R' | 'G' | 'C' | 'M', string> = {
   W: 'Bianco',
   U: 'Blu',
@@ -196,7 +250,7 @@ export const CollectionPage: React.FC = () => {
     const a = searchParams.get('album');
     const v = searchParams.get('view');
     setActiveAlbum(a || 'ALL');
-    if (v === 'binder' || v === 'table' || v === 'grid') setViewMode(v);
+    setViewMode(v === 'binder' || v === 'table' || v === 'grid' ? v : 'grid');
   }, [searchParams]);
 
   const handleChangeViewMode = (mode: ViewMode) => {
@@ -405,15 +459,21 @@ export const CollectionPage: React.FC = () => {
     const entries =
       deckUsageByCardName.get(k) || (front ? deckUsageByCardName.get(front) : undefined) || [];
     const cardSet = (card.setCode || '').toUpperCase();
-    const cardCn = (card.collectorNumber || '').trim().toLowerCase();
+    const cardCn = normalizeCollectorNumberForLookup(
+      (card.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+    );
     return entries.map((e) => {
       const sameVersion = e.printings.some((p) => {
+        if (Boolean(card.foil) !== Boolean(p.foil)) return false;
         if (card.scryfallId && p.scryfallId && card.scryfallId === p.scryfallId) {
           return true;
         }
         if (cardSet && p.setCode === cardSet) {
-          if (!cardCn || !p.collectorNumber) return true;
-          return p.collectorNumber.trim().toLowerCase() === cardCn;
+          const pCn = normalizeCollectorNumberForLookup(
+            (p.collectorNumber || '').trim().toLowerCase().replace(/[★☆†‡]+$/g, '')
+          );
+          if (!cardCn || !pCn) return true;
+          return pCn === cardCn;
         }
         return false;
       });
@@ -530,9 +590,11 @@ export const CollectionPage: React.FC = () => {
   const unownedResults = useMemo(() => catalogResults.slice(0, 15), [catalogResults]);
 
   const filtered = useMemo(() => {
+    const rawSearchTrim = deferredSearch.trim();
     const normQ = normalizeSearchText(deferredSearch);
     const qTokens = normQ ? normQ.split(' ').filter(Boolean) : [];
     const hasMultiTokens = qTokens.length > 1;
+    const rawLowFallback = !normQ && rawSearchTrim ? rawSearchTrim.toLowerCase() : '';
     return collection
       .filter((c) => {
         if (activeAlbum !== 'ALL') {
@@ -542,25 +604,21 @@ export const CollectionPage: React.FC = () => {
             return false;
           }
         }
-        if (normQ) {
-          // Fast path: check name/printedName/setCode/setName/typeLine before scanning oracleText/notes/tags
-          const primaryNorm = normalizeSearchText(
-            `${c.name} ${c.printedName || ''} ${c.setCode} ${c.setName || ''} ${c.typeLine || ''}`
-          );
+        if (rawLowFallback) {
+          // Punctuation-only query (e.g. "//"): match literal name/type instead of returning entire collection
+          const rawHay = `${c.name} ${c.printedName || ''} ${c.typeLine || ''} ${c.collectorNumber || ''}`.toLowerCase();
+          if (!rawHay.includes(rawLowFallback)) return false;
+        } else if (normQ) {
+          const hay = getCardSearchHaystack(c);
+          // Match exact phrase OR word-prefix tokens so "The One Ring" never falsely matches "Theater of Horrors"
           const matchedPrimary =
-            primaryNorm.includes(normQ) ||
-            (hasMultiTokens && qTokens.every((t) => primaryNorm.includes(t)));
+            hay.primary.includes(normQ) ||
+            (hasMultiTokens && matchesAllTokensWordPrefix(hay.primaryWords, qTokens));
           if (!matchedPrimary) {
-            if (!c.oracleText && !c.notes && !(c.tags && c.tags.length)) return false;
-            const secondaryNorm = normalizeSearchText(
-              `${c.oracleText || ''} ${c.notes || ''} ${(c.tags || []).join(' ')}`
-            );
-            const matchedSecondary = hasMultiTokens
-              ? (() => {
-                  const fullNorm = `${primaryNorm} ${secondaryNorm}`;
-                  return fullNorm.includes(normQ) || qTokens.every((t) => fullNorm.includes(t));
-                })()
-              : secondaryNorm.includes(normQ);
+            if (!hay.hasSecondary) return false;
+            const matchedSecondary = hay.secondary.includes(normQ) ||
+              (hasMultiTokens &&
+                matchesAllTokensWordPrefix([...hay.primaryWords, ...hay.secondaryWords], qTokens));
             if (!matchedSecondary) return false;
           }
         }
@@ -569,7 +627,7 @@ export const CollectionPage: React.FC = () => {
           const cardCols = c.colors || [];
           const matchesColor = colorFilter.some((cf) => {
             if (cf === 'M') return cat === 'M';
-            if (cf === 'C') return cat === 'C';
+            if (cf === 'C') return cat === 'C' && !isLandCard(c.typeLine);
             return cardCols.includes(cf);
           });
           if (!matchesColor) return false;
@@ -887,7 +945,7 @@ export const CollectionPage: React.FC = () => {
 
   const handleBulkAddToWishlist = async () => {
     if (bulkBusy || !selectedIds.size) return;
-    const targetWlId = bulkWishlistId || wishlists[0]?.id || 'wl_main';
+    const targetWlId = bulkWishlistId || wishlists[0]?.id || 'wish_main';
     const targetWlName = wishlists.find((w) => w.id === targetWlId)?.name || 'Wishlist';
     const ids = Array.from(selectedIds);
     setBulkBusy(true);
@@ -1047,6 +1105,8 @@ export const CollectionPage: React.FC = () => {
                       {previews.map((p) => (
                         <img
                           key={p.id}
+                          width={36}
+                          height={48}
                           src={getCardImageUrl(p)}
                           alt={p.name}
                           onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
@@ -1312,6 +1372,8 @@ export const CollectionPage: React.FC = () => {
                           {previews.slice(0, 2).map((p) => (
                             <img
                               key={p.id}
+                              width={28}
+                              height={40}
                               src={getCardImageUrl(p)}
                               alt={p.name}
                               onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
@@ -1710,7 +1772,7 @@ export const CollectionPage: React.FC = () => {
                   <select
                     aria-label="Wishlist di destinazione per aggiunta massiva"
                     disabled={bulkBusy}
-                    value={bulkWishlistId || wishlists[0]?.id || 'wl_main'}
+                    value={bulkWishlistId || wishlists[0]?.id || 'wish_main'}
                     onChange={(e) => setBulkWishlistId(e.target.value)}
                     className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-50 min-w-0 max-w-full"
                   >
@@ -1819,6 +1881,8 @@ export const CollectionPage: React.FC = () => {
                     className={`relative rounded-xl overflow-hidden block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0 after:content-[''] ${c.foil ? 'foil-shimmer' : ''}`}
                   >
                     <img
+                      width={240}
+                      height={336}
                       src={getCardImageUrl(c)}
                       alt={c.name}
                       onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
@@ -2343,6 +2407,8 @@ export const CollectionPage: React.FC = () => {
                         >
                           <div className={`relative flex-1 rounded-xl phone:rounded-lg overflow-hidden ${card.foil ? 'foil-shimmer' : ''}`}>
                             <img
+                              width={240}
+                              height={336}
                               src={getCardImageUrl(card)}
                               alt={card.name}
                               onError={(e) => handleCardImgError(e, card.name, card.scryfallId)}
@@ -2510,6 +2576,8 @@ export const CollectionPage: React.FC = () => {
                     className="relative rounded-lg overflow-hidden group cursor-pointer"
                   >
                     <img
+                      width={240}
+                      height={336}
                       src={extractScryfallImage(sc, 'normal') || getFallbackCardSvg(sc.name)}
                       alt={sc.name}
                       onError={(e) => handleCardImgError(e, sc.name, sc.id)}

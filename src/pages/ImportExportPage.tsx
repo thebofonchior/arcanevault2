@@ -11,7 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
-import { flattenFolderTreeOptions } from '../lib/folderTree';
+import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
 import {
   MAX_JSON_BACKUP_BYTES,
   MAX_JSON_BACKUP_MB,
@@ -217,9 +217,18 @@ export const ImportExportPage: React.FC = () => {
       const flaggedRows: Array<{ name: string; setCode: string; collectorNumber: string; reason: string }> = [];
 
       if (importDest === 'collection') {
-        const albumByLowerName = new Map(
-          useVaultStore.getState().meta.albums.map((a) => [a.name.trim().toLowerCase(), a.id])
-        );
+        const currentAlbums = useVaultStore.getState().meta.albums;
+        const albumByLowerName = new Map<string, string>();
+        for (const a of currentAlbums) {
+          const fullPath = getFolderPathLabel(currentAlbums, a.id).trim().toLowerCase();
+          if (fullPath) albumByLowerName.set(fullPath, a.id);
+        }
+        for (const a of currentAlbums) {
+          const shortName = a.name.trim().toLowerCase();
+          if (shortName && !albumByLowerName.has(shortName)) {
+            albumByLowerName.set(shortName, a.id);
+          }
+        }
         if (autoCreateAlbums) {
           const missingAlbumNames = new Map<string, string>();
           for (const p of liveParsed.entries) {
@@ -748,6 +757,11 @@ export const ImportExportPage: React.FC = () => {
           />
 
           {/* Pre-Import Preview Box */}
+          {parsedPreview?.rejectedReason && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200">
+              ⚠️ {parsedPreview.rejectedReason}
+            </div>
+          )}
           {parsedPreview && parsedPreview.entries.length > 0 && (
             <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-1 text-[11px] text-emerald-100">
               <div>

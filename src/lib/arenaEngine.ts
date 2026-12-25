@@ -40,6 +40,10 @@ export interface ArenaTokenPreset {
   image: string;
 }
 
+function buildTokenGridImageUrl(scryfallId: string): string {
+  return `https://api.scryfall.com/cards/${encodeURIComponent(scryfallId)}?format=image&version=grid`;
+}
+
 export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
   {
     id: 'treasure',
@@ -49,7 +53,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: '{T}, Sacrifica questo artefatto: Aggiungi un mana di un qualsiasi colore.',
     badge: '🪙',
     scryfallId: 'b8e8c3b4-3b8d-48a4-b427-a2b8ac3e2f8b',
-    image: 'https://cards.scryfall.io/normal/front/b/8/b8e8c3b4-3b8d-48a4-b427-a2b8ac3e2f8b.jpg?1793364377',
+    image: buildTokenGridImageUrl('b8e8c3b4-3b8d-48a4-b427-a2b8ac3e2f8b'),
   },
   {
     id: 'clue',
@@ -59,7 +63,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: '{2}, Sacrifica questo artefatto: Pesca una carta.',
     badge: '🔎',
     scryfallId: '306c8271-ddfc-45a4-bd23-bf31212f813d',
-    image: 'https://cards.scryfall.io/normal/front/3/0/306c8271-ddfc-45a4-bd23-bf31212f813d.jpg?1793365062',
+    image: buildTokenGridImageUrl('306c8271-ddfc-45a4-bd23-bf31212f813d'),
   },
   {
     id: 'food',
@@ -69,7 +73,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: '{2}, {T}, Sacrifica questo artefatto: Guadagni 3 punti vita.',
     badge: '🍖',
     scryfallId: 'dd703147-f546-45af-8511-2d108afd0ad2',
-    image: 'https://cards.scryfall.io/normal/front/d/d/dd703147-f546-45af-8511-2d108afd0ad2.jpg?1793364343',
+    image: buildTokenGridImageUrl('dd703147-f546-45af-8511-2d108afd0ad2'),
   },
   {
     id: 'blood',
@@ -79,7 +83,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: '{1}, {T}, Scarta una carta, Sacrifica questo artefatto: Pesca una carta.',
     badge: '🩸',
     scryfallId: '92a3afe7-bd9f-43f9-adc3-4819e60dc7a5',
-    image: 'https://cards.scryfall.io/normal/front/9/2/92a3afe7-bd9f-43f9-adc3-4819e60dc7a5.jpg?1783907965',
+    image: buildTokenGridImageUrl('92a3afe7-bd9f-43f9-adc3-4819e60dc7a5'),
   },
   {
     id: 'soldier',
@@ -90,7 +94,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['W'],
     badge: '🛡️',
     scryfallId: 'a58c2fc3-c07f-4f06-a9d5-1d0fe3dbde1f',
-    image: 'https://cards.scryfall.io/normal/front/a/5/a58c2fc3-c07f-4f06-a9d5-1d0fe3dbde1f.jpg?1789737284',
+    image: buildTokenGridImageUrl('a58c2fc3-c07f-4f06-a9d5-1d0fe3dbde1f'),
   },
   {
     id: 'goblin',
@@ -101,7 +105,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['R'],
     badge: '🔥',
     scryfallId: '0c7f299e-4774-4e8b-bb0e-db27d57d2621',
-    image: 'https://cards.scryfall.io/normal/front/0/c/0c7f299e-4774-4e8b-bb0e-db27d57d2621.jpg?1789737534',
+    image: buildTokenGridImageUrl('0c7f299e-4774-4e8b-bb0e-db27d57d2621'),
   },
   {
     id: 'zombie',
@@ -112,7 +116,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['B'],
     badge: '🧟',
     scryfallId: '5e16386a-d478-475b-8e9b-edef62cae02b',
-    image: 'https://cards.scryfall.io/normal/front/5/e/5e16386a-d478-475b-8e9b-edef62cae02b.jpg?1791637181',
+    image: buildTokenGridImageUrl('5e16386a-d478-475b-8e9b-edef62cae02b'),
   },
   {
     id: 'spirit',
@@ -124,7 +128,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: 'Flying',
     badge: '👻',
     scryfallId: '06a96ac2-94a4-4b1c-a3c5-add1a3112cb2',
-    image: 'https://cards.scryfall.io/normal/front/0/6/06a96ac2-94a4-4b1c-a3c5-add1a3112cb2.jpg?1789737345',
+    image: buildTokenGridImageUrl('06a96ac2-94a4-4b1c-a3c5-add1a3112cb2'),
   },
   {
     id: 'saproling',
@@ -135,7 +139,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['G'],
     badge: '🌿',
     scryfallId: '248ade83-ac57-42d6-985c-1e4cc3639f36',
-    image: 'https://cards.scryfall.io/normal/front/2/4/248ade83-ac57-42d6-985c-1e4cc3639f36.jpg?1783903570',
+    image: buildTokenGridImageUrl('248ade83-ac57-42d6-985c-1e4cc3639f36'),
   },
   {
     id: 'beast',
@@ -146,7 +150,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['G'],
     badge: '🐾',
     scryfallId: '215c8aec-f26f-4777-aa90-252e537f5df9',
-    image: 'https://cards.scryfall.io/normal/front/2/1/215c8aec-f26f-4777-aa90-252e537f5df9.jpg?1793363331',
+    image: buildTokenGridImageUrl('215c8aec-f26f-4777-aa90-252e537f5df9'),
   },
   {
     id: 'ape',
@@ -157,7 +161,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['G'],
     badge: '🦍',
     scryfallId: 'a73b0752-c59f-43de-a7c9-d952a2b59062',
-    image: 'https://cards.scryfall.io/normal/front/a/7/a73b0752-c59f-43de-a7c9-d952a2b59062.jpg?1793363302',
+    image: buildTokenGridImageUrl('a73b0752-c59f-43de-a7c9-d952a2b59062'),
   },
   {
     id: 'angel',
@@ -169,7 +173,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: 'Flying',
     badge: '🪽',
     scryfallId: '1159d02c-0291-42de-91e6-e9a49d5ed968',
-    image: 'https://cards.scryfall.io/normal/front/1/1/1159d02c-0291-42de-91e6-e9a49d5ed968.jpg?1789737317',
+    image: buildTokenGridImageUrl('1159d02c-0291-42de-91e6-e9a49d5ed968'),
   },
   {
     id: 'dragon',
@@ -181,7 +185,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: 'Flying',
     badge: '🐉',
     scryfallId: '991a5840-adc7-45b5-8d5f-b24dae384bab',
-    image: 'https://cards.scryfall.io/normal/front/9/9/991a5840-adc7-45b5-8d5f-b24dae384bab.jpg?1789734473',
+    image: buildTokenGridImageUrl('991a5840-adc7-45b5-8d5f-b24dae384bab'),
   },
   {
     id: 'eldrazi_spawn',
@@ -193,7 +197,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: 'Sacrifica questa creatura: Aggiungi {C}.',
     badge: '🐙',
     scryfallId: '96b0ffdf-351e-4b89-92f2-79b20420b3bc',
-    image: 'https://cards.scryfall.io/normal/front/9/6/96b0ffdf-351e-4b89-92f2-79b20420b3bc.jpg?1783903577',
+    image: buildTokenGridImageUrl('96b0ffdf-351e-4b89-92f2-79b20420b3bc'),
   },
   {
     id: 'octopus',
@@ -204,7 +208,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     colors: ['U'],
     badge: '🌊',
     scryfallId: '19ac0a35-fae7-49f9-ae96-4406df992dc9',
-    image: 'https://cards.scryfall.io/normal/front/1/9/19ac0a35-fae7-49f9-ae96-4406df992dc9.jpg?1783938120',
+    image: buildTokenGridImageUrl('19ac0a35-fae7-49f9-ae96-4406df992dc9'),
   },
   {
     id: 'thopter',
@@ -216,7 +220,7 @@ export const ARENA_TOKEN_PRESETS: ArenaTokenPreset[] = [
     oracleText: 'Flying',
     badge: '⚙️',
     scryfallId: 'bfd6132f-c96b-4ce0-ac4d-c46356afc767',
-    image: 'https://cards.scryfall.io/normal/front/b/f/bfd6132f-c96b-4ce0-ac4d-c46356afc767.jpg?1789735223',
+    image: buildTokenGridImageUrl('bfd6132f-c96b-4ce0-ac4d-c46356afc767'),
   },
 ];
 
@@ -332,7 +336,15 @@ export async function searchScryfallTokens(
       colors?: string[];
       oracle_text?: string;
       set_name?: string;
-      image_uris?: { normal?: string };
+      image_uris?: {
+        grid?: string;
+        display?: string;
+        jpeg?: string;
+        thumb?: string;
+        normal?: string;
+        large?: string;
+        small?: string;
+      };
       card_faces?: Array<{
         name?: string;
         type_line?: string;
@@ -340,16 +352,37 @@ export async function searchScryfallTokens(
         toughness?: string;
         colors?: string[];
         oracle_text?: string;
-        image_uris?: { normal?: string };
+        image_uris?: {
+          grid?: string;
+          display?: string;
+          jpeg?: string;
+          thumb?: string;
+          normal?: string;
+          large?: string;
+          small?: string;
+        };
       }>;
     }>;
   };
 
+  const pickTokenImageUri = (u?: {
+    grid?: string;
+    display?: string;
+    jpeg?: string;
+    thumb?: string;
+    normal?: string;
+    large?: string;
+    small?: string;
+  }): string | undefined =>
+    u?.grid || u?.display || u?.jpeg || u?.normal || u?.large || u?.thumb || u?.small;
+
   const results: ScryfallTokenSearchResult[] = [];
   const seenKeys = new Set<string>();
   for (const item of json.data || []) {
-    const face = item.image_uris?.normal ? item : item.card_faces?.[0];
-    const safeImage = sanitizeArenaImageUrl(face?.image_uris?.normal);
+    const rootImg = pickTokenImageUri(item.image_uris);
+    const face = rootImg ? item : item.card_faces?.[0];
+    const candidateImg = rootImg || pickTokenImageUri(face?.image_uris) || (item.id ? buildTokenGridImageUrl(item.id) : undefined);
+    const safeImage = sanitizeArenaImageUrl(candidateImg);
     if (!safeImage || !item.id) continue;
     const name = (face?.name || item.name || 'Token').trim();
     const typeLine = (face?.type_line || item.type_line || 'Token Creature').trim();

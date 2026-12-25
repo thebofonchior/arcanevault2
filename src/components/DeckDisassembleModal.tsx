@@ -334,7 +334,7 @@ export const DeckDisassembleModal: React.FC<DeckDisassembleModalProps> = ({
         sourceAlbumId: targetSource.id,
         destinationAlbumId: createDefault ? null : destChoice,
         createDefaultUnsortedAlbum: createDefault,
-        deleteEmptyDeckAlbum: deleteEmptyAlbum,
+        deleteEmptyDeckAlbum: targetSource.id === 'album_main' ? false : deleteEmptyAlbum,
       });
       const subject = deck ? 'Mazzo smontato' : 'Cartella smontata';
       addToast(
@@ -573,11 +573,15 @@ export const DeckDisassembleModal: React.FC<DeckDisassembleModalProps> = ({
                 )}
               </div>
 
-              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/60 border border-slate-800 cursor-pointer">
+              <label
+                className={`flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/60 border border-slate-800 ${
+                  activeSourceAlbum.id === 'album_main' ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer'
+                }`}
+              >
                 <input
                   type="checkbox"
-                  disabled={busy}
-                  checked={deleteEmptyAlbum}
+                  disabled={busy || activeSourceAlbum.id === 'album_main'}
+                  checked={activeSourceAlbum.id === 'album_main' ? false : deleteEmptyAlbum}
                   onChange={(e) => setDeleteEmptyAlbum(e.target.checked)}
                   className="mt-0.5"
                 />
@@ -587,7 +591,9 @@ export const DeckDisassembleModal: React.FC<DeckDisassembleModalProps> = ({
                     Elimina la cartella vuota &ldquo;{activeSourceAlbum.name}&rdquo; dopo lo smontaggio
                   </strong>
                   <span className="block text-[11px] text-slate-400 mt-0.5">
-                    {isLinkedToThisDeck
+                    {activeSourceAlbum.id === 'album_main'
+                      ? 'L’album principale della Collezione non può essere eliminato.'
+                      : isLinkedToThisDeck
                       ? 'Se deselezionato, la cartella rimarrà vuota e collegata al mazzo, pronta per rimontarlo con 1 click.'
                       : 'Se deselezionato, la cartella rimarrà vuota nella Collezione.'}
                   </span>
