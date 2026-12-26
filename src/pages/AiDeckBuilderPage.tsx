@@ -71,6 +71,7 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { ColorIdentityPips, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
+import { DeckCardActionModal } from '../components/DeckCardActionModal';
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -129,7 +130,9 @@ const DraftStickyCardPreview: React.FC<{
   fallbackCard: DeckCard | null;
   ownedByName: Map<string, number>;
   isTouchDevice: boolean;
-}> = React.memo(({ bus, fallbackCard, ownedByName, isTouchDevice }) => {
+  mainboardIds: Set<string>;
+  onOpenAction: (cardId: string) => void;
+}> = React.memo(({ bus, fallbackCard, ownedByName, isTouchDevice, mainboardIds, onOpenAction }) => {
   const [hoveredCard, setHoveredCard] = useState<DeckCard | null>(bus.current);
   const [flipped, setFlipped] = useState(false);
 
@@ -185,6 +188,15 @@ const DraftStickyCardPreview: React.FC<{
                 className="w-full mt-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
               >
                 <RotateCw className="w-3 h-3" /> Gira Carta (MDFC)
+              </button>
+            )}
+            {mainboardIds.has(displayCard.id) && (
+              <button
+                type="button"
+                onClick={() => onOpenAction(displayCard.id)}
+                className="w-full mt-1 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 text-xs font-semibold cursor-pointer"
+              >
+                ⚙ Dettagli &amp; Carte Simili
               </button>
             )}
           </div>
@@ -284,6 +296,7 @@ export const AiDeckBuilderPage: React.FC = () => {
   const [genStageText, setGenStageText] = useState('');
   const [generated, setGenerated] = useState<WizardGeneratedDeckResult | null>(null);
   const [draftDeck, setDraftDeck] = useState<DeckRecord | null>(null);
+  const [draftActionCardId, setDraftActionCardId] = useState<string | null>(null);
   const draftHoverBus = useMemo(() => createDraftHoverBus(), []);
   const [refineInput, setRefineInput] = useState('');
   const [refining, setRefining] = useState(false);
@@ -327,6 +340,15 @@ export const AiDeckBuilderPage: React.FC = () => {
       refineAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    setDraftActionCardId(null);
+  }, [draftDeck?.id]);
+
+  const draftMainboardIdSet = useMemo(
+    () => new Set((draftDeck?.mainboard || []).map((c) => c.id)),
+    [draftDeck?.mainboard]
+  );
 
   // Track whether Step 2 has been visited so Step 2 stays clickable when returning to Step 1
   useEffect(() => {
@@ -2154,16 +2176,13 @@ export const AiDeckBuilderPage: React.FC = () => {
                         >
                           <button
                             type="button"
-                            aria-label={`Anteprima ${c.name} (${c.qty}x)`}
+                            aria-label={`Gestisci ${c.name} (${c.qty}x)`}
                             onFocus={() => {
                               draftHoverBus.set(c);
                             }}
                             onClick={() => {
                               draftHoverBus.set(c);
-                              if (isCompactViewport) {
-                                setTouchPreviewCard(c);
-                                setTouchPreviewFlipped(false);
-                              }
+                              setDraftActionCardId(c.id);
                             }}
                             className="flex items-center justify-between gap-2 min-w-0 flex-1 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                           >
@@ -2223,10 +2242,40 @@ export const AiDeckBuilderPage: React.FC = () => {
               fallbackCard={draftDeck.commander || draftDeck.mainboard[0] || null}
               ownedByName={ownedByName}
               isTouchDevice={isTouchDevice}
+              mainboardIds={draftMainboardIdSet}
+              onOpenAction={setDraftActionCardId}
             />
           </div>
         </div>
       )}
+
+      {/* Draft Card Detail & Similar Cards Modal */}
+      {draftDeck && draftAnalytics && draftActionCardId && (() => {
+        const draftActionCard = draftDeck.mainboard.find((c) => c.id === draftActionCardId) || null;
+        if (!draftActionCard) return null;
+        const orderedCards = draftAnalytics.grouped.flatMap((sec) => sec.cards);
+        const actIdx = orderedCards.findIndex((c) => c.id === draftActionCard.id);
+        return (
+          <DeckCardActionModal
+            deck={draftDeck}
+            card={draftActionCard}
+            sourceZone="mainboard"
+            onClose={() => setDraftActionCardId(null)}
+            onSaveDeck={async (next) => {
+              setDraftDeck(next);
+            }}
+            hasPrev={actIdx > 0}
+            hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
+            positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
+            onPrev={() => actIdx > 0 && setDraftActionCardId(orderedCards[actIdx - 1].id)}
+            onNext={() =>
+              actIdx >= 0 &&
+              actIdx < orderedCards.length - 1 &&
+              setDraftActionCardId(orderedCards[actIdx + 1].id)
+            }
+          />
+        );
+      })()}
 
       {/* Compact Viewport Touch Card Preview Sheet (< 1024px) */}
       {touchPreviewCard && isCompactViewport && (() => {

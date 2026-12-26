@@ -14,6 +14,8 @@ import {
 } from '../lib/mtgUtils';
 import {
   extractScryfallBackImage,
+  extractScryfallCmc,
+  extractScryfallColors,
   extractScryfallImage,
   extractScryfallOracleText,
   extractScryfallPriceEur,
@@ -21,6 +23,11 @@ import {
   fetchCardPrintings,
   type ScryfallCard,
 } from '../lib/scryfall';
+import {
+  applySimilarCardAddToZone,
+  applySimilarCardSwapInZone,
+  type SimilarCardSuggestion,
+} from '../lib/similarCards';
 import { useVaultStore } from '../store/useVaultStore';
 import { getFolderPathLabel } from '../lib/folderTree';
 import { FORMAT_RULES } from '../lib/analytics';
@@ -28,6 +35,7 @@ import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
+import { SimilarCardsPanel } from './SimilarCardsPanel';
 
 interface DeckCardActionModalProps {
   deck: DeckRecord;
@@ -175,7 +183,22 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
       });
   }, [activeCard, collection, albums]);
 
-  if (!card || !activeCard) return null;
+  const enrichedSourceCard = useMemo(() => {
+    if (!activeCard) return null;
+    if ((activeCard.oracleText || '').trim() || printings.length === 0) return activeCard;
+    const p = printings[0];
+    return {
+      ...activeCard,
+      oracleText: extractScryfallOracleText(p) || activeCard.oracleText,
+      typeLine: activeCard.typeLine || p.type_line || p.card_faces?.[0]?.type_line || '',
+      cmc: Number.isFinite(Number(activeCard.cmc)) ? activeCard.cmc : extractScryfallCmc(p),
+      colors: activeCard.colors?.length ? activeCard.colors : extractScryfallColors(p),
+      colorIdentity: activeCard.colorIdentity?.length ? activeCard.colorIdentity : p.color_identity || [],
+      producedMana: activeCard.producedMana?.length ? activeCard.producedMana : p.produced_mana || [],
+    };
+  }, [activeCard, printings]);
+
+  if (!card || !activeCard || !enrichedSourceCard) return null;
 
   const allDefinedGroups = Array.from(
     new Set([
@@ -332,6 +355,53 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     }
   };
 
+  const handleAddSimilarCard = async (item: SimilarCardSuggestion): Promise<boolean> => {
+    if (saving) return false;
+    let result: { nextDeck: DeckRecord; addedCardName: string };
+    try {
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      result = applySimilarCardAddToZone(liveDeck, sourceZone, item.deckCardPayload);
+    } catch (err) {
+      addToast((err as Error).message || 'Impossibile aggiungere la carta al mazzo.', 'warning');
+      return false;
+    }
+    setSaving(true);
+    try {
+      await onSaveDeck(result.nextDeck);
+      addToast(`"${result.addedCardName}" aggiunta al mazzo!`, 'success');
+      return true;
+    } catch {
+      // Error toast already emitted by useVaultStore.saveDeck
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSwapWithSimilarCard = async (item: SimilarCardSuggestion): Promise<void> => {
+    if (saving) return;
+    let result: { nextDeck: DeckRecord; replacedCardName: string; addedCardName: string };
+    try {
+      const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
+      result = applySimilarCardSwapInZone(liveDeck, sourceZone, card.id, item.deckCardPayload, {
+        preserveCustomGroups: selectedGroups,
+      });
+    } catch (err) {
+      addToast((err as Error).message || 'Impossibile sostituire la carta nel mazzo.', 'warning');
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSaveDeck(result.nextDeck);
+      addToast(`"${result.replacedCardName}" sostituita con "${result.addedCardName}"!`, 'success');
+      onClose();
+    } catch {
+      // Error toast already emitted by useVaultStore.saveDeck
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const safeImageBack = sanitizeScryfallImageUrl(activeCard.imageBack);
   const shownImg =
     flipped && safeImageBack
@@ -364,7 +434,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
 
       <div
         {...swipeHandlers}
-        className="vault-panel max-w-2xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
+        className="vault-panel max-w-3xl w-full max-h-[90vh] rounded-2xl overflow-hidden flex flex-col av-modal-shell"
       >
         <div className="px-5 py-4 phone:px-4 phone:py-3 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -415,8 +485,8 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
           </div>
         </div>
 
-        <div className="p-5 phone:p-4 overflow-y-auto grid grid-cols-1 md:grid-cols-[200px_1fr] gap-5 phone:gap-4 text-xs">
-          <div className="flex flex-col items-center gap-2">
+        <div className="p-5 phone:p-4 overflow-y-auto grid grid-cols-1 md:grid-cols-[248px_1fr] gap-5 phone:gap-4 text-xs">
+          <div className="flex flex-col items-center gap-3 min-w-0">
             <img
               key={shownImg}
               src={shownImg}
@@ -428,11 +498,21 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               <button
                 type="button"
                 onClick={() => setFlipped((f) => !f)}
-                className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
+                className="w-full max-w-[200px] py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center gap-1 cursor-pointer"
               >
                 <RotateCw className="w-3.5 h-3.5" /> Gira Carta
               </button>
             )}
+
+            <SimilarCardsPanel
+              deck={deck}
+              sourceCard={enrichedSourceCard}
+              sourceZone={sourceZone}
+              waitingForOracle={loadingPrints}
+              disabled={saving}
+              onAddCard={handleAddSimilarCard}
+              onSwapCard={handleSwapWithSimilarCard}
+            />
           </div>
 
           <div className="space-y-4">
