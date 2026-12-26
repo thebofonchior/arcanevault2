@@ -148,4 +148,72 @@ describe('33. Cloud Sync Hydration Recovery & Priority+ Desktop Navbar', () => {
     assert.equal(layoutSrc.includes('aria-haspopup="menu"'), false);
     assert.equal(layoutSrc.includes('role="menuitem"'), false);
   });
+
+  it('keeps every Firestore domain validator safely below Cloud Firestore 1,000-expression CEL ceiling', () => {
+    const rules = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
+
+    const extractFn = (name: string): string | null => {
+      const idx = rules.indexOf(`function ${name}(`);
+      if (idx < 0) return null;
+      let depth = 0;
+      const start = rules.indexOf('{', idx);
+      for (let i = start; i < rules.length; i++) {
+        if (rules[i] === '{') depth++;
+        else if (rules[i] === '}') {
+          depth--;
+          if (depth === 0) return rules.slice(idx, i + 1);
+        }
+      }
+      return null;
+    };
+
+    const BUILTIN_METHODS = new Set([
+      'get', 'size', 'keys', 'hasOnly', 'hasAll', 'hasAny', 'matches', 'diff',
+      'affectedKeys', 'lower', 'split', 'toMillis', 'floor', 'value', 'int',
+      'exists', 'existsAfter', 'getAfter', 'join', 'concat', 'removeAll', 'toSet',
+      'intersection', 'abs',
+    ]);
+
+    const countCelExprs = (fnName: string, stack = new Set<string>()): number => {
+      if (stack.has(fnName)) return 0;
+      const body = extractFn(fnName);
+      if (!body) return 0;
+      stack.add(fnName);
+      const inner = body.slice(body.indexOf('{') + 1, -1).replace(/\/\/[^\n]*/g, '');
+      const re = /"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\b\d+\b|\b[A-Za-z_][A-Za-z0-9_]*\b|&&|\|\||==|!=|<=|>=|<|>|\+|-|!|\.|\[/g;
+      let count = 0;
+      let tok: RegExpExecArray | null;
+      while ((tok = re.exec(inner)) !== null) {
+        if (tok[0] === 'return' || tok[0] === 'let') continue;
+        count += 1;
+      }
+      const callRe = /\b([a-z][A-Za-z0-9_]*)\s*\(/g;
+      let m: RegExpExecArray | null;
+      while ((m = callRe.exec(inner)) !== null) {
+        const callee = m[1];
+        if (BUILTIN_METHODS.has(callee)) continue;
+        if (m.index > 0 && inner[m.index - 1] === '.') continue;
+        count += countCelExprs(callee, new Set(stack));
+      }
+      return count;
+    };
+
+    const criticalValidators = [
+      'isValidDeck',
+      'validPublicSharePayload',
+      'isValidFriendDeckShare',
+      'isValidSanitizedDeckBody',
+      'isValidCardItem',
+      'isValidWishlistItem',
+      'isValidCompanionState',
+      'isValidProfileMeta',
+    ];
+    for (const fn of criticalValidators) {
+      const exprs = countCelExprs(fn);
+      assert.ok(
+        exprs > 0 && exprs <= 800,
+        `Firestore validator ${fn} estimated at ${exprs} CEL expressions (must stay <= 800 to avoid 1,000-expression runtime permission-denied)`
+      );
+    }
+  });
 });

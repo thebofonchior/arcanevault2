@@ -22,17 +22,17 @@
 //   supporting GDPR Art. 17 self-deletion)
 // Fields (strict hasOnly allowlist on create; affectedKeys().hasOnly(...) on update so legacy
 //   v1 extra fields never break merge-patch updates while blocking new unauthorized keys):
-//   - displayName: string (optional, <= 100 chars)
+//   - displayName: string | null (optional, null-safe bounded)
 //   - nicknameConfirmed: bool (optional)
-//   - email: string (optional, <= 254 chars)
-//   - albums: list (optional, <= 100 items; elem [last] full check via isValidAlbumItem incl. icon <= 16, color <= 32, null-safe parentId <= 128, createdAt; elem [0] strict 7-key allowlist)
-//   - wishlists: list (optional, <= 100 items; elem [last] validated via isValidWishlistMetaItem with strict 6-key allowlist omitting parentId, incl. null-safe description <= 300, icon <= 16, color <= 32, createdAt)
-//   - deckFolders: list (optional, <= 100 items; elem [last] full check via isValidDeckFolderItem with strict 6-key allowlist incl. null-safe description <= 300, icon <= 16, color <= 32, parentId <= 128; elem [0] strict 6-key allowlist)
+//   - email: string | null (optional, null-safe bounded <= 254 ceiling)
+//   - albums: list (optional, <= 100 items; elem [0] & [last] strict 7-key allowlist; elem [last] non-empty id/name, null-safe description/icon/color/parentId & createdAt)
+//   - wishlists: list (optional, <= 100 items; elem [last] strict 6-key allowlist omitting parentId via isValidWishlistMetaItem, non-empty id/name, null-safe description/icon/color & createdAt)
+//   - deckFolders: list (optional, <= 100 items; elem [0] & [last] strict 6-key allowlist; elem [last] non-empty id/name, null-safe description/icon/color/parentId)
 //   - valueHistory: list (optional, <= 365 items; elem 0 validated via isValidValueHistoryPoint)
 //   - matchHistory: list (optional, <= 250 items; elem 0 validated via isValidMatchHistoryEntry)
-//   - priceSettings: map (optional, strict 6-key hasOnly allowlist via isValidPriceSettings)
+//   - priceSettings: map (optional, strict 6-key hasOnly allowlist, bounded usdToEurRate 0..100, null-safe autoSyncOnLoad & lastSyncedAt)
 //   - telemetryConsent: bool (optional)
-//   - telemetryConsentUpdatedAt: number (optional, 0..8640000000000000)
+//   - telemetryConsentUpdatedAt: number | null (optional, 0..8640000000000000)
 //   - migratedFromV1: bool (optional)
 //   - updatedAt: number (optional, 0..8640000000000000)
 //
@@ -40,11 +40,11 @@
 // Document ID: 'companion' (singleton per authenticated user; owner-only read/create/update/delete,
 //   cross-device Companion tabletop sync)
 // Fields (strict 14-key hasOnly allowlist):
-//   - presetKey: string (required, 1..40 chars)
-//   - startingLife: int (required, 1..1000)
-//   - players: list (required, 1..6 items; strict 22-key allowlist on ALL 1..6 players, full scalar +
-//     optional 10-key tokens map + Scryfall URL validation on players[0], id/name/life/Scryfall URL
-//     validation on players[last], with short-circuit guards on optional URLs/fields)
+//   - presetKey: string (required, non-empty bounded)
+//   - startingLife: int (required, >= 1, bounded)
+//   - players: list (required, 1..6 items; strict 22-key allowlist on ALL 1..6 players via are6MapsKeys,
+//     full scalar counters + optional 10-key tokens map + bounded commanderDamage on players[0],
+//     non-empty id/name + bounded life (-9999..9999) + Scryfall CDN commanderImage pinning on players[0] & players[last])
 //   - turnNumber: int (optional, 1..9999)
 //   - activePlayerIdx: int (optional, 0..5)
 //   - firstPlayerIdx: int | null (optional, 0..5)
@@ -107,28 +107,29 @@
 // Document ID: {deckId} (owner-only read/create/update/delete)
 // CEL Limitation Note:
 //   - Firestore Security Rules CEL cannot iterate over arbitrary-length lists and enforces a hard
-//     1,000 CEL AST node ceiling per evaluated request. To stay safely under the 1,000-expression
-//     limit even on worst-case 5-DFC decks, deck card arrays validate sampled boundary elements
-//     (mainboard[0] full security check + all 4 domain-pinned URLs; commander & mainboard[last]
-//     strict key allowlist + name/qty + all 4 domain-pinned URLs via isValidDeckCardImagesLite;
-//     private partnerCommander / sideboard[0] / maybeboard[0] strict key allowlist; shared
-//     partnerCommander & sideboard[0] strict 32-key allowlist + name + Scryfall image/imageBack CDN
-//     pinning via isValidDeckCardSecondary; friend payload lists validate first/middle/last). Client-side sanitizers also clamp all elements.
+//     1,000 CEL AST node ceiling per evaluated request (plus max 10 let bindings and max 7 params per
+//     function). To stay comfortably under 750 worst-case expressions even on worst-case 5-DFC decks,
+//     deck validators use bijective space-delimited Scryfall/Cardmarket/EDHREC batch URL matching and
+//     grouped List.join/concat helpers across sampled boundary elements (strict key allowlists across all
+//     sampled slots, required non-empty names & bounded qty on primary slots, Scryfall CDN pinning across
+//     coverImage + commander + mainboard[0] + mainboard[last] [and partnerCommander + sideboard[0] on
+//     shared decks], and Cardmarket + EDHREC URL pinning + text bounds on mainboard[0]; friend payload
+//     lists validate first/middle/last). Client-side sanitizers also clamp all elements.
 // Fields (strict 21-key hasOnly allowlist matching DeckRecord):
 //   - id: string (optional, <= 128 chars)
-//   - name: string (required, 1..150 chars)
+//   - name: string (required, non-empty bounded)
 //   - format: string (optional, <= 40 chars)
 //   - folderId: string (optional, <= 128 chars)
 //   - linkedAlbumId: string (optional, <= 128 chars, private-only; omitted from public_decks & friend_shares)
 //   - description: string (optional, <= 4000 chars)
 //   - coverImage: string (optional, '' or Scryfall CDN HTTPS URL <= 600 chars)
 //   - colorIdentity: list (optional, <= 10 items)
-//   - commander: map | null (optional, strict 33-key allowlist + name/qty + all 4 domain-pinned URLs via isValidDeckCardImagesLite)
-//   - partnerCommander: map | null (optional, strict 33-key allowlist only)
-//   - mainboard: list (required, <= 500 items; elem 0 via isValidDeckCard, last via isValidDeckCardImagesLite)
-//   - sideboard: list (optional, <= 150 items; elem 0 strict 33-key allowlist only via isValidDeckZoneSlot)
-//   - maybeboard: list (optional, <= 300 items; elem 0 strict 33-key allowlist only via isValidDeckZoneSlot)
-//   - customGroups: list (optional, <= 100 items; elem 0 via isValidCustomGroup)
+//   - commander: map | null (optional, strict 33-key allowlist + name/qty + Scryfall CDN image/imageBack pinning)
+//   - partnerCommander: map | null (optional, strict 33-key allowlist)
+//   - mainboard: list (required, <= 500 items; elem 0 full check incl. all 4 domain-pinned URLs + notes/oracleText/power/toughness, elem last name/qty + Scryfall CDN image/imageBack pinning)
+//   - sideboard: list (optional, <= 150 items; elem 0 strict 33-key allowlist)
+//   - maybeboard: list (optional, <= 300 items; elem 0 strict 33-key allowlist)
+//   - customGroups: list (optional, <= 100 items; elem 0 via isValidCustomGroups)
 //   - versions: list (optional, <= 25 snapshots)
 //   - isPublic: bool (optional)
 //   - shareWithFriends: bool (optional)
@@ -143,14 +144,13 @@
 // Fields (strict allowlist):
 //   - shareId: string (required, immutable, must equal shareId)
 //   - ownerUid: string (required, immutable, must equal request.auth.uid)
-//   - ownerName: string (required, 1..100 chars)
+//   - ownerName: string (required, non-empty bounded)
 //   - updatedAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m])
 //   - deck: map (required, strict allowlist of 17 sanitized DeckRecord keys;
-//     folderId/linkedAlbumId forbidden, coverImage domain-pinned Scryfall HTTPS-only, maybeboard/versions empty,
-//     customGroups <= 50 elem 0 validated; mainboard[0] full public card check incl. all 4 domain-pinned URLs,
-//     commander & mainboard[last] strict 32-key publicDeckCardAllowedKeys (omitting private notes) + name/qty
-//     + all 4 domain-pinned URLs via isValidDeckCardImagesLite, partnerCommander & sideboard[0] strict 32-key
-//     allowlist + name + Scryfall image/imageBack CDN pinning via isValidDeckCardSecondary)
+//     folderId/linkedAlbumId forbidden, coverImage + all 5 sampled card slots' image/imageBack domain-pinned
+//     to Scryfall CDN HTTPS-only via bijective isValidScryfallUrl6/5, maybeboard/versions empty,
+//     customGroups <= 50 elem 0 validated; all 5 sampled card slots enforce strict 32-key publicDeckCardAllowedKeys
+//     omitting private notes; mainboard[0] enforces Cardmarket + EDHREC URL pinning & oracleText/power/toughness)
 //
 // Collection: artifacts/{appId}/public/data/{document=**}
 //   - Disabled (legacy v1 archive; all reads/writes denied)
@@ -376,29 +376,101 @@ service cloud.firestore {
       return v is number && v >= 0 && v <= 8640000000000000;
     }
 
-    // Null-safe optional finite epoch ms validator
-    function isOptEpochMillis(v) {
-      return v == null || (v is number && v >= 0 && v <= 8640000000000000);
+    function isListMax(v, maxLen) {
+      return v is list && v.size() <= maxLen;
     }
 
-    function isStrMax(v, maxLen) {
-      return v is string && v.size() <= maxLen;
+    // Grouped bounded string helpers: List.join('') in Firestore Rules v2 strictly requires
+    // every element to be a string (non-string elements fail closed with a type error) while
+    // `s is string && s.size() <= maxTotal` explicitly enforces string type and total storage cap.
+    function areStrList(xs, maxTotal) {
+      let s = xs.join('');
+      return s is string && s.size() <= maxTotal;
     }
 
-    function isInt999(v) {
-      return v is int && v >= 0 && v <= 999;
+    function areNonEmptyStrList(xs, maxTotal) {
+      let s = xs.join('');
+      return s is string && !('' in xs) && s.size() <= maxTotal;
     }
 
-    function isInt99(v) {
-      return v is int && v >= 0 && v <= 99;
+    // Null-safe grouped string helper: req entries must be non-empty strings (null fails closed);
+    // opt entries may be null (stripped via removeAll([null])) or strings (wrong types fail closed).
+    function areReqOptStr(req, opt, maxTotal) {
+      let s = req.concat(opt.removeAll([null])).join('');
+      return s is string && !('' in req) && s.size() <= maxTotal;
     }
 
-    function isPosIntMax(v, maxV) {
-      return v is int && v >= 1 && v <= maxV;
+    function areOptStrList(req, opt, maxTotal) {
+      let s = req.concat(opt.removeAll([null])).join('');
+      return s is string && s.size() <= maxTotal;
     }
 
-    function isValidPrice(v) {
-      return v is number && v >= 0 && v <= 10000000;
+    function are2EpochMillis(a, b) {
+      let sum = 0 + a + b;
+      return sum is number && a >= 0 && b >= 0 && sum <= 17280000000000000;
+    }
+
+    function are4Opt1EpochMillis(a, b, c, d, e) {
+      let t0 = a == null ? 0 : a;
+      let t1 = b == null ? 0 : b;
+      let t2 = c == null ? 0 : c;
+      let t3 = d == null ? 0 : d;
+      let sum = 0 + t0 + t1 + t2 + t3 + e;
+      return sum is number
+        && t0 >= 0 && t1 >= 0 && t2 >= 0 && t3 >= 0 && e >= 0
+        && sum <= 43200000000000000;
+    }
+
+    function are2Prices(a, b) {
+      let sum = 0 + a + b;
+      return sum is number && a >= 0 && b >= 0 && sum <= 20000000;
+    }
+
+    function are3Prices(a, b, c) {
+      let sum = 0 + a + b + c;
+      return sum is number && a >= 0 && b >= 0 && c >= 0 && sum <= 30000000;
+    }
+
+    function are3PosInt(a, b, c, maxSum) {
+      let sum = 0 + a + b + c;
+      return sum is int && a >= 1 && b >= 1 && c >= 1 && sum <= maxSum;
+    }
+
+    function are5GameInts(sl, tn, ge, l0, ll) {
+      let sum = 0 + sl + tn + ge + l0 + ll;
+      return sum is int
+        && sl >= 1 && tn >= 1 && ge >= 0
+        && (sl + tn + ge) <= 1010999
+        && math.abs(l0) <= 9999
+        && math.abs(ll) <= 9999;
+    }
+
+    function are4NonNegInt(a, b, c, d, maxSum) {
+      let sum = 0 + a + b + c + d;
+      return sum is int
+        && a >= 0 && b >= 0 && c >= 0 && d >= 0
+        && sum <= maxSum;
+    }
+
+    function are6NonNegInt(a, b, c, d, e, f, maxSum) {
+      let sum = 0 + a + b + c + d + e + f;
+      return sum is int
+        && a >= 0 && b >= 0 && c >= 0 && d >= 0 && e >= 0 && f >= 0
+        && sum <= maxSum;
+    }
+
+    function are5MapsKeys(a, b, c, d, e, ks) {
+      return a is map && b is map && c is map && d is map && e is map
+        && a.keys().concat(b.keys()).concat(c.keys()).concat(d.keys()).concat(e.keys()).hasOnly(ks);
+    }
+
+    function are6MapsKeys(a, b, c, d, e, f, ks) {
+      return a is map && b is map && c is map && d is map && e is map && f is map
+        && a.keys().concat(b.keys()).concat(c.keys()).concat(d.keys()).concat(e.keys()).concat(f.keys()).hasOnly(ks);
+    }
+
+    function isValidUsdRate(r) {
+      return r is number && r > 0 && r <= 100;
     }
 
     // Strict RFC 3986 printable-ASCII URL allowlist (no RE2 hex escapes):
@@ -414,7 +486,37 @@ service cloud.firestore {
     function isValidOptionalScryfallImageUrl(url) {
       return url is string
         && url.size() <= 600
-        && url.matches("^(https://(cards\\.scryfall\\.io|api\\.scryfall\\.com|c1\\.scryfall\\.com|c2\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?$");
+        && url.matches("^(https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?$");
+    }
+
+    // Bijective fixed-arity Scryfall CDN batch URL validators: because valid URLs contain zero spaces,
+    // joining k strings with single spaces matches ^P( P){k-1}$ iff EVERY string individually matches ^P$.
+    function isValidScryfallUrl2(urls) {
+      let s = urls.join(' ');
+      return s is string
+        && s.size() <= 1201
+        && s.matches("^(https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)? (https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?$");
+    }
+
+    function isValidScryfallUrl5(urls) {
+      let s = urls.join(' ');
+      return s is string
+        && s.size() <= 3004
+        && s.matches("^(https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?( (https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?){4}$");
+    }
+
+    function isValidScryfallUrl6(urls) {
+      let s = urls.join(' ');
+      return s is string
+        && s.size() <= 3605
+        && s.matches("^(https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?( (https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?){5}$");
+    }
+
+    function isValidScryfallUrl7(urls) {
+      let s = urls.join(' ');
+      return s is string
+        && s.size() <= 4206
+        && s.matches("^(https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?( (https://(cards\\.scryfall\\.io|(api|c[12])\\.scryfall\\.com)/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]+)?){6}$");
     }
 
     // Domain-pinned Cardmarket URL validator (strictly cardmarket.com / *.cardmarket.com;
@@ -433,14 +535,37 @@ service cloud.firestore {
         && url.matches("^(https://([a-z0-9-]+\\.)*edhrec\\.com(/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]*)?)?$");
     }
 
+    // Bijective Cardmarket + EDHREC URL pair validator (zero spaces allowed in either URL -> 100% equivalent to both individual checks)
+    function isValidCardExternalUrls(cm, ed) {
+      let s = cm + ' ' + ed;
+      return s is string
+        && s.size() <= 1201
+        && s.matches("^(https://([a-z0-9-]+\\.)*cardmarket\\.com(/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]*)?)? (https://([a-z0-9-]+\\.)*edhrec\\.com(/[A-Za-z0-9._~:/?#!$&'()*+,;=%|-]*)?)?$");
+    }
+
+    function isValidCustomGroups(gs, maxLen) {
+      let n = gs.size();
+      return gs is list
+        && n <= maxLen
+        && (n == 0 || (
+          gs[0] is map
+          && gs[0].keys().hasOnly(['id', 'name', 'color'])
+          && areStrList([gs[0].id, gs[0].name, gs[0].get('color', '')], 220)
+        ));
+    }
+
     function isValidPricesSnapshot(snap) {
+      let e = snap.get('eur', 0);
+      let ef = snap.get('eurFoil', 0);
+      let u = snap.get('usd', 0);
+      let uf = snap.get('usdFoil', 0);
+      let ue = snap.get('usdEtched', 0);
+      let sum = 0 + e + ef + u + uf + ue;
       return snap is map
         && snap.keys().hasOnly(['eur', 'eurFoil', 'usd', 'usdFoil', 'usdEtched'])
-        && isValidPrice(snap.get('eur', 0))
-        && isValidPrice(snap.get('eurFoil', 0))
-        && isValidPrice(snap.get('usd', 0))
-        && isValidPrice(snap.get('usdFoil', 0))
-        && isValidPrice(snap.get('usdEtched', 0));
+        && sum is number
+        && e >= 0 && ef >= 0 && u >= 0 && uf >= 0 && ue >= 0
+        && sum <= 50000000;
     }
 
     // Exact 33-key allowlist matching sanitizeDeckCardEntry in src/lib/firestoreVault.ts
@@ -520,89 +645,18 @@ service cloud.firestore {
       ];
     }
 
-    // Domain-pinned DeckCard validator for sampled primary/boundary deck-card slots
-    // (commander, mainboard[last], and extended by isValidDeckCard / isValidPublicDeckCard for mainboard[0]:
-    // enforces strict allowlist, required name, bounded optional qty, and all 4 domain-pinned HTTPS URLs)
-    function isValidDeckCardImagesLite(m, cardKeys) {
-      let n = m.name;
-      let q = m.get('qty', 1);
-      return m is map
-        && m.keys().hasOnly(cardKeys)
-        && n is string && n.size() > 0 && n.size() <= 200
-        && q is int && q >= 1 && q <= 999
-        && isValidOptionalScryfallImageUrl(m.get('image', ''))
-        && isValidOptionalScryfallImageUrl(m.get('imageBack', ''))
-        && isValidOptionalCardmarketUrl(m.get('cardmarketUrl', ''))
-        && isValidOptionalEdhrecUrl(m.get('edhrecUrl', ''));
-    }
-
-    // Compact Scryfall CDN image-pinned validator for auxiliary shared-deck slots (partnerCommander, sideboard[0])
-    // keeping worst-case 5-DFC shared deck evaluations comfortably below Firestore's 1,000-expression CEL ceiling
-    function isValidDeckCardSecondary(m, cardKeys) {
-      let n = m.name;
-      return m is map
-        && m.keys().hasOnly(cardKeys)
-        && n is string && n.size() > 0 && n.size() <= 200
-        && isValidOptionalScryfallImageUrl(m.get('image', ''))
-        && isValidOptionalScryfallImageUrl(m.get('imageBack', ''));
-    }
-
-    // Security-first compact DeckCard validator (private decks):
-    // Extends isValidDeckCardImagesLite with bounded optional oracleText/power/toughness/notes.
-    function isValidDeckCard(m, cardKeys) {
-      let ot = m.get('oracleText', '');
-      let pw = m.get('power', '');
-      let tg = m.get('toughness', '');
-      let nt = m.get('notes', '');
-      return isValidDeckCardImagesLite(m, cardKeys)
-        && ot is string && ot.size() <= 4000
-        && pw is string && pw.size() <= 16
-        && tg is string && tg.size() <= 16
-        && nt is string && nt.size() <= 500;
-    }
-
-    // Public/friend shared card validator (cardKeys = publicDeckCardAllowedKeys omits private `notes`)
-    function isValidPublicDeckCard(m, cardKeys) {
-      let ot = m.get('oracleText', '');
-      let pw = m.get('power', '');
-      let tg = m.get('toughness', '');
-      return isValidDeckCardImagesLite(m, cardKeys)
-        && ot is string && ot.size() <= 4000
-        && pw is string && pw.size() <= 16
-        && tg is string && tg.size() <= 16;
-    }
-
-    function isValidDeckZoneSlot(zone, maxLen, cardKeys) {
-      return zone is list
-        && zone.size() <= maxLen
-        && (zone.size() == 0 || (zone[0] is map && zone[0].keys().hasOnly(cardKeys)));
-    }
-
-    function isValidCustomGroup(g) {
-      let c = g.get('color', '');
-      return g is map
-        && g.keys().hasOnly(['id', 'name', 'color'])
-        && g.id is string && g.id.size() <= 128
-        && g.name is string && g.name.size() <= 60
-        && c is string && c.size() <= 32;
-    }
-
-    function isValidCustomGroups(gs, maxLen) {
-      let n = gs.size();
-      return gs is list
-        && n <= maxLen
-        && (n == 0 || isValidCustomGroup(gs[0]));
-    }
-
     function isValidManaPool(mp) {
       return mp is map
         && mp.keys().hasOnly(['W', 'U', 'B', 'R', 'G', 'C'])
-        && isInt999(mp.get('W', 0))
-        && isInt999(mp.get('U', 0))
-        && isInt999(mp.get('B', 0))
-        && isInt999(mp.get('R', 0))
-        && isInt999(mp.get('G', 0))
-        && isInt999(mp.get('C', 0));
+        && are6NonNegInt(
+          mp.get('W', 0),
+          mp.get('U', 0),
+          mp.get('B', 0),
+          mp.get('R', 0),
+          mp.get('G', 0),
+          mp.get('C', 0),
+          5994
+        );
     }
 
     function companionPlayerAllowedKeys() {
@@ -630,45 +684,6 @@ service cloud.firestore {
         'commanderImage',
         'friendUid'
       ];
-    }
-
-    // Full scalar + 10-key tokens map + Scryfall URL validator for players[0] (strict 22-key allowlist)
-    function isValidCompanionPlayer(p, playerKeys) {
-      let r04 = [0, 1, 2, 3, 4];
-      return p is map
-        && p.keys().hasOnly(playerKeys)
-        && p.id is string && p.id != '' && p.id.size() <= 64
-        && p.name is string && p.name != '' && p.name.size() <= 60
-        && p.life is int && p.life >= -9999 && p.life <= 9999
-        && isStrMax(p.get('color', ''), 32)
-        && isInt999(p.get('poison', 0))
-        && isInt999(p.get('energy', 0))
-        && isInt999(p.get('experience', 0))
-        && isInt999(p.get('storm', 0))
-        && (!('rad' in p) || isInt999(p.rad))
-        && (!('station' in p) || isInt999(p.station))
-        && isInt99(p.get('commanderTax', 0))
-        && (!('commanderTaxB' in p) || isInt99(p.commanderTaxB))
-        && p.get('ringLevel', 0) in r04
-        && p.get('speed', 0) in r04
-        && p.get('ascend', false) is bool
-        && (p.get('dungeonRoom', null) == null || (p.dungeonRoom is string && p.dungeonRoom.size() <= 80))
-        && (!('deckId' in p) || (p.deckId is string && p.deckId.size() <= 300))
-        && (!('deckName' in p) || (p.deckName is string && p.deckName.size() <= 200))
-        && (!('friendUid' in p) || (p.friendUid is string && p.friendUid.size() <= 128))
-        && (!('commanderDamage' in p) || (p.commanderDamage is map && p.commanderDamage.keys().size() <= 20))
-        && (!('tokens' in p) || (p.tokens is map && p.tokens.keys().hasOnly(['treasure', 'clue', 'food', 'blood', 'map', 'junk', 'powerstone', 'lander', 'heartwood', 'creature'])))
-        && (!('commanderImage' in p) || isValidOptionalScryfallImageUrl(p.commanderImage));
-    }
-
-    // Lite validator for players[last] (strict 22-key allowlist, id/name/life bounds, short-circuited Scryfall URL)
-    function isValidCompanionPlayerLite(p, playerKeys) {
-      return p is map
-        && p.keys().hasOnly(playerKeys)
-        && p.id is string && p.id != '' && p.id.size() <= 64
-        && p.name is string && p.name != '' && p.name.size() <= 60
-        && p.life is int && p.life >= -9999 && p.life <= 9999
-        && (!('commanderImage' in p) || isValidOptionalScryfallImageUrl(p.commanderImage));
     }
 
     function isValidFriendCode(code) {
@@ -717,19 +732,21 @@ service cloud.firestore {
     }
 
     // Note: Firestore Rules CEL cannot iterate over arbitrary-length lists and enforces a 1,000 AST node limit.
-    // Shared decks enforce exact 32-key allowlist (omitting private `notes`) & bounded name across all 5 sampled
-    // card slots, full qty + all 4 domain-pinned URLs on mainboard[0], commander, and mainboard[last] (plus
-    // oracleText/power/toughness on mainboard[0]), and Scryfall image/imageBack CDN pinning on partnerCommander
-    // & sideboard[0] to stay comfortably under Firestore's 1,000-expression ceiling even on 5-DFC decks.
-    function isValidSanitizedDeckBody(deck) {
-      let cardKeys = publicDeckCardAllowedKeys();
+    // Shared decks enforce exact 32-key allowlist (omitting private `notes`) across all 5 sampled card slots,
+    // required bounded names on deck/owner/commander/mainboard[0]/mainboard[last], bounded qty on commander/
+    // mainboard[0]/mainboard[last], bijective Scryfall CDN URL pinning across all 11 image fields (coverImage
+    // + all 5 cards' image/imageBack), Cardmarket/EDHREC URL pinning + oracleText/power/toughness on mainboard[0],
+    // and strict customGroups[0] schema — safely under Firestore's 1,000-expression ceiling even on 5-DFC decks.
+    function isValidSanitizedDeckBody(deck, ownerName) {
+      let e = {'name': 'x'};
       let mb = deck.mainboard;
       let mbs = mb.size();
       let sb = deck.get('sideboard', []);
-      let sbs = sb.size();
-      let dn = deck.name;
-      let desc = deck.get('description', '');
-      let ci = deck.get('colorIdentity', []);
+      let c0 = deck.get('commander', null) == null ? e : deck.commander;
+      let c1 = deck.get('partnerCommander', null) == null ? {} : deck.partnerCommander;
+      let m0 = mbs > 0 ? mb[0] : e;
+      let ml = mbs > 1 ? mb[mbs - 1] : e;
+      let s0 = sb.size() > 0 ? sb[0] : {};
       return deck is map
         && deck.keys().hasOnly([
           'id',
@@ -750,29 +767,41 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && dn is string && dn != '' && dn.size() <= 150
-        && deck.format is string && deck.format.size() <= 40
-        && desc is string && desc.size() <= 4000
-        && isValidOptionalScryfallImageUrl(deck.get('coverImage', ''))
-        && ci is list && ci.size() <= 10
-        && (deck.get('commander', null) == null || isValidDeckCardImagesLite(deck.commander, cardKeys))
-        && (deck.get('partnerCommander', null) == null || isValidDeckCardSecondary(deck.partnerCommander, cardKeys))
+        && isListMax(deck.get('colorIdentity', []), 10)
         && mb is list && mbs <= 300
-        && (
-          mbs == 0
-          || (
-            isValidPublicDeckCard(mb[0], cardKeys)
-            && (mbs < 2 || isValidDeckCardImagesLite(mb[mbs - 1], cardKeys))
-          )
-        )
-        && sb is list && sbs <= 100
-        && (sbs == 0 || isValidDeckCardSecondary(sb[0], cardKeys))
-        && deck.get('maybeboard', []) == []
+        && sb is list && sb.size() <= 100
         && isValidCustomGroups(deck.get('customGroups', []), 50)
-        && deck.get('versions', []) == []
+        && are5MapsKeys(c0, c1, m0, ml, s0, publicDeckCardAllowedKeys())
+        && areNonEmptyStrList([ownerName, deck.name, c0.name, m0.name, ml.name], 850)
+        && areStrList([
+          deck.get('id', ''),
+          deck.format,
+          deck.get('description', ''),
+          deck.get('shareId', ''),
+          m0.get('oracleText', ''),
+          m0.get('power', ''),
+          m0.get('toughness', '')
+        ], 8264)
+        && are3PosInt(c0.get('qty', 1), m0.get('qty', 1), ml.get('qty', 1), 2997)
+        && isValidScryfallUrl6([
+          deck.get('coverImage', ''),
+          c0.get('image', ''),
+          c0.get('imageBack', ''),
+          c1.get('image', ''),
+          c1.get('imageBack', ''),
+          m0.get('image', '')
+        ])
+        && isValidScryfallUrl5([
+          m0.get('imageBack', ''),
+          ml.get('image', ''),
+          ml.get('imageBack', ''),
+          s0.get('image', ''),
+          s0.get('imageBack', '')
+        ])
+        && isValidCardExternalUrls(m0.get('cardmarketUrl', ''), m0.get('edhrecUrl', ''))
+        && deck.get('maybeboard', []).concat(deck.get('versions', [])) == []
         && deck.get('isPublic', false) is bool
-        && isEpochMillis(deck.get('createdAt', 0))
-        && isEpochMillis(deck.get('updatedAt', 0));
+        && are2EpochMillis(deck.get('createdAt', 0), deck.get('updatedAt', 0));
     }
 
     function profileMetaAllowedKeys() {
@@ -793,76 +822,46 @@ service cloud.firestore {
       ];
     }
 
-    function isValidAlbumItem(item, itemKeys) {
-      return item is map
-        && item.keys().hasOnly(itemKeys)
-        && item.id is string && item.id != '' && item.id.size() <= 128
-        && item.name is string && item.name != '' && item.name.size() <= 100
-        && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
-        && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
-        && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
-        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128))
-        && isOptEpochMillis(item.get('createdAt', null));
-    }
-
-    function isValidDeckFolderItem(item, itemKeys) {
-      return item is map
-        && item.keys().hasOnly(itemKeys)
-        && item.id is string && item.id != '' && item.id.size() <= 128
-        && item.name is string && item.name != '' && item.name.size() <= 100
-        && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
-        && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
-        && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
-        && (item.get('parentId', null) == null || (item.parentId is string && item.parentId.size() <= 128));
-    }
-
     function isValidWishlistMetaItem(item) {
       return item is map
-        && item.keys().hasOnly(['id', 'name', 'description', 'icon', 'color', 'createdAt'])
-        && item.id is string && item.id != '' && item.id.size() <= 128
-        && item.name is string && item.name != '' && item.name.size() <= 100
-        && (item.get('description', null) == null || (item.description is string && item.description.size() <= 300))
-        && (item.get('icon', null) == null || (item.icon is string && item.icon.size() <= 16))
-        && (item.get('color', null) == null || (item.color is string && item.color.size() <= 32))
-        && isOptEpochMillis(item.get('createdAt', null));
+        && item.keys().hasOnly(['id', 'name', 'description', 'icon', 'color', 'createdAt']);
     }
 
-    // Validate both [last] (full check for newly appended subfolders/items) and [0] (strict key allowlist)
-    // within Firestore's 1,000-expression static CEL AST ceiling.
-    function isValidAlbumList(xs) {
-      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'];
+    // Validate both [last] (for newly appended subfolders/items) and [0] (strict key allowlist)
+    // within Firestore's 1,000-expression static CEL AST ceiling; scalar & timestamp fields of
+    // sampled items are batch-validated in isValidProfileMeta to stay under 10 `let`s and 750 AST nodes.
+    function isValidAlbumList(xs, l) {
       return xs is list
         && xs.size() <= 100
+        && l is map
         && (xs.size() == 0 || (
-          isValidAlbumItem(xs[xs.size() - 1], itemKeys)
-          && xs[0] is map
-          && xs[0].keys().hasOnly(itemKeys)
+          xs[0] is map
+          && xs[0].keys().concat(xs[xs.size() - 1].keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'])
         ));
     }
 
-    function isValidDeckFolderList(xs) {
-      let itemKeys = ['id', 'name', 'description', 'icon', 'color', 'parentId'];
+    function isValidDeckFolderList(xs, l) {
       return xs is list
         && xs.size() <= 100
+        && l is map
         && (xs.size() == 0 || (
-          isValidDeckFolderItem(xs[xs.size() - 1], itemKeys)
-          && xs[0] is map
-          && xs[0].keys().hasOnly(itemKeys)
+          xs[0] is map
+          && xs[0].keys().concat(l.keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId'])
         ));
     }
 
-    function isValidWishlistMetaList(xs) {
+    function isValidWishlistMetaList(xs, l) {
       return xs is list
         && xs.size() <= 100
-        && (xs.size() == 0 || isValidWishlistMetaItem(xs[xs.size() - 1]));
+        && isValidWishlistMetaItem(l);
     }
 
     function isValidValueHistoryPoint(p) {
+      let d = p.date;
       return p is map
         && p.keys().hasOnly(['date', 'totalValue', 'totalCards'])
-        && p.date is string && p.date != '' && p.date.size() <= 32
-        && isValidPrice(p.totalValue)
-        && isValidPrice(p.totalCards);
+        && d is string && d != '' && d.size() <= 32
+        && are2Prices(p.totalValue, p.totalCards);
     }
 
     function isValidValueHistoryList(xs) {
@@ -873,24 +872,10 @@ service cloud.firestore {
 
     function isValidMatchHistoryEntry(m) {
       return m is map
-        && m.keys().hasOnly([
-          'id',
-          'date',
-          'format',
-          'players',
-          'winnerName',
-          'winnerDeckId',
-          'winnerDeckName',
-          'turns',
-          'durationSeconds',
-          'notes'
-        ])
-        && m.id is string && m.id != '' && m.id.size() <= 128
+        && m.keys().hasOnly(['id', 'date', 'format', 'players', 'winnerName', 'winnerDeckId', 'winnerDeckName', 'turns', 'durationSeconds', 'notes'])
+        && areReqOptStr([m.id, m.format, m.winnerName], [m.get('notes', '')], 1268)
         && isEpochMillis(m.date)
-        && m.format is string && m.format != '' && m.format.size() <= 60
-        && m.players is list && m.players.size() <= 12
-        && m.winnerName is string && m.winnerName != '' && m.winnerName.size() <= 80
-        && (m.get('notes', null) == null || (m.notes is string && m.notes.size() <= 1000));
+        && m.players is list && m.players.size() <= 12;
     }
 
     function isValidMatchHistoryList(xs) {
@@ -899,52 +884,70 @@ service cloud.firestore {
         && (xs.size() == 0 || isValidMatchHistoryEntry(xs[0]));
     }
 
-    function isValidPriceSettings(ps) {
-      let r = ps.get('usdToEurRate', 1);
-      return ps is map
-        && ps.keys().hasOnly([
-          'priceSource',
-          'usdToEurRate',
-          'autoSyncEnabled',
-          'autoSyncOnLoad',
-          'lastSyncedAt',
-          'currency'
-        ])
-        && ps.get('priceSource', 'hybrid') in ['cardmarket_live', 'hybrid', 'tcgplayer']
-        && r is number && r > 0 && r <= 100
-        && ps.get('autoSyncEnabled', false) is bool
-        && ps.get('autoSyncOnLoad', null) in [null, true, false]
-        && isOptEpochMillis(ps.get('lastSyncedAt', null))
-        && ps.get('currency', 'EUR') == 'EUR';
-    }
-
     // ===============================================================
     // Domain Validators (used in both create and update)
     // ===============================================================
 
-    function isValidProfileMeta(changedKeys) {
+    function isValidProfileMeta(ck) {
       let data = request.resource.data;
-      return (data.get('displayName', null) == null || (data.displayName is string && data.displayName.size() <= 100))
-        && data.get('nicknameConfirmed', false) is bool
-        && (data.get('email', null) == null || (data.email is string && data.email.size() <= 254))
-        && (!('albums' in changedKeys && 'albums' in data) || isValidAlbumList(data.albums))
-        && (!('wishlists' in changedKeys && 'wishlists' in data) || isValidWishlistMetaList(data.wishlists))
-        && (!('deckFolders' in changedKeys && 'deckFolders' in data) || isValidDeckFolderList(data.deckFolders))
-        && (!('valueHistory' in changedKeys && 'valueHistory' in data) || isValidValueHistoryList(data.valueHistory))
-        && (!('matchHistory' in changedKeys && 'matchHistory' in data) || isValidMatchHistoryList(data.matchHistory))
-        && (!('priceSettings' in changedKeys && 'priceSettings' in data) || isValidPriceSettings(data.priceSettings))
-        && data.get('telemetryConsent', false) is bool
-        && isOptEpochMillis(data.get('telemetryConsentUpdatedAt', null))
-        && data.get('migratedFromV1', false) is bool
-        && isEpochMillis(data.get('updatedAt', 0));
+      let e = {'id': 'x', 'name': 'x'};
+      let albums = 'albums' in ck ? data.albums : [];
+      let folders = 'deckFolders' in ck ? data.deckFolders : [];
+      let wls = 'wishlists' in ck ? data.wishlists : [];
+      let al = albums.size() > 0 ? albums[albums.size() - 1] : e;
+      let df = folders.size() > 0 ? folders[folders.size() - 1] : e;
+      let wl = wls.size() > 0 ? wls[wls.size() - 1] : e;
+      let ps = 'priceSettings' in ck ? data.priceSettings : {};
+      return isValidAlbumList(albums, al)
+        && isValidDeckFolderList(folders, df)
+        && isValidWishlistMetaList(wls, wl)
+        && (!('valueHistory' in ck) || isValidValueHistoryList(data.valueHistory))
+        && (!('matchHistory' in ck) || isValidMatchHistoryList(data.matchHistory))
+        && ps is map && ps.keys().hasOnly(['priceSource', 'usdToEurRate', 'autoSyncEnabled', 'autoSyncOnLoad', 'lastSyncedAt', 'currency'])
+        && ps.get('priceSource', 'hybrid') in ['cardmarket_live', 'hybrid', 'tcgplayer']
+        && isValidUsdRate(ps.get('usdToEurRate', 1))
+        && ps.get('autoSyncOnLoad', null) in [null, true, false]
+        && ps.get('currency', 'EUR') == 'EUR'
+        && [data.get('nicknameConfirmed', false), data.get('telemetryConsent', false), data.get('migratedFromV1', false), ps.get('autoSyncEnabled', false)].hasOnly([true, false])
+        && areReqOptStr(
+          [al.id, al.name, df.id, df.name, wl.id, wl.name],
+          [
+            data.get('displayName', ''),
+            data.get('email', ''),
+            al.get('description', ''),
+            al.get('icon', ''),
+            al.get('color', ''),
+            al.get('parentId', ''),
+            df.get('description', ''),
+            df.get('icon', ''),
+            df.get('color', ''),
+            df.get('parentId', ''),
+            wl.get('description', ''),
+            wl.get('icon', ''),
+            wl.get('color', '')
+          ],
+          2340
+        )
+        && (data.get('email', null) == null || data.email.size() <= 254)
+        && are4Opt1EpochMillis(
+          al.get('createdAt', 0),
+          wl.get('createdAt', 0),
+          ps.get('lastSyncedAt', 0),
+          data.get('telemetryConsentUpdatedAt', 0),
+          data.get('updatedAt', 0)
+        );
     }
 
     function isValidCompanionState() {
       let data = request.resource.data;
-      let playerKeys = companionPlayerAllowedKeys();
-      let idx05 = [0, 1, 2, 3, 4, 5];
       let ps = data.players;
       let n = ps.size();
+      let p0 = ps[0];
+      let pl = ps[n - 1];
+      let fpi = data.get('firstPlayerIdx', 0);
+      let cd = p0.get('commanderDamage', {});
+      let tk = p0.get('tokens', {});
+      let u = data.updatedAt;
       return data.keys().hasOnly([
           'presetKey',
           'startingLife',
@@ -961,37 +964,44 @@ service cloud.firestore {
           'gameEpoch',
           'updatedAt'
         ])
-        && data.presetKey is string
-        && data.presetKey != ''
-        && data.presetKey.size() <= 40
-        && data.startingLife is int
-        && data.startingLife >= 1
-        && data.startingLife <= 1000
-        && ps is list
-        && n >= 1
-        && n <= 6
-        && isValidCompanionPlayer(ps[0], playerKeys)
-        && (n < 2 || isValidCompanionPlayerLite(ps[n - 1], playerKeys))
-        && (n < 3 || (ps[1] is map && ps[1].keys().hasOnly(playerKeys)))
-        && (n < 4 || (ps[2] is map && ps[2].keys().hasOnly(playerKeys)))
-        && (n < 5 || (ps[3] is map && ps[3].keys().hasOnly(playerKeys)))
-        && (n < 6 || (ps[4] is map && ps[4].keys().hasOnly(playerKeys)))
-        && isPosIntMax(data.get('turnNumber', 1), 9999)
-        && data.get('activePlayerIdx', 0) in idx05
-        && (data.get('firstPlayerIdx', null) == null || data.firstPlayerIdx in idx05)
-        && data.get('cmdDamageReducesLife', false) is bool
-        && data.get('tabletopRotate', false) is bool
-        && (data.get('monarchId', null) == null || (data.monarchId is string && data.monarchId.size() <= 64))
-        && (data.get('initiativeId', null) == null || (data.initiativeId is string && data.initiativeId.size() <= 64))
-        && (data.get('dayNight', null) == null || data.dayNight in ['day', 'night'])
+        && ps is list && n >= 1 && n <= 6
+        && are6MapsKeys(
+          p0,
+          pl,
+          n > 2 ? ps[1] : {},
+          n > 3 ? ps[2] : {},
+          n > 4 ? ps[3] : {},
+          n > 5 ? ps[4] : {},
+          companionPlayerAllowedKeys()
+        )
+        && areNonEmptyStrList([data.presetKey, p0.id, p0.name, pl.id, pl.name], 288)
+        && are5GameInts(data.startingLife, data.get('turnNumber', 1), data.get('gameEpoch', 0), p0.life, pl.life)
+        && areOptStrList(
+          [p0.get('color', ''), p0.get('deckId', ''), p0.get('deckName', ''), p0.get('friendUid', '')],
+          [data.get('monarchId', ''), data.get('initiativeId', ''), p0.get('dungeonRoom', '')],
+          868
+        )
+        && are4NonNegInt(p0.get('poison', 0), p0.get('energy', 0), p0.get('experience', 0), p0.get('storm', 0), 3996)
+        && are4NonNegInt(p0.get('rad', 0), p0.get('station', 0), p0.get('commanderTax', 0), p0.get('commanderTaxB', 0), 2196)
+        && [p0.get('ringLevel', 0), p0.get('speed', 0)].hasOnly([0, 1, 2, 3, 4])
+        && [data.get('activePlayerIdx', 0), fpi == null ? 0 : fpi].hasOnly([0, 1, 2, 3, 4, 5])
+        && [p0.get('ascend', false), data.get('cmdDamageReducesLife', false), data.get('tabletopRotate', false)].hasOnly([true, false])
+        && cd is map && cd.size() <= 20
+        && tk is map && tk.keys().hasOnly(['treasure', 'clue', 'food', 'blood', 'map', 'junk', 'powerstone', 'lander', 'heartwood', 'creature'])
+        && isValidScryfallUrl2([p0.get('commanderImage', ''), pl.get('commanderImage', '')])
+        && data.get('dayNight', null) in [null, 'day', 'night']
         && (!('manaPool' in data) || isValidManaPool(data.manaPool))
-        && (!('gameEpoch' in data) || (data.gameEpoch is int && data.gameEpoch >= 0 && data.gameEpoch <= 1000000))
-        && ((data.updatedAt is timestamp && data.updatedAt == request.time) || isEpochMillis(data.updatedAt));
+        && ((u is timestamp && u == request.time) || isEpochMillis(u));
     }
 
     // Strict 38-key validator for users/{uid}/cards/{cardId} (omits wishlist-only keys to cut AST & tighten schema)
     function isValidCardItem() {
       let data = request.resource.data;
+      let nm = data.name;
+      let q = data.qty;
+      let cmc = data.get('cmc', 0);
+      let tags = data.get('tags', []);
+      let leg = data.get('legalities', {});
       return data.keys().hasOnly([
           'id',
           'scryfallId',
@@ -1032,53 +1042,50 @@ service cloud.firestore {
           'addedAt',
           'updatedAt'
         ])
-        && (!('id' in data) || (data.id is string && data.id.size() <= 128))
-        && (!('scryfallId' in data) || (data.scryfallId is string && data.scryfallId.size() <= 64))
-        && (!('oracleId' in data) || (data.oracleId is string && data.oracleId.size() <= 64))
-        && data.name is string
-        && data.name != ''
-        && data.name.size() <= 200
-        && (!('printedName' in data) || (data.printedName is string && data.printedName.size() <= 200))
-        && (!('setCode' in data) || (data.setCode is string && data.setCode.size() <= 20))
-        && (!('setName' in data) || (data.setName is string && data.setName.size() <= 150))
-        && (!('collectorNumber' in data) || (data.collectorNumber is string && data.collectorNumber.size() <= 30))
-        && (!('rarity' in data) || (data.rarity is string && data.rarity.size() <= 30))
-        && (!('typeLine' in data) || (data.typeLine is string && data.typeLine.size() <= 250))
-        && (!('manaCost' in data) || (data.manaCost is string && data.manaCost.size() <= 100))
-        && (!('cmc' in data) || (data.cmc is number && data.cmc >= 0 && data.cmc <= 1000000))
-        && (!('colors' in data) || (data.colors is list && data.colors.size() <= 10))
-        && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
-        && (!('oracleText' in data) || (data.oracleText is string && data.oracleText.size() <= 4000))
-        && (!('power' in data) || (data.power is string && data.power.size() <= 20))
-        && (!('toughness' in data) || (data.toughness is string && data.toughness.size() <= 20))
-        && (!('loyalty' in data) || (data.loyalty is string && data.loyalty.size() <= 20))
-        && (!('image' in data) || isValidOptionalScryfallImageUrl(data.image))
-        && (!('imageBack' in data) || isValidOptionalScryfallImageUrl(data.imageBack))
-        && data.get('foil', false) is bool
-        && (!('condition' in data) || (data.condition is string && data.condition.size() <= 16))
-        && (!('language' in data) || (data.language is string && data.language.size() <= 20))
-        && data.qty is int
-        && data.qty >= 1
-        && data.qty <= 9999
-        && (!('priceEur' in data) || isValidPrice(data.priceEur))
-        && (!('initialPrice' in data) || isValidPrice(data.initialPrice))
-        && (!('previousPriceEur' in data) || isValidPrice(data.previousPriceEur))
+        && nm is string && nm != '' && nm.size() <= 200
+        && q is int && q >= 1 && q <= 9999
+        && areStrList([
+          data.get('id', ''),
+          data.get('scryfallId', ''),
+          data.get('oracleId', ''),
+          data.get('printedName', ''),
+          data.get('setCode', ''),
+          data.get('setName', ''),
+          data.get('collectorNumber', ''),
+          data.get('rarity', ''),
+          data.get('typeLine', ''),
+          data.get('manaCost', ''),
+          data.get('power', ''),
+          data.get('toughness', ''),
+          data.get('loyalty', ''),
+          data.get('condition', ''),
+          data.get('language', ''),
+          data.get('albumId', ''),
+          data.get('layout', '')
+        ], 1310)
+        && areStrList([data.get('oracleText', ''), data.get('notes', '')], 6000)
+        && cmc is number && cmc >= 0 && cmc <= 1000000
+        && isListMax(data.get('colors', []), 10)
+        && isListMax(data.get('colorIdentity', []), 10)
+        && isValidScryfallUrl2([data.get('image', ''), data.get('imageBack', '')])
+        && [data.get('foil', false), data.get('priceLocked', false)].hasOnly([true, false])
+        && are3Prices(data.get('priceEur', 0), data.get('initialPrice', 0), data.get('previousPriceEur', 0))
         && (!('pricesSnapshot' in data) || isValidPricesSnapshot(data.pricesSnapshot))
-        && (!('priceLocked' in data) || data.priceLocked is bool)
         && (!('cardmarketUrl' in data) || isValidOptionalCardmarketUrl(data.cardmarketUrl))
         && (!('edhrecUrl' in data) || isValidOptionalEdhrecUrl(data.edhrecUrl))
-        && (!('albumId' in data) || (data.albumId is string && data.albumId.size() <= 128))
-        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 50 && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 60))))
-        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
-        && (!('legalities' in data) || (data.legalities is map && data.legalities.keys().size() <= 40))
-        && (!('layout' in data) || (data.layout is string && data.layout.size() <= 40))
-        && (!('addedAt' in data) || isEpochMillis(data.addedAt))
-        && (!('updatedAt' in data) || isEpochMillis(data.updatedAt));
+        && tags is list && tags.size() <= 50 && (tags.size() == 0 || (tags[0] is string && tags[0].size() <= 60))
+        && leg is map && leg.size() <= 40
+        && are2EpochMillis(data.get('addedAt', 0), data.get('updatedAt', 0));
     }
 
     // Strict 37-key validator for users/{uid}/wishlist/{itemId} (omits card-only keys to cut AST & tighten schema)
     function isValidWishlistItem() {
       let data = request.resource.data;
+      let nm = data.name;
+      let q = data.qty;
+      let cmc = data.get('cmc', 0);
+      let tags = data.get('tags', []);
+      let leg = data.get('legalities', {});
       return data.keys().hasOnly([
           'id',
           'scryfallId',
@@ -1118,57 +1125,56 @@ service cloud.firestore {
           'addedAt',
           'updatedAt'
         ])
-        && (!('id' in data) || (data.id is string && data.id.size() <= 128))
-        && (!('scryfallId' in data) || (data.scryfallId is string && data.scryfallId.size() <= 64))
-        && data.name is string
-        && data.name != ''
-        && data.name.size() <= 200
-        && (!('printedName' in data) || (data.printedName is string && data.printedName.size() <= 200))
-        && (!('setCode' in data) || (data.setCode is string && data.setCode.size() <= 20))
-        && (!('setName' in data) || (data.setName is string && data.setName.size() <= 150))
-        && (!('collectorNumber' in data) || (data.collectorNumber is string && data.collectorNumber.size() <= 30))
-        && (!('rarity' in data) || (data.rarity is string && data.rarity.size() <= 30))
-        && (!('typeLine' in data) || (data.typeLine is string && data.typeLine.size() <= 250))
-        && (!('manaCost' in data) || (data.manaCost is string && data.manaCost.size() <= 100))
-        && (!('cmc' in data) || (data.cmc is number && data.cmc >= 0 && data.cmc <= 1000000))
-        && (!('colors' in data) || (data.colors is list && data.colors.size() <= 10))
-        && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
-        && (!('oracleText' in data) || (data.oracleText is string && data.oracleText.size() <= 4000))
-        && (!('power' in data) || (data.power is string && data.power.size() <= 20))
-        && (!('toughness' in data) || (data.toughness is string && data.toughness.size() <= 20))
-        && (!('image' in data) || isValidOptionalScryfallImageUrl(data.image))
-        && (!('imageBack' in data) || isValidOptionalScryfallImageUrl(data.imageBack))
-        && data.get('foil', false) is bool
-        && (!('condition' in data) || (data.condition is string && data.condition.size() <= 16))
-        && (!('language' in data) || (data.language is string && data.language.size() <= 20))
-        && data.qty is int
-        && data.qty >= 1
-        && data.qty <= 9999
-        && (!('priceEur' in data) || isValidPrice(data.priceEur))
-        && (!('initialPrice' in data) || isValidPrice(data.initialPrice))
-        && (!('targetPriceEur' in data) || isValidPrice(data.targetPriceEur))
+        && nm is string && nm != '' && nm.size() <= 200
+        && q is int && q >= 1 && q <= 9999
+        && areStrList([
+          data.get('id', ''),
+          data.get('scryfallId', ''),
+          data.get('printedName', ''),
+          data.get('setCode', ''),
+          data.get('setName', ''),
+          data.get('collectorNumber', ''),
+          data.get('rarity', ''),
+          data.get('typeLine', ''),
+          data.get('manaCost', ''),
+          data.get('power', ''),
+          data.get('toughness', ''),
+          data.get('condition', ''),
+          data.get('language', ''),
+          data.get('wishlistId', ''),
+          data.get('layout', '')
+        ], 1226)
+        && areStrList([data.get('oracleText', ''), data.get('notes', '')], 6000)
+        && cmc is number && cmc >= 0 && cmc <= 1000000
+        && isListMax(data.get('colors', []), 10)
+        && isListMax(data.get('colorIdentity', []), 10)
+        && isValidScryfallUrl2([data.get('image', ''), data.get('imageBack', '')])
+        && [data.get('foil', false), data.get('priceLocked', false)].hasOnly([true, false])
+        && are3Prices(data.get('priceEur', 0), data.get('initialPrice', 0), data.get('targetPriceEur', 0))
         && (!('pricesSnapshot' in data) || isValidPricesSnapshot(data.pricesSnapshot))
-        && (!('priceLocked' in data) || data.priceLocked is bool)
         && (!('cardmarketUrl' in data) || isValidOptionalCardmarketUrl(data.cardmarketUrl))
         && (!('edhrecUrl' in data) || isValidOptionalEdhrecUrl(data.edhrecUrl))
-        && (!('wishlistId' in data) || (data.wishlistId is string && data.wishlistId.size() <= 128))
-        && (!('priority' in data) || data.priority in ['alta', 'media', 'bassa'])
-        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 50 && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 60))))
-        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
-        && (!('legalities' in data) || (data.legalities is map && data.legalities.keys().size() <= 40))
-        && (!('layout' in data) || (data.layout is string && data.layout.size() <= 40))
-        && (!('addedAt' in data) || isEpochMillis(data.addedAt))
-        && (!('updatedAt' in data) || isEpochMillis(data.updatedAt));
+        && data.get('priority', 'media') in ['alta', 'media', 'bassa']
+        && tags is list && tags.size() <= 50 && (tags.size() == 0 || (tags[0] is string && tags[0].size() <= 60))
+        && leg is map && leg.size() <= 40
+        && are2EpochMillis(data.get('addedAt', 0), data.get('updatedAt', 0));
     }
 
     // Note: Firestore Rules CEL cannot iterate over arbitrary-length lists and enforces a 1,000 AST node limit.
-    // Private decks enforce exact 33-key allowlist across sampled cards, full security check + all 4 domain-pinned
-    // URLs on mainboard[0], Scryfall CDN image/imageBack pinning on commander & mainboard[last] (with short-circuit
-    // guards), strict 33-key allowlist on partnerCommander / sideboard[0] / maybeboard[0], and customGroups[0] check.
+    // Private decks enforce exact 33-key allowlist across all 6 sampled card slots (commander, partnerCommander,
+    // mainboard[0], mainboard[last], sideboard[0], maybeboard[0]), required bounded names & qty on primary slots,
+    // bijective Scryfall CDN image/imageBack pinning across coverImage + commander + mainboard[0] + mainboard[last],
+    // Cardmarket/EDHREC URL pinning + oracleText/power/toughness/notes on mainboard[0], and customGroups[0] check.
     function isValidDeck() {
       let data = request.resource.data;
-      let cardKeys = deckCardAllowedKeys();
+      let e = {'name': 'x'};
       let mb = data.mainboard;
+      let mbs = mb.size();
+      let sb = data.get('sideboard', []);
+      let may = data.get('maybeboard', []);
+      let c0 = data.get('commander', null) == null ? e : data.commander;
+      let m0 = mbs > 0 ? mb[0] : e;
+      let ml = mbs > 1 ? mb[mbs - 1] : e;
       return data.keys().hasOnly([
           'id',
           'name',
@@ -1192,37 +1198,48 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && isStrMax(data.get('id', ''), 128)
-        && data.name is string
-        && data.name != ''
-        && data.name.size() <= 150
-        && isStrMax(data.get('format', ''), 40)
-        && (!('folderId' in data) || (data.folderId is string && data.folderId.size() <= 128))
-        && (!('linkedAlbumId' in data) || (data.linkedAlbumId is string && data.linkedAlbumId.size() <= 128))
-        && (!('description' in data) || (data.description is string && data.description.size() <= 4000))
-        && (!('coverImage' in data) || isValidOptionalScryfallImageUrl(data.coverImage))
-        && (!('colorIdentity' in data) || (data.colorIdentity is list && data.colorIdentity.size() <= 10))
-        && (data.get('commander', null) == null || isValidDeckCardImagesLite(data.commander, cardKeys))
-        && (data.get('partnerCommander', null) == null || (data.partnerCommander is map && data.partnerCommander.keys().hasOnly(cardKeys)))
-        && mb is list
-        && mb.size() <= 500
-        && (
-          mb.size() == 0
-          || (
-            isValidDeckCard(mb[0], cardKeys)
-            && (mb.size() < 2 || isValidDeckCardImagesLite(mb[mb.size() - 1], cardKeys))
-          )
+        && isListMax(data.get('colorIdentity', []), 10)
+        && mb is list && mbs <= 500
+        && sb is list && sb.size() <= 150
+        && may is list && may.size() <= 300
+        && isValidCustomGroups(data.get('customGroups', []), 100)
+        && are6MapsKeys(
+          c0,
+          data.get('partnerCommander', null) == null ? {} : data.partnerCommander,
+          m0,
+          ml,
+          sb.size() > 0 ? sb[0] : {},
+          may.size() > 0 ? may[0] : {},
+          deckCardAllowedKeys()
         )
-        && (!('sideboard' in data) || isValidDeckZoneSlot(data.sideboard, 150, cardKeys))
-        && (!('maybeboard' in data) || isValidDeckZoneSlot(data.maybeboard, 300, cardKeys))
-        && (!('customGroups' in data) || isValidCustomGroups(data.customGroups, 100))
-        && (!('versions' in data) || (data.versions is list && data.versions.size() <= 25))
-        && data.get('isPublic', false) is bool
-        && data.get('shareWithFriends', false) is bool
-        && (!('shareId' in data) || (data.shareId is string && data.shareId.size() <= 64))
-        && (!('legalityEpoch' in data) || (data.legalityEpoch is string && data.legalityEpoch.size() <= 32))
-        && isEpochMillis(data.get('createdAt', 0))
-        && isEpochMillis(data.get('updatedAt', 0));
+        && areNonEmptyStrList([data.name, c0.name, m0.name, ml.name], 750)
+        && areStrList([
+          data.get('id', ''),
+          data.get('format', ''),
+          data.get('folderId', ''),
+          data.get('linkedAlbumId', ''),
+          data.get('shareId', ''),
+          data.get('legalityEpoch', ''),
+          data.get('description', ''),
+          m0.get('oracleText', ''),
+          m0.get('power', ''),
+          m0.get('toughness', ''),
+          m0.get('notes', '')
+        ], 9052)
+        && are3PosInt(c0.get('qty', 1), m0.get('qty', 1), ml.get('qty', 1), 2997)
+        && isValidScryfallUrl7([
+          data.get('coverImage', ''),
+          c0.get('image', ''),
+          c0.get('imageBack', ''),
+          m0.get('image', ''),
+          m0.get('imageBack', ''),
+          ml.get('image', ''),
+          ml.get('imageBack', '')
+        ])
+        && isValidCardExternalUrls(m0.get('cardmarketUrl', ''), m0.get('edhrecUrl', ''))
+        && isListMax(data.get('versions', []), 25)
+        && [data.get('isPublic', false), data.get('shareWithFriends', false)].hasOnly([true, false])
+        && are2EpochMillis(data.get('createdAt', 0), data.get('updatedAt', 0));
     }
 
     function isValidUserPresence(userId) {
@@ -1389,15 +1406,12 @@ service cloud.firestore {
     function validPublicSharePayload(shareId) {
       let data = request.resource.data;
       let d = data.deck;
-      let on = data.ownerName;
       return shareId.matches('^[A-Za-z0-9_-]{6,64}$')
         && data.keys().hasOnly(['shareId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
         && data.shareId == shareId
         && data.ownerUid == request.auth.uid
-        && on is string && on != '' && on.size() <= 100
         && isRecentMillisOrServerTimestamp(data.updatedAt)
-        && isValidSanitizedDeckBody(d)
-        && isStrMax(d.get('id', ''), 128)
+        && isValidSanitizedDeckBody(d, data.ownerName)
         && d.get('shareId', shareId) == shareId;
     }
 
@@ -1809,15 +1823,12 @@ service cloud.firestore {
     function isValidFriendDeckShare(userId, deckId) {
       let data = request.resource.data;
       let d = data.deck;
-      let on = data.ownerName;
       return deckId.matches('^[A-Za-z0-9_-]{1,128}$')
         && data.keys().hasOnly(['deckId', 'ownerUid', 'ownerName', 'deck', 'updatedAt'])
         && data.deckId == deckId
         && data.ownerUid == userId
-        && on is string && on != '' && on.size() <= 100
-        && isValidSanitizedDeckBody(d)
+        && isValidSanitizedDeckBody(d, data.ownerName)
         && d.id == deckId
-        && isStrMax(d.get('shareId', ''), 64)
         && isRecentMillisOrServerTimestamp(data.updatedAt);
     }
 
@@ -1922,7 +1933,7 @@ service cloud.firestore {
         && isValidProfileMeta(request.resource.data.keys());
       allow update: if isOwner(userId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(profileMetaAllowedKeys())
-        && isValidProfileMeta(request.resource.data.diff(resource.data).affectedKeys());
+        && isValidProfileMeta(request.resource.data.diff(resource.data).affectedKeys().intersection(request.resource.data.keys().toSet()));
       allow delete: if isOwner(userId);
     }
 
