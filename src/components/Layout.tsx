@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   Home,
@@ -51,6 +51,7 @@ import { GlobalKpiBar } from './GlobalKpiBar';
 import { LegalFooter } from './LegalFooter';
 import { attemptSafeChunkReload, isChunkLoadError } from '../lib/chunkRecovery';
 import { broadcastSessionEvent } from '../lib/sessionCleanup';
+import { computeVisibleDesktopNavCount } from '../lib/navbarLayout';
 
 const CardAddModal = lazy(() =>
   import('./CardAddModal').then((m) => ({ default: m.CardAddModal }))
@@ -200,7 +201,18 @@ export const Layout: React.FC = () => {
   const [editNicknameOpen, setEditNicknameOpen] = useState(false);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement | null>(null);
+  const headerRowRef = useRef<HTMLDivElement | null>(null);
+  const brandRef = useRef<HTMLDivElement | null>(null);
+  const actionsRef = useRef<HTMLDivElement | null>(null);
+  const measureStripRef = useRef<HTMLDivElement | null>(null);
   const desktopMoreRef = useRef<HTMLDivElement | null>(null);
+  const desktopMoreId = useId();
+  const [visibleDesktopNavCount, setVisibleDesktopNavCount] = useState<number>(() => {
+    if (typeof window === 'undefined') return 6;
+    if (window.innerWidth >= 1440) return NAV_ITEMS.length;
+    if (window.innerWidth >= 1280) return 7;
+    return 6;
+  });
   const drawerRef = useRef<HTMLDialogElement | null>(null);
   const drawerScrollerRef = useRef<HTMLDivElement | null>(null);
   const drawerSheetRef = useRef<HTMLElement | null>(null);
@@ -450,10 +462,77 @@ export const Layout: React.FC = () => {
         : NAV_ITEMS,
     [isAdmin]
   );
-  // At lg (1024-1279px), show 7 primary tabs inline + group secondary tabs into an accessible "Altro" dropdown so nothing clips;
-  // at xl (>= 1280px), show every tab inline.
-  const desktopPrimaryNavItems = useMemo(() => navItems.slice(0, 7), [navItems]);
-  const desktopSecondaryNavItems = useMemo(() => navItems.slice(7), [navItems]);
+
+  // Priority+ dynamic measurement: measures actual Brand, Actions (incl. "In invio" pill), and Nav link widths
+  // via ResizeObserver + webfont load so nav links NEVER collide with header actions at any width, zoom, or role.
+  const recomputeDesktopNav = useCallback(() => {
+    const row = headerRowRef.current;
+    const brand = brandRef.current;
+    const actions = actionsRef.current;
+    const strip = measureStripRef.current;
+    if (!row || !brand || !actions || !strip) return;
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) return;
+
+    const itemEls = strip.querySelectorAll<HTMLElement>('[data-measure-nav-item="1"]');
+    const moreEl = strip.querySelector<HTMLElement>('[data-measure-nav-more="1"]');
+    if (itemEls.length === 0) return;
+
+    const itemWidths = Array.from(itemEls, (el) => Math.ceil(el.getBoundingClientRect().width));
+    if (itemWidths.every((w) => w === 0)) return;
+    const moreW = moreEl ? Math.ceil(moreEl.getBoundingClientRect().width) : 68;
+
+    const rowStyle = window.getComputedStyle(row);
+    const padX = (parseFloat(rowStyle.paddingLeft) || 0) + (parseFloat(rowStyle.paddingRight) || 0);
+    const rowGap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 8;
+    const innerWidth = row.clientWidth - padX;
+    const brandW = Math.ceil(brand.getBoundingClientRect().width);
+    const actionsW = Math.ceil(actions.getBoundingClientRect().width);
+    const availableNavWidth = innerWidth - brandW - actionsW - rowGap * 2;
+
+    const nextCount = computeVisibleDesktopNavCount(itemWidths, availableNavWidth, moreW, 4, 12);
+    setVisibleDesktopNavCount((prev) => (prev === nextCount ? prev : nextCount));
+  }, []);
+
+  useLayoutEffect(() => {
+    recomputeDesktopNav();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      recomputeDesktopNav();
+    });
+    if (headerRowRef.current) ro.observe(headerRowRef.current);
+    if (brandRef.current) ro.observe(brandRef.current);
+    if (actionsRef.current) ro.observe(actionsRef.current);
+    if (measureStripRef.current) ro.observe(measureStripRef.current);
+    let alive = true;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (alive) recomputeDesktopNav();
+      });
+    }
+    return () => {
+      alive = false;
+      ro.disconnect();
+    };
+  }, [
+    recomputeDesktopNav,
+    navItems,
+    pendingArenaChallenges,
+    pendingIncomingRequests,
+    syncStatus,
+    manualSyncRunning,
+    metaDisplayName,
+    location.pathname,
+  ]);
+
+  const safeVisibleDesktopCount = Math.min(navItems.length, Math.max(0, visibleDesktopNavCount));
+  const desktopPrimaryNavItems = useMemo(
+    () => navItems.slice(0, safeVisibleDesktopCount),
+    [navItems, safeVisibleDesktopCount]
+  );
+  const desktopSecondaryNavItems = useMemo(
+    () => navItems.slice(safeVisibleDesktopCount),
+    [navItems, safeVisibleDesktopCount]
+  );
   const isSecondaryNavActive = useMemo(
     () =>
       desktopSecondaryNavItems.some(({ to }) =>
@@ -461,6 +540,12 @@ export const Layout: React.FC = () => {
       ),
     [desktopSecondaryNavItems, location.pathname]
   );
+
+  useEffect(() => {
+    if (desktopSecondaryNavItems.length === 0 && desktopMoreOpen) {
+      setDesktopMoreOpen(false);
+    }
+  }, [desktopSecondaryNavItems.length, desktopMoreOpen]);
 
   const handleLogout = async () => {
     try {
@@ -514,14 +599,48 @@ export const Layout: React.FC = () => {
     <div className="min-h-screen mobile-tablet:min-h-dvh flex flex-col bg-[#0a0b10] text-slate-100 overflow-x-clip">
       {/* Top Navigation */}
       <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#0d0f17]/90 backdrop-blur-md no-print av-safe-top">
-        <div className="max-w-[1440px] mx-auto px-2.5 sm:px-3.5 2xl:px-5 h-16 max-lg:h-14 flex items-center justify-between gap-1.5 sm:gap-2 2xl:gap-3 av-safe-x">
+        {/* Zero-footprint off-flow measurement strip for Priority+ desktop nav widths */}
+        <div
+          aria-hidden="true"
+          className="hidden lg:block absolute top-0 left-0 w-0 h-0 overflow-hidden pointer-events-none invisible"
+        >
+          <div ref={measureStripRef} className="w-max flex items-center gap-1">
+            {navItems.map(({ to, label, icon: Icon }) => (
+              <span
+                key={to}
+                data-measure-nav-item="1"
+                className="px-2 py-1.5 touch-device:px-3 touch-device:py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 border border-transparent"
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{label}</span>
+                {to === '/arena' && pendingArenaChallenges > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[9px] font-extrabold">
+                    {pendingArenaChallenges}
+                  </span>
+                )}
+              </span>
+            ))}
+            <span
+              data-measure-nav-more="1"
+              className="px-2 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 border border-transparent"
+            >
+              <span>Altro</span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+            </span>
+          </div>
+        </div>
+
+        <div
+          ref={headerRowRef}
+          className="max-w-[1440px] mx-auto px-2.5 sm:px-3.5 xl:px-4 h-16 max-lg:h-14 flex items-center justify-between gap-2 xl:gap-3 av-safe-x"
+        >
           {/* Brand */}
-          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 lg:flex-none lg:shrink-0">
+          <div ref={brandRef} className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 lg:flex-none lg:shrink-0">
             <NavLink to="/" className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
-              <Sparkles className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" />
+              <Sparkles className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" aria-hidden="true" />
             </NavLink>
             <div className="leading-tight min-w-0">
-              <NavLink to="/" className="font-display font-bold text-sm sm:text-base xl:text-lg tracking-wide text-white hover:text-indigo-100 transition block truncate">
+              <NavLink to="/" className="font-display font-bold text-sm sm:text-base tracking-wide text-white hover:text-indigo-100 transition block truncate">
                 Arcane Vault <span className="hidden min-[420px]:inline text-indigo-400 text-xs font-sans align-top">2.0</span>
               </NavLink>
               {isDemo ? (
@@ -538,45 +657,21 @@ export const Layout: React.FC = () => {
                   <span className="truncate max-w-[140px]">
                     {metaDisplayName || user?.email}
                   </span>
-                  <Pencil className="w-2.5 h-2.5 shrink-0 opacity-40 group-hover:opacity-100 transition" />
+                  <Pencil className="w-2.5 h-2.5 shrink-0 opacity-40 group-hover:opacity-100 transition" aria-hidden="true" />
                 </button>
               )}
             </div>
           </div>
 
-          {/* Desktop Nav: 7 primary tabs + "Altro" dropdown at lg (1024–1279px), all tabs inline at xl (≥1280px) */}
-          <nav aria-label="Navigazione principale" className="hidden lg:flex items-center gap-0.5 xl:gap-1 min-w-0 py-1">
+          {/* Desktop Nav: Priority+ auto-fitted inline links + accessible "Altro" disclosure for overflow items */}
+          <nav aria-label="Navigazione principale" className="hidden lg:flex items-center gap-1 shrink-0 py-1">
             {desktopPrimaryNavItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
                 className={({ isActive }) =>
-                  `px-2 xl:px-2 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold flex items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
-                    isActive
-                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
-                  }`
-                }
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                {label}
-                {to === '/arena' && pendingArenaChallenges > 0 && (
-                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold">
-                    {pendingArenaChallenges}
-                  </span>
-                )}
-              </NavLink>
-            ))}
-
-            {/* Inline secondary links on xl+ (>=1280px) */}
-            {desktopSecondaryNavItems.map(({ to, label, icon: Icon, end }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={end}
-                className={({ isActive }) =>
-                  `hidden xl:flex px-2 2xl:px-2.5 py-2 touch-device:px-3 touch-device:py-2.5 rounded-xl text-[11px] 2xl:text-xs font-semibold items-center gap-1 2xl:gap-1.5 whitespace-nowrap shrink-0 transition ${
+                  `px-2 py-1.5 touch-device:px-3 touch-device:py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition ${
                     isActive
                       ? to === '/admin'
                         ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
@@ -587,32 +682,38 @@ export const Layout: React.FC = () => {
                   }`
                 }
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                {to === '/import-export' ? (
-                  <>
-                    <span className="2xl:hidden">Import</span>
-                    <span className="hidden 2xl:inline">{label}</span>
-                  </>
-                ) : to === '/stats' ? (
-                  <>
-                    <span className="2xl:hidden">Stats</span>
-                    <span className="hidden 2xl:inline">{label}</span>
-                  </>
-                ) : (
-                  label
+                <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+                {to === '/arena' && pendingArenaChallenges > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold">
+                    {pendingArenaChallenges}
+                  </span>
                 )}
               </NavLink>
             ))}
 
-            {/* Compact "Altro" dropdown on lg only (1024–1279px) so Stats, Import & Live are never clipped */}
+            {/* Priority+ overflow disclosure for any links that do not fit inline */}
             {desktopSecondaryNavItems.length > 0 && (
-              <div ref={desktopMoreRef} className="relative xl:hidden">
+              <div
+                ref={desktopMoreRef}
+                className="relative shrink-0"
+                onBlur={(e) => {
+                  if (
+                    desktopMoreOpen &&
+                    e.relatedTarget &&
+                    desktopMoreRef.current &&
+                    !desktopMoreRef.current.contains(e.relatedTarget as Node)
+                  ) {
+                    setDesktopMoreOpen(false);
+                  }
+                }}
+              >
                 <button
                   type="button"
-                  aria-haspopup="menu"
                   aria-expanded={desktopMoreOpen}
+                  aria-controls={desktopMoreId}
                   onClick={() => setDesktopMoreOpen((v) => !v)}
-                  className={`px-2 py-2 rounded-xl text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer ${
+                  className={`px-2 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer ${
                     isSecondaryNavActive || desktopMoreOpen
                       ? location.pathname.startsWith('/admin')
                         ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
@@ -627,42 +728,48 @@ export const Layout: React.FC = () => {
                   />
                 </button>
                 {desktopMoreOpen && (
-                  <div
-                    role="menu"
-                    aria-label="Altre sezioni"
-                    className="absolute right-0 mt-1.5 w-48 rounded-2xl bg-[#121521] border border-slate-700/80 shadow-2xl p-1.5 z-50 flex flex-col gap-0.5"
+                  <ul
+                    id={desktopMoreId}
+                    className="absolute right-0 mt-1.5 w-52 rounded-2xl bg-[#121521] border border-slate-700/80 shadow-2xl p-1.5 z-50 flex flex-col gap-0.5 list-none m-0"
                   >
                     {desktopSecondaryNavItems.map(({ to, label, icon: Icon, end }) => (
-                      <NavLink
-                        key={to}
-                        to={to}
-                        end={end}
-                        role="menuitem"
-                        onClick={() => setDesktopMoreOpen(false)}
-                        className={({ isActive }) =>
-                          `px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition ${
-                            isActive
-                              ? to === '/admin'
-                                ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
-                                : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
-                              : to === '/admin'
-                                ? 'text-emerald-300/85 hover:text-emerald-200 hover:bg-emerald-500/10 border border-transparent'
-                                : 'text-slate-300 hover:text-white hover:bg-white/5 border border-transparent'
-                          }`
-                        }
-                      >
-                        <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span>{label}</span>
-                      </NavLink>
+                      <li key={to}>
+                        <NavLink
+                          to={to}
+                          end={end}
+                          onClick={() => setDesktopMoreOpen(false)}
+                          className={({ isActive }) =>
+                            `px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 transition ${
+                              isActive
+                                ? to === '/admin'
+                                  ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                                  : 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                                : to === '/admin'
+                                  ? 'text-emerald-300/85 hover:text-emerald-200 hover:bg-emerald-500/10 border border-transparent'
+                                  : 'text-slate-300 hover:text-white hover:bg-white/5 border border-transparent'
+                            }`
+                          }
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{label}</span>
+                          </span>
+                          {to === '/arena' && pendingArenaChallenges > 0 && (
+                            <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] font-extrabold shrink-0">
+                              {pendingArenaChallenges}
+                            </span>
+                          )}
+                        </NavLink>
+                      </li>
                     ))}
-                  </div>
+                  </ul>
                 )}
               </div>
             )}
           </nav>
 
           {/* Actions */}
-          <div className="flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
+          <div ref={actionsRef} className="flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
             <button
               type="button"
               disabled={manualSyncRunning}

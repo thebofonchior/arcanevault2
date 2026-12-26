@@ -894,14 +894,37 @@ export const SYNC_RUBBER_BAND_GRACE_MS = 2500;
 /**
  * Pure anti-rubber-banding predicate: returns true when an incoming Firestore `onSnapshot`
  * should be deferred instead of immediately overwriting optimistic Zustand state.
+ * Never defers the initial hydration snapshot (`isStreamHydrated === false`) when no write
+ * is in flight in this tab, so reloading with pending IndexedDB writes never leaves the UI empty.
  */
 export function shouldDeferRemoteSnapshot(
   inFlightWrites: number,
   hasPendingWrites: boolean,
   nowMs: number,
-  graceUntilMs: number
+  graceUntilMs: number,
+  isStreamHydrated = true
 ): boolean {
+  if (!isStreamHydrated && inFlightWrites === 0) {
+    return false;
+  }
   return inFlightWrites > 0 || hasPendingWrites || nowMs < graceUntilMs;
+}
+
+/**
+ * Pure helper deciding whether a server-fetched stream can safely hydrate local Zustand state
+ * during a partial recovery (when `waitForPendingWrites` timed out on another/stalled stream):
+ * hydrates whenever the stream has no pending local writes, was never hydrated yet, or is
+ * locally empty while Cloud has data — while preserving non-empty streams with pending local edits.
+ */
+export function shouldRecoverStreamFromServer(
+  streamHasPendingWrites: boolean,
+  isStreamHydrated: boolean,
+  localCount: number,
+  serverCount: number
+): boolean {
+  if (!streamHasPendingWrites) return true;
+  if (!isStreamHydrated) return true;
+  return localCount === 0 && serverCount > 0;
 }
 
 export const useVaultStore = create<VaultState>((set, get) => {
@@ -955,6 +978,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
     cards: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
     wishlist: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
     decks: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
+  };
+  let streamHydrated: Record<VaultStreamKey, boolean> = {
+    meta: false,
+    cards: false,
+    wishlist: false,
+    decks: false,
   };
 
   const bumpMutationEpoch = () => {
@@ -1010,6 +1039,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
       wishlist: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
       decks: { received: false, fromCache: false, hasPendingWrites: false, errored: false },
     };
+    streamHydrated = {
+      meta: false,
+      cards: false,
+      wishlist: false,
+      decks: false,
+    };
   };
 
   const applyStreamMetadata = (
@@ -1048,16 +1083,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
     deferredSnapshots[stream] = null;
     if (!pending || pending.sessionId !== activeVaultSessionId) return;
     if (stream === 'cards') {
+      streamHydrated.cards = true;
       set({
         collection: pending.data as CardRecord[],
         ...applyStreamMetadata('cards', pending.info),
       });
     } else if (stream === 'wishlist') {
+      streamHydrated.wishlist = true;
       set({
         wishlist: pending.data as WishlistRecord[],
         ...applyStreamMetadata('wishlist', pending.info),
       });
     } else if (stream === 'decks') {
+      streamHydrated.decks = true;
       set({
         decks: pending.data as DeckRecord[],
         ...applyStreamMetadata('decks', pending.info),
@@ -1066,6 +1104,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const syncPatch = applyStreamMetadata('meta', pending.info);
       const confirmedMeta =
         pending.info === undefined || pending.info.exists !== false || !pending.info.fromCache;
+      if (confirmedMeta) streamHydrated.meta = true;
       set((st) => ({
         meta: stabilizeProfileMetaRefs(st.meta, pending.data as UserProfileMeta),
         metaHydrated: confirmedMeta ? true : st.metaHydrated,
@@ -1134,7 +1173,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             inFlightStreamWrites.meta,
             Boolean(info?.hasPendingWrites),
             Date.now(),
-            streamGraceUntil.meta
+            streamGraceUntil.meta,
+            streamHydrated.meta
           )
         ) {
           if (!info?.hasPendingWrites) {
@@ -1147,6 +1187,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }));
           return;
         }
+        if (confirmedMeta) streamHydrated.meta = true;
         set((st) => ({
           meta: stabilizeProfileMetaRefs(st.meta, meta),
           metaHydrated: confirmedMeta ? true : st.metaHydrated,
@@ -1161,7 +1202,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             inFlightStreamWrites.cards,
             Boolean(info?.hasPendingWrites),
             Date.now(),
-            streamGraceUntil.cards
+            streamGraceUntil.cards,
+            streamHydrated.cards
           )
         ) {
           if (!info?.hasPendingWrites) {
@@ -1171,6 +1213,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           set(syncPatch);
           return;
         }
+        streamHydrated.cards = true;
         set({
           collection,
           ...syncPatch,
@@ -1184,7 +1227,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             inFlightStreamWrites.wishlist,
             Boolean(info?.hasPendingWrites),
             Date.now(),
-            streamGraceUntil.wishlist
+            streamGraceUntil.wishlist,
+            streamHydrated.wishlist
           )
         ) {
           if (!info?.hasPendingWrites) {
@@ -1194,6 +1238,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           set(syncPatch);
           return;
         }
+        streamHydrated.wishlist = true;
         set({
           wishlist,
           ...syncPatch,
@@ -1207,7 +1252,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             inFlightStreamWrites.decks,
             Boolean(info?.hasPendingWrites),
             Date.now(),
-            streamGraceUntil.decks
+            streamGraceUntil.decks,
+            streamHydrated.decks
           )
         ) {
           if (!info?.hasPendingWrites) {
@@ -1217,6 +1263,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           set(syncPatch);
           return;
         }
+        streamHydrated.decks = true;
         set({
           decks,
           ...syncPatch,
@@ -1301,8 +1348,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   const bumpTodaySnapshot = async () => {
     const s = get();
-    // Never write a snapshot before remote meta has hydrated (prevents wiping user profile!)
-    if (s.user && !s.metaHydrated) return;
+    // Never write a snapshot before remote meta & cards have hydrated (prevents wiping profile or recording 0€ history!)
+    if (s.user && (!s.metaHydrated || !streamHydrated.cards)) return;
     const today = new Date().toISOString().slice(0, 10);
     const totalValue = Number(
       s.collection.reduce((sum, c) => sum + (c.priceEur || 0) * (c.qty || 1), 0).toFixed(2)
@@ -1582,12 +1629,142 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (!flushed) {
           const pendingMsg =
             'Alcune modifiche locali non sono ancora state confermate dal Cloud. Controlla la connessione e riprova.';
+          const hadErroredStream = Object.values(streamSyncState).some((st) => st.errored);
+          let recoveredCardsCount = 0;
+          let recoveredDecksCount = 0;
+          // Even when an unrelated/stalled local write hasn't flushed yet, try reading from the server
+          // to recover any unhydrated/empty Cloud streams without clobbering streams with local pending edits!
+          let fetchTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            const serverFetch = fetchUserVaultFromServer(uid, fallbackName, fallbackEmail);
+            serverFetch.catch(() => {});
+            const fresh = await Promise.race<Awaited<ReturnType<typeof fetchUserVaultFromServer>> | null>([
+              serverFetch,
+              new Promise<null>((resolve) => {
+                fetchTimer = setTimeout(() => resolve(null), 12_000);
+              }),
+            ]);
+            if (
+              fresh &&
+              activeVaultSessionId === sessionId &&
+              get().user?.uid === uid &&
+              !get().isDemo
+            ) {
+              const cur = get();
+              const recoverMeta =
+                !streamSyncState.meta.hasPendingWrites || !streamHydrated.meta || !cur.metaHydrated;
+              const recoverCards = shouldRecoverStreamFromServer(
+                streamSyncState.cards.hasPendingWrites,
+                streamHydrated.cards,
+                cur.collection.length,
+                fresh.collection.length
+              );
+              const recoverWishlist = shouldRecoverStreamFromServer(
+                streamSyncState.wishlist.hasPendingWrites,
+                streamHydrated.wishlist,
+                cur.wishlist.length,
+                fresh.wishlist.length
+              );
+              const recoverDecks = shouldRecoverStreamFromServer(
+                streamSyncState.decks.hasPendingWrites,
+                streamHydrated.decks,
+                cur.decks.length,
+                fresh.decks.length
+              );
+              if (recoverCards && cur.collection.length === 0 && fresh.collection.length > 0) {
+                recoveredCardsCount = fresh.collection.length;
+              }
+              if (recoverDecks && cur.decks.length === 0 && fresh.decks.length > 0) {
+                recoveredDecksCount = fresh.decks.length;
+              }
+              if (recoverMeta) {
+                streamHydrated.meta = true;
+                if (!streamSyncState.meta.hasPendingWrites) {
+                  streamSyncState.meta = { received: true, fromCache: false, hasPendingWrites: false, errored: false };
+                }
+              }
+              if (recoverCards) {
+                streamHydrated.cards = true;
+                if (!streamSyncState.cards.hasPendingWrites) {
+                  streamSyncState.cards = { received: true, fromCache: false, hasPendingWrites: false, errored: false };
+                }
+              }
+              if (recoverWishlist) {
+                streamHydrated.wishlist = true;
+                if (!streamSyncState.wishlist.hasPendingWrites) {
+                  streamSyncState.wishlist = { received: true, fromCache: false, hasPendingWrites: false, errored: false };
+                }
+              }
+              if (recoverDecks) {
+                streamHydrated.decks = true;
+                if (!streamSyncState.decks.hasPendingWrites) {
+                  streamSyncState.decks = { received: true, fromCache: false, hasPendingWrites: false, errored: false };
+                }
+              }
+              set((st) => ({
+                ...(recoverMeta
+                  ? {
+                      meta: stabilizeProfileMetaRefs(st.meta, fresh.meta),
+                      metaHydrated: true,
+                    }
+                  : {}),
+                ...(recoverCards ? { collection: fresh.collection } : {}),
+                ...(recoverWishlist ? { wishlist: fresh.wishlist } : {}),
+                ...(recoverDecks ? { decks: fresh.decks } : {}),
+              }));
+            }
+          } catch {
+            // Best-effort server recovery when pending writes are still flushing
+          } finally {
+            if (fetchTimer !== null) clearTimeout(fetchTimer);
+          }
+          if (activeVaultSessionId !== sessionId || get().user?.uid !== uid || get().isDemo) {
+            return false;
+          }
+          const flushedAfterRecovery = await flushPendingFirestoreWrites(1500);
+          if (activeVaultSessionId !== sessionId || get().user?.uid !== uid || get().isDemo) {
+            return false;
+          }
+          if (hadErroredStream || resetConnection) {
+            attachVaultListeners(uid, fallbackName, fallbackEmail, sessionId);
+          }
+          if (flushedAfterRecovery) {
+            streamSyncState = {
+              meta: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
+              cards: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
+              wishlist: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
+              decks: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
+            };
+            set({
+              syncStatus: 'synced',
+              syncFromCache: false,
+              syncHasPendingWrites: false,
+              lastServerSyncAt: Date.now(),
+              syncError: null,
+            });
+            if (!silent) {
+              get().addToast(
+                `Vault sincronizzato dal Cloud (${get().collection.length} carte · ${get().decks.length} mazzi)!`,
+                'success'
+              );
+            }
+            return true;
+          }
           set({
             syncStatus: 'pending',
             syncHasPendingWrites: true,
             syncError: pendingMsg,
           });
-          if (!silent) get().addToast(pendingMsg, 'warning');
+          if (!silent) {
+            if (recoveredCardsCount > 0 || recoveredDecksCount > 0) {
+              get().addToast(
+                `Collezione recuperata dal Cloud (${recoveredCardsCount} carte · ${recoveredDecksCount} mazzi). Alcune modifiche locali sono ancora in invio.`,
+                'warning'
+              );
+            } else {
+              get().addToast(pendingMsg, 'warning');
+            }
+          }
           return false;
         }
 
@@ -1607,6 +1784,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
             wishlist: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
             decks: { received: true, fromCache: false, hasPendingWrites: false, errored: false },
           };
+          streamHydrated = {
+            meta: true,
+            cards: true,
+            wishlist: true,
+            decks: true,
+          };
           set((st) => ({
             meta: stabilizeProfileMetaRefs(st.meta, fresh.meta),
             metaHydrated: true,
@@ -1620,6 +1803,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             syncError: null,
           }));
         } else {
+          streamHydrated.meta = true;
           const derived = deriveVaultSyncState(streamSyncState);
           set({
             metaHydrated: true,
@@ -1740,8 +1924,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const startUid = s.user?.uid ?? null;
       const startDemo = s.isDemo;
+      if (startUid && !startDemo && typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (!silent) {
+          s.addToast('Dispositivo offline: impossibile aggiornare i prezzi su Cloud adesso.', 'warning');
+        }
+        return;
+      }
       const sessionId = activeVaultSessionId;
-      activeCriticalOpsCount++;
+      // Do NOT increment activeCriticalOpsCount here: a stalled price sync must NEVER block forceCloudSync ("Riprova Sync")!
       set({ priceSyncRunning: true, priceSyncProgress: 'Connessione a Scryfall...' });
       try {
         const { syncAllVaultPrices } = await import('../lib/scryfall');
@@ -2050,13 +2240,49 @@ export const useVaultStore = create<VaultState>((set, get) => {
         };
 
         if (latest.user) {
+          let cardsWriteEnded = false;
+          let wishWriteEnded = false;
+          let decksWriteEnded = false;
+          const finishStreamWrites = (extendGrace = true) => {
+            if (changedCards.length && !cardsWriteEnded) {
+              cardsWriteEnded = true;
+              endStreamWrite('cards', sessionId, extendGrace);
+            }
+            if (changedWishlist.length && !wishWriteEnded) {
+              wishWriteEnded = true;
+              endStreamWrite('wishlist', sessionId, extendGrace);
+            }
+            if (changedDecks.length && !decksWriteEnded) {
+              decksWriteEnded = true;
+              endStreamWrite('decks', sessionId, extendGrace);
+            }
+          };
+
           if (changedCards.length) beginStreamWrite('cards');
           if (changedWishlist.length) beginStreamWrite('wishlist');
           if (changedDecks.length) beginStreamWrite('decks');
+
+          let cloudTimedOut = false;
+          const cloudWriteWork = (async () => {
+            await reconnectFirestoreNetwork(false);
+            if (changedCards.length) await upsertCardsBatch(latest.user!.uid, changedCards);
+            if (changedWishlist.length) await upsertWishlistBatch(latest.user!.uid, changedWishlist);
+            if (changedDecks.length) await upsertDecksBatch(latest.user!.uid, changedDecks);
+          })();
+          // Swallow late rejections if timeout already resolved the UI wait
+          cloudWriteWork.catch(() => {});
+
+          let writeTimer: ReturnType<typeof setTimeout> | null = null;
           try {
-            if (changedCards.length) await upsertCardsBatch(latest.user.uid, changedCards);
-            if (changedWishlist.length) await upsertWishlistBatch(latest.user.uid, changedWishlist);
-            if (changedDecks.length) await upsertDecksBatch(latest.user.uid, changedDecks);
+            const outcome = await Promise.race<'ok' | 'timeout'>([
+              cloudWriteWork.then(() => 'ok' as const),
+              new Promise<'timeout'>((resolve) => {
+                writeTimer = setTimeout(() => resolve('timeout'), 25_000);
+              }),
+            ]);
+            if (outcome === 'timeout') {
+              cloudTimedOut = true;
+            }
           } catch (writeErr) {
             if (activeVaultSessionId === sessionId) {
               const cardRollbackIds = filterUnchangedRevisionIds('card:', cardRevs);
@@ -2079,10 +2305,26 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }
             throw writeErr;
           } finally {
-            if (changedCards.length) endStreamWrite('cards', sessionId);
-            if (changedWishlist.length) endStreamWrite('wishlist', sessionId);
-            if (changedDecks.length) endStreamWrite('decks', sessionId);
+            if (writeTimer !== null) clearTimeout(writeTimer);
+            finishStreamWrites(true);
           }
+
+          if (cloudTimedOut) {
+            if (activeVaultSessionId === sessionId) {
+              set({
+                syncStatus: 'pending',
+                syncHasPendingWrites: true,
+              });
+              if (!silent) {
+                get().addToast(
+                  'Prezzi aggiornati in locale: invio al Cloud ancora in corso. Premi "In invio" in alto se la connessione resta bloccata.',
+                  'warning'
+                );
+              }
+            }
+            return;
+          }
+
           // Also keep public deck shares aligned with updated prices (without rewriting private deck doc)
           for (const d of changedDecks) {
             if (d.isPublic && d.shareId) {
@@ -2105,8 +2347,36 @@ export const useVaultStore = create<VaultState>((set, get) => {
           return;
         }
 
-        await get().saveMeta({ priceSettings: nextSettings });
-        await bumpTodaySnapshot();
+        // Bound meta & valueHistory persistence so a stalled Firestore socket never traps the UI on "Salvataggio su Cloud..."
+        let metaTimer: ReturnType<typeof setTimeout> | null = null;
+        const metaSaveWork = (async () => {
+          await get().saveMeta({ priceSettings: nextSettings });
+          await bumpTodaySnapshot();
+        })();
+        metaSaveWork.catch(() => {});
+        let metaTimedOut = false;
+        try {
+          const metaOutcome = await Promise.race<'ok' | 'timeout'>([
+            metaSaveWork.then(() => 'ok' as const),
+            new Promise<'timeout'>((resolve) => {
+              metaTimer = setTimeout(() => resolve('timeout'), 15_000);
+            }),
+          ]);
+          if (metaOutcome === 'timeout') {
+            metaTimedOut = true;
+          }
+        } finally {
+          if (metaTimer !== null) clearTimeout(metaTimer);
+        }
+        if (metaTimedOut) {
+          if (activeVaultSessionId === sessionId) {
+            set({
+              syncStatus: 'pending',
+              syncHasPendingWrites: true,
+            });
+          }
+          return;
+        }
         syncDemoIfNeeded();
 
         const alertCount = mergedWishlist.filter((w) => {
@@ -2137,7 +2407,6 @@ export const useVaultStore = create<VaultState>((set, get) => {
           get().addToast((err as Error).message || 'Errore durante aggiornamento prezzi', 'error');
         }
       } finally {
-        activeCriticalOpsCount = Math.max(0, activeCriticalOpsCount - 1);
         if (activeVaultSessionId === sessionId) {
           set({ priceSyncRunning: false, priceSyncProgress: '' });
         }

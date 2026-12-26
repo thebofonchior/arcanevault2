@@ -1208,6 +1208,7 @@ export function subscribeUserVault(
   const cardsRef = collection(db, 'users', uid, 'cards');
   const cardsById = new Map<string, CardRecord>();
   let cardsInitialized = false;
+  let cardsHadPendingWrites = false;
   unsubs.push(
     onSnapshot(
       cardsRef,
@@ -1218,9 +1219,13 @@ export function subscribeUserVault(
           fromCache: Boolean(snap.metadata?.fromCache),
           hasPendingWrites: Boolean(snap.metadata?.hasPendingWrites),
         };
+        const wasPending = cardsHadPendingWrites;
+        cardsHadPendingWrites = info.hasPendingWrites;
         const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : null;
-        if (cardsInitialized && changes !== null && changes.length === 0) {
-          // Metadata-only transition (e.g. hasPendingWrites true -> false): avoid full collection re-parse & re-render!
+        if (cardsInitialized && changes !== null && changes.length === 0 && !wasPending) {
+          // Steady-state metadata-only transition (no pending writes transitioned out): avoid full re-parse.
+          // When transitioning out of hasPendingWrites (true -> false), ALWAYS re-emit full collection so
+          // any previously deferred/pending snapshot can never leave Zustand empty or stale!
           cb.onStreamMeta?.('cards', info);
           return;
         }
@@ -1250,6 +1255,7 @@ export function subscribeUserVault(
   const wishRef = collection(db, 'users', uid, 'wishlist');
   const wishById = new Map<string, WishlistRecord>();
   let wishInitialized = false;
+  let wishHadPendingWrites = false;
   unsubs.push(
     onSnapshot(
       wishRef,
@@ -1260,8 +1266,10 @@ export function subscribeUserVault(
           fromCache: Boolean(snap.metadata?.fromCache),
           hasPendingWrites: Boolean(snap.metadata?.hasPendingWrites),
         };
+        const wasPending = wishHadPendingWrites;
+        wishHadPendingWrites = info.hasPendingWrites;
         const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : null;
-        if (wishInitialized && changes !== null && changes.length === 0) {
+        if (wishInitialized && changes !== null && changes.length === 0 && !wasPending) {
           cb.onStreamMeta?.('wishlist', info);
           return;
         }
@@ -1291,6 +1299,7 @@ export function subscribeUserVault(
   const decksRef = collection(db, 'users', uid, 'decks');
   const decksById = new Map<string, DeckRecord>();
   let decksInitialized = false;
+  let decksHadPendingWrites = false;
   unsubs.push(
     onSnapshot(
       decksRef,
@@ -1301,8 +1310,10 @@ export function subscribeUserVault(
           fromCache: Boolean(snap.metadata?.fromCache),
           hasPendingWrites: Boolean(snap.metadata?.hasPendingWrites),
         };
+        const wasPending = decksHadPendingWrites;
+        decksHadPendingWrites = info.hasPendingWrites;
         const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : null;
-        if (decksInitialized && changes !== null && changes.length === 0) {
+        if (decksInitialized && changes !== null && changes.length === 0 && !wasPending) {
           cb.onStreamMeta?.('decks', info);
           return;
         }

@@ -27,6 +27,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
   const collection = useVaultStore((s) => s.collection);
   const wishlist = useVaultStore((s) => s.wishlist);
   const decks = useVaultStore((s) => s.decks);
+  const isDemo = useVaultStore((s) => s.isDemo);
+  const metaHydrated = useVaultStore((s) => s.metaHydrated);
+  const syncStatus = useVaultStore((s) => s.syncStatus);
   const priceSettings = useVaultStore((s) => s.meta.priceSettings);
   const priceSyncRunning = useVaultStore((s) => s.priceSyncRunning);
   const priceSyncProgress = useVaultStore((s) => s.priceSyncProgress);
@@ -39,6 +42,7 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
   const { isCompactViewport } = useDeviceMode();
   const lastAutoAttemptRef = useRef(0);
   const autoSyncStateRef = useRef({
+    canAutoSync: false,
     hasItems: false,
     autoSyncEnabled: false,
     lastSyncedAt: 0,
@@ -48,6 +52,7 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
 
   useEffect(() => {
     autoSyncStateRef.current = {
+      canAutoSync: isDemo || (metaHydrated && syncStatus === 'synced'),
       hasItems: collection.length > 0 || wishlist.length > 0 || decks.length > 0,
       autoSyncEnabled: Boolean(priceSettings.autoSyncEnabled),
       lastSyncedAt: priceSettings.lastSyncedAt || 0,
@@ -55,6 +60,9 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
       runGlobalPriceSync,
     };
   }, [
+    isDemo,
+    metaHydrated,
+    syncStatus,
     collection.length,
     wishlist.length,
     decks.length,
@@ -81,7 +89,7 @@ export const GlobalKpiBar: React.FC<GlobalKpiBarProps> = ({ onOpenDeals }) => {
       const now = Date.now();
       setNowTick(now);
       const st = autoSyncStateRef.current;
-      if (st.autoSyncEnabled && !st.priceSyncRunning && st.hasItems) {
+      if (st.canAutoSync && st.autoSyncEnabled && !st.priceSyncRunning && st.hasItems) {
         const due = st.lastSyncedAt === 0 || now - st.lastSyncedAt >= AUTO_SYNC_INTERVAL_MS;
         const cooldownOk = now - lastAutoAttemptRef.current >= AUTO_SYNC_RETRY_BACKOFF_MS;
         if (due && cooldownOk) {

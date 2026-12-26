@@ -337,20 +337,42 @@ export async function clearFirestoreLocalCacheBestEffort(): Promise<void> {
   return runPromise;
 }
 
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 /**
  * Ensures Firestore's network transport is active (essential after mobile Safari/PWA
  * backgrounding or Wi-Fi/cellular switches where WebChannel streams can silently stall).
- * When `resetConnection` is true, cycles disableNetwork -> enableNetwork to drop dead sockets.
+ * When `resetConnection` is true, cycles disableNetwork -> enableNetwork to drop dead sockets
+ * while bounding each step so a stalled IndexedDB multi-tab lock never hangs or leaves db offline.
  */
 export async function reconnectFirestoreNetwork(resetConnection = false): Promise<void> {
   if (!IS_FIREBASE_CONFIGURED) return;
   try {
     await waitForFirestoreReady();
     if (resetConnection && typeof disableNetwork === 'function') {
-      await disableNetwork(db);
+      try {
+        await raceWithTimeout(disableNetwork(db), 4000);
+      } finally {
+        if (typeof enableNetwork === 'function') {
+          await raceWithTimeout(enableNetwork(db), 4000);
+        }
+      }
+      return;
     }
     if (typeof enableNetwork === 'function') {
-      await enableNetwork(db);
+      await raceWithTimeout(enableNetwork(db), 4000);
     }
   } catch {
     // Non-fatal: caller handles subsequent read/write errors
