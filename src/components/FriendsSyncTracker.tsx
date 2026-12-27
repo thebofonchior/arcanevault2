@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
-import { fetchFriendBundle } from '../lib/friendsService';
+import { fetchFriendBundle, toSafeFriendDeckId } from '../lib/friendsService';
 import {
   computeSharedDecksFingerprint,
   computeTradeBinderFingerprint,
@@ -34,12 +34,6 @@ function hashFingerprint(input: string): string {
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
-}
-
-function toSafeFriendDeckId(rawId: string): string {
-  const trimmed = String(rawId || '').trim();
-  if (/^[A-Za-z0-9_-]{1,128}$/.test(trimmed)) return trimmed;
-  return trimmed.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128);
 }
 
 function loadPersistedFingerprints(uid: string): { trade: string; wish: string; decks: string } | null {

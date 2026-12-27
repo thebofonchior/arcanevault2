@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Sparkles, Trophy, Copy, Layers, ArrowLeft, Loader2, Crown, X, RotateCw } from 'lucide-react';
+import { waitForFirestoreReady } from '../lib/firebase';
 import { fetchPublicDeck } from '../lib/firestoreVault';
 import type { DeckCard, PublicDeckShare } from '../types/mtg';
 import { computeDeckPlayabilityReport, evaluateCommanderBracket, fetchOfficialGameChangers } from '../lib/analytics';
@@ -19,6 +20,7 @@ import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
 import { ManaCost, OracleText } from '../components/ManaSymbol';
 import { StackedBarChart } from '../components/SvgCharts';
+import { DeckTokensCompactSection } from '../components/DeckTokensCompactSection';
 import { LegalFooter } from '../components/LegalFooter';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -41,12 +43,14 @@ export const PublicDeckSharePage: React.FC = () => {
   const [previewCard, setPreviewCard] = useState<DeckCard | null>(null);
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const previewPanelRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(Boolean(previewCard), previewPanelRef, {
     onEscape: () => setPreviewCard(null),
   });
 
   useEffect(() => {
+    mountedRef.current = true;
     let alive = true;
     fetchOfficialGameChangers()
       .then((s) => {
@@ -54,6 +58,7 @@ export const PublicDeckSharePage: React.FC = () => {
       })
       .catch(() => {});
     return () => {
+      mountedRef.current = false;
       alive = false;
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     };
@@ -73,7 +78,8 @@ export const PublicDeckSharePage: React.FC = () => {
     setNotFound(false);
     setLoadError(false);
     setShare(null);
-    fetchPublicDeck(shareId)
+    waitForFirestoreReady()
+      .then(() => (alive ? fetchPublicDeck(shareId) : null))
       .then((res) => {
         if (!alive) return;
         if (!res || !res.deck) setNotFound(true);
@@ -192,11 +198,13 @@ export const PublicDeckSharePage: React.FC = () => {
         customGroups: deck.customGroups ? structuredClone(deck.customGroups) : [],
       });
       addToast(`Mazzo "${cloned.name}" clonato nel tuo Vault!`, 'success');
-      navigate(`/decks/${encodeURIComponent(cloned.id)}`);
+      if (mountedRef.current) {
+        navigate(`/decks/${encodeURIComponent(cloned.id)}`);
+      }
     } catch (err) {
       addToast((err as Error).message || 'Errore durante la clonazione del mazzo.', 'error');
     } finally {
-      setCloning(false);
+      if (mountedRef.current) setCloning(false);
     }
   };
 
@@ -248,6 +256,11 @@ export const PublicDeckSharePage: React.FC = () => {
         {/* Hero */}
         <div className="vault-panel rounded-2xl p-6 phone:p-4 grid grid-cols-1 md:grid-cols-[180px_1fr_260px] max-lg:md:grid-cols-[160px_1fr] gap-6 items-center">
           <img
+            width={160}
+            height={224}
+            loading="eager"
+            fetchPriority="high"
+            decoding="async"
             src={sanitizeScryfallImageUrl(deck.coverImage) || sanitizeScryfallImageUrl(deck.commander?.image) || getFallbackCardSvg(deck.name)}
             alt={deck.name}
             referrerPolicy="no-referrer"
@@ -390,6 +403,9 @@ export const PublicDeckSharePage: React.FC = () => {
             </div>
           )}
         </div>
+
+        {/* Tokens & Emblems produced by the shared deck */}
+        <DeckTokensCompactSection deck={deck} />
       </div>
 
       {/* Quick Card Preview Modal (desktop & mobile/tablet) */}

@@ -144,7 +144,15 @@ async function writePresenceDocGuarded(
     if (presenceRevokeGen !== gen && !telemetryConsentEnabled) {
       await deleteDoc(doc(db, 'user_presence', uid)).catch(() => {});
     }
-  } catch {
+  } catch (err) {
+    // If the presence doc was deleted (e.g. by admin) or rejected during merge, clear the stamp cache
+    // so the next write performs a full create with fresh serverTimestamp() sessionStartedAt.
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied' || code === 'not-found') {
+      if (presenceServerStampedSessionKey === sessionKey) {
+        presenceServerStampedSessionKey = '';
+      }
+    }
     // Non-fatal: telemetry must never disrupt user workflows
   }
 }

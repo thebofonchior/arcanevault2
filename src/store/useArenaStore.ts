@@ -90,7 +90,7 @@ interface ArenaStoreState {
 type ArenaEngineModule = typeof import('../lib/arenaEngine');
 
 let invitesSessionGen = 0;
-let pendingInvitesAttachUid: string | null = null;
+let pendingInvitesAttachGen: number | null = null;
 let roomReqGen = 0;
 let activeSocket: ArenaRoomSocket | null = null;
 let soloEngineState: ArenaInternalState | null = null;
@@ -125,12 +125,15 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   startInvitesListening: (uid) => {
     const cur = get();
-    if (cur.invitesListeningUid === uid && (cur._invitesUnsub || pendingInvitesAttachUid === uid)) {
+    if (
+      cur.invitesListeningUid === uid &&
+      (cur._invitesUnsub || pendingInvitesAttachGen === invitesSessionGen)
+    ) {
       return;
     }
     cur._invitesUnsub?.();
     const gen = ++invitesSessionGen;
-    pendingInvitesAttachUid = uid;
+    pendingInvitesAttachGen = gen;
     set({
       invitesListeningUid: uid,
       incomingInvites: [],
@@ -139,7 +142,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
     });
 
     void waitForFirestoreReady().finally(() => {
-      if (pendingInvitesAttachUid === uid) pendingInvitesAttachUid = null;
+      if (pendingInvitesAttachGen === gen) pendingInvitesAttachGen = null;
       if (invitesSessionGen !== gen || get().invitesListeningUid !== uid) return;
       const unsubIn = subscribeIncomingArenaInvites(
         uid,
@@ -174,7 +177,7 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
 
   stopInvitesListening: () => {
     invitesSessionGen++;
-    pendingInvitesAttachUid = null;
+    pendingInvitesAttachGen = null;
     const prev = get()._invitesUnsub;
     if (prev) prev();
     set({
@@ -255,7 +258,22 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       const socket = new SocketCtor(res.roomCode, hostName, {
         onState: (nextState) => {
           if (activeSocket !== socket) return;
-          set({ roomState: nextState, lastError: null });
+          set((st) => {
+            if (
+              st.roomState &&
+              st.roomState.roomCode === nextState.roomCode &&
+              typeof nextState.revision === 'number' &&
+              typeof st.roomState.revision === 'number' &&
+              nextState.revision < st.roomState.revision
+            ) {
+              return st;
+            }
+            const roomChanged = st.roomState?.roomCode !== nextState.roomCode;
+            return {
+              roomState: nextState,
+              ...(roomChanged ? { lastError: null } : {}),
+            };
+          });
         },
         onError: (message) => {
           if (activeSocket !== socket) return;
@@ -322,7 +340,22 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       const socket = new SocketCtor(res.roomCode, displayName, {
         onState: (nextState) => {
           if (activeSocket !== socket) return;
-          set({ roomState: nextState, lastError: null });
+          set((st) => {
+            if (
+              st.roomState &&
+              st.roomState.roomCode === nextState.roomCode &&
+              typeof nextState.revision === 'number' &&
+              typeof st.roomState.revision === 'number' &&
+              nextState.revision < st.roomState.revision
+            ) {
+              return st;
+            }
+            const roomChanged = st.roomState?.roomCode !== nextState.roomCode;
+            return {
+              roomState: nextState,
+              ...(roomChanged ? { lastError: null } : {}),
+            };
+          });
         },
         onError: (message) => {
           if (activeSocket !== socket) return;
@@ -425,7 +458,15 @@ export const useArenaStore = create<ArenaStoreState>((set, get) => ({
       return { ok: true };
     }
     if (cur.mode === 'online' && activeSocket) {
-      activeSocket.sendAction(action);
+      const sent = activeSocket.sendAction(action);
+      if (!sent) {
+        const err = 'Connessione persa: attendi la riconnessione prima di eseguire azioni.';
+        set({ lastError: err });
+        return { ok: false, error: err };
+      }
+      if (cur.lastError) {
+        set({ lastError: null });
+      }
       return { ok: true };
     }
     return { ok: false, error: 'Nessuna stanza attiva.' };

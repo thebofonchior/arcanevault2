@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
+import { waitForFirestoreReady } from '../lib/firebase';
 import { checkIsAdminUser, isAdminUser } from '../lib/adminConfig';
 import {
   computeEffectivePresenceStatus,
@@ -312,44 +313,55 @@ export const AdminMonitorPage: React.FC = () => {
     }
 
     setLoading(true);
+    let alive = true;
+    let unsubPresence: (() => void) | null = null;
+    let unsubLogs: (() => void) | null = null;
     let presenceLoaded = false;
     let logsLoaded = false;
     const checkDone = () => {
-      if (presenceLoaded && logsLoaded) setLoading(false);
+      if (alive && presenceLoaded && logsLoaded) setLoading(false);
     };
 
-    const unsubPresence = subscribeAllUserPresence(
-      (users) => {
-        presenceLoaded = true;
-        setPresenceError(null);
-        setPresenceList(users);
-        checkDone();
-      },
-      (err) => {
-        presenceLoaded = true;
-        setPresenceError(err.message || 'Errore lettura user_presence');
-        checkDone();
-      }
-    );
+    void waitForFirestoreReady().finally(() => {
+      if (!alive) return;
+      unsubPresence = subscribeAllUserPresence(
+        (users) => {
+          if (!alive) return;
+          presenceLoaded = true;
+          setPresenceError(null);
+          setPresenceList(users);
+          checkDone();
+        },
+        (err) => {
+          if (!alive) return;
+          presenceLoaded = true;
+          setPresenceError(err.message || 'Errore lettura user_presence');
+          checkDone();
+        }
+      );
 
-    const unsubLogs = subscribeActivityLogs(
-      250,
-      (logs) => {
-        logsLoaded = true;
-        setLogsError(null);
-        setLiveLogs(logs);
-        checkDone();
-      },
-      (err) => {
-        logsLoaded = true;
-        setLogsError(err.message || 'Errore lettura activity_logs');
-        checkDone();
-      }
-    );
+      unsubLogs = subscribeActivityLogs(
+        250,
+        (logs) => {
+          if (!alive) return;
+          logsLoaded = true;
+          setLogsError(null);
+          setLiveLogs(logs);
+          checkDone();
+        },
+        (err) => {
+          if (!alive) return;
+          logsLoaded = true;
+          setLogsError(err.message || 'Errore lettura activity_logs');
+          checkDone();
+        }
+      );
+    });
 
     return () => {
-      unsubPresence();
-      unsubLogs();
+      alive = false;
+      unsubPresence?.();
+      unsubLogs?.();
     };
   }, [authorized]);
 

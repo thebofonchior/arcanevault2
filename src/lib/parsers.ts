@@ -173,21 +173,20 @@ function normalizeCondition(raw?: string): CardCondition {
   ) {
     return 'LP';
   }
-  if (up === 'MP' || up.includes('MODERATE') || up.includes('BUON') || up.includes('DISCRET')) return 'MP';
-  if (up === 'GD' || up.includes('GOOD')) return 'GD';
-  if (up === 'HP' || up.includes('HEAV') || up.includes('GIOCAT')) return 'HP';
-  if (up === 'PL' || up.includes('PLAYED')) return 'PL';
+  if (up === 'GD' || up.includes('GOOD') || up.includes('BUON')) return 'GD';
+  if (up === 'MP' || up.includes('MODERATE') || up.includes('DISCRET')) return 'MP';
+  if (up === 'HP' || up.includes('HEAV') || up.includes('MOLTO GIOCAT')) return 'HP';
+  if (up === 'PL' || up.includes('PLAYED') || up.includes('GIOCAT')) return 'PL';
+  if (up === 'PO' || up.includes('POOR') || up.includes('SCARS')) return 'PO';
   if (
     up === 'DMG' ||
     up === 'D' ||
     up.includes('DAMAG') ||
     up.includes('DANNEGGIAT') ||
-    up.includes('SCARS') ||
     up.includes('ROVINAT')
   ) {
     return 'DMG';
   }
-  if (up === 'PO' || up.includes('POOR')) return 'PO';
   return 'NM';
 }
 
@@ -246,6 +245,9 @@ function parsePrice(raw?: string, currencyHint?: string, usdToEurRate = 0.92): n
     } else {
       cleaned = cleaned.replace(',', '.');
     }
+  } else if (lastDot >= 0 && /^[1-9]\d{0,2}(\.\d{3}){2,}$/.test(cleaned)) {
+    // Multi-dot EU millions e.g. "1.250.000" -> "1250000" (matches priceUtils.ts)
+    cleaned = cleaned.replace(/\./g, '');
   }
   let num = parseFloat(cleaned);
   if (!Number.isFinite(num) || num < 0) return undefined;
@@ -464,7 +466,10 @@ export function parseCsvImport(
     }
     const setRaw = setIdx >= 0 ? (cols[setIdx] || '').trim() : '';
     const setCode = normalizeImportedSetCode(setRaw, setColHeader);
-    const collectorNumber = numIdx >= 0 ? unescapeFormulaPrefix((cols[numIdx] || '').trim()) || undefined : undefined;
+    const rawCollector = numIdx >= 0 ? unescapeFormulaPrefix((cols[numIdx] || '').trim()).replace(/^#/, '').trim() : '';
+    const collectorNumber = rawCollector
+      ? rawCollector.replace(/^([A-Za-z0-9★☆†‡φ+\-]+)\s*\/\s*\d+$/, '$1')
+      : undefined;
     const sfRaw = sfIdIdx >= 0 ? (cols[sfIdIdx] || '').trim() : '';
     const scryfallId = sfRaw && SCRYFALL_UUID_RE.test(sfRaw) ? sfRaw : undefined;
 
@@ -726,8 +731,10 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
       inCompanionSection = false;
       continue;
     }
+    const BASIC_LAND_LINE_RE = /^(?:snow-covered\s+)?(?:plains|island|swamp|mountain|forest|wastes)\s*\(\d+\)\s*$/i;
     if (
       !/^\d/.test(line) &&
+      !BASIC_LAND_LINE_RE.test(line) &&
       (TXT_IGNORED_CATEGORY_HEADERS.has(headerCandidate) || /\s\(\d+\)\s*$/.test(line))
     ) {
       continue;
@@ -889,7 +896,9 @@ export function parseTxtDecklist(text: string): ParsedCardEntry[] {
           ? SET_CODE_ALIASES[upperSet]
           : upperSet
         : undefined;
-    const collectorNumber = !isVariantOrLangTag && match[6] ? match[6].trim() : undefined;
+    // Strip "/Total" suffix on collector numbers (e.g. "146/249" -> "146") so Scryfall Pass 1 matches exact printing
+    const rawCnToken = !isVariantOrLangTag && match[6] ? match[6].trim() : undefined;
+    const collectorNumber = rawCnToken ? rawCnToken.replace(/\/\d+$/, '') : undefined;
     const detectedLangFromTag =
       isVariantOrLangTag && upperSet && ['IT', 'EN', 'DE', 'FR', 'ES', 'JP', 'PT', 'RU', 'KR', 'CN'].includes(upperSet)
         ? upperSet
@@ -1073,16 +1082,18 @@ export function exportDeckToChatSummary(
   return lines.join('\n').trim();
 }
 
+export function escapeCsvCell(v: unknown): string {
+  let s = String(v ?? '');
+  // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, Unicode bidi & control char bypasses)
+  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+    s = `'${s}`;
+  }
+  return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
 export function exportCollectionToCsv(cards: CardRecord[], albums: Album[] = []): string {
   const albumById = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
-  const esc = (v: unknown) => {
-    let s = String(v ?? '');
-    // Prevent CSV formula injection in Excel/LibreOffice (including zero-width, Unicode bidi & control char bypasses)
-    if (CSV_FORMULA_PREFIX_RE.test(s)) {
-      s = `'${s}`;
-    }
-    return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
+  const esc = escapeCsvCell;
   const header = [
     'Quantity',
     'Name',

@@ -599,8 +599,8 @@ describe('32. Full Audit 2026-12-25 Remediations (P0–P3)', () => {
   it('computes exact bivariate hypergeometric splash odds, Karsten 2022 targets, free mulligan, and hybrid sources (P1B)', () => {
     // 1. Karsten 2022 exact 99-card table targets
     assert.equal(recommendedSourcesForPips(1, 1, 99), 19);
-    assert.equal(recommendedSourcesForPips(2, 2, 99), 29);
-    assert.equal(recommendedSourcesForPips(3, 3, 99), 34);
+    assert.equal(recommendedSourcesForPips(2, 2, 99), 33);
+    assert.equal(recommendedSourcesForPips(3, 3, 99), 37);
 
     // 2. Bivariate hypergeometric joint probability for {2}{U} in 99-card deck with 36 lands (12 Blue, 24 Forests)
     // Exact probability of drawing >=3 lands AND >=1 Island in 10 cards (Turn 3 on play) is ~57.3%, NOT Fréchet 70%

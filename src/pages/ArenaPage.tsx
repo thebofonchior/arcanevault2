@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -130,6 +130,15 @@ export const ArenaPage: React.FC = () => {
   const [withDummyBot, setWithDummyBot] = useState(true);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
   const [invitingUid, setInvitingUid] = useState<string | null>(null);
+  const [acceptingInviteId, setAcceptingInviteId] = useState<string | null>(null);
+  const preselectedAppliedRef = useRef<string>('');
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   // Join preview state when navigating directly to /arena/AR-XXXX-YYYY
   const normalizedRouteCode = routeRoomCode ? normalizeArenaRoomCode(routeRoomCode) : '';
@@ -137,9 +146,14 @@ export const ArenaPage: React.FC = () => {
   const [routeSummaryLoading, setRouteSummaryLoading] = useState(false);
   const [routeSummaryError, setRouteSummaryError] = useState<string | null>(null);
 
-  // Keep selectedDeckId valid when decks hydrate
+  // Keep selectedDeckId valid when decks hydrate (apply ?deck= preselection at most once per param value)
   useEffect(() => {
-    if (preselectDeckId && playableDecks.some((d) => d.id === preselectDeckId)) {
+    if (
+      preselectDeckId &&
+      preselectedAppliedRef.current !== preselectDeckId &&
+      playableDecks.some((d) => d.id === preselectDeckId)
+    ) {
+      preselectedAppliedRef.current = preselectDeckId;
       setSelectedDeckId(preselectDeckId);
       const d = playableDecks.find((x) => x.id === preselectDeckId);
       if (d) {
@@ -336,7 +350,11 @@ export const ArenaPage: React.FC = () => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(which);
-      setTimeout(() => setCopiedKey(null), 1800);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey(null);
+      }, 1800);
       addToast(which === 'link' ? 'Link invito copiato!' : 'Codice stanza copiato!', 'success');
     } catch {
       addToast(text, 'info');
@@ -836,6 +854,39 @@ export const ArenaPage: React.FC = () => {
         )}
       </div>
 
+      {/* ACTIVE ROOM RETURN BANNER */}
+      {activeRoomCode && roomState && (
+        <section className="rounded-2xl bg-indigo-600/20 border border-indigo-400/45 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Flame className="w-5 h-5 text-amber-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-display font-bold text-white text-sm">
+                Hai un tavolo attivo: <span className="font-mono text-indigo-200">{activeRoomCode}</span>
+              </div>
+              <div className="text-slate-300">
+                {roomState.settings.format} · {roomState.status === 'lobby' ? 'In lobby' : 'Partita in corso'}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate(`/arena/${encodeURIComponent(activeRoomCode)}`)}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" /> Torna al Tavolo Attivo
+            </button>
+            <button
+              type="button"
+              onClick={() => leaveRoom(true)}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+            >
+              Esci
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* INCOMING FRIEND CHALLENGES */}
       {incomingInvites.length > 0 && (
         <section className="rounded-2xl bg-gradient-to-r from-amber-500/15 via-indigo-600/15 to-purple-600/15 border border-amber-400/50 p-4 space-y-3">
@@ -862,18 +913,31 @@ export const ArenaPage: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={acceptingInviteId === inv.id}
                     onClick={async () => {
-                      await acceptInvite(inv.id);
-                      navigate(`/arena/${encodeURIComponent(inv.roomCode)}`);
+                      if (acceptingInviteId) return;
+                      setAcceptingInviteId(inv.id);
+                      try {
+                        await acceptInvite(inv.id);
+                        navigate(`/arena/${encodeURIComponent(inv.roomCode)}`);
+                      } catch (err) {
+                        addToast(
+                          err instanceof Error ? err.message : 'Impossibile accettare la sfida.',
+                          'error'
+                        );
+                      } finally {
+                        setAcceptingInviteId(null);
+                      }
                     }}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1 cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1 cursor-pointer"
                   >
-                    <Check className="w-3.5 h-3.5" /> Accetta
+                    <Check className="w-3.5 h-3.5" /> {acceptingInviteId === inv.id ? '...' : 'Accetta'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => void declineInvite(inv.id)}
-                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer"
+                    disabled={acceptingInviteId === inv.id}
+                    onClick={() => void declineInvite(inv.id).catch(() => addToast('Errore rifiuto invito.', 'error'))}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 font-semibold cursor-pointer"
                   >
                     Rifiuta
                   </button>
@@ -1189,12 +1253,12 @@ export const ArenaPage: React.FC = () => {
             <table className="w-full text-xs text-left">
               <thead className="text-[11px] uppercase text-slate-400 border-b border-slate-800">
                 <tr>
-                  <th className="py-2 pr-3">Avversario</th>
-                  <th className="py-2 px-3 text-center">Partite</th>
-                  <th className="py-2 px-3 text-center">Vinte</th>
-                  <th className="py-2 px-3 text-center">Perse</th>
-                  <th className="py-2 px-3 text-center">Online</th>
-                  <th className="py-2 pl-3 text-right">Winrate</th>
+                  <th scope="col" className="py-2 pr-3">Avversario</th>
+                  <th scope="col" className="py-2 px-3 text-center">Partite</th>
+                  <th scope="col" className="py-2 px-3 text-center">Vinte</th>
+                  <th scope="col" className="py-2 px-3 text-center">Perse</th>
+                  <th scope="col" className="py-2 px-3 text-center">Online</th>
+                  <th scope="col" className="py-2 pl-3 text-right">Winrate</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">

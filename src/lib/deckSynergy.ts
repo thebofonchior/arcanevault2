@@ -214,6 +214,8 @@ const KNOWN_TRIBES = [
   'Tyranid', 'Necron', 'Astartes', 'Doctor', 'Time Lord', 'Dalek', 'Mutant', 'Hero',
   'Kithkin', 'Robot', 'Alien', 'Pilot', 'Moogle', 'Chocobo', 'Borg', 'Klingon',
   'Ferengi', 'Devil', 'Imp', 'Gnome', 'Drake', 'Griffin', 'Elephant', 'Monkey',
+  'Lhurgoyf', 'Illusion', 'Plant', 'Kor', 'Kobold', 'Specter', 'Unicorn',
+  'Pegasus', 'Symbiote', 'Archon', 'Djinn', 'Crab', 'Whale', 'Boar', 'Ape',
 ];
 
 const TRIBE_MAP_LOWER = new Map<string, string>(KNOWN_TRIBES.map((t) => [t.toLowerCase(), t]));

@@ -39,6 +39,7 @@ import {
   Package,
   PackageOpen,
   Flame,
+  Sparkles,
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { flattenFolderTreeOptions, getFolderPathLabel } from '../lib/folderTree';
@@ -81,6 +82,14 @@ import {
   getDeckComboSignature,
   type DeckComboScanResult,
 } from '../lib/spellbookCombos';
+import {
+  filterTokensByZones,
+  getCachedDeckTokens,
+  getDeckTokensSignature,
+  resolveDeckTokens,
+  type DeckTokenProducer,
+  type DeckTokensScanResult,
+} from '../lib/deckTokens';
 import { exportDeckToChatSummary, exportDeckToTxt, parseImportContentAuto } from '../lib/parsers';
 import {
   extractScryfallImage,
@@ -95,9 +104,15 @@ import {
 } from '../lib/scryfall';
 import { ColorIdentityPips, MANA_COLOR_NAMES, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
 import { DonutChart, HorizontalBars, StackedBarChart } from '../components/SvgCharts';
-import { DeckCardActionModal } from '../components/DeckCardActionModal';
-import { DeckAssemblyModal } from '../components/DeckAssemblyModal';
-import { DeckDisassembleModal } from '../components/DeckDisassembleModal';
+const DeckCardActionModal = lazy(() =>
+  import('../components/DeckCardActionModal').then((m) => ({ default: m.DeckCardActionModal }))
+);
+const DeckAssemblyModal = lazy(() =>
+  import('../components/DeckAssemblyModal').then((m) => ({ default: m.DeckAssemblyModal }))
+);
+const DeckDisassembleModal = lazy(() =>
+  import('../components/DeckDisassembleModal').then((m) => ({ default: m.DeckDisassembleModal }))
+);
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import {
@@ -121,6 +136,9 @@ const DeckGoldfishTab = lazy(() =>
 );
 const DeckBalanceTab = lazy(() =>
   import('../components/DeckBalanceTab').then((m) => ({ default: m.DeckBalanceTab }))
+);
+const DeckTokensTab = lazy(() =>
+  import('../components/DeckTokensTab').then((m) => ({ default: m.DeckTokensTab }))
 );
 const DeckVersionHistoryModal = lazy(() =>
   import('../components/DeckVersionHistoryModal').then((m) => ({ default: m.DeckVersionHistoryModal }))
@@ -358,10 +376,11 @@ const DeckStickyCardPreview: React.FC<{
   );
 });
 
-type DeckTab = 'builder' | 'balance' | 'analytics' | 'playability' | 'bracket' | 'combos' | 'goldfish';
+type DeckTab = 'builder' | 'tokens' | 'balance' | 'analytics' | 'playability' | 'bracket' | 'combos' | 'goldfish';
 
 const DECK_TAB_LABELS: Record<DeckTab, string> = {
   builder: 'Editor Lista',
+  tokens: 'Token & Pedine',
   balance: 'Bilanciamento',
   analytics: 'Analisi Mana & Curve',
   playability: 'Giocabilità',
@@ -556,6 +575,7 @@ export const DeckDetailPage: React.FC = () => {
     setAddResults([]);
     setSearchingAdd(false);
     setComboScanState(null);
+    setTokensError(null);
     setFilterSearch('');
     setFilterColors([]);
     setFilterType('ALL');
@@ -693,6 +713,94 @@ export const DeckDetailPage: React.FC = () => {
     setComboScanState({ sig: deckComboSig, result: scan });
   };
 
+  // Automatic Scryfall token/emblem/marker detection for the deck (cached & debounced)
+  const deckTokensSig = useMemo(() => (deck ? getDeckTokensSignature(deck) : ''), [deck]);
+  const [tokenScanState, setTokenScanState] = useState<{
+    sig: string;
+    result: DeckTokensScanResult;
+  } | null>(() => {
+    if (!deck) return null;
+    const cached = getCachedDeckTokens(deck);
+    return cached ? { sig: getDeckTokensSignature(deck), result: cached } : null;
+  });
+  const [tokensLoading, setTokensLoading] = useState(false);
+  const [tokensError, setTokensError] = useState<string | null>(null);
+  const [tokensRefreshNonce, setTokensRefreshNonce] = useState(0);
+  const tokensForceRef = useRef(false);
+
+  const tokenScan =
+    tokenScanState && tokenScanState.sig === deckTokensSig ? tokenScanState.result : null;
+
+  const activeDeckTokens = useMemo(
+    () =>
+      filterTokensByZones(tokenScan?.tokens || [], {
+        includeSideboard: true,
+        includeMaybeboard: false,
+      }),
+    [tokenScan]
+  );
+
+  const refreshDeckTokens = useCallback(() => {
+    tokensForceRef.current = true;
+    setTokensRefreshNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!deck || !deckTokensSig) {
+      setTokenScanState(null);
+      setTokensLoading(false);
+      setTokensError(null);
+      return;
+    }
+    const force = tokensForceRef.current;
+    tokensForceRef.current = false;
+
+    if (!force) {
+      const cached = getCachedDeckTokens(deck);
+      if (cached) {
+        setTokenScanState({ sig: deckTokensSig, result: cached });
+        setTokensLoading(false);
+        setTokensError(null);
+        return;
+      }
+    }
+
+    let alive = true;
+    const targetSig = deckTokensSig;
+    const controller = new AbortController();
+    const delayMs = force ? 0 : 450;
+    setTokensLoading(true);
+    setTokensError(null);
+
+    const timer = window.setTimeout(() => {
+      if (!alive) return;
+      resolveDeckTokens(deck, {
+        forceRefresh: force,
+        priceSettings,
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (!alive) return;
+          setTokenScanState({ sig: targetSig, result: res });
+          setTokensError(null);
+        })
+        .catch((err) => {
+          if (!alive || isAbortError(err)) return;
+          setTokensError((err as Error).message || 'Impossibile rilevare i token del mazzo da Scryfall.');
+        })
+        .finally(() => {
+          if (alive) setTokensLoading(false);
+        });
+    }, delayMs);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckTokensSig, tokensRefreshNonce]);
+
   useEffect(() => {
     if (!deck || !deckComboSig || deck.format !== 'Commander') {
       setComboScanState(null);
@@ -763,9 +871,9 @@ export const DeckDetailPage: React.FC = () => {
       .slice(0, 8);
   }, [collection, addQuery, addSource]);
 
-  // Owned quantities, exact album/edition locations & contention across ALL decks (reactively subscribed to decks!)
+  // Owned quantities & exact album/edition locations (depends ONLY on collection & albums, NOT on deck edits!)
   const allDecks = useVaultStore((s) => s.decks);
-  const { ownedByName, ownedDetailsByName, deckUsageMap } = useMemo(() => {
+  const { ownedByName, ownedDetailsByName } = useMemo(() => {
     const albumMap = new Map(albums.map((a) => [a.id, getFolderPathLabel(albums, a.id) || a.name]));
     const owned = new Map<string, number>();
     const details = new Map<string, OwnedCardLocation[]>();
@@ -799,6 +907,11 @@ export const DeckDetailPage: React.FC = () => {
         pushDetail(front, loc);
       }
     }
+    return { ownedByName: owned, ownedDetailsByName: details };
+  }, [collection, albums]);
+
+  // Cross-deck usage contention (recomputes only when decks change, never re-scanning 10k-card collection)
+  const deckUsageMap = useMemo(() => {
     const usage = new Map<string, { total: number; decks: Array<{ id: string; name: string; qty: number }> }>();
     for (const d of allDecks) {
       const all = [
@@ -823,8 +936,8 @@ export const DeckDetailPage: React.FC = () => {
         entry.decks.push({ id: d.id, name: d.name, qty: q });
       }
     }
-    return { ownedByName: owned, ownedDetailsByName: details, deckUsageMap: usage };
-  }, [collection, albums, allDecks]);
+    return usage;
+  }, [allDecks]);
 
   const otherDecksForBulkCopy = useMemo(() => {
     if (!selectMode || !deck) return [];
@@ -852,9 +965,38 @@ export const DeckDetailPage: React.FC = () => {
     setActiveZone('mainboard');
     setTab('builder');
   }, []);
+  const handleJumpToTokenProducer = useCallback(
+    (producer: DeckTokenProducer) => {
+      setTab('builder');
+      if (producer.zone === 'commander') {
+        hoverBus.set(producer.cardId);
+        const cmdCard =
+          deck?.commander?.id === producer.cardId
+            ? deck.commander
+            : deck?.partnerCommander?.id === producer.cardId
+            ? deck.partnerCommander
+            : deck?.commander || null;
+        if (cmdCard && isCompactViewport) {
+          setCommanderPreview(cmdCard);
+          setCommanderPreviewFlipped(false);
+        }
+        return;
+      }
+      setActiveZone(producer.zone);
+      setFilterSearch(producer.name);
+      setFilterColors([]);
+      setFilterType('ALL');
+      setFilterCmc('ALL');
+      setFilterRarity('ALL');
+      setFilterRole('ALL');
+      setFilterOwned('all');
+      hoverBus.set(producer.cardId);
+    },
+    [deck?.commander, deck?.partnerCommander, hoverBus, isCompactViewport]
+  );
   const bracketReport = useMemo(
     () =>
-      analyticsDeck
+      analyticsDeck && FORMAT_RULES[analyticsDeck.format]?.requiresCommander
         ? evaluateCommanderBracket(
             analyticsDeck,
             gcSet,
@@ -969,27 +1111,26 @@ export const DeckDetailPage: React.FC = () => {
     ownedByName,
   ]);
 
-  // Prune selectedIds whenever cards are removed or filtered out
+  // Prune selectedIds ONLY when filteredZoneCards changes (never rebuild validIds Set on every checkbox toggle!)
   useEffect(() => {
-    if (selectedIds.size === 0) return;
-    const validIds = new Set(filteredZoneCards.map((c) => c.id));
-    let needsPrune = false;
-    for (const id of selectedIds) {
-      if (!validIds.has(id)) {
-        needsPrune = true;
-        break;
-      }
-    }
-    if (needsPrune) {
-      setSelectedIds((prev) => {
-        const next = new Set<string>();
-        for (const id of prev) {
-          if (validIds.has(id)) next.add(id);
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(filteredZoneCards.map((c) => c.id));
+      let needsPrune = false;
+      for (const id of prev) {
+        if (!validIds.has(id)) {
+          needsPrune = true;
+          break;
         }
-        return next;
-      });
-    }
-  }, [filteredZoneCards, selectedIds]);
+      }
+      if (!needsPrune) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [filteredZoneCards]);
 
   // 2-level grouping (memoized)
   const groupedSections = useMemo(() => {
@@ -1186,11 +1327,15 @@ export const DeckDetailPage: React.FC = () => {
     ? albums.find((a) => a.id === deck.linkedAlbumId) || null
     : null;
   const linkedAlbumPath = linkedAlbum ? getFolderPathLabel(albums, linkedAlbum.id) || linkedAlbum.name : '';
-  const linkedAlbumCopies = linkedAlbum
-    ? collection
-        .filter((c) => c.albumId === linkedAlbum.id)
-        .reduce((sum, c) => sum + (c.qty || 1), 0)
-    : 0;
+  const linkedAlbumCopies = useMemo(
+    () =>
+      linkedAlbum
+        ? collection
+            .filter((c) => c.albumId === linkedAlbum.id)
+            .reduce((sum, c) => sum + (c.qty || 1), 0)
+        : 0,
+    [linkedAlbum, collection]
+  );
 
   const activeFiltersCount =
     (filterSearch ? 1 : 0) +
@@ -1890,6 +2035,18 @@ export const DeckDetailPage: React.FC = () => {
               <span>
                 CMC Medio: <strong className="text-indigo-300">{report.avgCmc.toFixed(2)}</strong>
               </span>
+              {(tokensLoading || activeDeckTokens.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setTab('tokens')}
+                  title="Visualizza tutti i token e le pedine prodotti dal mazzo"
+                  className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 hover:underline underline-offset-2 cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" aria-hidden="true" />
+                  Token:{' '}
+                  <strong>{tokensLoading && !tokenScan ? '...' : activeDeckTokens.length}</strong>
+                </button>
+              )}
             </div>
           </div>
 
@@ -2202,6 +2359,7 @@ export const DeckDetailPage: React.FC = () => {
           {(
             [
               ['builder', 'Costruzione Mazzo', Layers],
+              ['tokens', 'Token & Pedine', Sparkles],
               ['balance', 'Bilanciamento', Lightbulb],
               ['analytics', 'Analisi & Curva', BarChart3],
               ['playability', 'Giocabilità & Power', Activity],
@@ -2223,6 +2381,20 @@ export const DeckDetailPage: React.FC = () => {
               }`}
             >
               <Icon className="w-3.5 h-3.5" aria-hidden="true" /> {label}
+              {id === 'tokens' && activeDeckTokens.length > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                    tab === 'tokens'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-amber-500/20 text-amber-200 border border-amber-400/30'
+                  }`}
+                >
+                  {activeDeckTokens.length}
+                </span>
+              )}
+              {id === 'tokens' && tokensLoading && !tokenScan && (
+                <Loader2 className="w-3 h-3 animate-spin opacity-75" aria-hidden="true" />
+              )}
             </button>
           ))}
         </div>
@@ -2902,12 +3074,31 @@ export const DeckDetailPage: React.FC = () => {
                                 id: generateId('wl'),
                                 scryfallId: c.scryfallId,
                                 name: c.name,
+                                printedName: c.printedName,
                                 setCode: c.setCode,
+                                setName: c.setName,
+                                collectorNumber: c.collectorNumber,
+                                rarity: c.rarity,
                                 typeLine: c.typeLine,
                                 manaCost: c.manaCost,
+                                cmc: c.cmc,
+                                colors: c.colors,
+                                colorIdentity: c.colorIdentity,
+                                oracleText: c.oracleText,
+                                power: c.power,
+                                toughness: c.toughness,
+                                layout: c.layout,
                                 image: c.image,
+                                imageBack: c.imageBack,
+                                foil: Boolean(c.foil),
+                                condition: 'NM' as const,
+                                language: 'EN',
                                 qty: c.qty,
                                 priceEur: c.priceEur || 0,
+                                initialPrice: c.priceEur || 0,
+                                cardmarketUrl: c.cardmarketUrl,
+                                edhrecUrl: c.edhrecUrl,
+                                legalities: c.legalities,
                                 wishlistId: targetWl,
                                 priority: 'media' as const,
                                 addedAt: now,
@@ -3482,8 +3673,103 @@ export const DeckDetailPage: React.FC = () => {
                 Apri Bilanciamento & Coach AI →
               </button>
             </div>
+
+            {/* Compact Token & Pedine Preview Card */}
+            <div className="vault-panel rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-bold uppercase text-amber-300 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" /> Token Prodotti
+                </div>
+                {tokensLoading && !tokenScan ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" aria-hidden="true" />
+                ) : (
+                  <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold bg-amber-500/15 border border-amber-400/30 text-amber-200">
+                    {activeDeckTokens.length}
+                  </span>
+                )}
+              </div>
+
+              {tokensLoading && !tokenScan ? (
+                <p className="text-[11px] text-slate-400">Rilevamento token da Scryfall...</p>
+              ) : activeDeckTokens.length > 0 ? (
+                <>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {activeDeckTokens.slice(0, 6).map((tok) => {
+                      const safeImg = sanitizeScryfallImageUrl(tok.image) || getFallbackCardSvg(tok.name);
+                      return (
+                        <button
+                          key={tok.key}
+                          type="button"
+                          onClick={() => setTab('tokens')}
+                          title={`${tok.name}${tok.power && tok.toughness ? ` (${tok.power}/${tok.toughness})` : ''} — ${tok.producers.map((p) => p.name).join(', ')}`}
+                          className="group relative rounded-lg overflow-hidden border border-slate-700/80 hover:border-amber-400/70 bg-slate-950 cursor-pointer transition"
+                        >
+                          <img
+                            width={80}
+                            height={112}
+                            src={safeImg}
+                            alt={tok.name}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            onError={(e) => handleCardImgError(e, tok.name, tok.scryfallId)}
+                            className="w-full aspect-[5/7] object-cover group-hover:scale-[1.04] transition duration-150"
+                          />
+                          {tok.power && tok.toughness && (
+                            <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/85 text-[8px] font-mono font-bold text-white pointer-events-none">
+                              {tok.power}/{tok.toughness}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {activeDeckTokens.length > 6 && (
+                    <div className="text-[10px] text-slate-400 text-center">
+                      +{activeDeckTokens.length - 6} altri token e marcatori
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTab('tokens')}
+                    className="w-full py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 text-xs font-semibold transition cursor-pointer"
+                  >
+                    Vedi tutti i Token ({activeDeckTokens.length}) →
+                  </button>
+                </>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-slate-400">
+                    {tokensError
+                      ? 'Scansione token non riuscita.'
+                      : 'Nessun token o emblema rilevato nelle zone attive.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setTab('tokens')}
+                    className="w-full py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold transition cursor-pointer"
+                  >
+                    Apri sezione Token →
+                  </button>
+                </div>
+              )}
+            </div>
           </aside>
         </div>
+      )}
+
+      {/* ================= TAB: TOKEN & PEDINE ================= */}
+      {tab === 'tokens' && (
+        <Suspense fallback={<TabChunkFallback />}>
+          <DeckTokensTab
+            deck={deck}
+            scan={tokenScan}
+            loading={tokensLoading}
+            error={tokensError}
+            onRefresh={refreshDeckTokens}
+            onJumpToProducer={handleJumpToTokenProducer}
+          />
+        </Suspense>
       )}
 
       {/* ================= TAB 2: BILANCIAMENTO & COACH AI (lazy-loaded & kept mounted after first visit per deck) ================= */}
@@ -3611,17 +3897,17 @@ export const DeckDetailPage: React.FC = () => {
                 <table className="w-full text-xs text-left">
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <th className="py-2 pr-3 whitespace-nowrap av-sticky-col">Gruppo Custom</th>
-                      <th className="py-2 px-2 text-center whitespace-nowrap">Carte</th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">Singola Pescata (1)</th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">Mano Iniziale (7)</th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">
+                      <th scope="col" className="py-2 pr-3 whitespace-nowrap av-sticky-col">Gruppo Custom</th>
+                      <th scope="col" className="py-2 px-2 text-center whitespace-nowrap">Carte</th>
+                      <th scope="col" className="py-2 px-2 text-right whitespace-nowrap">Singola Pescata (1)</th>
+                      <th scope="col" className="py-2 px-2 text-right whitespace-nowrap">Mano Iniziale (7)</th>
+                      <th scope="col" className="py-2 px-2 text-right whitespace-nowrap">
                         Turno 3 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 10 : 9})
                       </th>
-                      <th className="py-2 px-2 text-right whitespace-nowrap">
+                      <th scope="col" className="py-2 px-2 text-right whitespace-nowrap">
                         Turno 5 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 12 : 11})
                       </th>
-                      <th className="py-2 pl-2 text-right whitespace-nowrap">
+                      <th scope="col" className="py-2 pl-2 text-right whitespace-nowrap">
                         Turno 8 ({deck.format === 'Commander' || deck.format === 'Pauper Commander' || deck.format === 'Oathbreaker' ? 15 : 14})
                       </th>
                     </tr>
@@ -3705,22 +3991,24 @@ export const DeckDetailPage: React.FC = () => {
         }
         const actIdx = orderedCards.findIndex((c) => c.id === actionCard.id);
         return (
-          <DeckCardActionModal
-            deck={deck}
-            card={actionCard}
-            sourceZone={activeZone}
-            onClose={() => setActionCardId(null)}
-            onSaveDeck={saveDeck}
-            hasPrev={actIdx > 0}
-            hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
-            positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
-            onPrev={() => actIdx > 0 && setActionCardId(orderedCards[actIdx - 1].id)}
-            onNext={() =>
-              actIdx >= 0 &&
-              actIdx < orderedCards.length - 1 &&
-              setActionCardId(orderedCards[actIdx + 1].id)
-            }
-          />
+          <Suspense fallback={null}>
+            <DeckCardActionModal
+              deck={deck}
+              card={actionCard}
+              sourceZone={activeZone}
+              onClose={() => setActionCardId(null)}
+              onSaveDeck={saveDeck}
+              hasPrev={actIdx > 0}
+              hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
+              positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
+              onPrev={() => actIdx > 0 && setActionCardId(orderedCards[actIdx - 1].id)}
+              onNext={() =>
+                actIdx >= 0 &&
+                actIdx < orderedCards.length - 1 &&
+                setActionCardId(orderedCards[actIdx + 1].id)
+              }
+            />
+          </Suspense>
         );
       })()}
 
@@ -4209,10 +4497,10 @@ export const DeckDetailPage: React.FC = () => {
               {proxyCards.map((c, idx) => (
                 <img
                   key={`${c.name}_${idx}`}
-                  src={getCardImageUrl(c)}
+                  src={getCardImageUrl(c, 'display')}
                   alt={c.name}
-                  loading="lazy"
-                  decoding="async"
+                  loading="eager"
+                  decoding="sync"
                   referrerPolicy="no-referrer"
                   onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
                   className="proxy-card-print w-full aspect-[63/88] object-cover rounded border border-dashed border-slate-400"
@@ -4332,25 +4620,29 @@ export const DeckDetailPage: React.FC = () => {
       })()}
 
       {assemblyOpen && (
-        <DeckAssemblyModal
-          open={true}
-          deck={deck}
-          onClose={() => setAssemblyOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <DeckAssemblyModal
+            open={true}
+            deck={deck}
+            onClose={() => setAssemblyOpen(false)}
+          />
+        </Suspense>
       )}
 
       {disassembleModalState && (
-        <DeckDisassembleModal
-          open={true}
-          deck={deck}
-          sourceAlbum={disassembleModalState.sourceAlbum}
-          onClose={() => setDisassembleModalState(null)}
-          onRequestAssembly={() => {
-            setDisassembleModalState(null);
-            setAssemblyOpen(true);
-          }}
-          onCompleted={() => setDisassembleModalState(null)}
-        />
+        <Suspense fallback={null}>
+          <DeckDisassembleModal
+            open={true}
+            deck={deck}
+            sourceAlbum={disassembleModalState.sourceAlbum}
+            onClose={() => setDisassembleModalState(null)}
+            onRequestAssembly={() => {
+              setDisassembleModalState(null);
+              setAssemblyOpen(true);
+            }}
+            onCompleted={() => setDisassembleModalState(null)}
+          />
+        </Suspense>
       )}
 
       {confirmState && (

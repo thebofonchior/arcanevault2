@@ -16,6 +16,15 @@ import {
 } from './mtgUtils';
 import { registerSessionCleanupHook } from './sessionCleanup';
 
+export interface ScryfallRelatedCard {
+  object?: string;
+  id: string;
+  component: string;
+  name: string;
+  type_line: string;
+  uri: string;
+}
+
 export interface ScryfallCard {
   id: string;
   oracle_id?: string;
@@ -24,6 +33,7 @@ export interface ScryfallCard {
   printed_name?: string;
   set: string;
   set_name: string;
+  set_type?: string;
   collector_number: string;
   rarity: string;
   type_line: string;
@@ -102,6 +112,7 @@ export interface ScryfallCard {
   games?: string[];
   produced_mana?: string[];
   layout?: string;
+  all_parts?: ScryfallRelatedCard[];
 }
 
 export interface ScryfallSearchResponse {
@@ -209,7 +220,7 @@ export function extractScryfallColors(card: ScryfallCard): string[] {
     return card.colors;
   }
   if (Array.isArray(card.card_faces) && card.card_faces.length > 0) {
-    if (card.layout === 'transform' || card.layout === 'meld') {
+    if (card.layout === 'transform' || card.layout === 'meld' || card.layout === 'modal_dfc') {
       return Array.isArray(card.card_faces[0]?.colors) ? card.card_faces[0].colors : [];
     }
     const seen = new Set<string>();
@@ -988,7 +999,7 @@ export async function searchCardsByName(
     options?.includeMultilingual === false
       ? 'never'
       : options?.includeMultilingual === true
-      ? 'auto'
+      ? 'always'
       : 'auto';
   const limit = options?.limit;
   const cacheKey = `${extraFilter}|${multiMode}|${cleaned.toLowerCase()}`;
@@ -1585,7 +1596,7 @@ export async function resolveScryfallBatch(
     if (outcome.cards.length) results.push(...outcome.cards);
     if (!outcome.ok) failedChunks++;
     onProgress?.(Math.min(i + CHUNK, identifiers.length), identifiers.length);
-    if (i + CHUNK < identifiers.length) await delayWithAbort(110, signal);
+    // waitScryfallSlot already paces every Scryfall HTTP request at 105ms; avoid redundant double-throttling!
   }
   if (identifiers.length > 0 && failedChunks > 0) {
     throw new Error('Scryfall non raggiungibile o temporaneamente sovraccarico. Riprova tra poco.');
@@ -1691,7 +1702,7 @@ export async function resolveScryfallEntriesBatch(
       if (outcome.cards.length) results.push(...outcome.cards);
       if (!outcome.ok) failedChunks++;
       emitProgress(phase, Math.min(i + CHUNK, ids.length), ids.length, rangeStart, rangeEnd);
-      if (i + CHUNK < ids.length) await delayWithAbort(110, signal);
+      // waitScryfallSlot already paces every Scryfall HTTP request at 105ms; avoid redundant double-throttling!
     }
     if (ids.length > 0 && failedChunks > 0) {
       if (!allowPartialFailure || (failedChunks === totalChunks && results.length === 0)) {
@@ -1958,16 +1969,26 @@ export async function syncAllVaultPrices(
     const nextPrintedName = c.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined;
     const nextImage = c.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal'));
     const nextImageBack = c.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match));
-    const nextTypeLine = c.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '';
-    const nextManaCost = c.manaCost || extractScryfallManaCost(match);
-    const nextCmc = c.cmc && c.cmc > 0 ? c.cmc : extractScryfallCmc(match) || c.cmc || 0;
-    const nextColors = c.colors?.length ? c.colors : extractScryfallColors(match);
-    const nextColorIdentity = c.colorIdentity?.length ? c.colorIdentity : match.color_identity || [];
-    const nextOracleText = c.oracleText || extractScryfallOracleText(match);
-    const nextPower = c.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined;
-    const nextToughness = c.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined;
-    const nextLoyalty = c.loyalty ?? match.loyalty ?? match.card_faces?.[0]?.loyalty ?? undefined;
-    const nextLayout = c.layout || match.layout;
+    const freshTypeLine = match.type_line || match.card_faces?.[0]?.type_line || '';
+    const freshManaCost = extractScryfallManaCost(match);
+    const freshCmc = extractScryfallCmc(match);
+    const freshColors = extractScryfallColors(match);
+    const freshCi = Array.isArray(match.color_identity) ? match.color_identity : [];
+    const freshOracleText = extractScryfallOracleText(match);
+    const freshPower = match.power ?? match.card_faces?.[0]?.power ?? undefined;
+    const freshToughness = match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined;
+    const freshLoyalty = match.loyalty ?? match.card_faces?.[0]?.loyalty ?? undefined;
+    // Prefer authoritative Scryfall Oracle fields so official errata (e.g. Tribal->Kindred) & stale imports self-heal
+    const nextTypeLine = freshTypeLine || c.typeLine || '';
+    const nextManaCost = freshManaCost || c.manaCost || '';
+    const nextCmc = Number.isFinite(freshCmc) ? freshCmc : c.cmc || 0;
+    const nextColors = freshColors.length || Array.isArray(match.colors) ? freshColors : c.colors || [];
+    const nextColorIdentity = Array.isArray(match.color_identity) ? freshCi : c.colorIdentity || [];
+    const nextOracleText = freshOracleText || c.oracleText || '';
+    const nextPower = freshPower ?? c.power;
+    const nextToughness = freshToughness ?? c.toughness;
+    const nextLoyalty = freshLoyalty ?? c.loyalty;
+    const nextLayout = match.layout || c.layout;
     const nextLegalities = match.legalities || c.legalities;
     const nextCardmarketUrl = exactPrinting
       ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || c.cardmarketUrl
@@ -2051,14 +2072,14 @@ export async function syncAllVaultPrices(
       printedName: w.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined,
       image: w.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal')),
       imageBack: w.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match)),
-      typeLine: w.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '',
-      manaCost: w.manaCost || extractScryfallManaCost(match),
-      cmc: w.cmc && w.cmc > 0 ? w.cmc : extractScryfallCmc(match) || w.cmc || 0,
-      colors: w.colors?.length ? w.colors : extractScryfallColors(match),
-      colorIdentity: w.colorIdentity?.length ? w.colorIdentity : match.color_identity || [],
-      oracleText: w.oracleText || extractScryfallOracleText(match),
-      power: w.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined,
-      toughness: w.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined,
+      typeLine: match.type_line || match.card_faces?.[0]?.type_line || w.typeLine || '',
+      manaCost: extractScryfallManaCost(match) || w.manaCost || '',
+      cmc: Number.isFinite(extractScryfallCmc(match)) ? extractScryfallCmc(match) : w.cmc || 0,
+      colors: Array.isArray(match.colors) || extractScryfallColors(match).length ? extractScryfallColors(match) : w.colors || [],
+      colorIdentity: Array.isArray(match.color_identity) ? match.color_identity : w.colorIdentity || [],
+      oracleText: extractScryfallOracleText(match) || w.oracleText || '',
+      power: match.power ?? match.card_faces?.[0]?.power ?? w.power,
+      toughness: match.toughness ?? match.card_faces?.[0]?.toughness ?? w.toughness,
       legalities: match.legalities || w.legalities,
       cardmarketUrl: exactPrinting ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || w.cardmarketUrl : w.cardmarketUrl,
       edhrecUrl: sanitizeExternalUrl(match.related_uris?.edhrec) || w.edhrecUrl,
@@ -2078,14 +2099,15 @@ export async function syncAllVaultPrices(
     const nextPrintedName = dc.printedName || match.printed_name || match.card_faces?.[0]?.printed_name || undefined;
     const nextImage = dc.image || sanitizeExternalUrl(extractScryfallImage(match, 'normal'));
     const nextImageBack = dc.imageBack || sanitizeExternalUrl(extractScryfallBackImage(match));
-    const nextTypeLine = dc.typeLine || match.type_line || match.card_faces?.[0]?.type_line || '';
-    const nextManaCost = dc.manaCost || extractScryfallManaCost(match);
-    const nextCmc = dc.cmc && dc.cmc > 0 ? dc.cmc : extractScryfallCmc(match) || dc.cmc || 0;
-    const nextColors = dc.colors?.length ? dc.colors : extractScryfallColors(match);
-    const nextColorIdentity = dc.colorIdentity?.length ? dc.colorIdentity : match.color_identity || [];
-    const nextOracleText = dc.oracleText || extractScryfallOracleText(match);
-    const nextPower = dc.power ?? match.power ?? match.card_faces?.[0]?.power ?? undefined;
-    const nextToughness = dc.toughness ?? match.toughness ?? match.card_faces?.[0]?.toughness ?? undefined;
+    const nextTypeLine = match.type_line || match.card_faces?.[0]?.type_line || dc.typeLine || '';
+    const nextManaCost = extractScryfallManaCost(match) || dc.manaCost || '';
+    const nextCmc = Number.isFinite(extractScryfallCmc(match)) ? extractScryfallCmc(match) : dc.cmc || 0;
+    const nextColors =
+      Array.isArray(match.colors) || extractScryfallColors(match).length ? extractScryfallColors(match) : dc.colors || [];
+    const nextColorIdentity = Array.isArray(match.color_identity) ? match.color_identity : dc.colorIdentity || [];
+    const nextOracleText = extractScryfallOracleText(match) || dc.oracleText || '';
+    const nextPower = match.power ?? match.card_faces?.[0]?.power ?? dc.power;
+    const nextToughness = match.toughness ?? match.card_faces?.[0]?.toughness ?? dc.toughness;
     const nextLegalities = match.legalities || dc.legalities;
     const nextCardmarketUrl = exactPrinting
       ? sanitizeExternalUrl(match.purchase_uris?.cardmarket) || dc.cardmarketUrl

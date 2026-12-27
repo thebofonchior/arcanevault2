@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Search,
@@ -61,10 +61,18 @@ import {
   searchCardsByName,
   type ScryfallCard,
 } from '../lib/scryfall';
-import { CardDetailModal } from '../components/CardDetailModal';
-import { CardAddModal } from '../components/CardAddModal';
-import { SetTrackerModal } from '../components/SetTrackerModal';
-import { DuplicatesModal } from '../components/DuplicatesModal';
+const CardDetailModal = lazy(() =>
+  import('../components/CardDetailModal').then((m) => ({ default: m.CardDetailModal }))
+);
+const CardAddModal = lazy(() =>
+  import('../components/CardAddModal').then((m) => ({ default: m.CardAddModal }))
+);
+const SetTrackerModal = lazy(() =>
+  import('../components/SetTrackerModal').then((m) => ({ default: m.SetTrackerModal }))
+);
+const DuplicatesModal = lazy(() =>
+  import('../components/DuplicatesModal').then((m) => ({ default: m.DuplicatesModal }))
+);
 import { AlbumModal } from '../components/AlbumModal';
 import { DeckDisassembleModal } from '../components/DeckDisassembleModal';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -727,25 +735,24 @@ export const CollectionPage: React.FC = () => {
   ]);
 
   useEffect(() => {
-    if (selectedIds.size === 0) return;
-    const visibleIds = new Set(filtered.map((c) => c.id));
-    let needsPrune = false;
-    for (const id of selectedIds) {
-      if (!visibleIds.has(id)) {
-        needsPrune = true;
-        break;
-      }
-    }
-    if (needsPrune) {
-      setSelectedIds((prev) => {
-        const next = new Set<string>();
-        for (const id of prev) {
-          if (visibleIds.has(id)) next.add(id);
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visibleIds = new Set(filtered.map((c) => c.id));
+      let needsPrune = false;
+      for (const id of prev) {
+        if (!visibleIds.has(id)) {
+          needsPrune = true;
+          break;
         }
-        return next;
-      });
-    }
-  }, [filtered, selectedIds]);
+      }
+      if (!needsPrune) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [filtered]);
 
   useEffect(() => {
     if (viewMode !== 'binder') return;
@@ -1107,7 +1114,7 @@ export const CollectionPage: React.FC = () => {
                           key={p.id}
                           width={36}
                           height={48}
-                          src={getCardImageUrl(p)}
+                          src={getCardImageUrl(p, 'thumb')}
                           alt={p.name}
                           onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
                           loading="lazy"
@@ -1374,7 +1381,7 @@ export const CollectionPage: React.FC = () => {
                               key={p.id}
                               width={28}
                               height={40}
-                              src={getCardImageUrl(p)}
+                              src={getCardImageUrl(p, 'thumb')}
                               alt={p.name}
                               onError={(e) => handleCardImgError(e, p.name, p.scryfallId)}
                               loading="lazy"
@@ -1878,21 +1885,22 @@ export const CollectionPage: React.FC = () => {
                         setInspectCardId(c.id);
                       }
                     }}
-                    className={`relative rounded-xl overflow-hidden block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0 after:content-[''] ${c.foil ? 'foil-shimmer' : ''}`}
+                    className={`rounded-xl overflow-hidden block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0 after:content-['']`}
                   >
-                    <img
-                      width={240}
-                      height={336}
-                      src={getCardImageUrl(c)}
-                      alt={c.name}
-                      onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full aspect-[5/7] object-cover group-hover:scale-[1.03] transition duration-200"
-                    />
-                    <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/80 text-[11px] font-bold text-white">
-                      {c.qty}x
-                    </span>
+                    <div className={`relative rounded-xl overflow-hidden ${c.foil ? 'foil-shimmer' : ''}`}>
+                      <img
+                        width={240}
+                        height={336}
+                        src={getCardImageUrl(c)}
+                        alt={c.name}
+                        onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
+                        loading="lazy"
+                        decoding="async"
+                        className="w-full aspect-[5/7] object-cover group-hover:scale-[1.03] transition duration-200"
+                      />
+                      <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/80 text-[11px] font-bold text-white">
+                        {c.qty}x
+                      </span>
                     {selectMode && (
                       <span
                         className={`absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full border flex items-center justify-center text-xs font-bold shadow ${
@@ -1909,6 +1917,7 @@ export const CollectionPage: React.FC = () => {
                         FOIL
                       </span>
                     )}
+                    </div>
                   </button>
 
                   <div className="space-y-1 px-0.5 flex-1 flex flex-col justify-between">
@@ -1939,6 +1948,7 @@ export const CollectionPage: React.FC = () => {
                         <span className="text-emerald-300 font-bold text-xs inline-flex items-center gap-0.5">
                           {c.priceLocked && (
                             <Lock
+                              role="img"
                               className="w-2.5 h-2.5 text-amber-300 shrink-0"
                               aria-label="Prezzo manuale bloccato"
                             />
@@ -2219,6 +2229,7 @@ export const CollectionPage: React.FC = () => {
                     <td className="p-3 text-right text-slate-300 whitespace-nowrap">
                       {c.priceLocked && (
                         <Lock
+                          role="img"
                           className="w-3 h-3 inline mr-1 text-amber-300 align-text-bottom"
                           aria-label="Prezzo manuale bloccato"
                         />
@@ -2641,41 +2652,53 @@ export const CollectionPage: React.FC = () => {
       {inspectCard && (() => {
         const inspectIdx = filtered.findIndex((c) => c.id === inspectCard.id);
         return (
-          <CardDetailModal
-            card={inspectCard}
-            onClose={() => setInspectCardId(null)}
-            hasPrev={inspectIdx > 0}
-            hasNext={inspectIdx >= 0 && inspectIdx < filtered.length - 1}
-            positionLabel={inspectIdx >= 0 ? `${inspectIdx + 1} / ${filtered.length}` : undefined}
-            onPrev={() => inspectIdx > 0 && setInspectCardId(filtered[inspectIdx - 1].id)}
-            onNext={() =>
-              inspectIdx >= 0 &&
-              inspectIdx < filtered.length - 1 &&
-              setInspectCardId(filtered[inspectIdx + 1].id)
-            }
-            onAddAnotherEdition={(n) => {
-              setAddPrefillCard(null);
-              setAddPrefillQuery(n);
-              setAddOpen(true);
-            }}
-          />
+          <Suspense fallback={null}>
+            <CardDetailModal
+              card={inspectCard}
+              onClose={() => setInspectCardId(null)}
+              hasPrev={inspectIdx > 0}
+              hasNext={inspectIdx >= 0 && inspectIdx < filtered.length - 1}
+              positionLabel={inspectIdx >= 0 ? `${inspectIdx + 1} / ${filtered.length}` : undefined}
+              onPrev={() => inspectIdx > 0 && setInspectCardId(filtered[inspectIdx - 1].id)}
+              onNext={() =>
+                inspectIdx >= 0 &&
+                inspectIdx < filtered.length - 1 &&
+                setInspectCardId(filtered[inspectIdx + 1].id)
+              }
+              onAddAnotherEdition={(n) => {
+                setAddPrefillCard(null);
+                setAddPrefillQuery(n);
+                setAddOpen(true);
+              }}
+            />
+          </Suspense>
         );
       })()}
       {addOpen && (
-        <CardAddModal
-          open={true}
-          onClose={() => {
-            setAddOpen(false);
-            setAddPrefillCard(null);
-            setAddPrefillQuery('');
-          }}
-          defaultAlbumId={addPrefillCard ? unownedTargetAlbum : activeAlbum !== 'ALL' ? activeAlbum : undefined}
-          prefillQuery={addPrefillQuery}
-          prefillCard={addPrefillCard}
-        />
+        <Suspense fallback={null}>
+          <CardAddModal
+            open={true}
+            onClose={() => {
+              setAddOpen(false);
+              setAddPrefillCard(null);
+              setAddPrefillQuery('');
+            }}
+            defaultAlbumId={addPrefillCard ? unownedTargetAlbum : activeAlbum !== 'ALL' ? activeAlbum : undefined}
+            prefillQuery={addPrefillQuery}
+            prefillCard={addPrefillCard}
+          />
+        </Suspense>
       )}
-      {setTrackerOpen && <SetTrackerModal open={true} onClose={() => setSetTrackerOpen(false)} />}
-      {duplicatesOpen && <DuplicatesModal open={true} onClose={() => setDuplicatesOpen(false)} />}
+      {setTrackerOpen && (
+        <Suspense fallback={null}>
+          <SetTrackerModal open={true} onClose={() => setSetTrackerOpen(false)} />
+        </Suspense>
+      )}
+      {duplicatesOpen && (
+        <Suspense fallback={null}>
+          <DuplicatesModal open={true} onClose={() => setDuplicatesOpen(false)} />
+        </Suspense>
+      )}
       {albumModalOpen && (
         <AlbumModal
           open={true}

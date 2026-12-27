@@ -90,7 +90,7 @@
       "name": "AI_PREAUTH_LIMITER",
       "namespace_id": "2004",
       "simple": {
-        "limit": 30,
+        "limit": 20,
         "period": 60
       }
     },
@@ -99,6 +99,22 @@
       "namespace_id": "2005",
       "simple": {
         "limit": 60,
+        "period": 60
+      }
+    },
+    {
+      "name": "AI_STATUS_LIMITER",
+      "namespace_id": "2006",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    },
+    {
+      "name": "ARENA_CREATE_LIMITER",
+      "namespace_id": "2007",
+      "simple": {
+        "limit": 6,
         "period": 60
       }
     }

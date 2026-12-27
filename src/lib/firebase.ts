@@ -255,12 +255,12 @@ export async function terminateFirestoreForCrossTabCleanup(): Promise<void> {
       try {
         terminated = await terminateWithTimeout(prevDb, 3000);
         if (!terminated) {
-          // Give IndexedDB lock release one extra brief window so createFirestoreInstance never re-binds a terminating handle
-          await new Promise<void>((resolve) => setTimeout(resolve, 600));
+          // Give IndexedDB lock release an extra window so createFirestoreInstance never re-binds a terminating handle
+          await new Promise<void>((resolve) => setTimeout(resolve, 1200));
         }
       } finally {
-        // Brief yield so the deleting tab can finish deleteDatabase before this tab re-opens a fresh handle
-        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+        // Yield long enough for the deleting tab's clearIndexedDbPersistence / deleteDatabase (600+600ms) to finish cleanly
+        await new Promise<void>((resolve) => setTimeout(resolve, 1400));
         try {
           db = createFirestoreInstance();
         } catch {

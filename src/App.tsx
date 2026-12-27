@@ -10,9 +10,9 @@ import {
 } from './lib/firebase';
 import { subscribeSessionEvents } from './lib/sessionCleanup';
 import { attemptSafeChunkReload, isChunkLoadError } from './lib/chunkRecovery';
-import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/tradeMatch';
+import { PENDING_INVITE_STORAGE_KEY, parseInviteCodeFromSearch } from './lib/friendInviteLink';
+import { getLoadedFriendsStore } from './lib/friendsStoreBridge';
 import { useVaultStore } from './store/useVaultStore';
-import { useFriendsStore } from './store/useFriendsStore';
 
 const Layout = lazy(() => import('./components/Layout').then((m) => ({ default: m.Layout })));
 const AuthGate = lazy(() => import('./components/AuthGate').then((m) => ({ default: m.AuthGate })));
@@ -237,11 +237,17 @@ const GlobalToastStack: React.FC = () => {
     }
   }, [toasts.length, latestToast?.id]);
 
+  const latestNonErrorToast = [...toasts].reverse().find((t) => t.type !== 'error');
+  const latestErrorToast = [...toasts].reverse().find((t) => t.type === 'error');
+
   return (
     <>
-      {/* Persistent off-screen live region so screen readers never miss announcements during popover transitions */}
-      <div className="sr-only" aria-live="polite" aria-atomic="true">
-        {latestToast ? latestToast.message : ''}
+      {/* Dedicated screen-reader live regions (single announcement per toast; assertive role="alert" for errors) */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {latestNonErrorToast ? latestNonErrorToast.message : ''}
+      </div>
+      <div className="sr-only" role="alert" aria-live="assertive" aria-atomic="true">
+        {latestErrorToast ? latestErrorToast.message : ''}
       </div>
       <div
         ref={popoverRef}
@@ -253,7 +259,6 @@ const GlobalToastStack: React.FC = () => {
         {toasts.map((t) => (
           <div
             key={t.id}
-            role="status"
             className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md flex items-center justify-between gap-2 transition ${
               t.type === 'success'
                 ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
@@ -299,7 +304,7 @@ const PwaUpdateBanner: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 z-[79] px-3.5 py-2.5 rounded-xl bg-indigo-950/95 border border-indigo-400/50 text-indigo-100 text-xs shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 max-w-sm no-print"
+      className="fixed bottom-4 left-4 max-lg:bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))] max-lg:left-3 max-lg:right-3 z-[45] px-3.5 py-2.5 rounded-xl bg-indigo-950/95 border border-indigo-400/50 text-indigo-100 text-xs shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 max-w-sm no-print"
     >
       <span className="font-medium">Nuova versione di Arcane Vault disponibile.</span>
       <div className="flex items-center gap-1.5 shrink-0">
@@ -384,10 +389,13 @@ export const App: React.FC = () => {
       } else {
         void reconnectFirestoreNetwork(false);
       }
-      const friendsSt = useFriendsStore.getState();
-      if (st.emailVerified && (friendsSt.error || friendsSt.profileError)) {
-        friendsSt.stopListening();
-        friendsSt.startListening(st.user.uid);
+      const friendsStore = getLoadedFriendsStore();
+      if (friendsStore && st.emailVerified) {
+        const friendsSt = friendsStore.getState();
+        if (friendsSt.error || friendsSt.profileError) {
+          friendsSt.stopListening();
+          friendsSt.startListening(st.user.uid);
+        }
       }
     };
     const onOnline = () => triggerBackgroundSyncRecovery(false, false);

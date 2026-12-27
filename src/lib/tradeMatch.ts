@@ -1,5 +1,20 @@
 import { getSubtreeIds } from './folderTree';
+import {
+  FRIEND_CODE_REGEX,
+  PENDING_INVITE_STORAGE_KEY,
+  isValidFriendCode,
+  normalizeFriendCode,
+  parseInviteCodeFromSearch,
+} from './friendInviteLink';
 import { normalizeCardName, sanitizeScryfallImageUrl } from './mtgUtils';
+
+export {
+  FRIEND_CODE_REGEX,
+  PENDING_INVITE_STORAGE_KEY,
+  isValidFriendCode,
+  normalizeFriendCode,
+  parseInviteCodeFromSearch,
+};
 import type { Album, CardRecord, DeckFormat, DeckRecord, WishlistRecord } from '../types/mtg';
 import type {
   FriendBundleData,
@@ -16,8 +31,6 @@ import type {
 
 /** Unambiguous uppercase alphanumeric alphabet (excludes 0/O, 1/I/L) */
 const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-export const FRIEND_CODE_REGEX = /^AV-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$/;
-export const PENDING_INVITE_STORAGE_KEY = 'arcane_vault_pending_friend_invite_v1';
 export const MAX_SHARED_CARDS_PER_PAYLOAD = 1500;
 export const MAX_SHARED_DECKS_IN_INDEX = 100;
 const MAX_PAYLOAD_BYTES = 750 * 1024; // Safe headroom under Firestore 1 MiB document ceiling
@@ -65,22 +78,6 @@ export function generateFriendCode(): string {
   return `AV-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
 }
 
-export function normalizeFriendCode(input: string): string {
-  const cleaned = String(input || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '');
-  const body = cleaned.startsWith('AV') && cleaned.length === 10 ? cleaned.slice(2) : cleaned;
-  if (body.length === 8) {
-    return `AV-${body.slice(0, 4)}-${body.slice(4, 8)}`;
-  }
-  return String(input || '').trim().toUpperCase();
-}
-
-export function isValidFriendCode(code: string): boolean {
-  return FRIEND_CODE_REGEX.test(normalizeFriendCode(code));
-}
-
 export function buildFriendshipPairId(uidA: string, uidB: string): string {
   const a = String(uidA || '').trim();
   const b = String(uidB || '').trim();
@@ -113,18 +110,6 @@ export function buildFriendInviteUrl(code: string, origin?: string): string {
     origin ||
     (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
   return `${base}/friends?invite=${encodeURIComponent(normalized)}`;
-}
-
-export function parseInviteCodeFromSearch(search: string): string | null {
-  try {
-    const params = new URLSearchParams(search);
-    const raw = params.get('invite') || params.get('code') || '';
-    if (!raw) return null;
-    const normalized = normalizeFriendCode(raw);
-    return isValidFriendCode(normalized) ? normalized : null;
-  } catch {
-    return null;
-  }
 }
 
 const PENDING_INVITE_TTL_MS = 30 * 60 * 1000;
@@ -558,7 +543,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
     const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
     const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, fc));
     const displayWish = exactMatchWish || matchedWish;
-    const normCn = (fc.collectorNumber || '').trim().toLowerCase();
+    const normCn = (fc.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '').replace(/[★☆*]+$/, '');
     const dedupKey = `${matchedKey}|${(fc.setCode || '').trim().toUpperCase()}|${normCn}|${fc.foil ? '1' : '0'}|${(fc.condition || '').trim().toUpperCase()}|${(fc.language || '').trim().toUpperCase()}`;
     const incomingPrice = clampPrice(fc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0);
     const existingItem = friendHasByDedup.get(dedupKey);
@@ -607,7 +592,7 @@ function computeFriendTradeMatchesWithIndexes(params: {
       const { wish: matchedWish, wishes: matchedWishes, totalWantedQty } = matchedEntry;
       const exactMatchWish = matchedWishes.find((w) => isExactPrintMatch(w, mc));
       const displayWish = exactMatchWish || matchedWish;
-      const normCn = (mc.collectorNumber || '').trim().toLowerCase();
+      const normCn = (mc.collectorNumber || '').trim().toLowerCase().replace(/^0+(?=\d)/, '').replace(/[★☆*]+$/, '');
       const dedupKey = `${matchedKey}|${(mc.setCode || '').trim().toUpperCase()}|${normCn}|${mc.foil ? '1' : '0'}|${(mc.condition || '').trim().toUpperCase()}|${(mc.language || '').trim().toUpperCase()}`;
       const incomingPrice = clampPrice(mc.priceEur) || (exactMatchWish ? clampPrice(displayWish.priceEur) : 0);
       const existingItem = iHaveByDedup.get(dedupKey);
@@ -770,7 +755,7 @@ export function computeCappedTradeMatchesTotalEur(items: TradeMatchItem[]): numb
   return Math.round(total * 100) / 100;
 }
 
-/** Deterministic lightweight fingerprint used to debounce automatic snapshot sync */
+/** Deterministic lightweight fingerprint used to debounce automatic snapshot sync (mirrors buildTradeBinderPayload subtree!) */
 export function computeTradeBinderFingerprint(
   collection: CardRecord[],
   albums: Album[],
@@ -780,9 +765,15 @@ export function computeTradeBinderFingerprint(
     albums,
     tradeBinderAlbumId
   );
+  const tradeAlbumIds =
+    effectiveAlbumId && albums.length > 0
+      ? getSubtreeIds(albums, effectiveAlbumId)
+      : effectiveAlbumId
+        ? new Set([effectiveAlbumId])
+        : new Set<string>();
   const parts = effectiveAlbumId
     ? collection
-        .filter((c) => c.albumId === effectiveAlbumId && (c.qty || 0) > 0)
+        .filter((c) => tradeAlbumIds.has(c.albumId || '') && (c.qty || 0) > 0)
         .map(
           (c) =>
             `${c.id}:${c.name}:${c.printedName || ''}:${c.setCode}:${c.collectorNumber || ''}:${c.language || ''}:${c.qty}:${c.foil ? 1 : 0}:${c.condition}:${Math.round((c.priceEur || 0) * 100)}:${c.image || ''}`

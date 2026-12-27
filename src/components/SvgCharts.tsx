@@ -116,6 +116,15 @@ export const StackedBarChart: React.FC<{
           })}
         </div>
       </div>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {activeDatum
+          ? `${activeDatum.label}: ${activeTotal}${valueSuffix}${
+              activeDatum.secondary !== undefined
+                ? ` (${activeDatum.primaryLabel || 'A'}: ${activeDatum.primary}, ${activeDatum.secondaryLabel || 'B'}: ${activeDatum.secondary})`
+                : ''
+            }`
+          : ''}
+      </div>
       {isMobileOrTablet && activeDatum && (
         <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700/80 text-[11px] text-slate-100 flex flex-wrap items-center justify-between gap-1">
           <span>
@@ -218,6 +227,9 @@ export const MultiStackedBarChart: React.FC<{
             );
           })}
         </div>
+      </div>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {activeBar ? `CMC ${activeBar.label}: ${activeBarTotal}` : ''}
       </div>
       {isMobileOrTablet && activeBar && (
         <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700/80 text-[11px] text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -345,6 +357,9 @@ export const ScatterPlotChart: React.FC<{
           );
         })}
       </svg>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {activePointSummary}
+      </div>
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] text-slate-400 px-1 mt-1">
         <span className="shrink-0">
           Assi: {xLabel} / {yLabel}
@@ -530,6 +545,11 @@ export const DonutChart: React.FC<{
             </div>
           );
         })}
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {safeHoverIdx !== null && filtered[safeHoverIdx]
+            ? `${filtered[safeHoverIdx].label}: ${filtered[safeHoverIdx].value} (${total > 0 ? Math.round((filtered[safeHoverIdx].value / total) * 100) : 0}%)`
+            : ''}
+        </div>
         {!filtered.length && <p className="text-slate-500 text-center">Nessun dato</p>}
       </div>
     </div>
@@ -712,6 +732,9 @@ export const AreaLineChart: React.FC<{
         ))}
       </svg>
 
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {activeLineSummary}
+      </div>
       {safeHoverIdx !== null && coords[safeHoverIdx] && (
         <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-slate-300 bg-slate-900/90 border border-slate-700/70 rounded px-2.5 py-1">
           <span>

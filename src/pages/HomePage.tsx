@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Sparkles,
@@ -50,8 +50,12 @@ import {
 } from '../lib/scryfall';
 import { getDeckColorIdentity } from '../lib/analytics';
 import { ColorIdentityPips, ManaCost, OracleText } from '../components/ManaSymbol';
-import { CardDetailModal } from '../components/CardDetailModal';
-import { CardAddModal } from '../components/CardAddModal';
+const CardDetailModal = lazy(() =>
+  import('../components/CardDetailModal').then((m) => ({ default: m.CardDetailModal }))
+);
+const CardAddModal = lazy(() =>
+  import('../components/CardAddModal').then((m) => ({ default: m.CardAddModal }))
+);
 import type { WishlistRecord } from '../types/mtg';
 import { useDeviceMode } from '../lib/useDeviceMode';
 
@@ -505,7 +509,7 @@ export const HomePage: React.FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 phone:grid-cols-2 gap-3">
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 min-w-0">
                 <div className="text-[11px] text-slate-400">Valore Collezione</div>
-                <div className="text-base xl:text-lg font-bold text-emerald-300 mt-1 tabular-nums truncate">
+                <div className="text-sm sm:text-base xl:text-lg font-bold text-emerald-300 mt-1 tabular-nums whitespace-nowrap">
                   {formatEur(collectionKpi.totalValue)}
                 </div>
                 <div
@@ -514,7 +518,7 @@ export const HomePage: React.FC = () => {
                   }`}
                 >
                   {Math.abs(collectionKpi.delta) >= 0.01
-                    ? `${collectionKpi.delta > 0 ? '+' : ''}${formatEur(collectionKpi.delta)} (${collectionKpi.deltaPct >= 0 ? '+' : ''}${collectionKpi.deltaPct.toFixed(1)}%)`
+                    ? `${collectionKpi.delta > 0 ? '+' : ''}${formatEur(collectionKpi.delta)} (${collectionKpi.deltaPct >= 0 ? '+' : ''}${collectionKpi.deltaPct.toFixed(1).replace('.', ',')}%)`
                     : `${collectionKpi.foilCount} carte foil`}
                 </div>
               </div>
@@ -539,7 +543,7 @@ export const HomePage: React.FC = () => {
 
               <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 min-w-0">
                 <div className="text-[11px] text-slate-400">Wishlist</div>
-                <div className="text-base xl:text-lg font-bold text-amber-300 mt-1 tabular-nums truncate">
+                <div className="text-sm sm:text-base xl:text-lg font-bold text-amber-300 mt-1 tabular-nums whitespace-nowrap">
                   {formatEur(wishlistKpi.wishlistValue)}
                 </div>
                 <div className="text-[10px] text-slate-500">{wishlistKpi.wishlistCopies} carte desiderate</div>
@@ -573,7 +577,8 @@ export const HomePage: React.FC = () => {
                           src={getCardImageUrl(c)}
                           alt={c.name}
                           onError={(e) => handleCardImgError(e, c.name, c.scryfallId)}
-                          loading="lazy"
+                          loading="eager"
+                          fetchPriority="high"
                           decoding="async"
                           className="w-full aspect-[5/7] object-cover group-hover:scale-[1.03] transition"
                         />
@@ -732,6 +737,8 @@ export const HomePage: React.FC = () => {
                     }
                     alt={dailyCard.name}
                     referrerPolicy="no-referrer"
+                    loading="eager"
+                    fetchPriority="high"
                     decoding="async"
                     onError={(e) => handleCardImgError(e, dailyCard.name, dailyCard.id)}
                     className="w-full aspect-[5/7] object-cover rounded-xl shadow-2xl border border-slate-700/80 group-hover:scale-[1.02] transition"
@@ -819,17 +826,17 @@ export const HomePage: React.FC = () => {
                     href={buildEdhrecUrl(dailyCard.name)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
-                    EDHREC <ExternalLink className="w-3 h-3" />
+                    EDHREC <ExternalLink className="w-3 h-3 shrink-0" />
                   </a>
                   <a
                     href={buildCardmarketSearchUrl(dailyCard.name)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1"
+                    className="px-2.5 py-1.5 mobile-tablet:px-3 mobile-tablet:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
-                    MKM <ExternalLink className="w-3 h-3" />
+                    MKM <ExternalLink className="w-3 h-3 shrink-0" />
                   </a>
                 </div>
               </div>
@@ -1011,18 +1018,22 @@ export const HomePage: React.FC = () => {
       </div>
 
       {inspectCard && (
-        <CardDetailModal
-          card={inspectCard}
-          onClose={() => setInspectCardId(null)}
-          onAddAnotherEdition={(n) => setAddModalQuery(n)}
-        />
+        <Suspense fallback={null}>
+          <CardDetailModal
+            card={inspectCard}
+            onClose={() => setInspectCardId(null)}
+            onAddAnotherEdition={(n) => setAddModalQuery(n)}
+          />
+        </Suspense>
       )}
       {addModalQuery !== null && (
-        <CardAddModal
-          open={true}
-          onClose={() => setAddModalQuery(null)}
-          prefillQuery={addModalQuery}
-        />
+        <Suspense fallback={null}>
+          <CardAddModal
+            open={true}
+            onClose={() => setAddModalQuery(null)}
+            prefillQuery={addModalQuery}
+          />
+        </Suspense>
       )}
     </div>
   );

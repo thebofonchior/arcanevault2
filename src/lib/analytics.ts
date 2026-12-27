@@ -411,30 +411,26 @@ function isExactTimeLordDoctor(typeLineFront: string, oracleTextLower: string): 
 }
 
 /**
- * Curated Duel Commander "Banned as Commander" list (updated 2026 — Tasigur unbanned Jan 2026).
+ * Curated Duel Commander "Banned as Commander" list (updated Dec 2026 — 26 official restricted commanders:
+ * Winota unbanned May 2026, Breya unbanned Nov 2025, Baral/Esior unbanned Sept 2025, Bruse Tarl/Jeska unbanned Feb 2022;
+ * Nadu is full-banned on Scryfall `legalities.duel`).
  * Scryfall `legalities.duel` marks cards banned in the 99, while these are specifically banned in the Command Zone.
  */
 export const DUEL_COMMANDER_BANNED_AS_COMMANDER = new Set(
   [
     'ajani, nacatl pariah',
     'arahbo, roar of the world',
-    'baral, chief of compliance',
-    'breya, etherium shaper',
-    'bruse tarl, boorish herder',
     'derevi, empyrial tactician',
     'dihada, binder of wills',
     'edgar markov',
     'edric, spymaster of trest',
     'eris, roar of the storm',
-    'esior, wardwing familiar',
     'ezio auditore da firenze',
     'hogaak, arisen necropolis',
     'inalla, archmage ritualist',
-    'jeska, thrice reborn',
     'krark, the thumbless',
     'lumra, bellow of the woods',
     'minsc & boo, timeless heroes',
-    'nadu, winged wisdom',
     'old stickfingers',
     'oloro, ageless ascetic',
     'omnath, locus of creation',
@@ -447,7 +443,6 @@ export const DUEL_COMMANDER_BANNED_AS_COMMANDER = new Set(
     'the fantasticar',
     'urza, lord high artificer',
     'vial smasher the fierce',
-    'winota, joiner of forces',
     "yuriko, the tiger's shadow",
   ].map(normalizeCardName)
 );
@@ -473,9 +468,11 @@ export function isCompanionCard(card: Pick<DeckCard, 'name' | 'oracleText'>): bo
   return /\bcompanion\s*[—-]/i.test(card.oracleText || '');
 }
 
-// CR 702: Strictly activated keyword abilities (excludes special actions like morph/disguise/suspend and static alt/additional costs like kicker/buyback)
+// CR 702: Strictly activated keyword abilities WITH their keyword-ability syntax (line-start/list + cost/number)
+// so static/triggered payoffs mentioning "equip", "cycling", "crew", "regenerate", etc. (e.g. Puresteel Paladin,
+// Fluctuator, Gavi, Kotori, Everlasting Torment) are NEVER falsely accepted as having activated abilities for Zirda!
 const COMPANION_ACTIVATED_KEYWORDS_RX =
-  /\b([a-z]*cycling|basic landcycling|equip|crew|station|ninjutsu|channel|forecast|transmute|transfigure|aura swap|craft|level up|outlast|monstrosity|boast|exhaust|saddle|adapt|fortify|reconfigure|unearth|encore|embalm|eternalize|bloodrush|reinforce|scavenge|regenerate)\b/i;
+  /(?:^|\n|, )(?:[a-z]*cycling|basic landcycling|equip|crew|station|ninjutsu|commander ninjutsu|transmute|transfigure|aura swap|craft|level up|outlast|monstrosity|adapt|fortify|reconfigure|unearth|encore|embalm|eternalize|reinforce|scavenge|saddle|exhaust)(?:\s+(?:\{|[0-9]+|—|-|with\b|legendary\b|creature\b|historic\b|artifact\b))/im;
 
 function cardHasActivatedAbility(card: DeckCard): boolean {
   if (isBasicLandCard(card)) return true;
@@ -637,7 +634,8 @@ function validateCompanionDeckCondition(
     const offenders = startingDeck.filter((c) => {
       const tl = (c.typeLine || '').split('//')[0].toLowerCase();
       if (!/\bcreature\b/.test(tl)) return false;
-      if (/\bchangeling\b/i.test(c.oracleText || '')) return false;
+      const ot = c.oracleText || '';
+      if (/\bchangeling\b|is every creature type/i.test(ot)) return false;
       return !/\b(cat|elemental|nightmare|dinosaur|beast)\b/.test(tl);
     });
     if (offenders.length > 0) {
@@ -701,10 +699,13 @@ export function validatePartnerPairing(primary: DeckCard, partner: DeckCard, for
   // (fixes cards with multiple partner abilities like Amy Pond: "Partner with Rory Williams" + "Doctor's companion")
 
   // 1. Choose a Background + Legendary Enchantment — Background
-  const isBg1 = tl1.includes('background');
-  const isBg2 = tl2.includes('background');
-  if (isBg1 && !isBg2 && ot2.includes('choose a background')) return null;
-  if (isBg2 && !isBg1 && ot1.includes('choose a background')) return null;
+  // Distinguish non-creature Enchantment Backgrounds from creature commanders with subtype Background (Faceless One, CR 702.124k)
+  const isEnchantmentBg1 = tl1.includes('background') && !tl1.includes('creature');
+  const isEnchantmentBg2 = tl2.includes('background') && !tl2.includes('creature');
+  const isBg1 = isEnchantmentBg1;
+  const isBg2 = isEnchantmentBg2;
+  if (isEnchantmentBg1 && !isEnchantmentBg2 && ot2.includes('choose a background')) return null;
+  if (isEnchantmentBg2 && !isEnchantmentBg1 && ot1.includes('choose a background')) return null;
 
   // 2. Partner with <Name>
   const norm1 = normalizeCardName(primary.name.split('//')[0]);
@@ -790,16 +791,16 @@ export function isCardEligibleAsCommander(
     return isPartnerSlot ? isInstantOrSorcery : isPw;
   }
   if (format === 'Pauper Commander') {
-    // PDH (PDHRC + CR 903.3): Any uncommon creature, uncommon Vehicle/Spacecraft with printed P/T,
-    // or Background in partner slot. Respect Scryfall `legalities.paupercommander === 'restricted'` AND
-    // downshifted common reprints (`legalities.paupercommander === 'legal'` + `rarity === 'common'`, e.g. Zada/Tatyova/Malcolm/Peregrine Drake).
+    // PDH (PDHRC + CR 903.3): Any creature/Vehicle/Spacecraft/Background with at least one Uncommon printing
+    // is legal regardless of the selected printing's rarity (Scryfall marks Uncommon-only as 'restricted',
+    // and cards printed at BOTH Common & Uncommon—including Rare/Mythic reprints like BFZ Zada or EMA Peregrine Drake—as 'legal').
     const pdhLegality = cmd.legalities?.paupercommander;
     if (pdhLegality === 'banned' || pdhLegality === 'not_legal') return false;
     const rarityOk =
       pdhLegality === 'restricted' ||
+      pdhLegality === 'legal' ||
       cmd.rarity === 'uncommon' ||
-      (pdhLegality === 'legal' && cmd.rarity === 'common') ||
-      (!cmd.rarity && (!pdhLegality || pdhLegality === 'legal'));
+      !cmd.rarity;
     if (isPartnerSlot && isBg && hasPrimaryCommander) {
       return rarityOk;
     }
@@ -864,11 +865,20 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
         );
       } else if (
         deck.format === 'Pauper Commander' &&
-        cmd.rarity === 'common' &&
+        cmd.rarity &&
+        cmd.rarity !== 'uncommon' &&
         cmd.legalities?.paupercommander === 'legal'
       ) {
+        const rarityIt =
+          cmd.rarity === 'common'
+            ? 'Comune'
+            : cmd.rarity === 'rare'
+            ? 'Rara'
+            : cmd.rarity === 'mythic'
+            ? 'Mitica'
+            : cmd.rarity;
         warnings.push(
-          `${label} "${cmd.name}" usa una ristampa Comune: verifica che la carta abbia almeno una stampa Non Comune per la legalità in Pauper Commander.`
+          `${label} "${cmd.name}" usa una ristampa ${rarityIt}: verifica che la carta abbia almeno una stampa Non Comune per la legalità in Pauper Commander.`
         );
       }
     };
@@ -930,16 +940,21 @@ export function validateDeckRules(deck: DeckRecord): DeckValidationResult {
       } else {
         errors.push(companionViolation);
       }
-    }
-    if (rule.requiresCommander && sideCount === 1 && sideboardCards.length === 1) {
+    } else if (rule.requiresCommander && sideCount === 1 && sideboardCards.length === 1) {
       hasSingleLegalCommanderCompanion = true;
     }
   }
 
-  if (sideCount > rule.maxSideboard && !hasSingleLegalCommanderCompanion) {
-    if (!rule.requiresCommander && deck.format !== 'Casual') {
+  const soleOathbreakerCompanionFlagged =
+    deck.format === 'Oathbreaker' &&
+    sideCount === 1 &&
+    sideboardCards.length === 1 &&
+    sideboardCompanions.length === 1;
+
+  if (sideCount > rule.maxSideboard && !hasSingleLegalCommanderCompanion && !soleOathbreakerCompanionFlagged) {
+    if (deck.format !== 'Casual') {
       errors.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
-    } else if (deck.format !== 'Oathbreaker') {
+    } else {
       warnings.push(`Sideboard ha ${sideCount} carte (massimo ${rule.maxSideboard} in ${deck.format}).`);
     }
   }
@@ -1306,9 +1321,13 @@ const BASIC_ONLY_FETCHLANDS: Record<string, { alsoColorless: boolean }> = {
   'myriad landscape': { alsoColorless: true },
 };
 
-/** Odyssey / Fallout filter lands require {1} bootstrap mana and cannot tap for mana on Turn 1 alone. */
+/**
+ * Lands requiring bootstrap mana ({1}/{2} activation) or multi-land board state before producing colored mana.
+ * Excluded from Turn-1 bootstrap sources (require at least 1 other land on board first).
+ */
 const ODYSSEY_FILTER_LANDS = new Set(
   [
+    // Odyssey / Fallout {1} filter lands (cannot tap for mana on Turn 1 alone)
     'skycloud expanse',
     'darkwater catacombs',
     'shadowblood ridge',
@@ -1319,6 +1338,24 @@ const ODYSSEY_FILTER_LANDS = new Set(
     'overflowing basin',
     'sunscorched divide',
     'desolate mire',
+    // Shadowmoor / Eventide hybrid filter lands (produce only {C} on Turn 1; need colored mana to filter)
+    'mystic gate',
+    'sunken ruins',
+    'graven cairns',
+    'fire-lit thicket',
+    'wooded bastion',
+    'fetid heath',
+    'cascade bluffs',
+    'twilight mire',
+    'rugged prairie',
+    'flooded grove',
+    // Activation-gated / board-gated mana lands (cannot bootstrap Turn 1 colored spells)
+    'cabal coffers',
+    'nykthos, shrine to nyx',
+    'three tree city',
+    'temple of the false god',
+    'myriad landscape',
+    'krosan verge',
   ].map(normalizeCardName)
 );
 
@@ -1562,16 +1599,17 @@ function getCardProducedColors(
     if (isLand) return true;
     if (/\b(instant|sorcery)\b/.test(rawType)) return false;
     if (!rawText) return true;
-    // Exclude one-shot self-sac mana rocks (Lotus Petal) and creature-sac altars (Ashnod's/Phyrexian Altar)
-    // unless the permanent also has a repeatable tap/triggered mana ability.
+    // Exclude one-shot self-sac mana rocks (Lotus Petal), one-shot hand-exile Spirit Guides
+    // (Simian/Elvish Spirit Guide), and creature-sac altars unless the permanent also has a repeatable mana ability.
     const lines = rawText.split('\n').map((l) => l.trim()).filter(Boolean);
     const hasRepeatableManaAdd = lines.some(
       (line) =>
         /\badds?\s+(?:\{|one|two|three|x|\d+|an additional)/.test(line) &&
-        !/\bsacrifice\b[^:]*:\s*add\b/.test(line)
+        !/\bsacrifice\b[^:]*:\s*add\b/.test(line) &&
+        !/\bexile\b[^:]*from your hand[^:]*:\s*add\b/.test(line)
     );
     if (hasRepeatableManaAdd) return true;
-    if (lines.some((line) => /\bsacrifice\b[^:]*:\s*add\b/.test(line))) return false;
+    if (lines.some((line) => /\b(?:sacrifice|exile\b[^:]*from your hand)\b[^:]*:\s*add\b/.test(line))) return false;
     // Treasure-only triggers without direct mana-add (e.g. Ragavan, Smothering Tithe) are NOT reliable fixing sources
     if (/treasure token/.test(rawText)) return false;
     return true;
@@ -1933,7 +1971,8 @@ function evaluateManaAndPipProbability(params: {
   drawPoolSeen: number;
   zeroManaSources: number;
   usableDependentTier1: number;
-  usableDependentTier2Plus: number;
+  usableDependentTier2: number;
+  usableDependentTier3Plus?: number;
   eligibleEntries: Array<{ qty: number; prodSet: Set<ManaSymbol> }>;
 }): number {
   const {
@@ -1944,28 +1983,35 @@ function evaluateManaAndPipProbability(params: {
     drawPoolSeen,
     zeroManaSources,
     usableDependentTier1,
-    usableDependentTier2Plus,
+    usableDependentTier2,
+    usableDependentTier3Plus = 0,
     eligibleEntries,
   } = params;
 
-  // Exact trivariate hypergeometric probability over (z = lands/0-CMC mana, r1 = 1-CMC ramp & filter lands, r2 = 2+-CMC rocks):
-  // - If z === 0: 0 usable mana (cannot cast paid ramp or activate Odyssey filter lands).
-  // - If z >= 1: tier-1 sources unlock -> m1 = z + r1 usable mana.
-  // - If z >= 1 && m1 >= 2: tier-2+ rocks unlock -> total usable mana = m1 + r2.
-  // Strictly monotonic in (z, r1, r2), preventing 1 land + 2 Arcane Signets from casting a 3-drop!
+  // Exact tiered hypergeometric probability over:
+  //   z  = lands + 0-CMC fast mana
+  //   r1 = 1-CMC ramp & dependent filter lands (unlock at z >= 1)
+  //   r2 = 2-CMC mana rocks (unlock at m1 = z + r1 >= 2)
+  //   r3 = 3+-CMC mana rocks (unlock ONLY at m2 = m1 + r2 >= 3; cannot unlock from 2 lands!)
+  // Strictly monotonic in (z, r1, r2, r3).
   let landProb = 1;
+  const R2 = Math.min(Math.max(0, drawPoolN - zeroManaSources - usableDependentTier1), Math.max(0, usableDependentTier2));
+  const R3 = Math.min(
+    Math.max(0, drawPoolN - zeroManaSources - usableDependentTier1 - R2),
+    Math.max(0, usableDependentTier3Plus)
+  );
   if (manaNeeded > 0) {
     const Z = Math.min(drawPoolN, Math.max(0, zeroManaSources));
     const R1 = Math.min(Math.max(0, drawPoolN - Z), Math.max(0, usableDependentTier1));
-    const R2 = Math.min(Math.max(0, drawPoolN - Z - R1), Math.max(0, usableDependentTier2Plus));
     if (Z === 0) {
       landProb = 0;
-    } else if (R1 === 0 && R2 === 0) {
+    } else if (R1 === 0 && R2 === 0 && R3 === 0) {
       landProb = hypergeomAtLeast(drawPoolN, Z, drawPoolSeen, manaNeeded);
     } else {
       const denom = logChoose(drawPoolN, drawPoolSeen);
       const nonZ = drawPoolN - Z;
       const nonZR1 = drawPoolN - Z - R1;
+      const nonZR1R2 = drawPoolN - Z - R1 - R2;
       const maxZ = Math.min(Z, drawPoolSeen);
       let acc = 0;
       for (let z = 1; z <= maxZ; z++) {
@@ -1987,10 +2033,29 @@ function evaluateManaAndPipProbability(params: {
           const pzr1 = Math.exp(logPzr1);
           if (m1 >= manaNeeded) {
             acc += pzr1;
-          } else if (m1 >= 2 && R2 > 0) {
-            const needR2 = manaNeeded - m1;
-            if (needR2 <= R2 && needR2 <= remAfterR1) {
-              acc += pzr1 * hypergeomAtLeast(nonZR1, R2, remAfterR1, needR2);
+          } else if (m1 >= 2 && (R2 > 0 || (m1 >= 3 && R3 > 0))) {
+            if (R3 === 0) {
+              const needR2 = manaNeeded - m1;
+              if (needR2 <= R2 && needR2 <= remAfterR1) {
+                acc += pzr1 * hypergeomAtLeast(nonZR1, R2, remAfterR1, needR2);
+              }
+            } else {
+              const maxR2 = Math.min(R2, remAfterR1);
+              const minR2 = Math.max(0, remAfterR1 - nonZR1R2);
+              for (let r2 = minR2; r2 <= maxR2; r2++) {
+                const pR2Given = hypergeomExact(nonZR1, R2, remAfterR1, r2);
+                if (pR2Given <= 0) continue;
+                const m2 = m1 + r2;
+                if (m2 >= manaNeeded) {
+                  acc += pzr1 * pR2Given;
+                } else if (m2 >= 3 && R3 > 0) {
+                  const needR3 = manaNeeded - m2;
+                  const remAfterR2 = remAfterR1 - r2;
+                  if (needR3 <= R3 && needR3 <= remAfterR2) {
+                    acc += pzr1 * pR2Given * hypergeomAtLeast(nonZR1R2, R3, remAfterR2, needR3);
+                  }
+                }
+              }
             }
           }
         }
@@ -2029,7 +2094,7 @@ function evaluateManaAndPipProbability(params: {
   let minBivarBound = 1;
   const totalUsableSources = Math.min(
     drawPoolN,
-    Math.max(0, zeroManaSources + usableDependentTier1 + usableDependentTier2Plus)
+    Math.max(0, zeroManaSources + usableDependentTier1 + R2 + R3)
   );
 
   // Exact bivariate hypergeometric joint P(colorSources >= subsetReq AND totalManaSources >= manaNeeded)
@@ -2131,22 +2196,23 @@ function evaluateManaAndPipProbability(params: {
 
 export function recommendedSourcesForPips(pips: number, turn: number, deckSize: number): number {
   if (pips <= 0) return 0;
-  // Frank Karsten 2022 exact tables for 60-card Constructed AND 99-card Commander (interpolated in between)
+  // Frank Karsten 2022 exact tables ("How Many Sources Do You Need to Consistently Cast Your Spells? A 2022 Update")
+  // for 60-card Constructed AND 99-card Commander (interpolated in between).
   const clampedTurn = Math.max(1, Math.min(6, Math.round(turn)));
   let base60: number;
   let base99: number;
   if (pips === 1) {
-    base60 = [0, 14, 13, 11, 10, 9, 8][clampedTurn];
-    base99 = [0, 19, 17, 15, 14, 13, 12][clampedTurn];
+    base60 = [0, 14, 13, 12, 10, 9, 9][clampedTurn];
+    base99 = [0, 19, 19, 18, 16, 15, 14][clampedTurn];
   } else if (pips === 2) {
     base60 = [0, 22, 20, 18, 16, 15, 13][clampedTurn];
-    base99 = [0, 32, 29, 26, 24, 22, 20][clampedTurn];
+    base99 = [0, 35, 33, 29, 26, 23, 22][clampedTurn];
   } else if (pips === 3) {
     base60 = [0, 26, 24, 23, 20, 19, 17][clampedTurn];
-    base99 = [0, 38, 36, 34, 31, 29, 27][clampedTurn];
+    base99 = [0, 41, 39, 37, 33, 30, 28][clampedTurn];
   } else {
     base60 = [0, 29, 27, 25, 23, 21, 20][clampedTurn];
-    base99 = [0, 43, 41, 39, 36, 34, 32][clampedTurn];
+    base99 = [0, 46, 44, 41, 38, 35, 33][clampedTurn];
   }
   const safeSize = Math.max(1, Math.round(Number(deckSize) || 60));
   if (safeSize <= 60) {
@@ -2410,7 +2476,7 @@ export function computeDeckPlayabilityReport(
     const pips = parseFrontFaceManaPips(c.manaCost, c.layout, c.oracleText, c.typeLine);
     const { strictPips, hybridGroups, twobridPips, twobridCount, requiredLandsCmcReduction } =
       parseCastabilityRequirements(primaryCost);
-    const effectiveManaNeeded = Math.max(0, cmc - requiredLandsCmcReduction);
+    const baseManaNeeded = Math.max(0, cmc - requiredLandsCmcReduction);
     // For Twobrid ({2/W}), discount the expected turn target when the deck has reliable sources (>= 4) for those colors
     let reliableTwobridDiscount = 0;
     if (twobridCount > 0) {
@@ -2421,11 +2487,18 @@ export function computeDeckPlayabilityReport(
       }
     }
     const baseTurnFromMana =
-      requiredLandsCmcReduction > 0 && effectiveManaNeeded > 0
-        ? effectiveManaNeeded
+      requiredLandsCmcReduction > 0 && baseManaNeeded > 0
+        ? baseManaNeeded
         : Math.max(1, cmc - reliableTwobridDiscount);
-    // X-spells (e.g. Torment of Hailfire {X}{B}{B}, Finale of Devastation {X}{G}{G}) are rarely cast for X=0 on Turn 2
-    const xTurnBump = /\{X\}/i.test(primaryCost) && baseTurnFromMana <= 2 ? 2 : 0;
+    // X-spells (e.g. Torment of Hailfire {X}{B}{B}, Walking Ballista {X}{X}) are rarely cast for X=0:
+    // bump BOTH turnTarget and effectiveManaNeeded so Walking Ballista never shows 100% in a 0-land deck
+    // and Torment of Hailfire evaluates 4 mana by Turn 4 instead of 2 mana by Turn 4!
+    const hasXPip = /\{X\}/i.test(primaryCost);
+    const xTurnBump = hasXPip && baseTurnFromMana <= 2 ? 2 : 0;
+    const effectiveManaNeeded =
+      hasXPip && baseManaNeeded === 0
+        ? 2
+        : baseManaNeeded + xTurnBump;
     const turnTarget = Math.max(1, baseTurnFromMana + xTurnBump);
     const cardsSeen = Math.min(N, baseHand + turnTarget);
     const imp = estimateCardImpact(c, isCmd);
@@ -2470,13 +2543,14 @@ export function computeDeckPlayabilityReport(
       ) {
         combined = 100;
       } else {
-        // Exclude non-land producers that cost >= turnTarget, Odyssey filter lands on Turn 1, AND 1 copy of this card itself!
-        // Separate bootstrap (lands + 0-CMC fast mana), tier-1 (1-CMC ramp & Odyssey filter lands), and tier-2+ (2+-CMC rocks).
+        // Exclude non-land producers that cost >= turnTarget, dependent filter/gated lands on Turn 1, AND 1 copy of this card itself!
+        // Separate bootstrap (lands + 0-CMC fast mana), tier-1 (1-CMC ramp & filter lands), tier-2 (2-CMC rocks), and tier-3+ (3+-CMC rocks).
         let eligibleBootstrapLands = 0;
         let eligibleOdysseyFilterLands = 0;
         let eligibleZeroCmcNonLand = 0;
         let eligibleTier1NonLand = 0;
-        let eligibleTier2PlusNonLand = 0;
+        let eligibleTier2NonLand = 0;
+        let eligibleTier3PlusNonLand = 0;
         const eligibleColorSources = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
         const eligibleEntries: Array<{ qty: number; prodSet: Set<ManaSymbol> }> = [];
         let selfExcluded = false;
@@ -2496,8 +2570,10 @@ export function computeDeckPlayabilityReport(
             eligibleZeroCmcNonLand += availQty;
           } else if (pm.cmc === 1) {
             eligibleTier1NonLand += availQty;
+          } else if (pm.cmc === 2) {
+            eligibleTier2NonLand += availQty;
           } else {
-            eligibleTier2PlusNonLand += availQty;
+            eligibleTier3PlusNonLand += availQty;
           }
           eligibleEntries.push({ qty: availQty, prodSet: pm.prodSet });
           for (const col of pm.prodSet) {
@@ -2523,11 +2599,18 @@ export function computeDeckPlayabilityReport(
                 )
               )
             : 0;
-        const usableDependentTier2Plus =
+        const usableDependentTier2 =
           zeroManaSources > 0
             ? Math.min(
                 Math.max(0, drawPoolN - zeroManaSources - usableDependentTier1),
-                Math.max(0, Math.round(includeNonLandRamp ? eligibleTier2PlusNonLand : 0))
+                Math.max(0, Math.round(includeNonLandRamp ? eligibleTier2NonLand : 0))
+              )
+            : 0;
+        const usableDependentTier3Plus =
+          zeroManaSources > 0
+            ? Math.min(
+                Math.max(0, drawPoolN - zeroManaSources - usableDependentTier1 - usableDependentTier2),
+                Math.max(0, Math.round(includeNonLandRamp ? eligibleTier3PlusNonLand : 0))
               )
             : 0;
 
@@ -2539,7 +2622,8 @@ export function computeDeckPlayabilityReport(
           drawPoolSeen,
           zeroManaSources,
           usableDependentTier1,
-          usableDependentTier2Plus,
+          usableDependentTier2,
+          usableDependentTier3Plus,
           eligibleEntries,
         });
 
@@ -2558,7 +2642,8 @@ export function computeDeckPlayabilityReport(
             drawPoolSeen,
             zeroManaSources,
             usableDependentTier1,
-            usableDependentTier2Plus,
+            usableDependentTier2,
+            usableDependentTier3Plus,
             eligibleEntries,
           });
           if (fullColoredProb > rawProb) rawProb = fullColoredProb;
@@ -2581,7 +2666,8 @@ export function computeDeckPlayabilityReport(
               drawPoolSeen,
               zeroManaSources,
               usableDependentTier1,
-              usableDependentTier2Plus,
+              usableDependentTier2,
+              usableDependentTier3Plus,
               eligibleEntries,
             });
             if (partialColoredProb > rawProb) rawProb = partialColoredProb;
@@ -2995,7 +3081,7 @@ export function isPermanentFastManaGameChanger(name: string, layout?: string): b
   return PERMANENT_FAST_MANA_GC.has(front);
 }
 
-const MASS_LAND_DENIAL = new Set(
+export const MASS_LAND_DENIAL = new Set(
   [
     'armageddon', 'ravages of war', 'catastrophe', 'jokulhaups', 'obliterate', 'decree of annihilation',
     'ruination', 'blood moon', 'magus of the moon', 'back to basics', 'winter orb', 'static orb',
@@ -3010,8 +3096,16 @@ const MASS_LAND_DENIAL = new Set(
     'worldpurge', 'soulscour', 'restore balance',
     "razia's purification", 'magus of the balance', 'natural balance', 'dimensional breach',
     'land equilibrium', 'quicksilver fountain', 'gilt-leaf archdruid',
+    'bearer of the heavens', 'ritual of subdual', 'naked singularity', 'reality twist',
   ].map(normalizeCardName)
 );
+
+export function isMassLandDenialCard(name: string, layout?: string): boolean {
+  const norm = normalizeCardName(name);
+  if (MASS_LAND_DENIAL.has(norm)) return true;
+  const front = getFrontFaceLookupKey(name, layout);
+  return MASS_LAND_DENIAL.has(front);
+}
 
 const EXTRA_TURNS = new Set(
   [
@@ -3263,8 +3357,10 @@ export function evaluateCommanderBracket(
   for (const [norm, card] of uniqueCardsByNorm) {
     const frontNorm = getFrontFaceLookupKey(card.name, card.layout);
     const text = (card.oracleText || '').toLowerCase();
-    if (card.legalities?.commander === 'banned' && !bannedCards.includes(card.name)) {
-      bannedCards.push(card.name);
+    const typeLow = (card.typeLine || '').toLowerCase();
+    const cmdLeg = card.legalities?.commander;
+    if ((cmdLeg === 'banned' || cmdLeg === 'not_legal') && !bannedCards.includes(card.name)) {
+      bannedCards.push(cmdLeg === 'not_legal' ? `${card.name} (Non legale)` : card.name);
     }
     if (gcSet.has(norm) || gcSet.has(frontNorm)) {
       gameChangers.push(card.name);
@@ -3273,11 +3369,16 @@ export function evaluateCommanderBracket(
       }
     }
 
-    // MLD: curated list + oracle regex fallback
+    // MLD: curated list + oracle regex fallback (exclude single-player Planeswalker ultimates like Ajani Vengeant)
+    const isSinglePlayerPwUlt =
+      typeLow.includes('planeswalker') && /destroy all lands target player controls/.test(text);
     if (
       MASS_LAND_DENIAL.has(norm) ||
       MASS_LAND_DENIAL.has(frontNorm) ||
-      /destroy all lands|each player sacrifices .{0,40} lands|lands don't untap during|can't untap more than one (?:nonbasic )?land/.test(text)
+      (!isSinglePlayerPwUlt &&
+        /(?:destroy all lands(?! target player controls)|each player sacrifices .{0,40} lands|lands don't untap during|can't untap more than one (?:nonbasic )?land)/.test(
+          text
+        ))
     ) {
       mldCards.push(card.name);
     }
@@ -3500,7 +3601,7 @@ export function evaluateCommanderBracket(
       reasons.push(`Contiene Mass Land Denial (${mldCards.join(', ')}), permessa solo in Bracket 5 (Unlimited).`);
       downgradeTips.push(`Rimuovi le carte MLD (${mldCards.join(', ')}) per scendere a Bracket 4 o inferiore.`);
     }
-    if (hasCedhCombo && avgCmc <= 2.4 && gameChangers.length >= 6) {
+    if (hasCedhCombo && avgCmc <= 2.4 && gameChangers.length >= 6 && tutors.length >= 4) {
       reasons.push(
         `Profilo Unlimited / cEDH: ${gameChangers.length} Game Changers, combo istantanea e curva ultra-bassa (${avgCmc.toFixed(2)}).`
       );

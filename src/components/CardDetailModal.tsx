@@ -124,6 +124,17 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
   const [quickDeckId, setQuickDeckId] = useState('');
 
   const [printings, setPrintings] = useState<ScryfallCard[]>([]);
+  const printingOptions = useMemo(
+    () =>
+      printings.map((p) => {
+        const yr = p.released_at ? p.released_at.slice(0, 4) : '';
+        return {
+          id: p.id,
+          label: `[${p.set.toUpperCase()} #${p.collector_number}${yr ? `, ${yr}` : ''}] ${p.set_name} — ${formatEur(extractScryfallPriceEur(p, foil, priceSettings))}`,
+        };
+      }),
+    [printings, foil, priceSettings]
+  );
   const [loadingPrints, setLoadingPrints] = useState(false);
   const [activeImage, setActiveImage] = useState<string | undefined>(undefined);
   const [activeImageBack, setActiveImageBack] = useState<string | undefined>(undefined);
@@ -1027,15 +1038,11 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({
                   <option value="__keep__">
                     Mantieni attuale ([{activeSet} {activeCollector ? `#${activeCollector}` : ''}] {activeSetName})
                   </option>
-                  {printings.map((p) => {
-                    const yr = p.released_at ? p.released_at.slice(0, 4) : '';
-                    return (
-                      <option key={p.id} value={p.id}>
-                        [{p.set.toUpperCase()} #{p.collector_number}{yr ? `, ${yr}` : ''}] {p.set_name} —{' '}
-                        {formatEur(extractScryfallPriceEur(p, foil, priceSettings))}
-                      </option>
-                    );
-                  })}
+                  {printingOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 

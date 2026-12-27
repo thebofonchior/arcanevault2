@@ -422,7 +422,6 @@ export const ArenaTutorModal: React.FC<{
           >
             <option value="name">Ordine: A–Z</option>
             <option value="cmc">Ordine: Mana ↑</option>
-            <option value="deck">Ordine Mazzo</option>
           </select>
           <select
             value={dest}
@@ -1280,24 +1279,58 @@ export const ArenaPlayerCountersModal: React.FC<{
   onClose: () => void;
 }> = ({ state, targetPlayer, onAction, onClose }) => {
   const titleId = useId();
+  const canEditTarget =
+    targetPlayer.uid === state.viewerUid || Boolean(state.soloMode && targetPlayer.isDummy);
   const commanders = useMemo(() => {
     const out: Array<{ key: string; name: string; ownerName: string }> = [];
+    const seen = new Set<string>();
+    const playerNameByUid = new Map(state.players.map((p) => [p.uid, p.name]));
     for (const p of state.players) {
-      const seen = new Set<string>();
-      const all = [...p.commandZone, ...p.battlefield.filter((b) => b.isCommander)];
+      const visibleExileCmds = p.exile.filter(
+        (e): e is ArenaCardInstance => 'card' in e && Boolean(e.isCommander)
+      );
+      const visibleHandCmds = p.hand.filter(
+        (h): h is ArenaCardInstance => 'card' in h && Boolean(h.isCommander)
+      );
+      const all: Array<{ ownerUid: string; card: { name: string } }> = [
+        ...p.commandZone,
+        ...p.battlefield.filter((b) => b.isCommander),
+        ...p.graveyard.filter((g) => g.isCommander),
+        ...visibleExileCmds,
+        ...visibleHandCmds,
+      ];
       for (const item of all) {
         const key = `${item.ownerUid}:${item.card.name}`;
         if (!seen.has(key)) {
           seen.add(key);
-          out.push({ key, name: item.card.name, ownerName: p.name });
+          out.push({
+            key,
+            name: item.card.name,
+            ownerName: playerNameByUid.get(item.ownerUid) || p.name,
+          });
         }
       }
-      if (p.commanderName && !Array.from(seen).some((k) => k.endsWith(`:${p.commanderName}`))) {
-        out.push({ key: `${p.uid}:${p.commanderName}`, name: p.commanderName, ownerName: p.name });
+      if (p.commanderName && !seen.has(`${p.uid}:${p.commanderName}`)) {
+        const fallbackKey = `${p.uid}:${p.commanderName}`;
+        seen.add(fallbackKey);
+        out.push({ key: fallbackKey, name: p.commanderName, ownerName: p.name });
       }
     }
+    // Preserve any commander that already dealt damage even if tucked into library or hidden zone
+    for (const key of Object.keys(targetPlayer.commanderDamage || {})) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const sep = key.indexOf(':');
+      const ownerUid = sep >= 0 ? key.slice(0, sep) : '';
+      const cmdName = sep >= 0 ? key.slice(sep + 1) : key;
+      out.push({
+        key,
+        name: cmdName || 'Comandante',
+        ownerName: playerNameByUid.get(ownerUid) || 'Giocatore',
+      });
+    }
     return out;
-  }, [state.players]);
+  }, [state.players, targetPlayer.commanderDamage]);
 
   const counters = [
     { key: 'poison' as const, label: `Veleno (letale ${state.settings.poisonLethal})`, icon: Skull, val: targetPlayer.poison, color: 'text-emerald-300' },
@@ -1329,6 +1362,12 @@ export const ArenaPlayerCountersModal: React.FC<{
           </button>
         </div>
 
+        {!canEditTarget && (
+          <div className="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-[11px] text-slate-400">
+            Visualizzazione in sola lettura — in partita online ogni giocatore aggiorna i propri segnalini e danni da comandante subiti.
+          </div>
+        )}
+
         {/* Special Counters */}
         <div className="space-y-2">
           {counters.map(({ key, label, icon: Icon, val, color }) => (
@@ -1340,35 +1379,41 @@ export const ArenaPlayerCountersModal: React.FC<{
                 <Icon className="w-4 h-4" /> {label}
               </span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onAction({
-                      type: 'adjust_player_counter',
-                      targetUid: targetPlayer.uid,
-                      counter: key,
-                      delta: -1,
-                    })
-                  }
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
+                {canEditTarget && (
+                  <button
+                    type="button"
+                    aria-label={`Riduci ${label}`}
+                    onClick={() =>
+                      onAction({
+                        type: 'adjust_player_counter',
+                        targetUid: targetPlayer.uid,
+                        counter: key,
+                        delta: -1,
+                      })
+                    }
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <span className="w-8 text-center font-mono font-bold text-white text-sm">{val}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onAction({
-                      type: 'adjust_player_counter',
-                      targetUid: targetPlayer.uid,
-                      counter: key,
-                      delta: 1,
-                    })
-                  }
-                  className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
+                {canEditTarget && (
+                  <button
+                    type="button"
+                    aria-label={`Aumenta ${label}`}
+                    onClick={() =>
+                      onAction({
+                        type: 'adjust_player_counter',
+                        targetUid: targetPlayer.uid,
+                        counter: key,
+                        delta: 1,
+                      })
+                    }
+                    className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -1397,39 +1442,43 @@ export const ArenaPlayerCountersModal: React.FC<{
                         <div className="text-[10px] text-slate-400">di {cmd.ownerName}</div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onAction({
-                              type: 'adjust_commander_damage',
-                              targetUid: targetPlayer.uid,
-                              sourceKey: cmd.key,
-                              sourceName: cmd.name,
-                              delta: -1,
-                            })
-                          }
-                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                        >
-                          -1
-                        </button>
+                        {canEditTarget && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAction({
+                                type: 'adjust_commander_damage',
+                                targetUid: targetPlayer.uid,
+                                sourceKey: cmd.key,
+                                sourceName: cmd.name,
+                                delta: -1,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          >
+                            -1
+                          </button>
+                        )}
                         <span className="w-10 text-center font-mono font-bold text-amber-300 text-sm">
                           {dmg}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onAction({
-                              type: 'adjust_commander_damage',
-                              targetUid: targetPlayer.uid,
-                              sourceKey: cmd.key,
-                              sourceName: cmd.name,
-                              delta: 1,
-                            })
-                          }
-                          className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold cursor-pointer"
-                        >
-                          +1
-                        </button>
+                        {canEditTarget && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAction({
+                                type: 'adjust_commander_damage',
+                                targetUid: targetPlayer.uid,
+                                sourceKey: cmd.key,
+                                sourceName: cmd.name,
+                                delta: 1,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold cursor-pointer"
+                          >
+                            +1
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>

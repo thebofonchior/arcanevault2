@@ -18,7 +18,9 @@ const EUR_FORMATTER = new Intl.NumberFormat('it-IT', {
   currency: 'EUR',
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
-});
+  // Force thousands dot on 4-digit numbers too (CLDR it-IT defaults to min2, omitting dots on e.g. 8127,09)
+  useGrouping: 'always',
+} as unknown as Intl.NumberFormatOptions);
 
 export function formatEur(value: number | undefined | null): string {
   const num = Number(value);
@@ -162,20 +164,20 @@ export function normalizeCardName(name: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[’‘`´]/g, "'")
     .toLowerCase()
-    .replace(/\s*\/\/\s*/g, ' // ')
+    .replace(/\s+\/\/\s+/g, ' // ')
     .replace(/\s+/g, ' ');
 }
 
 /**
  * Returns a normalized front-face alias ONLY for non-split double-faced / adventure cards.
- * Split cards (e.g., "Wear // Tear", "Fire // Ice", "Life // Death") are single cards whose
- * full name must NEVER collapse to the first half (prevents false collisions).
+ * Split cards (e.g., "Wear // Tear", "Fire // Ice") and single-face names with inline `//`
+ * (e.g., "SP//dr, Piloted by Peni") must NEVER collapse to a partial substring.
  */
 export function getFrontFaceLookupKey(name: string, layout?: string): string {
   const norm = normalizeCardName(name);
-  if (!norm.includes('//')) return norm;
+  if (!norm.includes(' // ')) return norm;
   if (layout === 'split' || layout === 'room' || layout === 'aftermath') return norm;
-  const parts = norm.split('//').map((p) => p.trim()).filter(Boolean);
+  const parts = norm.split(' // ').map((p) => p.trim()).filter(Boolean);
   if (parts.length !== 2) return norm;
   // Heuristic when layout is missing: classic split halves are short single/two-word titles (no commas)
   // while DFC/adventure names are usually longer or contain commas/articles; keep full key if short 1-word halves!
@@ -183,6 +185,48 @@ export function getFrontFaceLookupKey(name: string, layout?: string): string {
     return norm;
   }
   return parts[0];
+}
+
+const CONSTRUCTED_WUBRG = new Set<string>(['W', 'U', 'B', 'R', 'G']);
+
+/**
+ * Returns the list of WUBRG colors required to cast a spell in Constructed that are NOT in `allowedColors`.
+ * Properly handles:
+ * - Phyrexian mana (`{B/P}`, `{G/U/P}`) & Twobrid (`{2/W}`): payable with life/generic -> 0 required colors
+ * - Hybrid mana (`{R/W}`): legal in Constructed if AT LEAST ONE color in the hybrid symbol is in `allowedColors`
+ * - Zero-mana-cost spells (`Living End`, `Rograkh`, `Pact of Negation`): falls back to `card.colors`
+ */
+export function getConstructedOffColors(
+  card: { manaCost?: string; colors?: string[] },
+  allowedColors: Set<string>
+): string[] {
+  const manaStr = (card.manaCost || '').split(/\s+\/\/\s+/)[0].trim();
+  const tokens = Array.from(manaStr.matchAll(/\{([^}]+)\}/g)).map((m) => m[1].toUpperCase());
+  if (tokens.length > 0) {
+    const missing = new Set<string>();
+    for (const sym of tokens) {
+      if (sym.includes('/P') || sym.startsWith('2/')) continue;
+      const symColors = sym.split('/').filter((tok) => CONSTRUCTED_WUBRG.has(tok));
+      if (symColors.length === 0) continue;
+      if (symColors.length > 1) {
+        if (!symColors.some((c) => allowedColors.has(c))) {
+          for (const c of symColors) missing.add(c);
+        }
+      } else if (!allowedColors.has(symColors[0])) {
+        missing.add(symColors[0]);
+      }
+    }
+    return Array.from(missing);
+  }
+  const missing: string[] = [];
+  if (Array.isArray(card.colors)) {
+    for (const c of card.colors) {
+      if (CONSTRUCTED_WUBRG.has(c) && !allowedColors.has(c)) {
+        missing.push(c);
+      }
+    }
+  }
+  return missing;
 }
 
 /**
@@ -650,12 +694,14 @@ export function inferCardStrategicRoles(card: {
   }
 
   // 5. Card Draw / Card Advantage
+  // Require a comma before "draw a card" in triggered abilities so draw-trigger payoffs like
+  // "Whenever you draw a card, ..." (Sheoldred, The Locust God, Queza, Chasm Skulker) are NOT misclassified as Card Draw.
   const standardDraw =
     (/draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(spellText) &&
       !/\b(?:an? opponent|each opponent|target opponent|opponents?) draws? (two|three|four|five|six|seven|x|\d+) (additional )?cards/.test(
         spellText
       )) ||
-    /whenever [^.\n]* draw a card/.test(spellText) ||
+    /whenever [^,.\n]*,[^.\n]*\bdraw a card\b/.test(spellText) ||
     /at the beginning of [^.\n]* draw (a|two|\d+) card/.test(spellText) ||
     /you may draw (a|two|three|x|\d+) card/.test(spellText) ||
     /draw (a card|cards) (equal|for each)/.test(spellText) ||
@@ -689,9 +735,11 @@ export function inferCardStrategicRoles(card: {
   // 7. Non-land Tutors (clause-level so cards with BOTH a basic-land search and a creature/nonland search like Traverse the Ulvenwald still qualify, while Tithe / Boreas Charger do not!)
   const tutorClauses = spellText.split(/(?:\r?\n|\.(?:\s+|$))/);
   const hasNonLandTutorClause = tutorClauses.some((clause) => {
-    if (!/search your library for (?:a|an|up to|any|two|three|four|five|\d+) /.test(clause)) return false;
+    if (!/search your library(?: and\/or graveyard)? for (?:a|an|up to|any|two|three|four|five|\d+) /.test(clause)) {
+      return false;
+    }
     const isLandOnlySearch =
-      /search your library for (?:a number of |any number of |a |an |up to [a-z0-9 ]{1,24} )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)s?\b/.test(
+      /search your library(?: and\/or graveyard)? for (?:a number of |any number of |a |an |up to [a-z0-9 ]{1,24} )?(?:basic |snow |nonbasic )?(?:forest|plains|island|swamp|mountain|land|gate|desert|cave|locus|sphere|lair)s?\b/.test(
         clause
       ) && !/\b(?:creature|artifact|enchantment|instant|sorcery|planeswalker|battle|card with)\b/.test(clause);
     return !isLandOnlySearch;
@@ -781,7 +829,7 @@ export function buildCardmarketSearchUrl(
   language?: string,
   setCode?: string
 ): string {
-  const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
+  const parts = (cardName || '').split(/\s+\/\/\s+/).map((p) => p.trim()).filter(Boolean);
   const isShortSplit =
     parts.length === 2 &&
     parts[0].split(/\s+/).length === 1 &&
@@ -814,7 +862,7 @@ export function buildCardmarketSearchUrl(
 }
 
 export function buildEdhrecUrl(cardName: string, layout?: string): string {
-  const parts = (cardName || '').split('//').map((p) => p.trim()).filter(Boolean);
+  const parts = (cardName || '').split(/\s+\/\/\s+/).map((p) => p.trim()).filter(Boolean);
   const firstWord0 = parts[0]?.split(/\s+/)[0]?.toLowerCase() || '';
   const firstWord1 = parts[1]?.split(/\s+/)[0]?.toLowerCase() || '';
   const looksLikeClassicSplit =
@@ -897,33 +945,50 @@ const SCRYFALL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 
 /**
  * Resolves the best display image URL for any card record.
- * If `card.image` is missing (e.g. migrated v1 card), automatically constructs
- * a live Scryfall image redirect by scryfallId, set+collectorNumber, or name
- * instead of immediately showing a blank placeholder.
+ * Supports optional `size` (`'thumb'` uses Scryfall `/small/` 146x204px for 32-48px list/table
+ * thumbnails, saving 70-80% bandwidth vs full `'grid'`/`'normal'` images).
  */
-export function getCardImageUrl(card: {
-  name?: string;
-  image?: string;
-  scryfallId?: string;
-  setCode?: string;
-  collectorNumber?: string;
-}): string {
+export function getCardImageUrl(
+  card: {
+    name?: string;
+    image?: string;
+    scryfallId?: string;
+    setCode?: string;
+    collectorNumber?: string;
+  },
+  size: 'thumb' | 'grid' | 'display' = 'grid'
+): string {
   const safeImg = sanitizeScryfallImageUrl(card.image);
-  if (safeImg) return safeImg;
+  if (safeImg) {
+    if (size === 'thumb') {
+      // Rewrite cards.scryfall.io/{normal|large|border_crop}/... -> /small/... (always available on Scryfall CDN)
+      if (/^https:\/\/cards\.scryfall\.io\/(?:normal|large|border_crop)\//i.test(safeImg)) {
+        return safeImg.replace(
+          /^https:\/\/cards\.scryfall\.io\/(?:normal|large|border_crop)\//i,
+          'https://cards.scryfall.io/small/'
+        );
+      }
+      if (/^https:\/\/api\.scryfall\.com\/.+[?&]version=(?:grid|normal|large)/i.test(safeImg)) {
+        return safeImg.replace(/([?&]version=)(?:grid|normal|large)/i, '$1small');
+      }
+    }
+    return safeImg;
+  }
+  const apiVer = size === 'thumb' ? 'small' : size === 'display' ? 'normal' : 'grid';
   if (card.scryfallId && SCRYFALL_UUID_RE.test(card.scryfallId)) {
-    return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=grid`;
+    return `https://api.scryfall.com/cards/${encodeURIComponent(card.scryfallId)}?format=image&version=${apiVer}`;
   }
   const set = (card.setCode || '').trim().toLowerCase();
   const cn = (card.collectorNumber || '').trim();
   if (set && set !== '???' && cn) {
-    return `https://api.scryfall.com/cards/${encodeURIComponent(set)}/${encodeURIComponent(cn)}?format=image&version=grid`;
+    return `https://api.scryfall.com/cards/${encodeURIComponent(set)}/${encodeURIComponent(cn)}?format=image&version=${apiVer}`;
   }
   const cleanName = (card.name || '').trim();
   if (cleanName) {
     if (set && set !== '???') {
-      return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(cleanName)}&set=${encodeURIComponent(set)}&format=image&version=grid`;
+      return `https://api.scryfall.com/cards/named?exact=${encodeURIComponent(cleanName)}&set=${encodeURIComponent(set)}&format=image&version=${apiVer}`;
     }
-    return `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(cleanName)}&format=image&version=grid`;
+    return `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(cleanName)}&format=image&version=${apiVer}`;
   }
   return getFallbackCardSvg(card.name || 'Arcane Vault');
 }

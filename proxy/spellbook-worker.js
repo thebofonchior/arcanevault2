@@ -74,7 +74,7 @@ export class AiQuotaLimiter extends DurableObject {
       safeSlot,
       next
     );
-    // Schedule automatic cleanup alarm after the day window expires (deduplicated + waitUntil-tracked, never redundant per-request writes)
+    // Schedule automatic cleanup alarm after the day window expires (deduplicated + waitUntil-tracked, resets on failure so next request retries)
     if (typeof this.ctx?.storage?.setAlarm === 'function' && Number.isFinite(slotResetMs) && slotResetMs > now) {
       const targetAlarm = slotResetMs + 60_000;
       const needsAlarmSchedule =
@@ -395,6 +395,28 @@ const SERVER_FALLBACK_GAME_CHANGERS = new Set([
   'underworld breach', 'vampiric tutor', 'worldly tutor',
 ]);
 
+// Official Mass Land Denial (MLD) cards — forbidden in Commander Brackets 1-4 (Dec 14, 2026 rules)
+const SERVER_MASS_LAND_DENIAL = new Set([
+  'armageddon', 'ravages of war', 'catastrophe', 'jokulhaups', 'obliterate', 'decree of annihilation',
+  'ruination', 'blood moon', 'magus of the moon', 'back to basics', 'winter orb', 'static orb',
+  'stasis', 'sunder', 'wake of destruction', 'boil', 'boiling seas', 'choke', 'global ruin',
+  'impending disaster', 'devastation', 'epicenter', 'fall of the thran', 'keldon firebombers',
+  'tectonic break', 'thoughts of ruin', 'worldfire', 'cataclysm',
+  'contamination', 'hall of gemstone', 'harbinger of the seas', 'price of glory',
+  'vorinclex, voice of hunger', 'boom // bust', 'desolation angel', 'death cloud', 'pox',
+  'winter moon', 'hokori, dust drinker', 'rising waters', 'mana breach', 'overburden', 'ward of bones',
+  'sway of the stars', 'storm cauldron', "urza's sylex", 'wildfire', 'burning of xinye',
+  'destructive force', 'tsunami', 'flashfires', 'acid rain', 'apocalypse', 'worldslayer',
+  'worldpurge', 'soulscour', 'restore balance',
+  "razia's purification", 'magus of the balance', 'natural balance', 'dimensional breach',
+  'land equilibrium', 'quicksilver fountain', 'gilt-leaf archdruid',
+  'bearer of the heavens', 'ritual of subdual', 'naked singularity', 'reality twist',
+]);
+
+function isServerMassLandDenialCard(normName, frontName) {
+  return SERVER_MASS_LAND_DENIAL.has(normName) || (frontName && SERVER_MASS_LAND_DENIAL.has(frontName));
+}
+
 const MTG_RECENT_UNBANS_NOTE =
   'AGGIORNAMENTI BANLIST COMMANDER 2025–2026 (AUTORITATIVI): Griselbrand e Sylvan Primordial sono stati SBANNATI il 14/12/2026 (sono legali e Game Changers); Biorhythm (9/02/2026) e Lutri, the Spellchaser (9/02/2026, legale nel mainboard/comandante ma BANDITO solo come Companion) sono legali; Braids, Cabal Minion, Gifts Ungiven, Coalition Victory, Panoptic Mirror e Sway of the Stars sono stati sbannati il 22/04/2025. NON dichiarare MAI bandita una carta che risulta legale nel payload/Scryfall. Restano invece BANDITE in Commander: Mana Crypt, Dockside Extortionist, Jeweled Lotus, Nadu, Golos, Primeval Titan, Hullbreacher, Tinker.';
 
@@ -550,17 +572,43 @@ async function checkEdgeBurstLimit(env, bindingName, key, fallbackLimit, fallbac
   return localRes;
 }
 
+const persistentQuotaBackendBySlot = new Map();
+
+function maskBucketForLog(bucketKey) {
+  const s = String(bucketKey || '');
+  const idx = s.lastIndexOf(':');
+  if (idx < 0 || idx === s.length - 1) return s.slice(0, 16);
+  const prefix = s.slice(0, idx + 1);
+  const idPart = s.slice(idx + 1);
+  // Deterministic non-PII 8-char FNV-1a digest so raw Firebase UIDs never appear in observability logs
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < idPart.length; i++) {
+    h ^= idPart.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${prefix}#${h.toString(16).padStart(8, '0')}`;
+}
+
+function recordQuotaBackend(bucketKey, slot, backend) {
+  if (persistentQuotaBackendBySlot.size >= 4000) {
+    const oldestKey = persistentQuotaBackendBySlot.keys().next().value;
+    if (oldestKey !== undefined) persistentQuotaBackendBySlot.delete(oldestKey);
+  }
+  persistentQuotaBackendBySlot.set(`${bucketKey}:${slot}`, backend);
+}
+
 /**
  * Strongly-consistent daily AI quota enforcement:
  * 1) Preferred: Free-tier SQLite Durable Object (`env.AI_QUOTA_DO`) — atomic, zero race conditions.
  * 2) Fallback: Cloudflare KV (`env.RATE_LIMIT_KV`) with synchronous per-isolate reservation floor
- *    (fail-closed on storage error when local quota is exhausted or KV errors repeat).
+ *    (strict emergency cap when DO failed to prevent doubling full 30/day quota across backends).
  * 3) Final fallback: in-memory sliding window.
  */
 async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
   const now = Date.now();
   const slot = Math.floor(now / windowMs);
   const slotResetMs = (slot + 1) * windowMs;
+  let doFailed = false;
 
   // Path 1: SQLite Durable Object (atomic per-user counter)
   const quotaDo = env?.AI_QUOTA_DO;
@@ -572,15 +620,22 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
           : quotaDo.get(quotaDo.idFromName(bucketKey));
       if (stub && typeof stub.consumeDailyQuota === 'function') {
         const res = await stub.consumeDailyQuota(slot, limit, slotResetMs, now);
-        return { ...res, slot: res?.slot ?? slot };
+        const resolvedSlot = res?.slot ?? slot;
+        if (res?.allowed) recordQuotaBackend(bucketKey, resolvedSlot, 'do');
+        return { ...res, slot: resolvedSlot, backend: 'do' };
       }
     } catch (err) {
+      doFailed = true;
       logWorkerEvent('warn', 'do_quota_fallback', {
-        bucket: bucketKey,
+        bucket: maskBucketForLog(bucketKey),
         reason: err instanceof Error ? err.message : String(err),
       });
     }
   }
+
+  // When DO was configured as primary and errored, bound emergency KV failover cap so a DO outage
+  // cannot grant a second full 30-request daily bucket on top of DO usage.
+  const effectiveKvLimit = doFailed ? Math.min(limit, 5) : limit;
 
   // Path 2: Hardened KV fallback (monotonic reservation; never allows KV 429 burst to bypass local cap)
   const kv = env?.RATE_LIMIT_KV;
@@ -609,11 +664,12 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
     }
 
     // Synchronous atomic check + reservation before yielding to KV I/O
-    if (localEntry.count >= limit) {
+    if (localEntry.count >= effectiveKvLimit) {
       return {
         allowed: false,
         remaining: 0,
         retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
+        backend: 'kv',
       };
     }
     localEntry.count += 1;
@@ -622,12 +678,13 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
     try {
       const raw = await kv.get(kvKey);
       const kvCurrent = raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
-      if (kvCurrent >= limit) {
+      if (kvCurrent >= effectiveKvLimit) {
         localEntry.count = Math.max(kvCurrent, localEntry.count - 1);
         return {
           allowed: false,
           remaining: 0,
           retryAfterSec: Math.max(1, Math.ceil((slotResetMs - now) / 1000)),
+          backend: 'kv',
         };
       }
       const next = Math.max(kvCurrent + 1, reservedCount);
@@ -635,40 +692,51 @@ async function checkPersistentRateLimit(env, bucketKey, limit, windowMs) {
       const ttlSec = Math.max(60, Math.ceil((slotResetMs - now) / 1000) + 30);
       await kv.put(kvKey, String(next), { expirationTtl: ttlSec });
       localEntry.kvFailures = 0;
-      return { allowed: true, remaining: Math.max(0, limit - next), retryAfterSec: 0, slot };
+      recordQuotaBackend(bucketKey, slot, 'kv');
+      return { allowed: true, remaining: Math.max(0, effectiveKvLimit - next), retryAfterSec: 0, slot, backend: 'kv' };
     } catch (err) {
       localEntry.kvFailures = (localEntry.kvFailures || 0) + 1;
       logWorkerEvent('warn', 'kv_rate_limit_fallback', {
-        bucket: bucketKey,
+        bucket: maskBucketForLog(bucketKey),
         failures: localEntry.kvFailures,
         reason: err instanceof Error ? err.message : String(err),
       });
-      // Fail closed on repeated KV write errors (e.g. deliberate 1-write/sec KV 429 abuse)
-      if (localEntry.kvFailures >= 2 || reservedCount > limit) {
+      // Fail closed immediately on double failover (DO+KV error) or repeated KV write errors
+      if (doFailed || localEntry.kvFailures >= 2 || reservedCount > effectiveKvLimit) {
         return {
           allowed: false,
           remaining: 0,
           retryAfterSec: 10,
           slot,
+          backend: 'kv',
         };
       }
+      recordQuotaBackend(bucketKey, slot, 'kv');
       return {
         allowed: true,
-        remaining: Math.max(0, limit - reservedCount),
+        remaining: Math.max(0, effectiveKvLimit - reservedCount),
         retryAfterSec: 0,
         slot,
+        backend: 'kv',
       };
     }
   }
-  const memRes = checkInMemoryRateLimit(bucketKey, limit, windowMs);
-  return { ...memRes, slot };
+  const memRes = checkInMemoryRateLimit(bucketKey, doFailed ? Math.min(limit, 5) : limit, windowMs);
+  if (memRes.allowed) recordQuotaBackend(bucketKey, slot, 'mem');
+  return { ...memRes, slot, backend: 'mem' };
 }
 
-async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot) {
+async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot, explicitBackend) {
   const now = Date.now();
   const slot = Number.isFinite(Number(consumedSlot)) ? Math.floor(Number(consumedSlot)) : Math.floor(now / windowMs);
+  const backend = explicitBackend || persistentQuotaBackendBySlot.get(`${bucketKey}:${slot}`) || null;
+
   const quotaDo = env?.AI_QUOTA_DO;
-  if (quotaDo && (typeof quotaDo.getByName === 'function' || typeof quotaDo.idFromName === 'function')) {
+  if (
+    (!backend || backend === 'do') &&
+    quotaDo &&
+    (typeof quotaDo.getByName === 'function' || typeof quotaDo.idFromName === 'function')
+  ) {
     try {
       const stub =
         typeof quotaDo.getByName === 'function'
@@ -676,14 +744,15 @@ async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot)
           : quotaDo.get(quotaDo.idFromName(bucketKey));
       if (stub && typeof stub.refundDailyQuota === 'function') {
         const doRes = await stub.refundDailyQuota(slot);
-        if (doRes?.refunded) return;
+        if (doRes?.refunded || backend === 'do') return;
       }
     } catch {
+      if (backend === 'do') return;
       // non-fatal refund error
     }
   }
   const kv = env?.RATE_LIMIT_KV;
-  if (kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
+  if ((!backend || backend === 'kv') && kv && typeof kv.get === 'function' && typeof kv.put === 'function') {
     const kvKey = `rl:${bucketKey}:${slot}`;
     const localEntry = persistentKvInflightMap.get(kvKey);
     if (localEntry && localEntry.count > 0) {
@@ -706,7 +775,9 @@ async function refundPersistentRateLimit(env, bucketKey, windowMs, consumedSlot)
     }
     return;
   }
-  refundInMemoryRateLimit(bucketKey);
+  if (!backend || backend === 'mem') {
+    refundInMemoryRateLimit(bucketKey);
+  }
 }
 
 // Store ONLY resolved plain JSON JWKS arrays across requests — never share active fetch() Promises
@@ -715,13 +786,46 @@ let cachedJwks = null;
 let cachedJwksExpiresAt = 0;
 let lastJwksForcedRefreshAt = 0;
 const cachedFirebaseCryptoKeys = new Map();
+const unknownFirebaseKids = new Map();
 
 let cachedAppCheckJwks = null;
 let cachedAppCheckJwksExpiresAt = 0;
 let lastAppCheckForcedRefreshAt = 0;
 const cachedAppCheckCryptoKeys = new Map();
+const unknownAppCheckKids = new Map();
+
+const UNKNOWN_KID_TTL_MS = 60_000;
+const MAX_UNKNOWN_KIDS = 200;
+
+function isRecentlyRejectedKid(cache, kid, now) {
+  const exp = cache.get(kid);
+  if (!exp) return false;
+  if (exp <= now) {
+    cache.delete(kid);
+    return false;
+  }
+  return true;
+}
+
+function markRejectedKid(cache, kid, now) {
+  if (cache.size >= MAX_UNKNOWN_KIDS) {
+    for (const [k, exp] of cache.entries()) {
+      if (exp <= now) cache.delete(k);
+    }
+    if (cache.size >= MAX_UNKNOWN_KIDS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+  cache.set(kid, now + UNKNOWN_KID_TTL_MS);
+}
+
+const CANONICAL_B64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 function base64UrlToUint8Array(b64url) {
+  if (typeof b64url !== 'string' || !CANONICAL_B64URL_RE.test(b64url)) {
+    throw new Error('Invalid base64url segment');
+  }
   const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
   const bin = atob(padded);
   const out = new Uint8Array(bin.length);
@@ -814,16 +918,24 @@ async function getFirebaseJwks(forceRefresh = false) {
   ) {
     return cachedJwks;
   }
+  const prevForcedAt = lastJwksForcedRefreshAt;
+  if (forceRefresh) {
+    // Stamp before awaiting to prevent concurrent forged unknown-kid thundering-herd fetches
+    lastJwksForcedRefreshAt = now;
+  }
   let res;
   try {
     res = await fetch(FIREBASE_JWKS_URL, {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
   } catch (err) {
+    if (forceRefresh) lastJwksForcedRefreshAt = prevForcedAt;
     throw new JwksFetchError(`JWKS network error: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!res.ok) {
+    if (forceRefresh) lastJwksForcedRefreshAt = prevForcedAt;
     await res.body?.cancel?.().catch(() => {});
     throw new JwksFetchError(`JWKS HTTP ${res.status}`);
   }
@@ -831,21 +943,23 @@ async function getFirebaseJwks(forceRefresh = false) {
   try {
     json = await readJsonResponseWithLimit(res, 64 * 1024);
   } catch (err) {
+    if (forceRefresh) lastJwksForcedRefreshAt = prevForcedAt;
     throw new JwksFetchError(`JWKS parse error: ${err instanceof Error ? err.message : String(err)}`);
   }
   const keys = Array.isArray(json?.keys) ? json.keys.filter((k) => k && typeof k === 'object' && k.kid) : [];
   if (keys.length === 0) {
+    if (forceRefresh) lastJwksForcedRefreshAt = prevForcedAt;
     if (cachedJwks && cachedJwks.length > 0) return cachedJwks;
     throw new JwksFetchError('JWKS empty key set');
   }
   const ttlSec = computeJwksTtlSec(res, 3600);
-  // Only rotate cache & update forced-refresh cooldown AFTER a non-empty valid JWKS payload succeeded
   const fetchedAt = Date.now();
   if (forceRefresh) {
     lastJwksForcedRefreshAt = fetchedAt;
   }
   cachedJwks = keys;
   cachedFirebaseCryptoKeys.clear();
+  unknownFirebaseKids.clear();
   cachedJwksExpiresAt = fetchedAt + ttlSec * 1000;
   return keys;
 }
@@ -863,16 +977,23 @@ async function getAppCheckJwks(forceRefresh = false) {
   ) {
     return cachedAppCheckJwks;
   }
+  const prevForcedAt = lastAppCheckForcedRefreshAt;
+  if (forceRefresh) {
+    lastAppCheckForcedRefreshAt = now;
+  }
   let res;
   try {
     res = await fetch(FIREBASE_APPCHECK_JWKS_URL, {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
   } catch (err) {
+    if (forceRefresh) lastAppCheckForcedRefreshAt = prevForcedAt;
     throw new JwksFetchError(`AppCheck JWKS network error: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!res.ok) {
+    if (forceRefresh) lastAppCheckForcedRefreshAt = prevForcedAt;
     await res.body?.cancel?.().catch(() => {});
     throw new JwksFetchError(`AppCheck JWKS HTTP ${res.status}`);
   }
@@ -880,10 +1001,12 @@ async function getAppCheckJwks(forceRefresh = false) {
   try {
     json = await readJsonResponseWithLimit(res, 64 * 1024);
   } catch (err) {
+    if (forceRefresh) lastAppCheckForcedRefreshAt = prevForcedAt;
     throw new JwksFetchError(`AppCheck JWKS parse error: ${err instanceof Error ? err.message : String(err)}`);
   }
   const keys = Array.isArray(json?.keys) ? json.keys.filter((k) => k && typeof k === 'object' && k.kid) : [];
   if (keys.length === 0) {
+    if (forceRefresh) lastAppCheckForcedRefreshAt = prevForcedAt;
     if (cachedAppCheckJwks && cachedAppCheckJwks.length > 0) return cachedAppCheckJwks;
     throw new JwksFetchError('AppCheck JWKS empty key set');
   }
@@ -894,6 +1017,7 @@ async function getAppCheckJwks(forceRefresh = false) {
   }
   cachedAppCheckJwks = keys;
   cachedAppCheckCryptoKeys.clear();
+  unknownAppCheckKids.clear();
   cachedAppCheckJwksExpiresAt = fetchedAt + ttlSec * 1000;
   return keys;
 }
@@ -955,11 +1079,13 @@ async function verifyFirebaseAppCheckToken(request, env) {
   }
 
   try {
+    const nowMs = Date.now();
     let keys = await getAppCheckJwks(false);
     let jwk = keys.find((k) => k.kid === header.kid);
-    if (!jwk) {
+    if (!jwk && !isRecentlyRejectedKid(unknownAppCheckKids, header.kid, nowMs)) {
       keys = await getAppCheckJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
+      if (!jwk) markRejectedKid(unknownAppCheckKids, header.kid, Date.now());
     }
     if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig') || (jwk.alg && jwk.alg !== 'RS256')) {
       return { ok: false, status: 401, error: 'Chiave App Check non riconosciuta.' };
@@ -988,8 +1114,9 @@ async function verifyFirebaseAppCheckToken(request, env) {
   }
 }
 
-async function verifyFirebaseIdToken(request, env) {
-  if (String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() === 'true') {
+async function verifyFirebaseIdToken(request, env, options = {}) {
+  const allowDevBypass = options.allowUnauthenticatedDev !== false;
+  if (allowDevBypass && String(env?.ALLOW_UNAUTHENTICATED_AI || '').toLowerCase() === 'true') {
     return { ok: true, uid: 'unauthenticated-dev' };
   }
   const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
@@ -1048,11 +1175,13 @@ async function verifyFirebaseIdToken(request, env) {
   }
 
   try {
+    const nowMs = Date.now();
     let keys = await getFirebaseJwks(false);
     let jwk = keys.find((k) => k.kid === header.kid);
-    if (!jwk) {
+    if (!jwk && !isRecentlyRejectedKid(unknownFirebaseKids, header.kid, nowMs)) {
       keys = await getFirebaseJwks(true);
       jwk = keys.find((k) => k.kid === header.kid);
+      if (!jwk) markRejectedKid(unknownFirebaseKids, header.kid, Date.now());
     }
     if (!jwk || jwk.kty !== 'RSA' || (jwk.use && jwk.use !== 'sig') || (jwk.alg && jwk.alg !== 'RS256')) {
       return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Chiave firma token non riconosciuta.' };
@@ -1221,14 +1350,14 @@ function normalizeCardNameWorker(name) {
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[’‘`´]/g, "'")
     .toLowerCase()
-    .replace(/\s*\/\/\s*/g, ' // ')
+    .replace(/\s+\/\/\s+/g, ' // ')
     .replace(/\s+/g, ' ');
 }
 
 function getFrontFaceKeyWorker(normName, layout = '') {
-  if (!normName || !normName.includes('//')) return normName;
+  if (!normName || !normName.includes(' // ')) return normName;
   if (layout === 'split' || layout === 'room' || layout === 'aftermath') return normName;
-  const parts = normName.split('//').map((p) => p.trim()).filter(Boolean);
+  const parts = normName.split(' // ').map((p) => p.trim()).filter(Boolean);
   if (parts.length !== 2) return normName;
   if (!layout && parts[0].split(' ').length === 1 && parts[1].split(' ').length === 1) {
     return normName;
@@ -1393,6 +1522,7 @@ function extractScryfallCardCompact(sc) {
         ? Number(sc.card_faces[0].cmc)
         : 0;
   const rawTypeLine = sc.type_line || sc.card_faces?.[0]?.type_line || '';
+  const layout = typeof sc.layout === 'string' ? sc.layout : '';
   const colorsSet = new Set();
   if (Array.isArray(sc.colors)) {
     for (const c of sc.colors) {
@@ -1400,7 +1530,12 @@ function extractScryfallCardCompact(sc) {
     }
   }
   if (colorsSet.size === 0 && Array.isArray(sc.card_faces)) {
-    for (const face of sc.card_faces) {
+    // CR 712.8a: Transform, Meld, and Modal DFC cards have only their front face's colors outside stack/battlefield
+    const facesToRead =
+      layout === 'transform' || layout === 'meld' || layout === 'modal_dfc'
+        ? sc.card_faces.slice(0, 1)
+        : sc.card_faces;
+    for (const face of facesToRead) {
       if (Array.isArray(face?.colors)) {
         for (const c of face.colors) {
           if (ALLOWED_COLORS.has(c)) colorsSet.add(c);
@@ -1409,7 +1544,6 @@ function extractScryfallCardCompact(sc) {
     }
   }
   const norm = normalizeCardNameWorker(sc.name);
-  const layout = typeof sc.layout === 'string' ? sc.layout : '';
   const front = getFrontFaceKeyWorker(norm, layout);
   const isGameChanger =
     typeof sc.game_changer === 'boolean'
@@ -1435,21 +1569,35 @@ function extractScryfallCardCompact(sc) {
   };
 }
 
-function extractCastingColorsWorker(card) {
-  const cols = new Set();
+function getConstructedOffColorsWorker(card, allowedColors) {
+  const manaStr = String(card?.manaCost || '').split('//')[0].trim();
+  const symbols = Array.from(manaStr.matchAll(/\{([^}]+)\}/g)).map((m) => m[1].toUpperCase());
+  if (symbols.length > 0) {
+    const missing = new Set();
+    for (const sym of symbols) {
+      // Phyrexian ({B/P}, {G/U/P}) and Twobrid ({2/W}) symbols can always be paid with life or generic mana
+      if (sym.includes('/P') || sym.startsWith('2/')) continue;
+      const symColors = sym.split('/').filter((tok) => ALLOWED_COLORS.has(tok));
+      if (symColors.length === 0) continue;
+      // Hybrid ({R/W}): legal in Constructed if AT LEAST ONE color is in allowedColors
+      if (symColors.length > 1) {
+        if (!symColors.some((c) => allowedColors.has(c))) {
+          for (const c of symColors) missing.add(c);
+        }
+      } else if (!allowedColors.has(symColors[0])) {
+        missing.add(symColors[0]);
+      }
+    }
+    return Array.from(missing);
+  }
+  // Fallback for 0-mana-cost spells (e.g., Living End, Pact of Negation) or lands: use front-face colors
+  const bad = [];
   if (Array.isArray(card?.colors)) {
     for (const c of card.colors) {
-      if (ALLOWED_COLORS.has(c)) cols.add(c);
+      if (ALLOWED_COLORS.has(c) && !allowedColors.has(c)) bad.push(c);
     }
   }
-  const manaStr = String(card?.manaCost || '');
-  for (const m of manaStr.matchAll(/\{([^}]+)\}/g)) {
-    const sym = m[1].toUpperCase();
-    for (const ch of ['W', 'U', 'B', 'R', 'G']) {
-      if (sym.includes(ch)) cols.add(ch);
-    }
-  }
-  return Array.from(cols);
+  return bad;
 }
 
 function hasBalancedParentheses(str) {
@@ -1560,6 +1708,7 @@ async function fetchScryfallSearchWorker(query, limit = 14, signal) {
         Accept: 'application/json',
         'User-Agent': 'ArcaneVault/2.0',
       },
+      redirect: 'error',
       signal: combineAbortSignals(SCRYFALL_WORKER_TIMEOUT_MS, signal),
     });
     if (!res.ok) {
@@ -1616,6 +1765,7 @@ async function resolveScryfallBatchWorker(names, signal, timeoutMs = SCRYFALL_WO
         'User-Agent': 'ArcaneVault/2.0',
       },
       body: JSON.stringify({ identifiers: unique }),
+      redirect: 'error',
       signal: combineAbortSignals(effectiveTimeoutMs, signal),
     });
     if (!res.ok) {
@@ -1872,11 +2022,10 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
           );
         }
       } else if (enforceConstructedColors) {
-        const castCols = extractCastingColorsWorker(resolvedCard);
-        const badCols = castCols.filter((c) => ALLOWED_COLORS.has(c) && !allowedColors.has(c));
+        const badCols = getConstructedOffColorsWorker(resolvedCard, allowedColors);
         if (badCols.length > 0) {
           reasons.push(
-            `"${resolvedCard.name}" richiede colori (${castCols.join('')}) fuori dai colori del mazzo (${ctx.colorIdentity.join('')})`
+            `"${resolvedCard.name}" richiede colori (${badCols.join('')}) fuori dai colori del mazzo (${ctx.colorIdentity.join('')})`
           );
         }
       }
@@ -1921,6 +2070,17 @@ function validateSwapsServerSide(swaps, ctx, scLookup, extraExcludedAddNames = [
             `"${displayAddName}" è un Permanent Fast Mana Game Changer (limite Bracket ${effectiveBracketCap}: max ${targetFastManaGcCap})`
           );
         }
+      }
+      // Official Dec 14, 2026 rules: Mass Land Denial (MLD) is forbidden in Commander Brackets 1–4
+      if (
+        ctx.format === 'Commander' &&
+        effectiveBracketCap &&
+        effectiveBracketCap <= 4 &&
+        isServerMassLandDenialCard(addNorm, addFront)
+      ) {
+        reasons.push(
+          `"${displayAddName}" è classificata come Mass Land Denial (MLD), vietata nel Bracket ${effectiveBracketCap} (consentita solo in Bracket 5)`
+        );
       }
     }
 
@@ -2844,8 +3004,8 @@ function waitAbortableWorkerMs(ms, signal) {
 
 function isRefundableAiFailure(result) {
   if (!result || result.ok || result.spentUpstreamTokens) return false;
+  // Never refund client-induced HTTP 400 (prevents infinite 400 quota-bypass loop)
   return (
-    result.status === 400 ||
     result.status === 401 ||
     result.status === 403 ||
     result.status === 429 ||
@@ -2890,6 +3050,11 @@ async function callGeminiStructured(
       onTokensSpent?.();
     }
   };
+  // Enforce an aggregate prompt character cap to prevent prompt-stuffing token amplification
+  const MAX_USER_PROMPT_CHARS = 60_000;
+  if (typeof userPrompt === 'string' && userPrompt.length > MAX_USER_PROMPT_CHARS) {
+    userPrompt = userPrompt.slice(0, MAX_USER_PROMPT_CHARS);
+  }
   const deadlineMs = Date.now() + overallBudgetMs;
   const maxPasses = overallBudgetMs >= 30000 ? 2 : 1;
 
@@ -2959,13 +3124,15 @@ async function callGeminiStructured(
       // On retry pass after transient 503 load spikes, step down to 'low' thinking to reduce server compute pressure
       const requestedForAttempt = passIdx > 0 ? 'low' : thinkingLevel;
       const safeThinking = resolveSafeThinkingLevel(model, requestedForAttempt, isFallback);
-      // Gemini 4 shares thinking + output within max_output_tokens (>= 32,768);
-      // 3.5 Flash-Lite with thinking enabled also shares budget and needs >= 16,384 to avoid JSON truncation.
+      // Gemini 4 shares thinking + output within max_output_tokens; honor smaller explicit caller caps
+      // (e.g. ideas/followup/reroll/planner) while preserving 65536 for full deck review/wizard!
       const maxOutputTokens = model.startsWith('gemini-4-')
-        ? Math.max(32768, Math.min(65536, requestedMaxOutputTokens || 65536))
+        ? requestedMaxOutputTokens > 0 && requestedMaxOutputTokens <= 16384
+          ? Math.max(8192, requestedMaxOutputTokens)
+          : Math.max(32768, Math.min(65536, requestedMaxOutputTokens || 65536))
         : safeThinking === 'minimal'
           ? Math.max(2048, Math.min(65536, requestedMaxOutputTokens || 32768))
-          : Math.max(16384, Math.min(65536, requestedMaxOutputTokens || 32768));
+          : Math.max(8192, Math.min(65536, requestedMaxOutputTokens || 32768));
       if (attemptIdx > 0) {
         onPhase?.('fallback', model);
       }
@@ -4407,15 +4574,28 @@ async function proxyFirebaseAuthHelper(request, url, env) {
       { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Allow: 'GET, HEAD, POST' }
     );
   }
+  const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
+  if (!FIREBASE_PROJECT_ID_RE.test(projectId)) {
+    return jsonResponse({ error: 'Auth proxy not configured' }, 503);
+  }
   if (request.method === 'POST') {
     const postOrigin = request.headers.get('Origin') || '';
-    if (
-      postOrigin &&
-      !isOriginAllowed(postOrigin, url, env) &&
-      !/^https:\/\/(accounts\.google\.com|appleid\.apple\.com|[a-z0-9-]+\.firebaseapp\.com)$/i.test(postOrigin)
-    ) {
+    const secFetchSite = (request.headers.get('Sec-Fetch-Site') || '').toLowerCase();
+    const expectedFirebaseOrigin = `https://${projectId}.firebaseapp.com`;
+    const isTrustedIdpOrigin =
+      postOrigin.toLowerCase() === expectedFirebaseOrigin.toLowerCase() ||
+      /^https:\/\/(accounts\.google\.com|appleid\.apple\.com)$/i.test(postOrigin);
+    if (postOrigin) {
+      if (!isOriginAllowed(postOrigin, url, env, request.method, request) && !isTrustedIdpOrigin) {
+        return jsonResponse(
+          { error: 'Forbidden origin' },
+          403,
+          { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+        );
+      }
+    } else if (secFetchSite && secFetchSite !== 'same-origin' && !url.pathname.startsWith('/__/auth/handler')) {
       return jsonResponse(
-        { error: 'Forbidden origin' },
+        { error: 'Forbidden cross-site request' },
         403,
         { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
       );
@@ -4428,10 +4608,6 @@ async function proxyFirebaseAuthHelper(request, url, env) {
       429,
       { 'Cache-Control': 'no-store', 'Retry-After': String(authRl.retryAfterSec) }
     );
-  }
-  const projectId = String(env?.FIREBASE_PROJECT_ID || '').trim();
-  if (!FIREBASE_PROJECT_ID_RE.test(projectId)) {
-    return jsonResponse({ error: 'Auth proxy not configured' }, 503);
   }
   // Reject path traversal attempts before building upstream URL
   let decodedPath = url.pathname;
@@ -4492,7 +4668,7 @@ async function proxyFirebaseAuthHelper(request, url, env) {
   const respHeaders = new Headers();
   for (const [k, v] of upstream.headers.entries()) {
     const lk = k.toLowerCase();
-    if (lk === 'set-cookie' || AUTH_PROXY_HOP_BY_HOP_HEADERS.has(lk)) continue;
+    if (lk === 'set-cookie' || lk.startsWith('access-control-') || AUTH_PROXY_HOP_BY_HOP_HEADERS.has(lk)) continue;
     if (lk === 'location') {
       try {
         const locUrl = new URL(v, `https://${upstreamHost}`);
@@ -4524,6 +4700,9 @@ async function proxyFirebaseAuthHelper(request, url, env) {
   respHeaders.set('X-Robots-Tag', NOINDEX_ROBOTS_HEADER);
   respHeaders.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   respHeaders.set('X-Content-Type-Options', 'nosniff');
+  respHeaders.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  respHeaders.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  respHeaders.set('X-Frame-Options', decodedPath.startsWith('/__/auth/') ? 'SAMEORIGIN' : 'DENY');
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
@@ -4634,13 +4813,13 @@ function createSseStreamResponse(aiHeaders, runPipeline, requestSignal, ctx) {
         const raceWithTimeout = (p, ms) =>
           Promise.race([p, new Promise((resolve) => setTimeout(resolve, ms))]);
         try {
-          await raceWithTimeout(writeChain, 2500);
+          await raceWithTimeout(writeChain, 10000);
         } catch {
           // ignore
         }
         closed = true;
         try {
-          await raceWithTimeout(writer.close(), 2000);
+          await raceWithTimeout(writer.close(), 5000);
         } catch {
           try {
             await writer.abort();
@@ -4751,7 +4930,8 @@ async function authenticateArenaGate(request, url, env, corsHeaders) {
     };
   }
 
-  const authRes = await verifyFirebaseIdToken(request, env);
+  // Arena Online NEVER honors ALLOW_UNAUTHENTICATED_AI (prevents shared UID room hijacking)
+  const authRes = await verifyFirebaseIdToken(request, env, { allowUnauthenticatedDev: false });
   if (!authRes.ok) {
     return {
       ok: false,
@@ -4969,7 +5149,7 @@ export default {
         // Per-UID room creation burst limit (prevents DO SQLite creation DoS)
         const createRl = await checkEdgeBurstLimit(
           env,
-          'AI_BURST_LIMITER',
+          'ARENA_CREATE_LIMITER',
           `arena-create:${gate.authRes.uid}`,
           6,
           60_000
@@ -5141,7 +5321,7 @@ export default {
         }
         const statusRl = await checkEdgeBurstLimit(
           env,
-          'AI_PREAUTH_LIMITER',
+          'AI_STATUS_LIMITER',
           `ai-status:${getClientIp(request, url, env)}`,
           60,
           60_000
@@ -5822,6 +6002,8 @@ export default {
           const upstreamUrl = `https://backend.commanderspellbook.com/variants/?limit=${limit}&offset=${offset}&ordering=-popularity&q=legal%3Acommander`;
           const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
           const cacheKey = edgeCache ? new Request(`${url.origin}/__cache/spellbook/variants?limit=${limit}&offset=${offset}`) : null;
+          const kvCache = env?.RATE_LIMIT_KV;
+          const kvCacheKey = `sb:variants:v1:${limit}:${offset}`;
           if (edgeCache && cacheKey) {
             const cached = await edgeCache.match(cacheKey).catch(() => null);
             if (cached) {
@@ -5832,12 +6014,27 @@ export default {
               return new Response(cached.body, { status: cached.status, headers: cachedHeaders });
             }
           }
+          // KV cache fallback makes caching effective on *.workers.dev where caches.default is a no-op
+          if (kvCache && typeof kvCache.get === 'function') {
+            const kvCached = await kvCache.get(kvCacheKey).catch(() => null);
+            if (kvCached) {
+              return new Response(kvCached, {
+                status: 200,
+                headers: {
+                  ...corsHeaders,
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Cache-Control': 'public, max-age=3600',
+                },
+              });
+            }
+          }
           const upstream = await fetch(upstreamUrl, {
             method: 'GET',
             headers: {
               Accept: 'application/json',
               'User-Agent': 'ArcaneVault/2.0',
             },
+            redirect: 'error',
             signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
           });
           const ct = (upstream.headers.get('Content-Type') || '').toLowerCase();
@@ -5859,17 +6056,31 @@ export default {
               'Cache-Control': upstream.ok ? 'public, max-age=3600' : 'no-store',
             },
           });
-          if (edgeCache && cacheKey && upstream.ok) {
-            const cacheableClone = response.clone();
-            const cacheableHeaders = new Headers(cacheableClone.headers);
-            cacheableHeaders.delete('Access-Control-Allow-Origin');
-            cacheableHeaders.delete('Vary');
-            const sanitizedToCache = new Response(cacheableClone.body, {
-              status: cacheableClone.status,
-              headers: cacheableHeaders,
-            });
-            const putPromise = edgeCache.put(cacheKey, sanitizedToCache).catch(() => {});
-            if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(putPromise);
+          if (upstream.ok) {
+            if (edgeCache && cacheKey) {
+              const cacheableClone = response.clone();
+              const cacheableHeaders = new Headers(cacheableClone.headers);
+              cacheableHeaders.delete('Access-Control-Allow-Origin');
+              cacheableHeaders.delete('Vary');
+              const sanitizedToCache = new Response(cacheableClone.body, {
+                status: cacheableClone.status,
+                headers: cacheableHeaders,
+              });
+              const putPromise = edgeCache.put(cacheKey, sanitizedToCache).catch(() => {});
+              if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(putPromise);
+            }
+            if (kvCache && typeof kvCache.put === 'function') {
+              const kvClone = response.clone();
+              const kvPutPromise = kvClone
+                .text()
+                .then((txt) => {
+                  if (txt && txt.length <= 512 * 1024) {
+                    return kvCache.put(kvCacheKey, txt, { expirationTtl: 3600 });
+                  }
+                })
+                .catch(() => {});
+              if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(kvPutPromise);
+            }
           }
           return response;
         } catch (err) {
@@ -5936,6 +6147,7 @@ export default {
             'User-Agent': 'ArcaneVault/2.0',
           },
           body: safeForwardBody,
+          redirect: 'error',
           signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         });
 

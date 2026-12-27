@@ -45,6 +45,7 @@ interface ArenaCardMenuProps {
   anchorPoint: { x: number; y: number } | null;
   players: ArenaPlayerState[];
   myUid: string;
+  soloMode?: boolean;
   onAction: (action: ArenaActionPayload) => void;
   onInspect: (permOrCard: ArenaPermanent | ArenaCardInstance) => void;
   onClose: () => void;
@@ -59,6 +60,7 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
   anchorPoint,
   players,
   myUid,
+  soloMode = false,
   onAction,
   onInspect,
   onClose,
@@ -130,6 +132,17 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
     Boolean(target.perm.card.imageBack || target.perm.card.name.includes('//'));
 
   const otherPlayers = players.filter((p) => p.uid !== myUid);
+  const bfController =
+    target.kind === 'battlefield'
+      ? players.find((p) => p.uid === target.perm.controllerUid)
+      : undefined;
+  const canMutateBattlefieldPerm =
+    target.kind === 'battlefield' &&
+    (target.isMine || Boolean(soloMode && bfController?.isDummy));
+  const canTakeControlBattlefieldPerm =
+    target.kind === 'battlefield' &&
+    !target.isMine &&
+    (target.perm.ownerUid === myUid || Boolean(soloMode && bfController?.isDummy));
 
   return (
     <div
@@ -420,7 +433,8 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
             </button>
           )}
 
-          {/* Counters */}
+          {/* Counters (shown interactively only when server permits mutation) */}
+          {canMutateBattlefieldPerm && (
           <div className="p-2 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Segnalini
@@ -513,9 +527,10 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
               </button>
             </form>
           </div>
+          )}
 
-          {/* Note */}
-          {noteMode ? (
+          {/* Note (editable only for controller or dummy in solo mode) */}
+          {canMutateBattlefieldPerm && (noteMode ? (
             <form
               className="flex gap-1"
               onSubmit={(e) => {
@@ -548,7 +563,7 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
               <StickyNote className="w-3.5 h-3.5 text-amber-300" />
               {target.perm.note ? `Nota: "${target.perm.note}"` : 'Aggiungi etichetta / nota'}
             </button>
-          )}
+          ))}
 
           {/* Zone moves for own permanent */}
           {target.isMine && (
@@ -684,8 +699,8 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
             </>
           )}
 
-          {/* Opponent permanent: steal control option */}
-          {!target.isMine && (
+          {/* Opponent permanent: reclaim control option (only when permitted by server: own card or solo dummy) */}
+          {canTakeControlBattlefieldPerm && (
             <button
               type="button"
               onClick={() =>
@@ -697,7 +712,7 @@ export const ArenaCardMenu: React.FC<ArenaCardMenuProps> = ({
               }
               className="w-full px-2.5 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-200 font-semibold flex items-center gap-2 cursor-pointer"
             >
-              <UserCheck className="w-3.5 h-3.5" /> Prendi il Controllo
+              <UserCheck className="w-3.5 h-3.5" /> Riprendi il Controllo
             </button>
           )}
         </div>

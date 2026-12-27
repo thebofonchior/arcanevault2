@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { useVaultStore } from '../store/useVaultStore';
 import { useFriendsStore } from '../store/useFriendsStore';
+import { waitForFirestoreReady } from '../lib/firebase';
 import {
   saveCompanionStateCloud,
   subscribeCompanionState,
@@ -592,7 +593,7 @@ export const CompanionPage: React.FC = () => {
   const friendships = useFriendsStore((s) => s.friendships);
   const friendBundles = useFriendsStore((s) => s.friendBundles);
   const loadFriendBundle = useFriendsStore((s) => s.loadFriendBundle);
-  const loadAllAcceptedFriendBundles = useFriendsStore((s) => s.loadAllAcceptedFriendBundles);
+  const loadAllAcceptedFriendDecksOnly = useFriendsStore((s) => s.loadAllAcceptedFriendDecksOnly);
 
   const acceptedFriends = useMemo(() => {
     if (isDemo || !user) return [];
@@ -657,13 +658,12 @@ export const CompanionPage: React.FC = () => {
   const prevStorageKeyRef = useRef(storageKey);
   const pendingHydrateBoardRef = useRef<CompanionBoardState | null>(null);
 
-  // Lock background page scroll while tabletop fullscreen overlay is active
+  // Lock background page scroll via a dedicated class on <html> so it never collides with useModalFocusTrap's body.style.overflow!
   useEffect(() => {
     if (!fullscreen || typeof document === 'undefined') return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    document.documentElement.classList.add('av-fullscreen-lock');
     return () => {
-      document.body.style.overflow = prevOverflow;
+      document.documentElement.classList.remove('av-fullscreen-lock');
     };
   }, [fullscreen]);
 
@@ -755,11 +755,11 @@ export const CompanionPage: React.FC = () => {
     });
   };
 
-  // Preload accepted friends' shared decks when opening Companion
+  // Preload accepted friends' shared decks (decks-only: skips heavy trade_binder & wishlist reads)
   useEffect(() => {
     if (isDemo || !user || !emailVerified || acceptedFriends.length === 0) return;
-    void loadAllAcceptedFriendBundles(user.uid);
-  }, [isDemo, user, emailVerified, acceptedFriends.length, loadAllAcceptedFriendBundles]);
+    void loadAllAcceptedFriendDecksOnly(user.uid);
+  }, [isDemo, user, emailVerified, acceptedFriends.length, loadAllAcceptedFriendDecksOnly]);
 
   // Cross-device Companion Cloud Sync (users/{uid}/meta/companion) with cache guard & automatic error recovery
   useEffect(() => {
@@ -767,10 +767,15 @@ export const CompanionPage: React.FC = () => {
     const uid = user.uid;
     const activeKey = getCompanionStorageKey(uid, false);
     cloudListenerErroredRef.current = false;
+    let alive = true;
+    let unsub: (() => void) | null = null;
 
-    const unsub = subscribeCompanionState(
+    void waitForFirestoreReady().finally(() => {
+      if (!alive) return;
+      unsub = subscribeCompanionState(
       uid,
       (remote, fromCache, snapMeta) => {
+        if (!alive) return;
         cloudListenerErroredRef.current = false;
         const isFromCache = snapMeta?.fromCache ?? fromCache;
         if (snapMeta?.hasPendingWrites) return;
@@ -811,9 +816,11 @@ export const CompanionPage: React.FC = () => {
         }
       },
       () => {
+        if (!alive) return;
         cloudListenerErroredRef.current = true;
       }
     );
+    });
 
     const tryReattachIfErrored = () => {
       if (cloudListenerErroredRef.current) {
@@ -829,7 +836,8 @@ export const CompanionPage: React.FC = () => {
     window.addEventListener('online', tryReattachIfErrored);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      unsub();
+      alive = false;
+      unsub?.();
       window.removeEventListener('online', tryReattachIfErrored);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -978,41 +986,65 @@ export const CompanionPage: React.FC = () => {
     };
   }, []);
 
-  // Screen Wake Lock while in Fullscreen or while Match Timer is running
+  // Screen Wake Lock while in Fullscreen or while Match Timer is running (with in-flight guard & OS-release recovery)
   const wakeLockActive = fullscreen || timerRunning;
   useEffect(() => {
     if (!wakeLockActive || typeof navigator === 'undefined') return;
+    type WakeLockSentinelLike = {
+      released?: boolean;
+      release: () => Promise<void>;
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
     const wakeLockApi = (
       navigator as Navigator & {
-        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
       }
     ).wakeLock;
     if (!wakeLockApi || typeof wakeLockApi.request !== 'function') return;
 
     let active = true;
-    let sentinel: { release: () => Promise<void> } | null = null;
+    let inFlight = false;
+    let sentinel: WakeLockSentinelLike | null = null;
+
+    const handleSentinelRelease = () => {
+      sentinel = null;
+      if (active && document.visibilityState === 'visible') {
+        void acquire();
+      }
+    };
+
+    const detachSentinel = () => {
+      if (!sentinel) return;
+      const old = sentinel;
+      sentinel = null;
+      old.removeEventListener?.('release', handleSentinelRelease);
+      void old.release().catch(() => {});
+    };
 
     const acquire = async () => {
-      if (!active || document.visibilityState !== 'visible') return;
+      if (!active || inFlight || sentinel || document.visibilityState !== 'visible') return;
+      inFlight = true;
       try {
         const nextSentinel = await wakeLockApi.request('screen');
-        if (!active) {
+        if (!active || document.visibilityState !== 'visible') {
           void nextSentinel.release().catch(() => {});
           return;
         }
         sentinel = nextSentinel;
+        sentinel.addEventListener?.('release', handleSentinelRelease);
       } catch {
         // Non-fatal: browser policy, low power mode, or hidden tab
+      } finally {
+        inFlight = false;
       }
     };
 
     const onVisibilityWake = () => {
       if (document.visibilityState === 'visible') {
         void acquire();
-      } else if (sentinel) {
-        const old = sentinel;
-        sentinel = null;
-        void old.release().catch(() => {});
+      } else {
+        detachSentinel();
       }
     };
 
@@ -1021,11 +1053,7 @@ export const CompanionPage: React.FC = () => {
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', onVisibilityWake);
-      if (sentinel) {
-        const old = sentinel;
-        sentinel = null;
-        void old.release().catch(() => {});
-      }
+      detachSentinel();
     };
   }, [wakeLockActive]);
 
@@ -1216,6 +1244,7 @@ export const CompanionPage: React.FC = () => {
     updateTimerSeconds(0, true);
     clearAllDeltaTimers();
     setRecentDeltas({});
+    undoStackRef.current = [];
     setUndoStack([]);
     applyGameplayState(
       (prev) => ({
@@ -1293,36 +1322,41 @@ export const CompanionPage: React.FC = () => {
     setTimerRunning(false);
     updateTimerSeconds(0, true);
     clearAllDeltaTimers();
-    applyGameplayState((prev) => ({
-      ...prev,
-      turnCount: 1,
-      firstPlayerIdx: 0,
-      activePlayerIdx: 0,
-      monarchId: null,
-      initiativeId: null,
-      stormCount: 0,
-      dayNight: null,
-      manaPool: createEmptyManaPool(),
-      gameEpoch: ((prev.gameEpoch || 0) >= 1_000_000 ? 1 : (prev.gameEpoch || 0) + 1),
-      players: prev.players.map((p) => ({
-        ...p,
-        life: prev.startingLife,
-        poison: 0,
-        commanderTax: 0,
-        commanderTaxB: 0,
-        energy: 0,
-        experience: 0,
-        storm: 0,
-        rad: 0,
-        ringLevel: 0,
-        speed: 0,
-        dungeonRoom: '',
-        station: 0,
-        ascend: false,
-        commanderDamage: {},
-        tokens: createEmptyTokens(),
-      })),
-    }));
+    undoStackRef.current = [];
+    setUndoStack([]);
+    applyGameplayState(
+      (prev) => ({
+        ...prev,
+        turnCount: 1,
+        firstPlayerIdx: 0,
+        activePlayerIdx: 0,
+        monarchId: null,
+        initiativeId: null,
+        stormCount: 0,
+        dayNight: null,
+        manaPool: createEmptyManaPool(),
+        gameEpoch: ((prev.gameEpoch || 0) >= 1_000_000 ? 1 : (prev.gameEpoch || 0) + 1),
+        players: prev.players.map((p) => ({
+          ...p,
+          life: prev.startingLife,
+          poison: 0,
+          commanderTax: 0,
+          commanderTaxB: 0,
+          energy: 0,
+          experience: 0,
+          storm: 0,
+          rad: 0,
+          ringLevel: 0,
+          speed: 0,
+          dungeonRoom: '',
+          station: 0,
+          ascend: false,
+          commanderDamage: {},
+          tokens: createEmptyTokens(),
+        })),
+      }),
+      false
+    );
     setRecentDeltas({});
     setOpenCmdPanelId(null);
     setOpenTokensId(null);
@@ -2786,8 +2820,9 @@ export const CompanionPage: React.FC = () => {
                       <button
                         type="button"
                         aria-label={`Aumenta veleno ${p.name}`}
-                        onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, poison: cur.poison + 1 }))}
-                        className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
+                        disabled={p.poison >= 999}
+                        onClick={() => updatePlayer(p.id, (cur) => ({ ...cur, poison: Math.min(999, cur.poison + 1) }))}
+                        className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white disabled:opacity-40 font-bold cursor-pointer"
                       >
                         +
                       </button>
@@ -2827,7 +2862,7 @@ export const CompanionPage: React.FC = () => {
                           onClick={() =>
                             updatePlayer(p.id, (cur) => ({
                               ...cur,
-                              commanderTax: cur.commanderTax + 2,
+                              commanderTax: Math.min(99, cur.commanderTax + 2),
                             }))
                           }
                           className="px-1 mobile-tablet:px-2 mobile-tablet:py-1 hover:text-white font-bold cursor-pointer"
@@ -2961,10 +2996,10 @@ export const CompanionPage: React.FC = () => {
                 <table className="w-full text-xs text-left">
                   <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <th className="py-2 pr-3 whitespace-nowrap">Mazzo</th>
-                      <th className="py-2 px-3 text-center whitespace-nowrap">Giocate</th>
-                      <th className="py-2 px-3 text-center whitespace-nowrap">Vittorie</th>
-                      <th className="py-2 pl-3 text-right whitespace-nowrap">Winrate</th>
+                      <th scope="col" className="py-2 pr-3 whitespace-nowrap">Mazzo</th>
+                      <th scope="col" className="py-2 px-3 text-center whitespace-nowrap">Giocate</th>
+                      <th scope="col" className="py-2 px-3 text-center whitespace-nowrap">Vittorie</th>
+                      <th scope="col" className="py-2 pl-3 text-right whitespace-nowrap">Winrate</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">

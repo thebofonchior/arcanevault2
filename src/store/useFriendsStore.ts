@@ -1,11 +1,13 @@
 import { create } from 'zustand';
 import { waitForFirestoreReady } from '../lib/firebase';
+import { registerFriendsStore } from '../lib/friendsStoreBridge';
 import {
   acceptFriendRequest,
   blockFriendshipUser,
   deleteFriendshipDoc,
   ensureUserFriendProfile,
   fetchFriendBundle,
+  fetchFriendDecksOnly,
   lookupFriendCode,
   regenerateUserFriendCode,
   sendFriendRequestToTarget,
@@ -72,13 +74,17 @@ interface FriendsStoreState {
   }) => Promise<void>;
   loadFriendBundle: (friendUid: string, force?: boolean) => Promise<FriendBundleData | null>;
   loadAllAcceptedFriendBundles: (myUid: string, force?: boolean) => Promise<void>;
+  loadFriendDecksOnly: (friendUid: string, force?: boolean) => Promise<FriendBundleData | null>;
+  loadAllAcceptedFriendDecksOnly: (myUid: string, force?: boolean) => Promise<void>;
   reset: () => void;
 }
 
 let friendsMutationChain: Promise<void> = Promise.resolve();
 let friendsSessionId = 0;
-let pendingFriendsAttachUid: string | null = null;
-const inFlightBundleLoads = new Map<string, Promise<FriendBundleData | null>>();
+let pendingFriendsAttachSessionId: number | null = null;
+const inFlightBundleLoads = new Map<string, { promise: Promise<FriendBundleData | null>; forced: boolean }>();
+const inFlightDeckOnlyLoads = new Map<string, Promise<FriendBundleData | null>>();
+const decksOnlyLoadedAtByUid = new Map<string, number>();
 
 function enqueueFriendsMutation<T>(fn: () => Promise<T>): Promise<T> {
   const next = friendsMutationChain.then(fn, fn);
@@ -103,11 +109,18 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
   startListening: (uid) => {
     const cur = get();
-    if (cur.listeningUid === uid && (cur._unsub || pendingFriendsAttachUid === uid)) return;
+    if (
+      cur.listeningUid === uid &&
+      (cur._unsub || pendingFriendsAttachSessionId === friendsSessionId)
+    ) {
+      return;
+    }
     cur._unsub?.();
     const sessionId = ++friendsSessionId;
-    pendingFriendsAttachUid = uid;
+    pendingFriendsAttachSessionId = sessionId;
     inFlightBundleLoads.clear();
+    inFlightDeckOnlyLoads.clear();
+    decksOnlyLoadedAtByUid.clear();
 
     // Set listeningUid and reset stale state BEFORE attaching onSnapshot so synchronous callbacks are never dropped
     set({
@@ -125,11 +138,10 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
     // Wait for any in-flight Firestore terminate / IndexedDB cache scrub before attaching listeners
     void waitForFirestoreReady().finally(() => {
+      if (pendingFriendsAttachSessionId === sessionId) pendingFriendsAttachSessionId = null;
       if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
-        if (pendingFriendsAttachUid === uid) pendingFriendsAttachUid = null;
         return;
       }
-      pendingFriendsAttachUid = null;
 
       const unsubFriendships = subscribeFriendships(
         uid,
@@ -191,10 +203,12 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
   stopListening: () => {
     friendsSessionId++;
-    pendingFriendsAttachUid = null;
+    pendingFriendsAttachSessionId = null;
     const prev = get()._unsub;
     if (prev) prev();
     inFlightBundleLoads.clear();
+    inFlightDeckOnlyLoads.clear();
+    decksOnlyLoadedAtByUid.clear();
     set({
       listeningUid: null,
       myProfile: null,
@@ -211,11 +225,18 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
 
   ensureProfile: async (uid, displayName) => {
     const sessionId = friendsSessionId;
-    const profile = await ensureUserFriendProfile(uid, displayName);
-    if (friendsSessionId === sessionId && get().listeningUid === uid) {
-      set({ myProfile: profile, profileLoaded: true, profileError: null });
-    }
-    return profile;
+    return enqueueFriendsMutation(async () => {
+      if (friendsSessionId !== sessionId || get().listeningUid !== uid) {
+        throw new Error('Sessione amici cambiata.');
+      }
+      const existing = get().myProfile;
+      if (existing && existing.friendCode) return existing;
+      const profile = await ensureUserFriendProfile(uid, displayName);
+      if (friendsSessionId === sessionId && get().listeningUid === uid) {
+        set({ myProfile: profile, profileLoaded: true, profileError: null });
+      }
+      return profile;
+    });
   },
 
   regenerateCode: async (uid) => {
@@ -373,13 +394,14 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     const sessionId = friendsSessionId;
     const startUid = s.listeningUid;
     const existing = s.friendBundles[friendUid];
-    if (!force && existing && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
+    if (!force && existing && existing.loadedAt > 0 && Date.now() - existing.loadedAt < BUNDLE_FRESH_MS) {
       return existing;
     }
-    const existingPromise = inFlightBundleLoads.get(friendUid);
-    if (existingPromise) {
-      if (!force) return existingPromise;
-      await existingPromise.catch(() => null);
+    const existingEntry = inFlightBundleLoads.get(friendUid);
+    if (existingEntry) {
+      // Coalesce both normal and concurrent force=true loads so duplicate clicks share one server request
+      if (!force || existingEntry.forced) return existingEntry.promise;
+      await existingEntry.promise.catch(() => null);
       if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return null;
     }
 
@@ -391,6 +413,7 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
       try {
         const bundle = await fetchFriendBundle(friendUid, force);
         if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return null;
+        decksOnlyLoadedAtByUid.set(friendUid, bundle.loadedAt);
         set((st) => ({
           friendBundles: { ...st.friendBundles, [friendUid]: bundle },
           loadingBundles: { ...st.loadingBundles, [friendUid]: false },
@@ -404,23 +427,87 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
         }
         return existing || null;
       } finally {
-        if (inFlightBundleLoads.get(friendUid) === reqPromise) {
+        if (inFlightBundleLoads.get(friendUid)?.promise === reqPromise) {
           inFlightBundleLoads.delete(friendUid);
         }
       }
     })();
-    inFlightBundleLoads.set(friendUid, reqPromise);
+    inFlightBundleLoads.set(friendUid, { promise: reqPromise, forced: force });
     return reqPromise;
   },
 
   loadAllAcceptedFriendBundles: async (myUid, force = false) => {
+    const sessionId = friendsSessionId;
     const accepted = get().friendships.filter((f) => f.status === 'accepted');
     const otherUids = accepted.map((f) => getOtherFriendUid(f, myUid));
     // Bound concurrency to 5 friends at a time to avoid Firestore read bursts
     const CONCURRENCY = 5;
     for (let i = 0; i < otherUids.length; i += CONCURRENCY) {
+      if (friendsSessionId !== sessionId || get().listeningUid !== myUid) return;
       const slice = otherUids.slice(i, i + CONCURRENCY);
       await Promise.all(slice.map((uid) => get().loadFriendBundle(uid, force)));
+    }
+  },
+
+  loadFriendDecksOnly: async (friendUid, force = false) => {
+    if (!friendUid) return null;
+    const s = get();
+    const sessionId = friendsSessionId;
+    const startUid = s.listeningUid;
+    const existing = s.friendBundles[friendUid];
+    const lastDecksAt = Math.max(existing?.loadedAt || 0, decksOnlyLoadedAtByUid.get(friendUid) || 0);
+    if (!force && existing && lastDecksAt > 0 && Date.now() - lastDecksAt < BUNDLE_FRESH_MS) {
+      return existing;
+    }
+    const existingFull = inFlightBundleLoads.get(friendUid);
+    if (existingFull) return existingFull.promise;
+    const existingDeckReq = inFlightDeckOnlyLoads.get(friendUid);
+    if (existingDeckReq) return existingDeckReq;
+
+    let reqPromise: Promise<FriendBundleData | null> = Promise.resolve(null);
+    reqPromise = (async () => {
+      try {
+        const { profile, decksIndex } = await fetchFriendDecksOnly(friendUid, force);
+        if (friendsSessionId !== sessionId || get().listeningUid !== startUid) return null;
+        decksOnlyLoadedAtByUid.set(friendUid, Date.now());
+        let mergedResult: FriendBundleData | null = null;
+        set((st) => {
+          const prev = st.friendBundles[friendUid];
+          // Preserve previously loaded tradeBinder/wishlist and loadedAt (0 if never full-loaded so /friends still loads them)
+          const merged: FriendBundleData = {
+            profile,
+            decksIndex,
+            tradeBinder: prev?.tradeBinder ?? null,
+            wishlist: prev?.wishlist ?? null,
+            loadedAt: prev?.loadedAt ?? 0,
+          };
+          mergedResult = merged;
+          return {
+            friendBundles: { ...st.friendBundles, [friendUid]: merged },
+          };
+        });
+        return mergedResult;
+      } catch {
+        return existing || null;
+      } finally {
+        if (inFlightDeckOnlyLoads.get(friendUid) === reqPromise) {
+          inFlightDeckOnlyLoads.delete(friendUid);
+        }
+      }
+    })();
+    inFlightDeckOnlyLoads.set(friendUid, reqPromise);
+    return reqPromise;
+  },
+
+  loadAllAcceptedFriendDecksOnly: async (myUid, force = false) => {
+    const sessionId = friendsSessionId;
+    const accepted = get().friendships.filter((f) => f.status === 'accepted');
+    const otherUids = accepted.map((f) => getOtherFriendUid(f, myUid));
+    const CONCURRENCY = 5;
+    for (let i = 0; i < otherUids.length; i += CONCURRENCY) {
+      if (friendsSessionId !== sessionId || get().listeningUid !== myUid) return;
+      const slice = otherUids.slice(i, i + CONCURRENCY);
+      await Promise.all(slice.map((uid) => get().loadFriendDecksOnly(uid, force)));
     }
   },
 
@@ -428,3 +515,6 @@ export const useFriendsStore = create<FriendsStoreState>((set, get) => ({
     get().stopListening();
   },
 }));
+
+export type FriendsStoreHook = typeof useFriendsStore;
+registerFriendsStore(useFriendsStore);

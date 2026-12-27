@@ -102,20 +102,45 @@ export function isValidArenaRoomCode(raw) {
 }
 
 export function generateArenaRoomCode(rng) {
-  const bytes = new Uint8Array(8);
-  if (typeof rng === 'function') {
-    for (let i = 0; i < 8; i++) bytes[i] = Math.floor(rng() * 256);
-  } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < 8; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
   let out = '';
-  for (let i = 0; i < 8; i++) {
-    out += ARENA_ROOM_CODE_ALPHABET[bytes[i] % ARENA_ROOM_CODE_ALPHABET.length];
+  const alphabetLen = ARENA_ROOM_CODE_ALPHABET.length;
+  if (typeof rng === 'function') {
+    for (let i = 0; i < 8; i++) {
+      const idx = Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * alphabetLen);
+      out += ARENA_ROOM_CODE_ALPHABET[idx];
+    }
+  } else {
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+      throw new Error('CSPRNG crypto.getRandomValues unavailable');
+    }
+    // Unbiased rejection sampling using randomInt (eliminates modulo bias on 31-char alphabet)
+    for (let i = 0; i < 8; i++) {
+      out += ARENA_ROOM_CODE_ALPHABET[randomInt(alphabetLen)];
+    }
   }
   return `AR-${out.slice(0, 4)}-${out.slice(4, 8)}`;
 }
+
+const DANGEROUS_OBJECT_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+]);
+const MAX_PERMANENT_COUNTER_TYPES = 16;
+const MAX_COMMANDER_DAMAGE_KEYS = 12;
+const ELIMINATED_ALLOWED_ACTIONS = new Set([
+  'send_chat',
+  'ping_target',
+  'leave_room',
+  'roll_dice',
+  'flip_coin',
+  'rematch',
+  'declare_winner',
+  'cancel_library_modal',
+]);
 
 function clampStr(v, maxLen, fallback = '') {
   const s = typeof v === 'string' ? v.trim() : '';
@@ -994,6 +1019,9 @@ export function computeCombatOutcome(state) {
       .filter(Boolean);
 
     if (blockerEntries.length === 0) {
+      if (atkStats.toughness <= 0) {
+        dyingSet.add(attacker.uid);
+      }
       const hits = atkKws.has('double_strike') ? 2 : 1;
       const totalDmg = atkStats.power * hits;
       if (totalDmg > 0) {
@@ -1084,16 +1112,24 @@ export function computeCombatOutcome(state) {
         }
       }
 
-      // Evaluate deaths at end of strike step
-      if (!atkDead && !atkKws.has('indestructible')) {
-        if ((atkDamageTaken >= atkStats.toughness && atkStats.toughness > 0) || atkDeathtouchHit || atkStats.toughness <= 0) {
+      // Evaluate deaths at end of strike step (CR 704.5f: <= 0 toughness dies even with Indestructible)
+      if (!atkDead) {
+        const zeroToughness = atkStats.toughness <= 0;
+        const lethalDamage =
+          !atkKws.has('indestructible') &&
+          ((atkDamageTaken >= atkStats.toughness && atkStats.toughness > 0) || atkDeathtouchHit);
+        if (zeroToughness || lethalDamage) {
           atkDead = true;
           dyingSet.add(attacker.uid);
         }
       }
       for (const bs of blockerStates) {
-        if (!bs.dead && !bs.kws.has('indestructible')) {
-          if ((bs.damageTaken >= bs.stats.toughness && bs.stats.toughness > 0) || bs.deathtouchHit || bs.stats.toughness <= 0) {
+        if (!bs.dead) {
+          const zeroToughness = bs.stats.toughness <= 0;
+          const lethalDamage =
+            !bs.kws.has('indestructible') &&
+            ((bs.damageTaken >= bs.stats.toughness && bs.stats.toughness > 0) || bs.deathtouchHit);
+          if (zeroToughness || lethalDamage) {
             bs.dead = true;
             dyingSet.add(bs.perm.uid);
           }
@@ -1190,9 +1226,15 @@ function advanceToNextActivePlayer(state, nowMs) {
   clearCombat(state);
 
   const active = state.players[nextIdx];
-  // Untap step automatic actions
+  // Untap step automatic actions (CR 122.1d: Stun counters prevent untap and remove 1 stun counter instead)
   for (const perm of active.battlefield) {
-    perm.tapped = false;
+    if (perm.tapped && perm.counters && Number(perm.counters.stun) > 0) {
+      const remStun = Number(perm.counters.stun) - 1;
+      if (remStun <= 0) delete perm.counters.stun;
+      else perm.counters.stun = remStun;
+    } else {
+      perm.tapped = false;
+    }
     perm.summoningSick = false;
   }
   active.landPlayedThisTurn = 0;
@@ -1272,8 +1314,11 @@ function enterPhase(state, targetPhase, nowMs) {
   const prevPhase = state.phase;
   const active = state.players[state.activeSeatIndex];
 
-  // When leaving Declare Attackers -> Declare Blockers, tap non-vigilant attackers automatically
-  if (prevPhase === 'combat_attackers' && targetPhase === 'combat_blockers') {
+  // When leaving Declare Attackers -> Declare Blockers or Combat Damage, tap non-vigilant attackers automatically
+  if (
+    prevPhase === 'combat_attackers' &&
+    (targetPhase === 'combat_blockers' || targetPhase === 'combat_damage')
+  ) {
     for (const atk of state.combat.attackers) {
       const found = findPermanentAnywhere(state, atk.attackerUid);
       if (!found) continue;
@@ -1379,6 +1424,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     state.updatedAt = nowMs;
     state.revision += 1;
   };
+
+  // Eliminated players cannot mutate live gameplay state (allow chat, pings, dice, leave, host rematch/declare_winner)
+  if (actor.eliminated && !ELIMINATED_ALLOWED_ACTIONS.has(action.type)) {
+    return { ok: false, error: 'Sei stato eliminato dalla partita.' };
+  }
 
   switch (action.type) {
     case 'select_deck': {
@@ -1744,6 +1794,18 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         return { ok: false, error: 'Solo il giocatore di turno può cambiare fase.' };
       }
       if (!ARENA_PHASES.includes(action.phase)) return { ok: false, error: 'Fase non valida.' };
+      // Prevent multiplayer blocker-skip exploit (jumping directly from combat_attackers -> combat_damage)
+      if (
+        !state.soloMode &&
+        state.phase === 'combat_attackers' &&
+        action.phase === 'combat_damage' &&
+        state.combat.attackers.length > 0
+      ) {
+        return {
+          ok: false,
+          error: 'Passa prima alla fase Dichiarazione Bloccanti per consentire la difesa.',
+        };
+      }
       enterPhase(state, action.phase, nowMs);
       touch();
       return { ok: true };
@@ -1836,11 +1898,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       const asLand = Boolean(action.asLand) || (!action.faceDown && isLandTypeLine(cardInst.card.typeLine));
       const faceDown = Boolean(action.faceDown);
 
-      if (fromZone === 'command') {
-        actor.commandCastCounts[cardInst.uid] = (actor.commandCastCounts[cardInst.uid] || 0) + 1;
-      }
-
-      // Lands do not use the stack (CR 305.1)
+      // Lands do not use the stack (CR 305.1); putting directly onto battlefield is not casting (CR 903.8)
       if (asLand || action.bypassStack) {
         if (actor.battlefield.length >= MAX_BATTLEFIELD_PER_PLAYER) {
           sourceArr.splice(idx, 0, cardInst);
@@ -1851,6 +1909,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         }
         const isInstantSorcery = !asLand && !faceDown && isInstantOrSorceryTypeLine(cardInst.card.typeLine);
         if (isInstantSorcery) {
+          if (fromZone === 'command') {
+            actor.commandCastCounts[cardInst.uid] = (actor.commandCastCounts[cardInst.uid] || 0) + 1;
+          }
           actor.storm += 1;
           if (cardInst.isCommander && state.settings.format === 'Oathbreaker') {
             actor.commandZone.push(cardInst);
@@ -1920,6 +1981,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           sourceArr.splice(idx, 0, cardInst);
           return { ok: false, error: 'La Pila è piena (max 40 elementi).' };
         }
+        if (fromZone === 'command') {
+          actor.commandCastCounts[cardInst.uid] = (actor.commandCastCounts[cardInst.uid] || 0) + 1;
+        }
         actor.storm += 1;
         const taxCasts = fromZone === 'command' ? (actor.commandCastCounts[cardInst.uid] || 1) - 1 : 0;
         const taxText = taxCasts > 0 ? ` (+${taxCasts * 2} tassa)` : '';
@@ -1954,6 +2018,16 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
       if (!actor.mulliganDone && actor.pendingBottomCount === 0) {
         actor.mulliganDone = true;
+        // CR 103.8c: Starting player draws on Turn 1 in multiplayer (3+ players) even if playing straight from hand
+        // (skip if an active Scry/Surveil/Tutor reveal is open so we never wipe pendingReveal mid-inspection!)
+        if (
+          !actor.pendingReveal &&
+          state.turnNumber === 1 &&
+          state.players.length >= 3 &&
+          state.players[state.activeSeatIndex]?.uid === actor.uid
+        ) {
+          performAutoDrawIfEligible(state, actor, nowMs);
+        }
       }
       touch();
       return { ok: true };
@@ -2024,7 +2098,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             isCommander: ci.isCommander,
             tapped: false,
             summoningSick: row === 'creatures' && !kws.includes('haste'),
-            flipped: asLand && isMdfcLandCard(cardInst.card),
+            flipped: false,
             faceDown,
             playedAsLand: false,
             row,
@@ -2450,7 +2524,19 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
       const { cardUid, fromZone, toZone } = action;
 
+      const VALID_BATTLEFIELD_TO_ZONES = new Set([
+        'hand',
+        'graveyard',
+        'exile',
+        'exile_face_down',
+        'command',
+        'library_top',
+        'library_bottom',
+      ]);
       if (fromZone === 'battlefield') {
+        if (!VALID_BATTLEFIELD_TO_ZONES.has(toZone)) {
+          return { ok: false, error: 'Zona di destinazione non valida.' };
+        }
         const found = findPermanentAnywhere(state, cardUid);
         if (!found) return { ok: false, error: 'Permanente non trovato.' };
         const canMove =
@@ -2458,6 +2544,9 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           found.perm.ownerUid === actor.uid ||
           (state.soloMode && found.player.isDummy);
         if (!canMove) return { ok: false, error: 'Non puoi spostare questo permanente.' };
+        if (toZone === 'command' && !found.perm.isCommander) {
+          return { ok: false, error: 'Solo il Comandante può tornare nella Zona Comando.' };
+        }
         const cardLabel = found.perm.faceDown ? 'Carta a faccia in giù' : found.perm.card.name;
         // Remove from combat if present
         state.combat.attackers = state.combat.attackers.filter((a) => a.attackerUid !== cardUid);
@@ -2522,6 +2611,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         const asLand = isLandTypeLine(inst.card.typeLine);
         const row = classifyPermanentRow(inst.card, asLand, false);
         const kws = extractCardKeywords(inst.card, false);
+        const initialCounters = {};
+        if (isPlaneswalkerTypeLine(inst.card.typeLine) && inst.card.loyalty) {
+          const loy = parseNumericStat(inst.card.loyalty);
+          if (loy > 0) initialCounters.loyalty = loy;
+        }
         const pos = computeNextPermanentPosition(actor, row, inst.card.name, false);
         actor.battlefield.push({
           uid: inst.uid,
@@ -2535,7 +2629,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           faceDown: false,
           playedAsLand: asLand,
           row,
-          counters: {},
+          counters: initialCounters,
           attachedTo: null,
           posX: pos.posX,
           posY: pos.posY,
@@ -2549,6 +2643,10 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       } else if (toZone === 'exile' || toZone === 'exile_face_down') {
         actor.exile.unshift({ ...inst, revealed: false, faceDown: toZone === 'exile_face_down' });
       } else if (toZone === 'command') {
+        if (!inst.isCommander) {
+          sourceArr.splice(idx, 0, inst);
+          return { ok: false, error: 'Solo il Comandante può essere spostato nella Zona Comando.' };
+        }
         actor.commandZone.push({ ...inst, revealed: false, faceDown: false });
       } else if (toZone === 'library_top') {
         actor.library.unshift({ ...inst, revealed: false, faceDown: false });
@@ -2594,7 +2692,13 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'untap_all': {
       for (const perm of actor.battlefield) {
-        perm.tapped = false;
+        if (perm.tapped && perm.counters && Number(perm.counters.stun) > 0) {
+          const remStun = Number(perm.counters.stun) - 1;
+          if (remStun <= 0) delete perm.counters.stun;
+          else perm.counters.stun = remStun;
+        } else {
+          perm.tapped = false;
+        }
       }
       appendLog(
         state,
@@ -2614,9 +2718,21 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     case 'modify_counter': {
       const found = findPermanentAnywhere(state, action.permanentUid);
       if (!found) return { ok: false, error: 'Permanente non trovato.' };
+      const allowed = found.perm.controllerUid === actor.uid || (state.soloMode && found.player.isDummy);
+      if (!allowed) return { ok: false, error: 'Puoi modificare i segnalini solo sui tuoi permanenti.' };
       const counterType = clampStr(action.counterType, 32, '+1/+1');
+      if (!counterType || DANGEROUS_OBJECT_KEYS.has(counterType)) {
+        return { ok: false, error: 'Tipo di segnalino non valido.' };
+      }
       const delta = clampInt(action.delta, -99, 99, 0);
       if (!delta) return { ok: true };
+      const existingKeys = Object.keys(found.perm.counters || {});
+      if (
+        !Object.prototype.hasOwnProperty.call(found.perm.counters, counterType) &&
+        existingKeys.length >= MAX_PERMANENT_COUNTER_TYPES
+      ) {
+        return { ok: false, error: `Massimo ${MAX_PERMANENT_COUNTER_TYPES} tipi di segnalini per permanente.` };
+      }
       const prev = clampInt(found.perm.counters[counterType] || 0, 0, 999, 0);
       const next = Math.max(0, Math.min(999, prev + delta));
       if (next === 0) {
@@ -2624,6 +2740,17 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       } else {
         found.perm.counters[counterType] = next;
       }
+      // CR 704.5q: +1/+1 and -1/-1 counters annihilate pairwise
+      const plusCnt = Number(found.perm.counters['+1/+1']) || 0;
+      const minusCnt = Number(found.perm.counters['-1/-1']) || 0;
+      if (plusCnt > 0 && minusCnt > 0) {
+        const cancel = Math.min(plusCnt, minusCnt);
+        if (plusCnt - cancel <= 0) delete found.perm.counters['+1/+1'];
+        else found.perm.counters['+1/+1'] = plusCnt - cancel;
+        if (minusCnt - cancel <= 0) delete found.perm.counters['-1/-1'];
+        else found.perm.counters['-1/-1'] = minusCnt - cancel;
+      }
+      const finalCount = Number(found.perm.counters[counterType]) || 0;
       appendLog(
         state,
         {
@@ -2633,7 +2760,7 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           actorColor: actor.color,
           text: `${actor.name}: ${delta > 0 ? '+' : ''}${delta} segnalino [${counterType}] su "${
             found.perm.faceDown ? 'Creatura 2/2' : found.perm.card.name
-          }" (ora ${next}).`,
+          }" (ora ${finalCount}).`,
         },
         nowMs
       );
@@ -2821,7 +2948,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       if (found.perm.controllerUid !== actor.uid && !(state.soloMode && found.player.isDummy)) {
         return { ok: false, error: 'Puoi rimuovere solo le tue pedine.' };
       }
-      found.player.battlefield.splice(found.index, 1);
+      state.combat.attackers = state.combat.attackers.filter((a) => a.attackerUid !== found.perm.uid);
+      state.combat.blockers = state.combat.blockers.filter(
+        (b) => b.blockerUid !== found.perm.uid && b.attackerUid !== found.perm.uid
+      );
+      sendPermanentToZone(state, found.perm, 'graveyard');
       touch();
       return { ok: true };
     }
@@ -2882,6 +3013,18 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         requestedCount: topCards.length,
         createdAt: nowMs,
       };
+      const label = mode === 'surveil' ? 'Sorvegliare' : mode === 'look' ? 'guardare la cima del grimorio' : 'Profetizzare';
+      appendLog(
+        state,
+        {
+          kind: 'action',
+          actorUid: actor.uid,
+          actorName: actor.name,
+          actorColor: actor.color,
+          text: `👁️ ${actor.name} avvia ${label} (${topCards.length} carte).`,
+        },
+        nowMs
+      );
       touch();
       return { ok: true };
     }
@@ -2956,10 +3099,14 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
 
     case 'start_tutor': {
       if (state.status !== 'playing') return { ok: false, error: 'Partita non attiva.' };
+      // Sort alphabetically so searching the library NEVER leaks future top-to-bottom draw order
+      const sortedCards = [...actor.library].sort((a, b) =>
+        String(a?.card?.name || '').localeCompare(String(b?.card?.name || ''))
+      );
       actor.pendingReveal = {
         mode: 'tutor',
-        cards: [...actor.library],
-        requestedCount: actor.library.length,
+        cards: sortedCards,
+        requestedCount: sortedCards.length,
         createdAt: nowMs,
       };
       appendLog(
@@ -2989,6 +3136,12 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       if (action.cardUid) {
         const idx = actor.library.findIndex((c) => c.uid === action.cardUid);
         if (idx !== -1) {
+          if (
+            (dest === 'battlefield' || dest === 'battlefield_tapped') &&
+            actor.battlefield.length >= MAX_BATTLEFIELD_PER_PLAYER
+          ) {
+            return { ok: false, error: 'Limite permanenti raggiunto.' };
+          }
           [chosen] = actor.library.splice(idx, 1);
         }
       }
@@ -3002,6 +3155,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
           const asLand = isLandTypeLine(chosen.card.typeLine);
           const row = classifyPermanentRow(chosen.card, asLand, false);
           const kws = extractCardKeywords(chosen.card, false);
+          const initialCounters = {};
+          if (isPlaneswalkerTypeLine(chosen.card.typeLine) && chosen.card.loyalty) {
+            const loy = parseNumericStat(chosen.card.loyalty);
+            if (loy > 0) initialCounters.loyalty = loy;
+          }
           const pos = computeNextPermanentPosition(actor, row, chosen.card.name, false);
           actor.battlefield.push({
             uid: chosen.uid,
@@ -3011,11 +3169,11 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
             isCommander: chosen.isCommander,
             tapped: dest === 'battlefield_tapped',
             summoningSick: row === 'creatures' && !kws.includes('haste'),
-            flipped: false,
+            flipped: asLand && isMdfcLandCard(chosen.card),
             faceDown: false,
             playedAsLand: asLand,
             row,
-            counters: {},
+            counters: initialCounters,
             attachedTo: null,
             posX: pos.posX,
             posY: pos.posY,
@@ -3053,7 +3211,33 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
     }
 
     case 'cancel_library_modal': {
+      const prevMode = actor.pendingReveal?.mode;
       actor.pendingReveal = null;
+      if (prevMode === 'tutor') {
+        appendLog(
+          state,
+          {
+            kind: 'action',
+            actorUid: actor.uid,
+            actorName: actor.name,
+            actorColor: actor.color,
+            text: `🔍 ${actor.name} ha chiuso la ricerca nel grimorio senza mescolare.`,
+          },
+          nowMs
+        );
+      } else if (prevMode) {
+        appendLog(
+          state,
+          {
+            kind: 'action',
+            actorUid: actor.uid,
+            actorName: actor.name,
+            actorColor: actor.color,
+            text: `👁️ ${actor.name} ha chiuso l’anteprima cima grimorio.`,
+          },
+          nowMs
+        );
+      }
       touch();
       return { ok: true };
     }
@@ -3132,7 +3316,15 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
         return { ok: false, error: 'Puoi modificare solo i danni da comandante subiti da te.' };
       }
       const sourceKey = clampStr(action.sourceKey, 160);
-      if (!sourceKey) return { ok: false, error: 'Comandante sorgente mancante.' };
+      if (!sourceKey || DANGEROUS_OBJECT_KEYS.has(sourceKey)) {
+        return { ok: false, error: 'Comandante sorgente mancante o non valido.' };
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(target.commanderDamage, sourceKey) &&
+        Object.keys(target.commanderDamage || {}).length >= MAX_COMMANDER_DAMAGE_KEYS
+      ) {
+        return { ok: false, error: 'Limite sorgenti danno comandante raggiunto.' };
+      }
       const delta = clampInt(action.delta, -99, 99, 0);
       if (!delta) return { ok: true };
       const prev = clampInt(target.commanderDamage[sourceKey] || 0, 0, 999, 0);
@@ -3366,9 +3558,19 @@ export function applyArenaAction(state, actorUid, action, nowMs = Date.now()) {
       }
       const winner = findPlayer(state, action.winnerUid);
       if (!winner) return { ok: false, error: 'Vincitore non trovato.' };
-      // Non-host players can only concede victory to an opponent, never self-declare victory
-      if (!state.soloMode && actor.uid !== state.hostUid && winner.uid === actor.uid) {
-        return { ok: false, error: 'Solo l’host (o gli avversari) possono dichiararti vincitore.' };
+      if (winner.eliminated) {
+        return { ok: false, error: 'Un giocatore già eliminato non può essere dichiarato vincitore.' };
+      }
+      // In 3-4 player online pods, only the host can unilaterally declare a winner;
+      // in 1v1, a non-host player may concede victory to their opponent (never self-declare).
+      if (!state.soloMode && actor.uid !== state.hostUid) {
+        if (winner.uid === actor.uid) {
+          return { ok: false, error: 'Solo l’host (o gli avversari) possono dichiararti vincitore.' };
+        }
+        const alivePlayers = state.players.filter((p) => !p.eliminated);
+        if (alivePlayers.length > 2) {
+          return { ok: false, error: 'In pod multiplayer solo l’host può dichiarare il vincitore.' };
+        }
       }
       state.status = 'finished';
       state.winnerUid = winner.uid;

@@ -31,6 +31,7 @@ import {
 import { exportDeckToTxt } from '../lib/parsers';
 import { useVaultStore } from '../store/useVaultStore';
 import { ColorIdentityPips, ManaCost, OracleText } from './ManaSymbol';
+import { DeckTokensCompactSection } from './DeckTokensCompactSection';
 import type { DeckCard } from '../types/mtg';
 import type { FriendFullDeckShare } from '../types/friends';
 
@@ -217,7 +218,8 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
           e.preventDefault();
         }
       }}
-      onClose={() => {
+      onClose={(e) => {
+        if (e.target !== dialogRef.current) return;
         if (open && !cloning) onClose();
       }}
       onPointerDown={(e) => {
@@ -561,6 +563,9 @@ export const FriendDeckPreviewModal: React.FC<FriendDeckPreviewModalProps> = ({
                   </ul>
                 </div>
               )}
+
+              {/* Tokens & Emblems produced by the friend's deck */}
+              <DeckTokensCompactSection deck={deck} nested />
             </>
           )}
         </div>

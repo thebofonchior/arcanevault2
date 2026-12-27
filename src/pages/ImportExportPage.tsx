@@ -19,6 +19,7 @@ import {
 } from '../lib/firestoreVault';
 import {
   SAMPLE_COLLECTION_CSV,
+  escapeCsvCell,
   exportCollectionToCsv,
   parseImportContentAuto,
 } from '../lib/parsers';
@@ -863,11 +864,10 @@ export const ImportExportPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        const esc = (v: string) => (/[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
                         const lines = [
                           'Card Name,Set Code,Collector Number,Nota',
                           ...importReport.flaggedRows.map((r) =>
-                            [r.name, r.setCode, r.collectorNumber, r.reason].map(esc).join(',')
+                            [r.name, r.setCode, r.collectorNumber, r.reason].map(escapeCsvCell).join(',')
                           ),
                         ];
                         downloadTextFile('arcane-vault-import-verifica.csv', `\uFEFF${lines.join('\n')}`, 'text/csv;charset=utf-8');

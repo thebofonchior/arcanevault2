@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import {
   BarChart3,
@@ -35,7 +35,9 @@ import {
 } from '../lib/scryfall';
 import { AreaLineChart, DonutChart, StackedBarChart } from '../components/SvgCharts';
 import { ManaPip } from '../components/ManaSymbol';
-import { CardDetailModal } from '../components/CardDetailModal';
+const CardDetailModal = lazy(() =>
+  import('../components/CardDetailModal').then((m) => ({ default: m.CardDetailModal }))
+);
 import { ConfirmModal } from '../components/ConfirmModal';
 
 interface TradeGivenRow {
@@ -821,7 +823,7 @@ export const StatsPage: React.FC = () => {
                 >
                   {historyDelta.diff >= 0 ? '+' : ''}
                   {formatEur(historyDelta.diff)} ({historyDelta.pct >= 0 ? '+' : ''}
-                  {historyDelta.pct.toFixed(1)}%)
+                  {historyDelta.pct.toFixed(1).replace('.', ',')}%)
                 </span>
               )}
             </div>
@@ -963,7 +965,11 @@ export const StatsPage: React.FC = () => {
       {/* FULL REAL TRADE BINDER CALCULATOR (isolated memoized component) */}
       <TradeCalculatorPanel collection={collection} albums={albums} priceSettings={priceSettings} />
 
-      {inspectCard && <CardDetailModal card={inspectCard} onClose={() => setInspectCardId(null)} />}
+      {inspectCard && (
+        <Suspense fallback={null}>
+          <CardDetailModal card={inspectCard} onClose={() => setInspectCardId(null)} />
+        </Suspense>
+      )}
     </div>
   );
 };

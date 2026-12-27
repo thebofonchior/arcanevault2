@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCw, Trash2, Save, Crown, Tag, ChevronLeft, ChevronRight, Scale, SlidersHorizontal, PackageCheck } from 'lucide-react';
 import type { DeckCard, DeckRecord, DeckZone } from '../types/mtg';
 import {
@@ -23,11 +23,7 @@ import {
   fetchCardPrintings,
   type ScryfallCard,
 } from '../lib/scryfall';
-import {
-  applySimilarCardAddToZone,
-  applySimilarCardSwapInZone,
-  type SimilarCardSuggestion,
-} from '../lib/similarCards';
+import type { SimilarCardSuggestion } from '../lib/similarCards';
 import { useVaultStore } from '../store/useVaultStore';
 import { getFolderPathLabel } from '../lib/folderTree';
 import { FORMAT_RULES } from '../lib/analytics';
@@ -35,7 +31,10 @@ import { useDeviceMode, useHorizontalTouchSwipe } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 import { ManaCost, OracleText } from './ManaSymbol';
 import { CardRulingsPanel } from './CardRulingsPanel';
-import { SimilarCardsPanel } from './SimilarCardsPanel';
+
+const SimilarCardsPanel = lazy(() =>
+  import('./SimilarCardsPanel').then((m) => ({ default: m.SimilarCardsPanel }))
+);
 
 interface DeckCardActionModalProps {
   deck: DeckRecord;
@@ -359,6 +358,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (saving) return false;
     let result: { nextDeck: DeckRecord; addedCardName: string };
     try {
+      const { applySimilarCardAddToZone } = await import('../lib/similarCards');
       const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
       result = applySimilarCardAddToZone(liveDeck, sourceZone, item.deckCardPayload);
     } catch (err) {
@@ -382,6 +382,7 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
     if (saving) return;
     let result: { nextDeck: DeckRecord; replacedCardName: string; addedCardName: string };
     try {
+      const { applySimilarCardSwapInZone } = await import('../lib/similarCards');
       const liveDeck = useVaultStore.getState().decks.find((d) => d.id === deck.id) || deck;
       result = applySimilarCardSwapInZone(liveDeck, sourceZone, card.id, item.deckCardPayload, {
         preserveCustomGroups: selectedGroups,
@@ -504,15 +505,17 @@ export const DeckCardActionModal: React.FC<DeckCardActionModalProps> = ({
               </button>
             )}
 
-            <SimilarCardsPanel
-              deck={deck}
-              sourceCard={enrichedSourceCard}
-              sourceZone={sourceZone}
-              waitingForOracle={loadingPrints}
-              disabled={saving}
-              onAddCard={handleAddSimilarCard}
-              onSwapCard={handleSwapWithSimilarCard}
-            />
+            <Suspense fallback={null}>
+              <SimilarCardsPanel
+                deck={deck}
+                sourceCard={enrichedSourceCard}
+                sourceZone={sourceZone}
+                waitingForOracle={loadingPrints}
+                disabled={saving}
+                onAddCard={handleAddSimilarCard}
+                onSwapCard={handleSwapWithSimilarCard}
+              />
+            </Suspense>
           </div>
 
           <div className="space-y-4">

@@ -2,10 +2,13 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -38,6 +41,10 @@ function parseTimestampMs(val: unknown): number {
 
 function getDocsPreferServer(q: ReturnType<typeof query>) {
   return typeof getDocsFromServer === 'function' ? getDocsFromServer(q) : getDocs(q);
+}
+
+function getDocPreferServer(ref: ReturnType<typeof doc>) {
+  return typeof getDocFromServer === 'function' ? getDocFromServer(ref) : getDoc(ref);
 }
 
 function parseArenaInviteDoc(id: string, raw: Record<string, unknown>): ArenaInviteRecord | null {
@@ -84,7 +91,13 @@ export function subscribeIncomingArenaInvites(
   onData: (invites: ArenaInviteRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'arena_invites'), where('recipientUid', '==', uid), limit(50));
+  const q = query(
+    collection(db, 'arena_invites'),
+    where('recipientUid', '==', uid),
+    where('status', '==', 'pending'),
+    orderBy('expireAt', 'desc'),
+    limit(50)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -110,7 +123,12 @@ export function subscribeOutgoingArenaInvites(
   onData: (invites: ArenaInviteRecord[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'arena_invites'), where('hostUid', '==', uid), limit(50));
+  const q = query(
+    collection(db, 'arena_invites'),
+    where('hostUid', '==', uid),
+    orderBy('createdAt', 'desc'),
+    limit(50)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -204,6 +222,8 @@ export async function deleteArenaInvite(inviteId: string): Promise<void> {
 
 /**
  * GDPR Art. 17 complete erasure of all Arena invites sent or received by `uid`.
+ * Uses per-doc fallback on batch permission-denied so a concurrently expired/deleted invite
+ * never aborts the entire 400-op deletion batch, and probes for leftovers after max pages.
  */
 export async function deleteUserArenaInvites(uid: string): Promise<void> {
   if (!uid) return;
@@ -212,7 +232,9 @@ export async function deleteUserArenaInvites(uid: string): Promise<void> {
     if (code === 'not-found') return null;
     throw err;
   };
-  for (let page = 0; page < 20; page++) {
+  const MAX_PAGES = 20;
+  let reachedMaxPages = false;
+  for (let page = 0; page < MAX_PAGES; page++) {
     const ids = new Set<string>();
     const [sentSnap, recvSnap] = await Promise.all([
       getDocsPreferServer(query(collection(db, 'arena_invites'), where('hostUid', '==', uid), limit(400))).catch(ignoreNotFound),
@@ -228,12 +250,45 @@ export async function deleteUserArenaInvites(uid: string): Promise<void> {
     if (allIds.length === 0) break;
     const CHUNK = 400;
     for (let i = 0; i < allIds.length; i += CHUNK) {
+      const slice = allIds.slice(i, i + CHUNK);
       const batch = writeBatch(db);
-      for (const id of allIds.slice(i, i + CHUNK)) {
+      for (const id of slice) {
         batch.delete(doc(db, 'arena_invites', id));
       }
-      await batch.commit();
+      try {
+        await batch.commit();
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code !== 'permission-denied' && code !== 'not-found') throw err;
+        // A concurrently TTL-expired or counterparty-deleted invite triggers resource == null -> permission-denied.
+        // Fall back to per-doc delete and confirm absence so GDPR erasure succeeds cleanly.
+        for (const id of slice) {
+          const ref = doc(db, 'arena_invites', id);
+          try {
+            await deleteDoc(ref);
+          } catch (singleErr) {
+            const singleCode = (singleErr as { code?: string })?.code || '';
+            if (singleCode === 'not-found') continue;
+            if (singleCode === 'permission-denied') {
+              const checkSnap = await getDocPreferServer(ref).catch(() => null);
+              if (!checkSnap || !checkSnap.exists()) continue;
+            }
+            throw singleErr;
+          }
+        }
+      }
     }
-    if ((sentSnap?.docs.length || 0) < 400 && (recvSnap?.docs.length || 0) < 400) break;
+    const moreRemaining = (sentSnap?.docs.length || 0) >= 400 || (recvSnap?.docs.length || 0) >= 400;
+    if (!moreRemaining) break;
+    if (page === MAX_PAGES - 1) reachedMaxPages = true;
+  }
+  if (reachedMaxPages) {
+    const [remSent, remRecv] = await Promise.all([
+      getDocsPreferServer(query(collection(db, 'arena_invites'), where('hostUid', '==', uid), limit(1))).catch(ignoreNotFound),
+      getDocsPreferServer(query(collection(db, 'arena_invites'), where('recipientUid', '==', uid), limit(1))).catch(ignoreNotFound),
+    ]);
+    if ((remSent?.docs.length || 0) > 0 || (remRecv?.docs.length || 0) > 0) {
+      throw new Error('Cancellazione inviti Arena incompleta: riprova per eliminare gli elementi residui.');
+    }
   }
 }

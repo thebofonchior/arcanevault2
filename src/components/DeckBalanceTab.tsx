@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -93,7 +93,11 @@ import {
 import { isAbortError } from '../lib/scryfall';
 import { useVaultStore } from '../store/useVaultStore';
 import { MANA_COLOR_NAMES, ManaCost, ManaPip } from './ManaSymbol';
-import { SmartSuggestionModal, type SuggestionModalTab } from './SmartSuggestionModal';
+import type { SuggestionModalTab } from './SmartSuggestionModal';
+
+const SmartSuggestionModal = lazy(() =>
+  import('./SmartSuggestionModal').then((m) => ({ default: m.SmartSuggestionModal }))
+);
 
 const SMART_SUGGESTIONS_BATCH_SIZE = 6;
 
@@ -3168,42 +3172,46 @@ const DeckBalanceTabInner: React.FC<DeckBalanceTabProps> = ({
           </div>
         )}
       </section>
-      <SmartSuggestionModal
-        suggestion={activeModalSuggestion}
-        initialTab={modalState?.tab || 'details'}
-        openNonce={modalState?.nonce || 0}
-        deck={deck}
-        balanceReport={balanceReport}
-        activeRole={activeNeed.role}
-        priceSettings={priceSettings}
-        inDeckQty={activeModalSuggestion ? getSuggestionDeckQty(activeModalSuggestion.name) : 0}
-        inMaybeQty={activeModalSuggestion ? getSuggestionMaybeQty(activeModalSuggestion.name) : 0}
-        mutatingDeck={mutatingDeck}
-        rollingProposal={loadingMoreScryfall}
-        hasPrev={activeModalIndex > 0}
-        hasNext={activeModalIndex >= 0 && activeModalIndex < visibleSuggestions.length - 1}
-        positionLabel={
-          activeModalIndex >= 0
-            ? `${activeModalIndex + 1} / ${visibleSuggestions.length}`
-            : undefined
-        }
-        onPrev={() => {
-          if (activeModalIndex > 0) {
-            const prevItem = visibleSuggestions[activeModalIndex - 1];
-            setModalState((prev) => (prev ? { ...prev, suggestionId: prevItem.id } : null));
-          }
-        }}
-        onNext={() => {
-          if (activeModalIndex >= 0 && activeModalIndex < visibleSuggestions.length - 1) {
-            const nextItem = visibleSuggestions[activeModalIndex + 1];
-            setModalState((prev) => (prev ? { ...prev, suggestionId: nextItem.id } : null));
-          }
-        }}
-        onClose={() => setModalState(null)}
-        onAddCard={handleQuickAddSuggestion}
-        onReplaceDeckCard={handleReplaceDeckCardWithSuggestion}
-        onGenerateReplacementProposal={handleReplaceSingleProposal}
-      />
+      {activeModalSuggestion && (
+        <Suspense fallback={null}>
+          <SmartSuggestionModal
+            suggestion={activeModalSuggestion}
+            initialTab={modalState?.tab || 'details'}
+            openNonce={modalState?.nonce || 0}
+            deck={deck}
+            balanceReport={balanceReport}
+            activeRole={activeNeed.role}
+            priceSettings={priceSettings}
+            inDeckQty={getSuggestionDeckQty(activeModalSuggestion.name)}
+            inMaybeQty={getSuggestionMaybeQty(activeModalSuggestion.name)}
+            mutatingDeck={mutatingDeck}
+            rollingProposal={loadingMoreScryfall}
+            hasPrev={activeModalIndex > 0}
+            hasNext={activeModalIndex >= 0 && activeModalIndex < visibleSuggestions.length - 1}
+            positionLabel={
+              activeModalIndex >= 0
+                ? `${activeModalIndex + 1} / ${visibleSuggestions.length}`
+                : undefined
+            }
+            onPrev={() => {
+              if (activeModalIndex > 0) {
+                const prevItem = visibleSuggestions[activeModalIndex - 1];
+                setModalState((prev) => (prev ? { ...prev, suggestionId: prevItem.id } : null));
+              }
+            }}
+            onNext={() => {
+              if (activeModalIndex >= 0 && activeModalIndex < visibleSuggestions.length - 1) {
+                const nextItem = visibleSuggestions[activeModalIndex + 1];
+                setModalState((prev) => (prev ? { ...prev, suggestionId: nextItem.id } : null));
+              }
+            }}
+            onClose={() => setModalState(null)}
+            onAddCard={handleQuickAddSuggestion}
+            onReplaceDeckCard={handleReplaceDeckCardWithSuggestion}
+            onGenerateReplacementProposal={handleReplaceSingleProposal}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { X, Info, Search, Loader2, Sparkles } from 'lucide-react';
 import type { DeckRecord } from '../types/mtg';
 import {
+  FORMAT_RULES,
   computeDeckPlayabilityReport,
   computeInteractiveFloodScrew,
   recommendedSourcesForPips,
@@ -339,9 +340,15 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
           <div className="text-xs text-slate-400">
             Mano 7 tenibile (2–4 terre):{' '}
             <strong className="text-emerald-300">{report.probKeepableOpening}%</strong>{' '}
-            <span className="text-slate-500">
-              (con 1° Mulligan free: <strong className="text-emerald-200">{report.probKeepableWithFreeMulligan}%</strong>)
-            </span>{' '}
+            {(deck.format === 'Commander' ||
+              deck.format === 'Pauper Commander' ||
+              deck.format === 'Oathbreaker' ||
+              deck.format === 'Brawl' ||
+              deck.format === 'Historic Brawl') && (
+              <span className="text-slate-500">
+                (con 1° Mulligan free: <strong className="text-emerald-200">{report.probKeepableWithFreeMulligan}%</strong>)
+              </span>
+            )}{' '}
             • 3 terre T3:{' '}
             <strong className="text-sky-300">{report.prob3LandsByT3}%</strong>
           </div>
@@ -599,15 +606,12 @@ export const DeckPlayabilityTab: React.FC<DeckPlayabilityTabProps> = ({
                   const karstenForC = (pips: number, turn: number) => {
                     const p = Math.ceil(pips);
                     if (p <= 0) return 0;
-                    const effectiveSize = Math.max(
-                      deck.format === 'Commander' ||
-                        deck.format === 'Historic Brawl' ||
-                        deck.format === 'Duel Commander' ||
-                        deck.format === 'Pauper Commander'
-                        ? 99
-                        : 60,
-                      report.totalDeckCards
-                    );
+                    const rule = FORMAT_RULES[deck.format] || FORMAT_RULES.Commander;
+                    const cmdCount = (deck.commander ? 1 : 0) + (deck.partnerCommander ? 1 : 0);
+                    const formatLibSize = rule.requiresCommander
+                      ? Math.max(1, rule.minMain - Math.max(1, cmdCount))
+                      : rule.minMain;
+                    const effectiveSize = Math.max(formatLibSize, report.totalDeckCards);
                     return recommendedSourcesForPips(p, turn, effectiveSize);
                   };
                   return (

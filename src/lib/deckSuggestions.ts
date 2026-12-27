@@ -9,6 +9,7 @@ import {
 } from './deckSynergy';
 import {
   generateId,
+  getConstructedOffColors,
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
@@ -169,13 +170,16 @@ function getOwnedQtyMap(collection: CardRecord[]): Map<string, number> {
 }
 
 function cardProducesColorLoose(
-  card: Pick<CardRecord, 'name' | 'typeLine' | 'oracleText' | 'colorIdentity'>,
+  card: Pick<CardRecord, 'name' | 'typeLine' | 'oracleText' | 'colorIdentity'> & { producedMana?: string[] },
   color: 'W' | 'U' | 'B' | 'R' | 'G'
 ): boolean {
   const text = (card.oracleText || '').toLowerCase();
   const type = (card.typeLine || '').toLowerCase();
   const norm = normalizeCardName(card.name);
 
+  if (Array.isArray(card.producedMana) && card.producedMana.includes(color)) {
+    return true;
+  }
   if (
     text.includes('add one mana of any color') ||
     text.includes('any color in your commander') ||
@@ -184,7 +188,12 @@ function cardProducesColorLoose(
     norm === 'city of brass' ||
     norm === 'mana confluence' ||
     norm === 'arcane signet' ||
-    norm === 'fellwar stone'
+    norm === 'fellwar stone' ||
+    norm === 'reflecting pool' ||
+    norm === 'nykthos, shrine to nyx' ||
+    norm === 'three tree city' ||
+    (norm === 'urborg, tomb of yawgmoth' && color === 'B') ||
+    (norm === 'yavimaya, cradle of growth' && color === 'G')
   ) {
     return true;
   }
@@ -218,40 +227,14 @@ function buildDeckCountsMap(deck: DeckRecord): Map<string, number> {
     const k = normalizeCardName(c.name);
     const qty = c.qty || 1;
     map.set(k, (map.get(k) || 0) + qty);
-    if (k.includes('//')) {
-      const front = k.split('//')[0].trim();
+    if (k.includes(' // ')) {
+      const front = k.split(' // ')[0].trim();
       if (front && front !== k) {
         map.set(front, (map.get(front) || 0) + qty);
       }
     }
   }
   return map;
-}
-
-function getCardCastableColors(card: {
-  colors?: string[];
-  manaCost?: string;
-  layout?: string;
-}): string[] {
-  const set = new Set<string>();
-  const frontCost =
-    card.manaCost && card.manaCost.includes('//') && card.layout !== 'split' && card.layout !== 'room'
-      ? card.manaCost.split('//')[0]
-      : card.manaCost;
-  const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
-  const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
-  const isTransformOrMdfc = card.layout === 'transform' || card.layout === 'modal_dfc';
-  // For Transform/MDFC with a printed front-face mana cost, rely on front-face castable pips so back-face colors
-  // (e.g. Archangel Avacyn // Avacyn, the Purifier) don't falsely disqualify front-castable Constructed spells
-  if (!(isTransformOrMdfc && hasFrontManaCost)) {
-    for (const c of card.colors || []) {
-      if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
-    }
-  }
-  for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
-    if (pips[k] > 0) set.add(k);
-  }
-  return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
 }
 
 function isCardLegalAndOnColor(
@@ -282,12 +265,15 @@ function isCardLegalAndOnColor(
       if (!allowedColors.has(col)) return false;
     }
   } else if (allowedColors.size > 0) {
-    // For non-Commander Constructed formats, check castable spell colors (not Commander Color Identity),
-    // so off-color activated abilities (e.g. Tasigur, Noble Hierarch, Kenrith) remain eligible!
+    // For non-Commander Constructed formats, check castable spell colors (Phyrexian/Twobrid free, Hybrid OR)
     const isLand = isLandCard(card.typeLine) || isModalDfcLandHeuristic(card);
-    const cols = isLand ? getCardColorIdentityLoose(card) : getCardCastableColors(card);
-    for (const col of cols) {
-      if (!allowedColors.has(col)) return false;
+    if (isLand) {
+      const ci = getCardColorIdentityLoose(card);
+      for (const col of ci) {
+        if (!allowedColors.has(col)) return false;
+      }
+    } else if (getConstructedOffColors(card, allowedColors).length > 0) {
+      return false;
     }
   }
 
@@ -297,8 +283,8 @@ function isCardLegalAndOnColor(
 export function getCardNameKeys(name: string): string[] {
   const norm = normalizeCardName(name);
   if (!norm) return [];
-  if (norm.includes('//')) {
-    const front = norm.split('//')[0].trim();
+  if (norm.includes(' // ')) {
+    const front = norm.split(' // ')[0].trim();
     if (front && front !== norm) return [norm, front];
   }
   return [norm];

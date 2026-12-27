@@ -39,8 +39,12 @@ import {
   resolveScryfallEntriesBatch,
   scryfallToWishlistBase,
 } from '../lib/scryfall';
-import { CardAddModal } from '../components/CardAddModal';
-import { CardDetailModal } from '../components/CardDetailModal';
+const CardAddModal = lazy(() =>
+  import('../components/CardAddModal').then((m) => ({ default: m.CardAddModal }))
+);
+const CardDetailModal = lazy(() =>
+  import('../components/CardDetailModal').then((m) => ({ default: m.CardDetailModal }))
+);
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import { ManaCost } from '../components/ManaSymbol';
@@ -1001,12 +1005,14 @@ export const WishlistPage: React.FC = () => {
       )}
 
       {addOpen && (
-        <CardAddModal
-          open={true}
-          onClose={() => setAddOpen(false)}
-          defaultTarget="wishlist"
-          defaultWishlistId={activeList !== 'ALL' ? activeList : undefined}
-        />
+        <Suspense fallback={null}>
+          <CardAddModal
+            open={true}
+            onClose={() => setAddOpen(false)}
+            defaultTarget="wishlist"
+            defaultWishlistId={activeList !== 'ALL' ? activeList : undefined}
+          />
+        </Suspense>
       )}
 
       {/* Bulk Add List / CSV directly to Wishlist */}
@@ -1046,7 +1052,7 @@ export const WishlistPage: React.FC = () => {
                 <select
                   id="wl-bulk-dest"
                   disabled={bulkImporting}
-                  value={activeList !== 'ALL' ? activeList : bulkTargetWlId}
+                  value={bulkTargetWlId || (activeList !== 'ALL' ? activeList : wishlists[0]?.id || '')}
                   onChange={(e) => setBulkTargetWlId(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white"
                 >
@@ -1121,18 +1127,20 @@ export const WishlistPage: React.FC = () => {
       {inspectItem && (() => {
         const idx = filtered.findIndex((w) => w.id === inspectItem.id);
         return (
-          <CardDetailModal
-            card={null}
-            wishlistItem={inspectItem}
-            onClose={() => setInspectItemId(null)}
-            hasPrev={idx > 0}
-            hasNext={idx >= 0 && idx < filtered.length - 1}
-            positionLabel={idx >= 0 ? `${idx + 1} / ${filtered.length}` : undefined}
-            onPrev={() => idx > 0 && setInspectItemId(filtered[idx - 1].id)}
-            onNext={() =>
-              idx >= 0 && idx < filtered.length - 1 && setInspectItemId(filtered[idx + 1].id)
-            }
-          />
+          <Suspense fallback={null}>
+            <CardDetailModal
+              card={null}
+              wishlistItem={inspectItem}
+              onClose={() => setInspectItemId(null)}
+              hasPrev={idx > 0}
+              hasNext={idx >= 0 && idx < filtered.length - 1}
+              positionLabel={idx >= 0 ? `${idx + 1} / ${filtered.length}` : undefined}
+              onPrev={() => idx > 0 && setInspectItemId(filtered[idx - 1].id)}
+              onNext={() =>
+                idx >= 0 && idx < filtered.length - 1 && setInspectItemId(filtered[idx + 1].id)
+              }
+            />
+          </Suspense>
         );
       })()}
       {dealsOpen && (

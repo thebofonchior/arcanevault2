@@ -250,8 +250,10 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
   } | null>(null);
   const [dockPopoverPos, setDockPopoverPos] = useState<{ left: number; top: number }>({ left: 16, top: 16 });
   const [battlefieldLayout, setBattlefieldLayout] = useState<'free' | 'grid'>('free');
-  const [dragState, setDragState] = useState<{ permUid: string; dx: number; dy: number } | null>(null);
-  const [optimisticPos, setOptimisticPos] = useState<Record<string, { x: number; y: number; z: number }>>({});
+  const [draggingPermUid, setDraggingPermUid] = useState<string | null>(null);
+  const [optimisticPos, setOptimisticPos] = useState<
+    Record<string, { x: number; y: number; z: number; ts: number }>
+  >({});
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [focusedOppUid, setFocusedOppUid] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
@@ -278,8 +280,8 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
   }, []);
 
   useEffect(() => {
+    if (state.pings.length === 0) return;
     const now = Date.now();
-    setPingNow(now);
     const futureExpiries = state.pings.map((p) => p.expiresAt).filter((ts) => ts > now);
     if (futureExpiries.length === 0) return;
     const nextExpiry = Math.min(...futureExpiries);
@@ -295,10 +297,38 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
     }
   }, [state.status, state.startedAt]);
 
-  // Clear optimistic drag coordinates once server/engine revision updates
+  // Reconcile optimistic drag coordinates without rubber-banding on unrelated chat/ping revisions
   useEffect(() => {
-    setOptimisticPos({});
-  }, [state.revision]);
+    setOptimisticPos((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      const now = Date.now();
+      const permByUid = new Map<string, ArenaPermanent>();
+      for (const p of state.players) {
+        for (const perm of p.battlefield) {
+          permByUid.set(perm.uid, perm);
+        }
+      }
+      let changed = false;
+      const next: Record<string, { x: number; y: number; z: number; ts: number }> = {};
+      for (const uid of keys) {
+        const opt = prev[uid];
+        const live = permByUid.get(uid);
+        const serverConfirmed =
+          live &&
+          typeof live.posX === 'number' &&
+          typeof live.posY === 'number' &&
+          Math.abs(live.posX - opt.x) < 0.25 &&
+          Math.abs(live.posY - opt.y) < 0.25;
+        if (!live || serverConfirmed || now - opt.ts > 2500) {
+          changed = true;
+        } else {
+          next[uid] = opt;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [state.revision, state.players]);
 
   // Clear live region announcement after screen readers read it
   useEffect(() => {
@@ -369,7 +399,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
       zoneViewer ||
       countersTargetUid ||
       dockPopover ||
-      dragState ||
+      draggingPermUid ||
       me?.pendingReveal ||
       state.status === 'finished'
   );
@@ -691,16 +721,23 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
 
     activeDragCleanupRef.current?.();
 
+    const cardEl = e.currentTarget;
     const startClientX = e.clientX;
     const startClientY = e.clientY;
-    const minDx = ((5 - coords.x) / 100) * rect.width;
-    const maxDx = ((95 - coords.x) / 100) * rect.width;
-    const minDy = ((10 - coords.y) / 100) * rect.height;
-    const maxDy = ((90 - coords.y) / 100) * rect.height;
+    const minDx = ((7 - coords.x) / 100) * rect.width;
+    const maxDx = ((93 - coords.x) / 100) * rect.width;
+    const minDy = ((12 - coords.y) / 100) * rect.height;
+    const maxDy = ((88 - coords.y) / 100) * rect.height;
 
     let didDrag = false;
     let lastDx = 0;
     let lastDy = 0;
+    let rafId: number | null = null;
+
+    const applyDomTransform = () => {
+      rafId = null;
+      cardEl.style.transform = `translate(-50%, -50%) translate3d(${lastDx}px, ${lastDy}px, 0) scale(1.05)`;
+    };
 
     const onMove = (ev: PointerEvent) => {
       const rawDx = ev.clientX - startClientX;
@@ -709,13 +746,21 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
       if (!didDrag) {
         didDrag = true;
         clearHoverZoom();
+        setDraggingPermUid(perm.uid);
       }
       lastDx = Math.max(minDx, Math.min(maxDx, rawDx));
       lastDy = Math.max(minDy, Math.min(maxDy, rawDy));
-      setDragState({ permUid: perm.uid, dx: lastDx, dy: lastDy });
+      if (rafId === null) {
+        rafId = requestAnimationFrame(applyDomTransform);
+      }
     };
 
     const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      cardEl.style.transform = 'translate(-50%, -50%)';
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
@@ -727,15 +772,18 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
 
     const onUp = () => {
       cleanup();
-      setDragState(null);
+      setDraggingPermUid(null);
       if (didDrag) {
-        const nextX = Math.round(Math.max(5, Math.min(95, coords.x + (lastDx / rect.width) * 100)) * 10) / 10;
-        const nextY = Math.round(Math.max(10, Math.min(90, coords.y + (lastDy / rect.height) * 100)) * 10) / 10;
+        const nextX = Math.round(Math.max(7, Math.min(93, coords.x + (lastDx / rect.width) * 100)) * 10) / 10;
+        const nextY = Math.round(Math.max(12, Math.min(88, coords.y + (lastDy / rect.height) * 100)) * 10) / 10;
         suppressClickUidRef.current = perm.uid;
         window.setTimeout(() => {
           if (suppressClickUidRef.current === perm.uid) suppressClickUidRef.current = null;
         }, 80);
-        setOptimisticPos((prev) => ({ ...prev, [perm.uid]: { x: nextX, y: nextY, z: 75 } }));
+        setOptimisticPos((prev) => ({
+          ...prev,
+          [perm.uid]: { x: nextX, y: nextY, z: 75, ts: Date.now() },
+        }));
         onAction({
           type: 'move_permanent_pos',
           permanentUid: perm.uid,
@@ -749,7 +797,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
 
     const onCancel = () => {
       cleanup();
-      setDragState(null);
+      setDraggingPermUid(null);
     };
 
     window.addEventListener('pointermove', onMove);
@@ -783,7 +831,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
         : 'Carta a faccia in giù'
       : perm.card.printedName || perm.card.name;
     const isSelectedAtkTarget = state.phase === 'combat_blockers' && selectedAttackerForBlock === perm.uid;
-    const isDragging = dragState?.permUid === perm.uid;
+    const isDragging = draggingPermUid === perm.uid;
     const effectiveCoords = freeCanvas
       ? optimisticPos[perm.uid] || freeCanvas.coords
       : null;
@@ -794,9 +842,8 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
           left: `${effectiveCoords.x}%`,
           top: `${effectiveCoords.y}%`,
           zIndex: isDragging ? 85 : ping ? 70 : Math.min(60, effectiveCoords.z),
-          transform: isDragging
-            ? `translate(-50%, -50%) translate3d(${dragState.dx}px, ${dragState.dy}px, 0) scale(1.05)`
-            : 'translate(-50%, -50%)',
+          transform: 'translate(-50%, -50%)',
+          willChange: isDragging ? 'transform' : undefined,
           WebkitUserSelect: 'none',
           userSelect: 'none',
         }
@@ -812,7 +859,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
             : undefined
         }
         onMouseEnter={(e) => {
-          if (dragState) return;
+          if (draggingPermUid) return;
           scheduleHoverZoom(e.currentTarget, {
             card: perm.card,
             perm,
@@ -2874,6 +2921,7 @@ export const ArenaTabletop: React.FC<ArenaTabletopProps> = ({
         anchorPoint={liveMenuTarget ? menuState?.anchor || null : null}
         players={state.players}
         myUid={myUid}
+        soloMode={state.soloMode}
         onAction={onAction}
         onInspect={(item) => setZoomItem(item)}
         onClose={() => setMenuState(null)}

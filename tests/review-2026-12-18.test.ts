@@ -395,7 +395,7 @@ describe('34. Dec 18, 2026 Full Code Review & MTG 2026 Remediations', () => {
     const parsedCsv = parseCsvImport(csv);
     assert.equal(parsedCsv.entries[0].albumName, 'Trade Binder');
     assert.equal(parsedCsv.entries[0].condition, 'LP');
-    assert.equal(parsedCsv.entries[1].condition, 'HP');
+    assert.equal(parsedCsv.entries[1].condition, 'PL');
     assert.equal(sanitizePricesSnapshot({ eur: 'EUR 12.50', usd: 'US$ 10.00' })?.eur, 12.5);
     assert.equal(
       computePriceFromSnapshot({ usd_etched: '10.00' } as never, true, { priceSource: 'cardmarket_live', usdToEurRate: 0.9, autoSyncEnabled: true, currency: 'EUR' }),

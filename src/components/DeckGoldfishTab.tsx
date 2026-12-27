@@ -25,6 +25,11 @@ function hasFreeFirstMulligan(format: DeckFormat): boolean {
   );
 }
 
+/** CR 103.8c: Only multiplayer formats draw on Turn 1 for the starting player (Brawl/Historic Brawl are 1v1). */
+function hasMultiplayerT1Draw(format: DeckFormat): boolean {
+  return format === 'Commander' || format === 'Pauper Commander' || format === 'Oathbreaker';
+}
+
 interface GoldfishCardInstance {
   uid: string;
   card: DeckCard;
@@ -114,7 +119,11 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
   const addToast = useVaultStore((s) => s.addToast);
   const [sim, setSim] = useState<GoldfishState>(() => buildInitialState(deck, 0));
 
-  const deckListSig = `${deck.id}|${deck.format}|${deck.commander?.name || ''}|${deck.partnerCommander?.name || ''}|${(deck.mainboard || [])
+  const deckListSig = `${deck.id}|${deck.format}|${deck.commander?.name || ''}|${deck.partnerCommander?.name || ''}|${(deck.sideboard || [])
+    .filter((c) => isCompanionCard(c))
+    .map((c) => c.name)
+    .sort()
+    .join(',')}|${(deck.mainboard || [])
     .map((c) => `${c.name}:${c.qty || 1}`)
     .sort()
     .join('|')}`;
@@ -292,7 +301,13 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
         hand: nextHand,
         battlefield: [
           ...prev.battlefield,
-          { uid: entry.uid, card: entry.card, tapped: false, playedAsLand: asLand },
+          {
+            uid: entry.uid,
+            card: entry.card,
+            isCommander: entry.isCommander,
+            tapped: false,
+            playedAsLand: asLand,
+          },
         ],
         landPlayedCountThisTurn: nextLandCount,
       };
@@ -468,7 +483,7 @@ export const DeckGoldfishTab: React.FC<{ deck: DeckRecord }> = ({ deck }) => {
             >
               <Plus className="w-3.5 h-3.5" /> Pesca Carta
             </button>
-            {turn === 1 && !t1MultiplayerDrew && freeFirstMull && (
+            {turn === 1 && !t1MultiplayerDrew && hasMultiplayerT1Draw(deck.format) && (
               <button
                 type="button"
                 disabled={pendingBottomCount > 0 || library.length === 0}

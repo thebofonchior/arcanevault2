@@ -98,33 +98,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests: network-first with safe cached app-shell fallback (never resolves to undefined)
+  // Navigation requests: network-first with safe cached app-shell fallback (never resolves to undefined).
+  // Keep '/' immutable inside each build-hashed CACHE_NAME (precached atomically alongside its matching
+  // /assets/* entry bundles in install) so a new server deploy can NEVER poison an older SW's cache with
+  // HTML pointing to uncached hashed bundles (offline white screen).
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          // Only update the '/' shell cache from the root shell route (avoid caching dynamic /share/* HTML as '/')
-          if (url.pathname === '/' && isSafeCacheableResponse(response, true)) {
-            const copy = response.clone();
-            event.waitUntil(
-              caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {})
-            );
-          }
-          return response;
-        })
-        .catch(() =>
-          caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.match('/'))
-            .then(
-              (cached) =>
-                cached ||
-                new Response('Arcane Vault non è raggiungibile offline. Riconnetti e riprova.', {
-                  status: 503,
-                  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-                })
-            )
-        )
+      fetch(request).catch(() =>
+        caches
+          .open(CACHE_NAME)
+          .then((cache) => cache.match('/'))
+          .then(
+            (cached) =>
+              cached ||
+              new Response('Arcane Vault non è raggiungibile offline. Riconnetti e riprova.', {
+                status: 503,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+              })
+          )
+      )
     );
     return;
   }

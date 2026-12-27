@@ -26,9 +26,9 @@
 //   - nicknameConfirmed: bool (optional)
 //   - email: string | null (optional, null-safe bounded <= 254 ceiling)
 //   - albums: list (optional, <= 100 items; elem [0] & [last] strict 7-key allowlist; elem [last] non-empty id/name, null-safe description/icon/color/parentId & createdAt)
-//   - wishlists: list (optional, <= 100 items; elem [last] strict 6-key allowlist omitting parentId via isValidWishlistMetaItem, non-empty id/name, null-safe description/icon/color & createdAt)
+//   - wishlists: list (optional, <= 100 items; elem [0] & [last] strict 6-key allowlist omitting parentId via isValidWishlistMetaItem; elem [last] non-empty id/name, null-safe description/icon/color & createdAt)
 //   - deckFolders: list (optional, <= 100 items; elem [0] & [last] strict 6-key allowlist; elem [last] non-empty id/name, null-safe description/icon/color/parentId)
-//   - valueHistory: list (optional, <= 365 items; elem 0 validated via isValidValueHistoryPoint)
+//   - valueHistory: list (optional, <= 365 items; elem [0] & [last] validated via isValidValueHistoryPair)
 //   - matchHistory: list (optional, <= 250 items; elem 0 validated via isValidMatchHistoryEntry)
 //   - priceSettings: map (optional, strict 6-key hasOnly allowlist, bounded usdToEurRate 0..100, null-safe autoSyncOnLoad & lastSyncedAt)
 //   - telemetryConsent: bool (optional)
@@ -169,11 +169,9 @@
 //   - currentSection: string (required, <= 150 chars)
 //   - currentDetail: string (optional, <= 250 chars)
 //   - lastAction: string (optional, <= 250 chars)
-//   - lastActionAt: timestamp == request.time OR number (optional, > 0 && <= request.time + 5m)
+//   - lastActionAt: timestamp (== request.time on create or modification; preserved unchanged timestamp within [-30d, +5m] on update) OR number (optional, > 0 && <= request.time + 5m)
 //   - lastSeenAt: timestamp == request.time (serverTimestamp) OR recent numeric ms ([-15m, +1m]) (required)
-//   - sessionStartedAt: timestamp == request.time OR int epoch ms (required, >= request.time - 30d,
-//     <= (lastSeenAt is timestamp ? request.time.toMillis() : lastSeenAt) + 5m, immutable within same
-//     sessionId; refresh on sessionId rotation accepts serverTimestamp or int in [-30d, +5m])
+//   - sessionStartedAt: timestamp (== request.time on create or sessionId rotation; preserved unchanged timestamp within [-30d, +5m] on same-sessionId update) OR int epoch ms (required, [-30d, +5m] and <= lastSeenAt + 5m when lastSeenAt is numeric, immutable within same sessionId)
 //   - cardsCount: int (required, 0..1000000)
 //   - decksCount: int (required, 0..10000)
 //   - wishlistCount: int (required, 0..100000)
@@ -822,52 +820,46 @@ service cloud.firestore {
       ];
     }
 
-    function isValidWishlistMetaItem(item) {
-      return item is map
-        && item.keys().hasOnly(['id', 'name', 'description', 'icon', 'color', 'createdAt']);
+    function isValidWishlistMetaItem(a, b) {
+      return a is map && b is map
+        && a.keys().concat(b.keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'createdAt']);
     }
 
     // Validate both [last] (for newly appended subfolders/items) and [0] (strict key allowlist)
     // within Firestore's 1,000-expression static CEL AST ceiling; scalar & timestamp fields of
-    // sampled items are batch-validated in isValidProfileMeta to stay under 10 `let`s and 750 AST nodes.
+    // sampled items are batch-validated in isValidProfileMeta to stay under 10 `let`s and <= 800 AST nodes.
     function isValidAlbumList(xs, l) {
-      return xs is list
-        && xs.size() <= 100
-        && l is map
-        && (xs.size() == 0 || (
-          xs[0] is map
-          && xs[0].keys().concat(xs[xs.size() - 1].keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt'])
-        ));
+      let a = xs.concat([l])[0];
+      return xs is list && xs.size() <= 100
+        && a is map && l is map
+        && a.keys().concat(l.keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId', 'createdAt']);
     }
 
     function isValidDeckFolderList(xs, l) {
-      return xs is list
-        && xs.size() <= 100
-        && l is map
-        && (xs.size() == 0 || (
-          xs[0] is map
-          && xs[0].keys().concat(l.keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId'])
-        ));
+      let a = xs.concat([l])[0];
+      return xs is list && xs.size() <= 100
+        && a is map && l is map
+        && a.keys().concat(l.keys()).hasOnly(['id', 'name', 'description', 'icon', 'color', 'parentId']);
     }
 
     function isValidWishlistMetaList(xs, l) {
-      return xs is list
-        && xs.size() <= 100
-        && isValidWishlistMetaItem(l);
+      return xs is list && xs.size() <= 100
+        && isValidWishlistMetaItem(xs.concat([l])[0], l);
     }
 
-    function isValidValueHistoryPoint(p) {
-      let d = p.date;
-      return p is map
-        && p.keys().hasOnly(['date', 'totalValue', 'totalCards'])
-        && d is string && d != '' && d.size() <= 32
-        && are2Prices(p.totalValue, p.totalCards);
+    function isValidValueHistoryPair(p0, pl) {
+      let d = p0.date + '|' + pl.date;
+      let sum = 0 + p0.totalValue + p0.totalCards + pl.totalValue + pl.totalCards;
+      return p0 is map && pl is map
+        && p0.keys().concat(pl.keys()).hasOnly(['date', 'totalValue', 'totalCards'])
+        && d is string && d.matches('^[^|]{1,32}\\|[^|]{1,32}$')
+        && sum is number && p0.totalValue >= 0 && p0.totalCards >= 0 && pl.totalValue >= 0 && pl.totalCards >= 0 && sum <= 40000000;
     }
 
     function isValidValueHistoryList(xs) {
       return xs is list
         && xs.size() <= 365
-        && (xs.size() == 0 || isValidValueHistoryPoint(xs[0]));
+        && (xs.size() == 0 || isValidValueHistoryPair(xs[0], xs[xs.size() - 1]));
     }
 
     function isValidMatchHistoryEntry(m) {
@@ -894,9 +886,9 @@ service cloud.firestore {
       let albums = 'albums' in ck ? data.albums : [];
       let folders = 'deckFolders' in ck ? data.deckFolders : [];
       let wls = 'wishlists' in ck ? data.wishlists : [];
-      let al = albums.size() > 0 ? albums[albums.size() - 1] : e;
-      let df = folders.size() > 0 ? folders[folders.size() - 1] : e;
-      let wl = wls.size() > 0 ? wls[wls.size() - 1] : e;
+      let al = [e].concat(albums)[albums.size()];
+      let df = [e].concat(folders)[folders.size()];
+      let wl = [e].concat(wls)[wls.size()];
       let ps = 'priceSettings' in ck ? data.priceSettings : {};
       return isValidAlbumList(albums, al)
         && isValidDeckFolderList(folders, df)
@@ -1242,7 +1234,52 @@ service cloud.firestore {
         && are2EpochMillis(data.get('createdAt', 0), data.get('updatedAt', 0));
     }
 
-    function isValidUserPresence(userId) {
+    function isValidUserPresenceLastActionAt(data, now, isUpdate) {
+      return !('lastActionAt' in data)
+        || (data.lastActionAt is timestamp && (
+          data.lastActionAt == request.time
+          || (
+            isUpdate
+            && 'lastActionAt' in resource.data
+            && data.lastActionAt == resource.data.lastActionAt
+            && data.lastActionAt >= request.time - duration.value(30, 'd')
+            && data.lastActionAt <= request.time + duration.value(5, 'm')
+          )
+        ))
+        || (data.lastActionAt is number && data.lastActionAt > 0 && data.lastActionAt <= now + 300000);
+    }
+
+    function isValidUserPresenceSessionStartedAt(data, now, isUpdate) {
+      let validInt = data.sessionStartedAt is int
+        && data.sessionStartedAt >= now - 2592000000
+        && data.sessionStartedAt <= now + 300000
+        && (data.lastSeenAt is timestamp || data.sessionStartedAt <= data.lastSeenAt + 300000);
+      let fresh = (data.sessionStartedAt is timestamp && data.sessionStartedAt == request.time)
+        || validInt;
+      return !isUpdate
+        ? fresh
+        : (
+          (
+            data.sessionId == resource.data.get('sessionId', '')
+            && 'sessionStartedAt' in resource.data
+            && data.sessionStartedAt == resource.data.sessionStartedAt
+            && (
+              (
+                data.sessionStartedAt is timestamp
+                && data.sessionStartedAt >= request.time - duration.value(30, 'd')
+                && data.sessionStartedAt <= request.time + duration.value(5, 'm')
+              )
+              || validInt
+            )
+          )
+          || (
+            data.sessionId != resource.data.get('sessionId', '')
+            && fresh
+          )
+        );
+    }
+
+    function isValidUserPresence(userId, isUpdate) {
       let data = request.resource.data;
       let now = request.time.toMillis();
       return data.keys().hasOnly([
@@ -1300,23 +1337,11 @@ service cloud.firestore {
         && data.currentSection.size() <= 150
         && (!('currentDetail' in data) || (data.currentDetail is string && data.currentDetail.size() <= 250))
         && (!('lastAction' in data) || (data.lastAction is string && data.lastAction.size() <= 250))
-        && (!('lastActionAt' in data) || (
-          (data.lastActionAt is timestamp && data.lastActionAt == request.time)
-          || (data.lastActionAt is number && data.lastActionAt > 0 && data.lastActionAt <= now + 300000)
-        ))
+        && data.sessionId is string
+        && data.sessionId.matches('^[A-Za-z0-9_-]{4,80}$')
+        && isValidUserPresenceLastActionAt(data, now, isUpdate)
         && isRecentMillisOrServerTimestamp(data.lastSeenAt)
-        && (
-          (data.sessionStartedAt is timestamp && data.sessionStartedAt == request.time)
-          || (
-            data.sessionStartedAt is int
-            && data.sessionStartedAt >= now - 2592000000
-            && (
-              data.lastSeenAt is timestamp
-                ? data.sessionStartedAt <= now + 300000
-                : data.sessionStartedAt <= data.lastSeenAt + 300000
-            )
-          )
-        )
+        && isValidUserPresenceSessionStartedAt(data, now, isUpdate)
         && data.cardsCount is int
         && data.cardsCount >= 0
         && data.cardsCount <= 1000000
@@ -1330,8 +1355,6 @@ service cloud.firestore {
         && data.deviceType in ['desktop', 'tablet', 'mobile']
         && data.viewport is string
         && data.viewport.size() <= 40
-        && data.sessionId is string
-        && data.sessionId.matches('^[A-Za-z0-9_-]{4,80}$')
         && isRecentMillisOrServerTimestamp(data.updatedAt);
     }
 
@@ -1982,23 +2005,10 @@ service cloud.firestore {
     match /user_presence/{userId} {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
-      allow create: if isVerifiedOwner(userId) && isValidUserPresence(userId);
+      allow create: if isVerifiedOwner(userId) && isValidUserPresence(userId, false);
       allow update: if isVerifiedOwner(userId)
         && request.resource.data.uid == resource.data.uid
-        && (
-          request.resource.data.sessionStartedAt == resource.data.sessionStartedAt
-          || (
-            request.resource.data.sessionId != resource.data.sessionId
-            && (
-              (request.resource.data.sessionStartedAt is timestamp
-                && request.resource.data.sessionStartedAt == request.time)
-              || (request.resource.data.sessionStartedAt is int
-                && request.resource.data.sessionStartedAt >= request.time.toMillis() - 2592000000
-                && request.resource.data.sessionStartedAt <= request.time.toMillis() + 300000)
-            )
-          )
-        )
-        && isValidUserPresence(userId);
+        && isValidUserPresence(userId, true);
       allow delete: if isOwner(userId) || isAdmin();
     }
 
@@ -2205,7 +2215,6 @@ service cloud.firestore {
         && resource.data.expireAt > request.time
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
         && isValidArenaInvite(inviteId)
-        && isRecentMillisOrServerTimestamp(request.resource.data.updatedAt)
         && (
           (request.auth.uid == resource.data.recipientUid
             && (

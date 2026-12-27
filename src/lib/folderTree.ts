@@ -106,10 +106,11 @@ export function getSubtreeIds<T extends HierarchicalFolderNode>(
 ): Set<string> {
   const childrenByParent = new Map<string, string[]>();
   for (const item of items) {
-    if (!item.parentId || item.parentId === item.id) continue;
-    const list = childrenByParent.get(item.parentId);
+    const parent = typeof item.parentId === 'string' ? item.parentId.trim() : '';
+    if (!parent || parent === item.id) continue;
+    const list = childrenByParent.get(parent);
     if (list) list.push(item.id);
-    else childrenByParent.set(item.parentId, [item.id]);
+    else childrenByParent.set(parent, [item.id]);
   }
   const result = new Set<string>();
   const stack = [rootId];
@@ -141,7 +142,8 @@ export function getFolderBreadcrumbs<T extends HierarchicalFolderNode>(
   while (cur && !seen.has(cur.id)) {
     seen.add(cur.id);
     chain.push(cur);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    const parent = typeof cur.parentId === 'string' ? cur.parentId.trim() : '';
+    cur = parent ? byId.get(parent) : undefined;
   }
   chain.reverse();
   return chain;

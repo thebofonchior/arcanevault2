@@ -231,9 +231,21 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
 
   useEffect(() => {
     return () => {
+      printReqIdRef.current++;
       printAbortRef.current?.abort();
     };
   }, []);
+
+  const printingOptions = useMemo(() => {
+    const list = printings.length ? printings : selected ? [selected] : [];
+    return list.map((p) => {
+      const yr = p.released_at ? p.released_at.slice(0, 4) : '';
+      return {
+        id: p.id,
+        label: `[${p.set.toUpperCase()} #${p.collector_number}${yr ? `, ${yr}` : ''}] ${p.set_name} — ${formatEur(extractScryfallPriceEur(p, foil, priceSettings))}`,
+      };
+    });
+  }, [printings, selected, foil, priceSettings]);
 
   useEffect(() => {
     if (selected && !customPriceDirtyRef.current) {
@@ -693,15 +705,11 @@ export const CardAddModal: React.FC<CardAddModalProps> = ({
                         }}
                         className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-100"
                       >
-                        {(printings.length ? printings : [selected]).map((p) => {
-                          const yr = p.released_at ? p.released_at.slice(0, 4) : '';
-                          return (
-                            <option key={p.id} value={p.id}>
-                              [{p.set.toUpperCase()} #{p.collector_number}{yr ? `, ${yr}` : ''}] {p.set_name} —{' '}
-                              {formatEur(extractScryfallPriceEur(p, foil, priceSettings))}
-                            </option>
-                          );
-                        })}
+                        {printingOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
                       </select>
                     </div>
 

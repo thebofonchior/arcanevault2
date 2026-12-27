@@ -258,25 +258,28 @@ export class ArenaRoomSocket {
     };
   }
 
-  sendAction(action: ArenaActionPayload): void {
-    if (this.closedByUser) return;
+  sendAction(action: ArenaActionPayload): boolean {
+    if (this.closedByUser) return false;
+    const isSafeQueueable =
+      action.type === 'send_chat' || action.type === 'ping_target' || action.type === 'leave_room';
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         this.ws.send(JSON.stringify({ type: 'action', action }));
+        return true;
       } catch {
-        if (action.type === 'send_chat' || action.type === 'ping_target' || action.type === 'leave_room') {
+        if (isSafeQueueable && this.pendingQueue.length < 20) {
           this.pendingQueue.push(action);
+          return true;
         }
+        return false;
       }
-      return;
     }
     // Queue only safe actions while disconnected (drop gameplay mutations that can become stale)
-    if (
-      this.pendingQueue.length < 20 &&
-      (action.type === 'send_chat' || action.type === 'ping_target' || action.type === 'leave_room')
-    ) {
+    if (isSafeQueueable && this.pendingQueue.length < 20) {
       this.pendingQueue.push(action);
+      return true;
     }
+    return false;
   }
 
   close(): void {

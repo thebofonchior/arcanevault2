@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -59,6 +59,7 @@ import {
   getCardCustomGroups,
   getCardImageUrl,
   getFallbackCardSvg,
+  getFrontFaceLookupKey,
   handleCardImgError,
   normalizeCardName,
   sanitizeScryfallImageUrl,
@@ -71,7 +72,9 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { ColorIdentityPips, ManaCost, ManaPip, OracleText } from '../components/ManaSymbol';
-import { DeckCardActionModal } from '../components/DeckCardActionModal';
+const DeckCardActionModal = lazy(() =>
+  import('../components/DeckCardActionModal').then((m) => ({ default: m.DeckCardActionModal }))
+);
 import { useDeviceMode } from '../lib/useDeviceMode';
 import { useModalFocusTrap } from '../lib/useModalFocusTrap';
 
@@ -169,7 +172,9 @@ const DraftStickyCardPreview: React.FC<{
               <span className="text-slate-400">
                 In Vault:{' '}
                 <strong className="text-white">
-                  {ownedByName.get(normalizeCardName(displayCard.name)) || 0}x
+                  {ownedByName.get(normalizeCardName(displayCard.name)) ||
+                    ownedByName.get(getFrontFaceLookupKey(displayCard.name, displayCard.layout)) ||
+                    0}x
                 </strong>
               </span>
               <span className="text-emerald-300 font-bold">
@@ -460,10 +465,8 @@ export const AiDeckBuilderPage: React.FC = () => {
       const k = normalizeCardName(c.name);
       const q = c.qty || 1;
       map.set(k, (map.get(k) || 0) + q);
-      if (k.includes('//')) {
-        const front = k.split('//')[0].trim();
-        if (front && front !== k) map.set(front, (map.get(front) || 0) + q);
-      }
+      const front = getFrontFaceLookupKey(c.name, c.layout);
+      if (front && front !== k) map.set(front, (map.get(front) || 0) + q);
     }
     return map;
   }, [collection]);
@@ -501,10 +504,17 @@ export const AiDeckBuilderPage: React.FC = () => {
       const q = c.qty || 1;
       const p = c.priceEur || 0;
       totalEur += p * q;
-      const k = normalizeCardName(c.name);
-      const avail = remOwned.get(k) || 0;
+      const exactKey = normalizeCardName(c.name);
+      const frontKey = getFrontFaceLookupKey(c.name, c.layout);
+      const lookupKey = (remOwned.get(exactKey) || 0) > 0 ? exactKey : frontKey;
+      const avail = remOwned.get(lookupKey) || 0;
       const used = Math.min(q, avail);
-      remOwned.set(k, Math.max(0, avail - used));
+      remOwned.set(lookupKey, Math.max(0, avail - used));
+      if (lookupKey !== exactKey) {
+        remOwned.set(exactKey, Math.max(0, (remOwned.get(exactKey) || 0) - used));
+      } else if (frontKey && frontKey !== exactKey) {
+        remOwned.set(frontKey, Math.max(0, (remOwned.get(frontKey) || 0) - used));
+      }
       ownedCardsCount += used;
       ownedEur += p * used;
       const miss = q - used;
@@ -855,14 +865,31 @@ export const AiDeckBuilderPage: React.FC = () => {
               id: generateId('wl'),
               scryfallId: m.card.scryfallId,
               name: m.card.name,
+              printedName: m.card.printedName,
               setCode: m.card.setCode,
               setName: m.card.setName,
+              collectorNumber: m.card.collectorNumber,
+              rarity: m.card.rarity,
               typeLine: m.card.typeLine,
               manaCost: m.card.manaCost,
               cmc: m.card.cmc,
+              colors: m.card.colors,
+              colorIdentity: m.card.colorIdentity,
+              oracleText: m.card.oracleText,
+              power: m.card.power,
+              toughness: m.card.toughness,
+              layout: m.card.layout,
               image: m.card.image,
+              imageBack: m.card.imageBack,
+              foil: Boolean(m.card.foil),
+              condition: 'NM' as const,
+              language: 'EN',
               qty: m.missingQty,
               priceEur: m.card.priceEur || 0,
+              initialPrice: m.card.priceEur || 0,
+              cardmarketUrl: m.card.cardmarketUrl,
+              edhrecUrl: m.card.edhrecUrl,
+              legalities: m.card.legalities,
               wishlistId: targetWl,
               priority: 'media' as const,
               addedAt: now,
@@ -2099,7 +2126,10 @@ export const AiDeckBuilderPage: React.FC = () => {
               ]
                 .filter((x) => Boolean(x.card))
                 .map(({ label, card }) => {
-                  const owned = ownedByName.get(normalizeCardName(card!.name)) || 0;
+                  const owned =
+                    ownedByName.get(normalizeCardName(card!.name)) ||
+                    ownedByName.get(getFrontFaceLookupKey(card!.name, card!.layout)) ||
+                    0;
                   return (
                     <button
                       key={card!.id}
@@ -2164,7 +2194,10 @@ export const AiDeckBuilderPage: React.FC = () => {
                   </div>
                   <div className="divide-y divide-slate-800/60">
                     {sec.cards.map((c) => {
-                      const owned = ownedByName.get(normalizeCardName(c.name)) || 0;
+                      const owned =
+                        ownedByName.get(normalizeCardName(c.name)) ||
+                        ownedByName.get(getFrontFaceLookupKey(c.name, c.layout)) ||
+                        0;
                       const ownedOk = owned >= c.qty;
                       return (
                         <div
@@ -2256,24 +2289,26 @@ export const AiDeckBuilderPage: React.FC = () => {
         const orderedCards = draftAnalytics.grouped.flatMap((sec) => sec.cards);
         const actIdx = orderedCards.findIndex((c) => c.id === draftActionCard.id);
         return (
-          <DeckCardActionModal
-            deck={draftDeck}
-            card={draftActionCard}
-            sourceZone="mainboard"
-            onClose={() => setDraftActionCardId(null)}
-            onSaveDeck={async (next) => {
-              setDraftDeck(next);
-            }}
-            hasPrev={actIdx > 0}
-            hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
-            positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
-            onPrev={() => actIdx > 0 && setDraftActionCardId(orderedCards[actIdx - 1].id)}
-            onNext={() =>
-              actIdx >= 0 &&
-              actIdx < orderedCards.length - 1 &&
-              setDraftActionCardId(orderedCards[actIdx + 1].id)
-            }
-          />
+          <Suspense fallback={null}>
+            <DeckCardActionModal
+              deck={draftDeck}
+              card={draftActionCard}
+              sourceZone="mainboard"
+              onClose={() => setDraftActionCardId(null)}
+              onSaveDeck={async (next) => {
+                setDraftDeck(next);
+              }}
+              hasPrev={actIdx > 0}
+              hasNext={actIdx >= 0 && actIdx < orderedCards.length - 1}
+              positionLabel={actIdx >= 0 ? `${actIdx + 1} / ${orderedCards.length}` : undefined}
+              onPrev={() => actIdx > 0 && setDraftActionCardId(orderedCards[actIdx - 1].id)}
+              onNext={() =>
+                actIdx >= 0 &&
+                actIdx < orderedCards.length - 1 &&
+                setDraftActionCardId(orderedCards[actIdx + 1].id)
+              }
+            />
+          </Suspense>
         );
       })()}
 
@@ -2320,7 +2355,9 @@ export const AiDeckBuilderPage: React.FC = () => {
                 <span className="text-slate-400">
                   In Vault:{' '}
                   <strong className="text-white">
-                    {ownedByName.get(normalizeCardName(touchPreviewCard.name)) || 0}x
+                    {ownedByName.get(normalizeCardName(touchPreviewCard.name)) ||
+                      ownedByName.get(getFrontFaceLookupKey(touchPreviewCard.name, touchPreviewCard.layout)) ||
+                      0}x
                   </strong>
                 </span>
                 <span className="text-emerald-300 font-bold">{formatEur(touchPreviewCard.priceEur)}</span>

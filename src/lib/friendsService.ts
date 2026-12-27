@@ -56,6 +56,24 @@ import type {
 
 const VALID_FORMAT_SET = new Set<string>(ALLOWED_FRIEND_FORMATS);
 
+/**
+ * Deterministic safe deck document ID matching `firestore.rules` `friend_shares` regex `^[A-Za-z0-9_-]{1,128}$`.
+ * Exported and shared with `FriendsSyncTracker` so fingerprint comparison and writes never drift.
+ */
+export function toSafeFriendDeckId(rawId: unknown): string {
+  const base = sanitizeFirestoreDocId(rawId, 'deck');
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(base)) return base;
+  // Append deterministic 32-bit FNV-1a suffix so distinct raw IDs (e.g. "deck.1" vs "deck 1") never collide
+  let h = 2166136261;
+  for (let i = 0; i < base.length; i++) {
+    h ^= base.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const suffix = `_${(h >>> 0).toString(36)}`;
+  const cleaned = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128 - suffix.length);
+  return cleaned ? `${cleaned}${suffix}` : sanitizeFirestoreDocId('', 'deck');
+}
+
 function parseTimestampMs(val: unknown): number {
   if (val && typeof val === 'object' && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
     const ms = (val as { toMillis: () => number }).toMillis();
@@ -684,19 +702,6 @@ export async function syncFriendShareSnapshots(params: {
     if (profile.shareDecks) {
       // Filter <=300 main / <=100 side AND sort by updatedAt DESC BEFORE slicing to 100 so index & docs 100% match.
       // Also enforce firestore.rules friend_shares deckId regex ^[A-Za-z0-9_-]{1,128}$ so deck.id == deckId passes cleanly.
-      const toSafeFriendDeckId = (rawId: unknown): string => {
-        const base = sanitizeFirestoreDocId(rawId, 'deck');
-        if (/^[A-Za-z0-9_-]{1,128}$/.test(base)) return base;
-        // Append deterministic 32-bit FNV-1a suffix so distinct raw IDs (e.g. "deck.1" vs "deck 1") never collide
-        let h = 2166136261;
-        for (let i = 0; i < base.length; i++) {
-          h ^= base.charCodeAt(i);
-          h = Math.imul(h, 16777619);
-        }
-        const suffix = `_${(h >>> 0).toString(36)}`;
-        const cleaned = base.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 128 - suffix.length);
-        return cleaned ? `${cleaned}${suffix}` : sanitizeFirestoreDocId('', 'deck');
-      };
       const eligible = selectEligibleFriendSharedDecks(decks).map((d) => ({
         ...d,
         id: toSafeFriendDeckId(d.id),
@@ -1177,6 +1182,56 @@ export async function fetchFriendBundle(friendUid: string, forceServer = false):
   };
 }
 
+/**
+ * Lightweight fetch for Companion / deck picker: reads ONLY `friend_profiles/{uid}` and
+ * (when enabled) `decks_index`, skipping heavy `trade_binder` & `wishlist` payloads.
+ */
+export async function fetchFriendDecksOnly(
+  friendUid: string,
+  forceServer = false
+): Promise<{ profile: FriendProfileRecord | null; decksIndex: FriendDecksIndexPayload | null }> {
+  if (!friendUid) return { profile: null, decksIndex: null };
+  const readDoc = forceServer ? getDocPreferServer : getDoc;
+  let profile: FriendProfileRecord | null = null;
+  try {
+    const snap = await readDoc(doc(db, 'friend_profiles', friendUid));
+    if (snap.exists()) {
+      profile = parseFriendProfileDoc(friendUid, snap.data() as Record<string, unknown>);
+    }
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied' || code === 'not-found') {
+      return { profile: null, decksIndex: null };
+    }
+    throw err;
+  }
+  if (!profile || !profile.shareDecks) {
+    return { profile, decksIndex: null };
+  }
+  let decksIndex: FriendDecksIndexPayload | null = null;
+  try {
+    const decksRes = await readDoc(doc(db, 'friend_shares', friendUid, 'payloads', 'decks_index'));
+    if (decksRes.exists()) {
+      const raw = decksRes.data() as Record<string, unknown>;
+      const decksList = Array.isArray(raw.decks)
+        ? raw.decks
+            .slice(0, 100)
+            .map(sanitizeSharedDeckSummary)
+            .filter((d): d is FriendSharedDeckSummary => d !== null)
+        : [];
+      decksIndex = {
+        ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : friendUid,
+        decks: decksList,
+        updatedAt: parseTimestampMs(raw.updatedAt),
+      };
+    }
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code !== 'permission-denied' && code !== 'not-found') throw err;
+  }
+  return { profile, decksIndex };
+}
+
 export async function fetchFriendFullDeck(
   friendUid: string,
   deckId: string
@@ -1278,19 +1333,26 @@ export async function deleteUserSocialData(uid: string): Promise<void> {
     if (code !== 'not-found' && code !== 'permission-denied') throw err;
   }
 
-  // 2. Delete friend_codes/{code}
-  if (friendCode) {
-    await safeDeleteDoc(['friend_codes', friendCode], true);
-  }
-
-  // 3. Delete all friend_shares/{uid}/decks/* and payloads/*
+  // 2. Delete all friend_shares/{uid}/decks/* and payloads/*
   await clearUserFriendSharedDecks(uid, undefined, true);
   await safeDeleteDoc(['friend_shares', uid, 'payloads', 'trade_binder'], true);
   await safeDeleteDoc(['friend_shares', uid, 'payloads', 'wishlist'], true);
   await safeDeleteDoc(['friend_shares', uid, 'payloads', 'decks_index'], true);
 
-  // 4. Delete friend_profiles/{uid}
-  await safeDeleteDoc(['friend_profiles', uid], true);
+  // 3. Delete friend_codes/{code} + friend_profiles/{uid} atomically in one writeBatch (fallback to safeDeleteDoc)
+  if (friendCode) {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'friend_codes', friendCode));
+      batch.delete(doc(db, 'friend_profiles', uid));
+      await batch.commit();
+    } catch {
+      await safeDeleteDoc(['friend_codes', friendCode], true);
+      await safeDeleteDoc(['friend_profiles', uid], true);
+    }
+  } else {
+    await safeDeleteDoc(['friend_profiles', uid], true);
+  }
 
   // 5. Delete friendships where user is allowed (never attempts to unblock a block set by another user).
   // For friendships blocked by the other user, best-effort GDPR Art. 17 anonymization of our own cached name.

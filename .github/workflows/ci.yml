@@ -31,6 +31,8 @@ jobs:
       - name: Worker & Service Worker syntax check
         run: |
           node --check proxy/spellbook-worker.js
+          node --check proxy/arenaRoomDo.js
+          node --check shared/arenaEngine.js
           node --check public/sw.js
 
       - name: Run unit, security & delisting regression tests

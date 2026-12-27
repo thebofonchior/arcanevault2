@@ -439,6 +439,7 @@ export const DeckCombosTab: React.FC<DeckCombosTabProps> = ({ deck, onScanUpdate
                   </span>
                 </div>
                 <div className="text-[11px] font-semibold text-slate-100 truncate" title={cc.name}>
+                  {cc.quantity && cc.quantity > 1 ? `${cc.quantity}x ` : ''}
                   {cc.name}
                 </div>
                 {!cc.inDeck && (

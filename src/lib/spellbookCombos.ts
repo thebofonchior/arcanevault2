@@ -11,6 +11,7 @@ import { registerSessionCleanupHook } from './sessionCleanup';
 
 export interface SpellbookComboCard {
   name: string;
+  quantity?: number;
   image?: string;
   inDeck: boolean;
 }
@@ -425,7 +426,8 @@ function mapSpellbookVariant(v: unknown, deckCounts: Map<string, number>): Detec
       const ownedQty = Math.max(deckCounts.get(norm) || 0, deckCounts.get(frontNorm) || 0);
       const inDeck = ownedQty >= requiredQty;
       return {
-        name: requiredQty > 1 ? `${requiredQty}x ${name}` : name,
+        name,
+        ...(requiredQty > 1 ? { quantity: requiredQty } : {}),
         image: sanitizeExternalUrl(cardObj?.imageUriFrontNormal),
         inDeck,
       };

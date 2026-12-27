@@ -351,8 +351,9 @@ export const Layout: React.FC = () => {
     }
   }, [isCompactViewport]);
 
-  // Modern swipe-to-dismiss native <dialog> drawer observer + scroll backdrop fallback
+  // Modern swipe-to-dismiss native <dialog> drawer observer + scroll backdrop fallback (mobile/tablet only)
   useEffect(() => {
+    if (!isCompactViewport && !mobileMenu) return;
     const dialog = drawerRef.current;
     const scroller = drawerScrollerRef.current;
     const sheet = drawerSheetRef.current;
@@ -393,7 +394,7 @@ export const Layout: React.FC = () => {
       observer.disconnect();
       scroller.removeEventListener('scroll', onScroll);
     };
-  }, []);
+  }, [isCompactViewport, mobileMenu]);
 
   useEffect(() => {
     if (!alertsOpen) return;
@@ -521,7 +522,6 @@ export const Layout: React.FC = () => {
     syncStatus,
     manualSyncRunning,
     metaDisplayName,
-    location.pathname,
   ]);
 
   const safeVisibleDesktopCount = Math.min(navItems.length, Math.max(0, visibleDesktopNavCount));
@@ -636,7 +636,7 @@ export const Layout: React.FC = () => {
         >
           {/* Brand */}
           <div ref={brandRef} className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 lg:flex-none lg:shrink-0">
-            <NavLink to="/" className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
+            <NavLink to="/" aria-label="Arcane Vault — Home" className="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shadow shadow-indigo-500/20">
               <Sparkles className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" aria-hidden="true" />
             </NavLink>
             <div className="leading-tight min-w-0">
@@ -935,7 +935,11 @@ export const Layout: React.FC = () => {
                         <div key={item.id} className="p-3 flex items-center justify-between gap-2.5 hover:bg-white/5">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <img
-                              src={getCardImageUrl(item)}
+                              width={36}
+                              height={48}
+                              loading="lazy"
+                              decoding="async"
+                              src={getCardImageUrl(item, 'thumb')}
                               alt={item.name}
                               onError={(e) => handleCardImgError(e, item.name, item.scryfallId)}
                               className="w-9 h-12 rounded object-cover shrink-0"
@@ -1365,7 +1369,9 @@ export const Layout: React.FC = () => {
       </main>
 
       {location.pathname !== '/companion' && !isArenaTableFullBleed && (
-        <LegalFooter onOpenPrivacySettings={() => setPrivacyModalOpen(true)} />
+        <div className="max-lg:pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))]">
+          <LegalFooter onOpenPrivacySettings={() => setPrivacyModalOpen(true)} />
+        </div>
       )}
 
       {/* Fixed Bottom Navigation Bar (mobile & portrait tablet < 1024px only; never rendered on PC desktop) */}

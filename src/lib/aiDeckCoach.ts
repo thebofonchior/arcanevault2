@@ -10,6 +10,8 @@ import {
   getDeckColorIdentity,
   getKnownGameChangersSet,
   getMaxAllowedCopiesForCard,
+  isCompanionCard,
+  isMassLandDenialCard,
   isPermanentFastManaGameChanger,
   type CommanderBracketReport,
   type DeckPlayabilityReport,
@@ -31,12 +33,12 @@ import {
 import {
   createTimeoutSignal,
   generateId,
+  getConstructedOffColors,
   getFrontFaceLookupKey,
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
   normalizeCardName,
-  parseColoredManaPips,
 } from './mtgUtils';
 import {
   DEFAULT_PRICE_SETTINGS,
@@ -604,17 +606,8 @@ function buildSynergyVaultShortlist(
         if (ci.some((col) => ['W', 'U', 'B', 'R', 'G'].includes(col) && !deckColors.has(col))) {
           continue;
         }
-      } else {
-        const pips = parseColoredManaPips(c.manaCost, { ignorePhyrexian: true });
-        const castCols = new Set<string>(
-          (c.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
-        );
-        for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
-          if (pips[k] > 0) castCols.add(k);
-        }
-        if (Array.from(castCols).some((col) => !deckColors.has(col))) {
-          continue;
-        }
+      } else if (getConstructedOffColors(c, deckColors).length > 0) {
+        continue;
       }
     }
     const prev = unique.get(norm);
@@ -1377,27 +1370,7 @@ export async function verifySwapsWithScryfall(
           const landCi = getCardColorIdentityLoose(addDeckCard);
           constructedColorViolation = landCi.some((col) => !deckColorsForConstructed.has(col));
         } else {
-          const frontCost =
-            addDeckCard.manaCost &&
-            addDeckCard.manaCost.includes('//') &&
-            addDeckCard.layout !== 'split' &&
-            addDeckCard.layout !== 'room'
-              ? addDeckCard.manaCost.split('//')[0]
-              : addDeckCard.manaCost;
-          const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
-          const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
-          const isTransformOrMdfc = addDeckCard.layout === 'transform' || addDeckCard.layout === 'modal_dfc';
-          const spellColors = new Set<string>(
-            isTransformOrMdfc && hasFrontManaCost
-              ? []
-              : (addDeckCard.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
-          );
-          for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
-            if (pips[col] > 0) spellColors.add(col);
-          }
-          constructedColorViolation = Array.from(spellColors).some(
-            (col) => !deckColorsForConstructed.has(col)
-          );
+          constructedColorViolation = getConstructedOffColors(addDeckCard, deckColorsForConstructed).length > 0;
         }
       }
       if (issues.colorViolation) {
@@ -1457,6 +1430,7 @@ export async function verifySwapsWithScryfall(
     const cutIsFastManaGc = Boolean(cutGcCanon && baselineFastManaGcSet.has(cutGcCanon));
     const addGcCanon = gcCanonByKey.get(addNorm) || gcCanonByKey.get(addFront) || addNorm;
 
+    const isAddMld = isMassLandDenialCard(finalAddName, addDeckCard?.layout);
     if (deck.format === 'Commander' && targetBracket) {
       const projectedFast =
         baselineFastManaGcSet.size +
@@ -1467,7 +1441,9 @@ export async function verifySwapsWithScryfall(
         (isAddGc && !baselineGcSet.has(addGcCanon) ? 1 : 0) -
         (cutIsGc ? 1 : 0);
 
-      if (isAddFastManaGc && Number.isFinite(bracketLimits.maxFastMana) && projectedFast > bracketLimits.maxFastMana) {
+      if (isAddMld && targetBracket <= 4) {
+        bracketWarning = `Mass Land Denial (MLD) vietata in Bracket ${targetBracket} (consentita solo in Bracket 5)`;
+      } else if (isAddFastManaGc && Number.isFinite(bracketLimits.maxFastMana) && projectedFast > bracketLimits.maxFastMana) {
         bracketWarning =
           bracketLimits.maxFastMana === 0
             ? `Permanent Fast Mana Game Changer vietato in Bracket ${targetBracket} (limite: 0)`
@@ -1475,6 +1451,8 @@ export async function verifySwapsWithScryfall(
       } else if (isAddGc && Number.isFinite(bracketLimits.maxTotal) && projectedTotal > bracketLimits.maxTotal) {
         bracketWarning = `Game Changer WotC: supera il tetto del Bracket ${targetBracket} (max ${bracketLimits.maxTotal})`;
       }
+    } else if (isAddMld && deck.format === 'Commander') {
+      bracketWarning = 'Mass Land Denial (MLD): spinge il mazzo in Bracket 5 (Unlimited)';
     } else if (isAddGc && deck.format === 'Commander') {
       bracketWarning = isAddFastManaGc
         ? 'Permanent Fast Mana Game Changer WotC (Bracket 4–5)'
@@ -1680,9 +1658,7 @@ export function simulateSwapsImpact(
   const simDeck: DeckRecord = { ...deck, mainboard: simMain };
   // Filter Spellbook combos to all included + newly-completed almostIncluded combos present in post-swap deck (including sideboard companions!)
   const simPresentNorms = new Set<string>();
-  const simSideboardCompanions = (simDeck.sideboard || []).filter((c) =>
-    /\bcompanion\s*[—-]/i.test(c.oracleText || '')
-  );
+  const simSideboardCompanions = (simDeck.sideboard || []).filter((c) => isCompanionCard(c));
   for (const c of [
     ...(simDeck.commander ? [simDeck.commander] : []),
     ...(simDeck.partnerCommander ? [simDeck.partnerCommander] : []),
@@ -2551,17 +2527,8 @@ export async function askAiDeckFollowup(params: {
             if (isLand) {
               const ci = getCardColorIdentityLoose(dc);
               if (ci.some((col) => !allowedColors.has(col))) return null;
-            } else {
-              const pips = parseColoredManaPips(dc.manaCost, { ignorePhyrexian: true });
-              const castCols = new Set<string>(
-                (dc.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
-              );
-              for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
-                if (pips[k] > 0) castCols.add(k);
-              }
-              for (const col of castCols) {
-                if (!allowedColors.has(col)) return null;
-              }
+            } else if (getConstructedOffColors(dc, allowedColors).length > 0) {
+              return null;
             }
           }
           return { name: sc.name, note: c.note };

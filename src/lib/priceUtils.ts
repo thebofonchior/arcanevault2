@@ -80,10 +80,15 @@ export function computePriceFromSnapshot(
   const mode = settings.priceSource || 'hybrid';
 
   if (mode === 'cardmarket_live') {
-    const cmVal = foil ? clean.eurFoil ?? clean.eur : clean.eur ?? clean.eurFoil;
+    if (foil) {
+      if (clean.eurFoil) return roundSafePrice(clean.eurFoil);
+      // Prioritize Foil-Etched USD converted to EUR before falling back to non-foil EUR
+      if (clean.usdEtched) return roundSafePrice(clean.usdEtched * rate);
+      if (clean.eur) return roundSafePrice(clean.eur);
+      return 0;
+    }
+    const cmVal = clean.eur ?? clean.eurFoil;
     if (cmVal) return roundSafePrice(cmVal);
-    // Many Foil-Etched printings only expose usd_etched on Scryfall (no eur/eur_foil):
-    // allow converted usd_etched fallback when card has an etched price only.
     if (clean.usdEtched) return roundSafePrice(clean.usdEtched * rate);
     return 0;
   }

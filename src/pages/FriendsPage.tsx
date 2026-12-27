@@ -57,8 +57,12 @@ import {
 } from '../lib/mtgUtils';
 import { ColorIdentityPips } from '../components/ManaSymbol';
 import { ConfirmModal } from '../components/ConfirmModal';
-import { DeckCompareModal } from '../components/DeckCompareModal';
-import { FriendDeckPreviewModal } from '../components/FriendDeckPreviewModal';
+const DeckCompareModal = lazy(() =>
+  import('../components/DeckCompareModal').then((m) => ({ default: m.DeckCompareModal }))
+);
+const FriendDeckPreviewModal = lazy(() =>
+  import('../components/FriendDeckPreviewModal').then((m) => ({ default: m.FriendDeckPreviewModal }))
+);
 const PrivacyAccountModal = lazy(() =>
   import('../components/PrivacyAccountModal').then((m) => ({ default: m.PrivacyAccountModal }))
 );
@@ -154,6 +158,7 @@ export const FriendsPage: React.FC = () => {
   const [tradeSearch, setTradeSearch] = useState('');
   const deferredTradeSearch = useDeferredValue(tradeSearch);
   const [loadingAllTrades, setLoadingAllTrades] = useState(false);
+  const [expandedTradeCols, setExpandedTradeCols] = useState<Record<string, boolean>>({});
 
   // Profile editor draft
   const [bioDraft, setBioDraft] = useState('');
@@ -378,7 +383,7 @@ export const FriendsPage: React.FC = () => {
   }, [wishlist]);
 
   const allTradeMatches = useMemo(() => {
-    if (!myUid) return [];
+    if (!myUid || (activeTab !== 'trades' && activeTab !== 'friends')) return [];
     return computeAllTradeMatches({
       myUid,
       acceptedFriendships,
@@ -386,7 +391,7 @@ export const FriendsPage: React.FC = () => {
       myTradeBinder: myTradeBinderCards,
       myWishlist: wishlist,
     });
-  }, [myUid, acceptedFriendships, friendBundles, myTradeBinderCards, wishlist]);
+  }, [myUid, activeTab, acceptedFriendships, friendBundles, myTradeBinderCards, wishlist]);
 
   const tradeMatchByFriendUid = useMemo(() => {
     const map = new Map<string, FriendTradeMatchSummary>();
@@ -402,6 +407,7 @@ export const FriendsPage: React.FC = () => {
   );
 
   const filteredTradeMatches = useMemo(() => {
+    if (activeTab !== 'trades') return [];
     const q = deferredTradeSearch.trim().toLowerCase();
     return allTradeMatches
       .map((m) => {
@@ -427,7 +433,7 @@ export const FriendsPage: React.FC = () => {
       })
       .filter((m) => (!tradeOnlyMutual ? true : m.isMutualMatch))
       .filter((m) => m.friendHasForMe.length > 0 || m.iHaveForFriend.length > 0);
-  }, [allTradeMatches, tradeOnlyMutual, deferredTradeSearch]);
+  }, [activeTab, allTradeMatches, tradeOnlyMutual, deferredTradeSearch]);
 
   const totalTradeMatchCount = useMemo(
     () => allTradeMatches.reduce((sum, m) => sum + m.friendHasForMe.length + m.iHaveForFriend.length, 0),
@@ -1802,39 +1808,57 @@ export const FriendsPage: React.FC = () => {
                         {m.friendHasForMe.length === 0 ? (
                           <p className="text-[11px] text-slate-500 py-2">Nessuna carta corrispondente.</p>
                         ) : (
-                          <ul className="space-y-2 max-h-72 overflow-y-auto">
-                            {m.friendHasForMe.slice(0, 40).map((item) => (
-                              <li
-                                key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
-                                className="flex items-center justify-between gap-2"
-                              >
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <img
-                                    src={getCardImageUrl({ name: item.cardName, image: item.image })}
-                                    alt={item.cardName}
-                                    loading="lazy"
-                                    decoding="async"
-                                    onError={(e) => handleCardImgError(e, item.cardName)}
-                                    className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="font-semibold text-white truncate">
-                                      {item.printedName || item.cardName}
-                                    </div>
-                                    <div className="text-[10px] text-slate-400">
-                                      Disp. {item.availableQty}x · Cerchi {item.wantedQty}x
-                                      {item.setCode ? ` · ${item.setCode}` : ''}
-                                      {item.foil ? ' · Foil' : ''}
-                                      {item.condition ? ` · ${item.condition}` : ''}
+                          <>
+                            <ul className="space-y-2 max-h-72 overflow-y-auto">
+                              {(expandedTradeCols[`fh:${m.friendUid}`]
+                                ? m.friendHasForMe
+                                : m.friendHasForMe.slice(0, 40)
+                              ).map((item) => (
+                                <li
+                                  key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
+                                  className="flex items-center justify-between gap-2"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <img
+                                      width={32}
+                                      height={44}
+                                      src={getCardImageUrl({ name: item.cardName, image: item.image }, 'thumb')}
+                                      alt={item.cardName}
+                                      loading="lazy"
+                                      decoding="async"
+                                      onError={(e) => handleCardImgError(e, item.cardName)}
+                                      className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-white truncate">
+                                        {item.printedName || item.cardName}
+                                      </div>
+                                      <div className="text-[10px] text-slate-400">
+                                        Disp. {item.availableQty}x · Cerchi {item.wantedQty}x
+                                        {item.setCode ? ` · ${item.setCode}` : ''}
+                                        {item.foil ? ' · Foil' : ''}
+                                        {item.condition ? ` · ${item.condition}` : ''}
+                                      </div>
                                     </div>
                                   </div>
-                                </div>
-                                <span className="font-bold text-emerald-300 shrink-0">
-                                  {formatEur(item.priceEur)}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
+                                  <span className="font-bold text-emerald-300 shrink-0">
+                                    {formatEur(item.priceEur)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                            {m.friendHasForMe.length > 40 && !expandedTradeCols[`fh:${m.friendUid}`] && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTradeCols((prev) => ({ ...prev, [`fh:${m.friendUid}`]: true }))
+                                }
+                                className="w-full py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[11px] font-semibold text-emerald-300 cursor-pointer"
+                              >
+                                Mostra tutte (+{m.friendHasForMe.length - 40})
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
 
@@ -1847,39 +1871,57 @@ export const FriendsPage: React.FC = () => {
                         {m.iHaveForFriend.length === 0 ? (
                           <p className="text-[11px] text-slate-500 py-2">Nessuna carta corrispondente.</p>
                         ) : (
-                          <ul className="space-y-2 max-h-72 overflow-y-auto">
-                            {m.iHaveForFriend.slice(0, 40).map((item) => (
-                              <li
-                                key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
-                                className="flex items-center justify-between gap-2"
-                              >
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <img
-                                    src={getCardImageUrl({ name: item.cardName, image: item.image })}
-                                    alt={item.cardName}
-                                    loading="lazy"
-                                    decoding="async"
-                                    onError={(e) => handleCardImgError(e, item.cardName)}
-                                    className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="font-semibold text-white truncate">
-                                      {item.printedName || item.cardName}
-                                    </div>
-                                    <div className="text-[10px] text-slate-400">
-                                      Hai {item.availableQty}x · Cerca {item.wantedQty}x
-                                      {item.setCode ? ` · ${item.setCode}` : ''}
-                                      {item.foil ? ' · Foil' : ''}
-                                      {item.priority ? ` · Priorità ${item.priority}` : ''}
+                          <>
+                            <ul className="space-y-2 max-h-72 overflow-y-auto">
+                              {(expandedTradeCols[`ih:${m.friendUid}`]
+                                ? m.iHaveForFriend
+                                : m.iHaveForFriend.slice(0, 40)
+                              ).map((item) => (
+                                <li
+                                  key={`${item.normalizedName}_${item.setCode || ''}_${item.collectorNumber || ''}_${item.foil ? '1' : '0'}_${item.condition || ''}_${item.language || ''}`}
+                                  className="flex items-center justify-between gap-2"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <img
+                                      width={32}
+                                      height={44}
+                                      src={getCardImageUrl({ name: item.cardName, image: item.image }, 'thumb')}
+                                      alt={item.cardName}
+                                      loading="lazy"
+                                      decoding="async"
+                                      onError={(e) => handleCardImgError(e, item.cardName)}
+                                      className="w-8 h-11 rounded object-cover shrink-0 bg-slate-950"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-white truncate">
+                                        {item.printedName || item.cardName}
+                                      </div>
+                                      <div className="text-[10px] text-slate-400">
+                                        Hai {item.availableQty}x · Cerca {item.wantedQty}x
+                                        {item.setCode ? ` · ${item.setCode}` : ''}
+                                        {item.foil ? ' · Foil' : ''}
+                                        {item.priority ? ` · Priorità ${item.priority}` : ''}
+                                      </div>
                                     </div>
                                   </div>
-                                </div>
-                                <span className="font-bold text-indigo-300 shrink-0">
-                                  {formatEur(item.priceEur)}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
+                                  <span className="font-bold text-indigo-300 shrink-0">
+                                    {formatEur(item.priceEur)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                            {m.iHaveForFriend.length > 40 && !expandedTradeCols[`ih:${m.friendUid}`] && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedTradeCols((prev) => ({ ...prev, [`ih:${m.friendUid}`]: true }))
+                                }
+                                className="w-full py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[11px] font-semibold text-indigo-300 cursor-pointer"
+                              >
+                                Mostra tutte (+{m.iHaveForFriend.length - 40})
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -2352,25 +2394,29 @@ export const FriendsPage: React.FC = () => {
 
       {/* Modals (conditionally mounted when open) */}
       {previewDeckOpen && (
-        <FriendDeckPreviewModal
-          open={true}
-          loading={previewDeckLoading}
-          deckShare={previewDeckShare}
-          onClose={() => {
-            previewDeckReqRef.current++;
-            setPreviewDeckLoading(false);
-            setPreviewDeckOpen(false);
-          }}
-          onCompare={(share) => setCompareTarget(share)}
-        />
+        <Suspense fallback={null}>
+          <FriendDeckPreviewModal
+            open={true}
+            loading={previewDeckLoading}
+            deckShare={previewDeckShare}
+            onClose={() => {
+              previewDeckReqRef.current++;
+              setPreviewDeckLoading(false);
+              setPreviewDeckOpen(false);
+            }}
+            onCompare={(share) => setCompareTarget(share)}
+          />
+        </Suspense>
       )}
 
       {compareTarget && (
-        <DeckCompareModal
-          open={true}
-          onClose={() => setCompareTarget(null)}
-          externalDeck={{ deck: compareTarget.deck, ownerLabel: compareTarget.ownerName }}
-        />
+        <Suspense fallback={null}>
+          <DeckCompareModal
+            open={true}
+            onClose={() => setCompareTarget(null)}
+            externalDeck={{ deck: compareTarget.deck, ownerLabel: compareTarget.ownerName }}
+          />
+        </Suspense>
       )}
 
       {confirmState && (

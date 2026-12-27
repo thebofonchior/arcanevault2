@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Plus,
@@ -65,8 +65,12 @@ import {
   type ScryfallCard,
 } from '../lib/scryfall';
 import { ColorIdentityPips, MANA_COLOR_NAMES, ManaPip } from '../components/ManaSymbol';
-import { DeckCompareModal } from '../components/DeckCompareModal';
-import { ShoppingListModal } from '../components/ShoppingListModal';
+const DeckCompareModal = lazy(() =>
+  import('../components/DeckCompareModal').then((m) => ({ default: m.DeckCompareModal }))
+);
+const ShoppingListModal = lazy(() =>
+  import('../components/ShoppingListModal').then((m) => ({ default: m.ShoppingListModal }))
+);
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FocusTrapDialog } from '../components/FocusTrapDialog';
 import { useDeviceMode } from '../lib/useDeviceMode';
@@ -1699,8 +1703,16 @@ export const DecksPage: React.FC = () => {
         </FocusTrapDialog>
       )}
 
-      {compareOpen && <DeckCompareModal open={true} onClose={() => setCompareOpen(false)} />}
-      {wantsOpen && <ShoppingListModal open={true} initialDeckId="ALL" onClose={() => setWantsOpen(false)} />}
+      {compareOpen && (
+        <Suspense fallback={null}>
+          <DeckCompareModal open={true} onClose={() => setCompareOpen(false)} />
+        </Suspense>
+      )}
+      {wantsOpen && (
+        <Suspense fallback={null}>
+          <ShoppingListModal open={true} initialDeckId="ALL" onClose={() => setWantsOpen(false)} />
+        </Suspense>
+      )}
       {confirmState && (
         <ConfirmModal
           open={true}

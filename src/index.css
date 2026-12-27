@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @source "../src";
+@source not "../src/lib";
+@source not "../src/store";
 
 /* Custom responsive + touch variants: NEVER match a PC/laptop (>= 1024px) with mouse/trackpad */
 @custom-variant mobile-tablet {
@@ -82,6 +84,11 @@
 
 /* Native top-layer modal dialog (layered for Tailwind v4 utility compatibility) */
 @layer components {
+  html:has(dialog:modal),
+  html.av-fullscreen-lock {
+    overflow: hidden;
+    scrollbar-gutter: stable;
+  }
   dialog.vault-modal {
     padding: 0;
     margin: auto;

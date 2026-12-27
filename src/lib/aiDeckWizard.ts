@@ -11,6 +11,8 @@ import {
   getKnownGameChangersSet,
   getMaxAllowedCopiesForCard,
   isCardEligibleAsCommander,
+  isCompanionCard,
+  isMassLandDenialCard,
   isPermanentFastManaGameChanger,
   validatePartnerPairing,
 } from './analytics';
@@ -43,6 +45,7 @@ import {
 } from './deckSynergy';
 import {
   generateId,
+  getConstructedOffColors,
   getFrontFaceLookupKey,
   inferCardStrategicRoles,
   isBasicLandName,
@@ -1342,27 +1345,7 @@ function hasConstructedColorViolation(
     const ci = getCardColorIdentityLoose(card);
     return ci.some((col) => !allowedColors.has(col as 'W' | 'U' | 'B' | 'R' | 'G'));
   }
-  // For non-land spells in Constructed, check BOTH `colors` AND manaCost pips (catches Devoid spells whose `colors` is []!)
-  // For Transform/MDFC cards with a printed front-face manaCost, rely on front-face pips so back-face colors (e.g. Archangel Avacyn) don't falsely reject front-castable cards
-  const frontCost =
-    card.manaCost && card.manaCost.includes('//') && card.layout !== 'split' && card.layout !== 'room'
-      ? card.manaCost.split('//')[0]
-      : card.manaCost;
-  const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
-  const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
-  const isTransformOrMdfc = card.layout === 'transform' || card.layout === 'modal_dfc';
-  const castableColors = new Set<string>(
-    isTransformOrMdfc && hasFrontManaCost
-      ? []
-      : (card.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col))
-  );
-  for (const col of ['W', 'U', 'B', 'R', 'G'] as const) {
-    if (pips[col] > 0) castableColors.add(col);
-  }
-  for (const col of castableColors) {
-    if (!allowedColors.has(col as 'W' | 'U' | 'B' | 'R' | 'G')) return true;
-  }
-  return false;
+  return getConstructedOffColors(card, allowedColors as Set<string>).length > 0;
 }
 
 function distributeBasicLandCounts(
@@ -1545,9 +1528,25 @@ export async function generateVerifiedAiDeck(params: {
       : null;
 
   if (commander && partnerCommander) {
-    const pairErr = validatePartnerPairing(commander, partnerCommander, params.format);
-    if (pairErr) {
-      partnerCommander = null;
+    if (params.format === 'Oathbreaker') {
+      // Oathbreaker Signature Spell must be Instant/Sorcery AND fit within the Planeswalker's color identity
+      const pwColors = new Set(
+        (commander.colorIdentity || commander.colors || []).filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c))
+      );
+      const ssCi = (partnerCommander.colorIdentity || partnerCommander.colors || []).filter((c) =>
+        ['W', 'U', 'B', 'R', 'G'].includes(c)
+      );
+      const ssEligible =
+        isCardEligibleAsCommander(partnerCommander, 'Oathbreaker', true, true) &&
+        ssCi.every((c) => pwColors.has(c));
+      if (!ssEligible) {
+        partnerCommander = null;
+      }
+    } else {
+      const pairErr = validatePartnerPairing(commander, partnerCommander, params.format);
+      if (pairErr) {
+        partnerCommander = null;
+      }
     }
   }
 
@@ -1589,6 +1588,35 @@ export async function generateVerifiedAiDeck(params: {
       throw new Error(
         `Nessun Comandante legale trovato per ${params.format}. Seleziona un Comandante esplicito o riprova la generazione.`
       );
+    }
+  }
+
+  // Oathbreaker requires a Signature Spell (Instant/Sorcery within the Planeswalker's color identity) in `partnerCommander`
+  // so the resulting deck is 1 Planeswalker + 1 Signature Spell + 58 Mainboard = 60 legal cards.
+  if (params.format === 'Oathbreaker' && commander && !partnerCommander) {
+    const pwColors = new Set(
+      (commander.colorIdentity || commander.colors || []).filter((c) => ['W', 'U', 'B', 'R', 'G'].includes(c))
+    );
+    const fitsOathbreakerSigSpell = (c: Omit<DeckCard, 'id'>): boolean => {
+      if (!isCardEligibleAsCommander(c, 'Oathbreaker', true, true)) return false;
+      const st = c.legalities?.oathbreaker;
+      if (st === 'banned' || st === 'not_legal') return false;
+      const ci = (c.colorIdentity || c.colors || []).filter((col) => ['W', 'U', 'B', 'R', 'G'].includes(col));
+      return ci.every((col) => pwColors.has(col));
+    };
+    const fromMust = params.mustInclude.find(fitsOathbreakerSigSpell);
+    if (fromMust) {
+      partnerCommander = { ...fromMust, id: generateId('sig'), qty: 1, isCommander: true };
+    } else {
+      for (const rc of rawCards) {
+        const sc = rc?.name ? findResolvedCard({ name: rc.name.trim() }, lookup) : undefined;
+        if (!sc) continue;
+        const cand = scryfallToDeckCard(sc, 1, priceSettings);
+        if (fitsOathbreakerSigSpell(cand)) {
+          partnerCommander = { ...cand, id: generateId('sig'), qty: 1, isCommander: true };
+          break;
+        }
+      }
     }
   }
 
@@ -1719,6 +1747,18 @@ export async function generateVerifiedAiDeck(params: {
       Number.isFinite(fastManaGcCap) &&
       isFastManaGc &&
       currentFastManaGcCount >= fastManaGcCap
+    ) {
+      if (shouldRecordDiscard) discardedNames.push(card.name);
+      return false;
+    }
+    // Dec 14, 2026 rules: Mass Land Denial (MLD) is forbidden in Commander Brackets 1–4
+    if (
+      !opts?.isMustInclude &&
+      !existing &&
+      params.format === 'Commander' &&
+      params.targetBracket &&
+      params.targetBracket <= 4 &&
+      isMassLandDenialCard(card.name, card.layout)
     ) {
       if (shouldRecordDiscard) discardedNames.push(card.name);
       return false;
@@ -2268,9 +2308,7 @@ export async function refineDraftDeckWithAi(params: {
   const activeGcSet = new Set<string>();
   const activeFastManaGcSet = new Set<string>();
   if (Number.isFinite(refineGcCap) || Number.isFinite(refineFastManaGcCap)) {
-    const sideboardCompanions = (params.deck.sideboard || []).filter((c) =>
-      /\bcompanion\s*[—-]/i.test(c.oracleText || '')
-    );
+    const sideboardCompanions = (params.deck.sideboard || []).filter((c) => isCompanionCard(c));
     for (const c of [
       ...(params.deck.commander ? [params.deck.commander] : []),
       ...(params.deck.partnerCommander ? [params.deck.partnerCommander] : []),
@@ -2391,6 +2429,15 @@ export async function refineDraftDeckWithAi(params: {
         skippedCount++;
         continue;
       }
+    }
+    if (
+      params.deck.format === 'Commander' &&
+      params.targetBracket &&
+      params.targetBracket <= 4 &&
+      isMassLandDenialCard(addDeckCard.name, addDeckCard.layout)
+    ) {
+      skippedCount++;
+      continue;
     }
     if (
       hardBudgetSingleCardEur !== null &&

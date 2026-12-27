@@ -11,13 +11,13 @@ import {
   EXTENDED_ROLE_LABELS,
   generateId,
   getCardCustomGroups,
+  getConstructedOffColors,
   getPrimaryCardTypeLabel,
   inferCardStrategicRoles,
   isBasicLandName,
   isLandCard,
   isModalDfcLandHeuristic,
   normalizeCardName,
-  parseColoredManaPips,
   type ExtendedStrategicRole,
 } from './mtgUtils';
 import {
@@ -796,26 +796,6 @@ function buildDeckCountsMap(deck: DeckRecord): Map<string, number> {
   return map;
 }
 
-function getCardCastableColors(card: { colors?: string[]; manaCost?: string; layout?: string }): string[] {
-  const set = new Set<string>();
-  const frontCost =
-    card.manaCost && card.manaCost.includes('//') && card.layout !== 'split' && card.layout !== 'room'
-      ? card.manaCost.split('//')[0]
-      : card.manaCost;
-  const pips = parseColoredManaPips(frontCost, { ignorePhyrexian: true });
-  const hasFrontManaCost = Boolean(frontCost && /\{[^}]+\}/.test(frontCost));
-  const isTransformOrMdfc = card.layout === 'transform' || card.layout === 'modal_dfc';
-  if (!(isTransformOrMdfc && hasFrontManaCost)) {
-    for (const c of card.colors || []) {
-      if (['W', 'U', 'B', 'R', 'G'].includes(c)) set.add(c);
-    }
-  }
-  for (const k of ['W', 'U', 'B', 'R', 'G'] as const) {
-    if (pips[k] > 0) set.add(k);
-  }
-  return ['W', 'U', 'B', 'R', 'G'].filter((c) => set.has(c));
-}
-
 function resolveAllowedDeckColors(
   deck: DeckRecord,
   sourceCard: Pick<DeckCard, 'colorIdentity' | 'colors' | 'manaCost' | 'oracleText' | 'typeLine'>
@@ -864,9 +844,13 @@ function isCandidateLegalForDeck(
     }
   } else if (allowedColors.size > 0) {
     const isLand = isLandCard(card.typeLine) || isModalDfcLandHeuristic(card);
-    const cols = isLand ? getCardColorIdentityLoose(card) : getCardCastableColors(card);
-    for (const col of cols) {
-      if (!allowedColors.has(col)) return false;
+    if (isLand) {
+      const ci = getCardColorIdentityLoose(card);
+      for (const col of ci) {
+        if (!allowedColors.has(col)) return false;
+      }
+    } else if (getConstructedOffColors(card, allowedColors).length > 0) {
+      return false;
     }
   }
   return true;

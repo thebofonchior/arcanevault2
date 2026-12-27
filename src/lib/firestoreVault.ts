@@ -685,6 +685,26 @@ export function sanitizeProfileMetaPatch(patch: Partial<UserProfileMeta>): Parti
   if (patch.updatedAt !== undefined) {
     out.updatedAt = clampFiniteNonNeg(patch.updatedAt, MAX_EPOCH_MS, Date.now());
   }
+  // Enforce safe <720 KiB Firestore binary wire-size budget on meta/profile (well under 1 MiB ceiling)
+  const MAX_PROFILE_WIRE_BYTES = 720 * 1024;
+  if (estimateFirestoreWireBytes(out, 0) > MAX_PROFILE_WIRE_BYTES) {
+    if (Array.isArray(out.matchHistory) && out.matchHistory.length > 0) {
+      // matchHistory is newest-first: prune oldest entries from the tail until wire size fits
+      const trimmed = [...out.matchHistory];
+      while (trimmed.length > 0 && estimateFirestoreWireBytes({ ...out, matchHistory: trimmed }, 0) > MAX_PROFILE_WIRE_BYTES) {
+        trimmed.pop();
+      }
+      out.matchHistory = trimmed;
+    }
+    if (Array.isArray(out.valueHistory) && out.valueHistory.length > 1 && estimateFirestoreWireBytes(out, 0) > MAX_PROFILE_WIRE_BYTES) {
+      // valueHistory is oldest-first: prune oldest entries from the head
+      const trimmed = [...out.valueHistory];
+      while (trimmed.length > 1 && estimateFirestoreWireBytes({ ...out, valueHistory: trimmed }, 0) > MAX_PROFILE_WIRE_BYTES) {
+        trimmed.shift();
+      }
+      out.valueHistory = trimmed;
+    }
+  }
   return out;
 }
 
@@ -2241,16 +2261,20 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
   };
 
   const seenAlbumIds = new Set<string>();
+  const albumIdMap = new Map<string, string>();
   const rawParsedAlbums: Album[] =
     Array.isArray(rawMeta.albums) && rawMeta.albums.length
       ? rawMeta.albums
           .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
           .slice(0, 100)
           .map((a: Record<string, unknown>) => {
+            const rawId = typeof a.id === 'string' ? a.id.trim() : '';
+            const finalId = dedupId(seenAlbumIds, a.id, 'album');
+            if (rawId && !albumIdMap.has(rawId)) albumIdMap.set(rawId, finalId);
             const createdAt = clampOptionalFiniteNonNeg(a.createdAt, MAX_EPOCH_MS);
             const parentId = typeof a.parentId === 'string' && a.parentId.trim() ? a.parentId.trim().slice(0, 128) : undefined;
             return {
-              id: dedupId(seenAlbumIds, a.id, 'album'),
+              id: finalId,
               name: String(a.name || '').trim().slice(0, 80) || 'Album',
               description: a.description ? String(a.description).trim().slice(0, 300) || undefined : undefined,
               icon: a.icon ? String(a.icon).trim().slice(0, 12) || '📚' : '📚',
@@ -2260,18 +2284,27 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
             };
           })
       : fallbackMeta.albums;
-  const albums: Album[] = sanitizeParentLinks(rawParsedAlbums);
+  const remappedAlbums: Album[] = rawParsedAlbums.map((a) => {
+    if (!a.parentId) return a;
+    const mapped = albumIdMap.get(a.parentId) || a.parentId;
+    return mapped === a.parentId ? a : { ...a, parentId: mapped };
+  });
+  const albums: Album[] = sanitizeParentLinks(remappedAlbums);
 
   const seenWishMetaIds = new Set<string>();
+  const wishIdMap = new Map<string, string>();
   const wishlists: WishlistMeta[] =
     Array.isArray(rawMeta.wishlists) && rawMeta.wishlists.length
       ? rawMeta.wishlists
           .filter((w: unknown): w is Record<string, unknown> => Boolean(w && typeof w === 'object'))
           .slice(0, 100)
           .map((w: Record<string, unknown>) => {
+            const rawId = typeof w.id === 'string' ? w.id.trim() : '';
+            const finalId = dedupId(seenWishMetaIds, w.id, 'wish');
+            if (rawId && !wishIdMap.has(rawId)) wishIdMap.set(rawId, finalId);
             const createdAt = clampOptionalFiniteNonNeg(w.createdAt, MAX_EPOCH_MS);
             return {
-              id: dedupId(seenWishMetaIds, w.id, 'wish'),
+              id: finalId,
               name: String(w.name || '').trim().slice(0, 80) || 'Wishlist',
               description: w.description ? String(w.description).trim().slice(0, 300) || undefined : undefined,
               icon: w.icon ? String(w.icon).trim().slice(0, 12) || '⭐' : '⭐',
@@ -2282,15 +2315,19 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       : fallbackMeta.wishlists;
 
   const seenFolderIds = new Set<string>();
+  const folderIdMap = new Map<string, string>();
   const rawParsedFolders: DeckFolder[] = Array.isArray(rawMeta.deckFolders)
     ? rawMeta.deckFolders
         .filter((f: unknown): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
         .slice(0, 100)
         .map((f: Record<string, unknown>) => {
+          const rawId = typeof f.id === 'string' ? f.id.trim() : '';
+          const finalId = dedupId(seenFolderIds, f.id, 'folder');
+          if (rawId && !folderIdMap.has(rawId)) folderIdMap.set(rawId, finalId);
           const parentId = typeof f.parentId === 'string' && f.parentId.trim() ? f.parentId.trim().slice(0, 128) : undefined;
           const icon = typeof f.icon === 'string' && f.icon.trim() ? f.icon.trim().slice(0, 12) : undefined;
           return {
-            id: dedupId(seenFolderIds, f.id, 'folder'),
+            id: finalId,
             name: String(f.name || '').trim().slice(0, 80) || 'Cartella',
             description: f.description ? String(f.description).trim().slice(0, 300) || undefined : undefined,
             ...(icon ? { icon } : {}),
@@ -2299,7 +2336,12 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
           };
         })
     : fallbackMeta.deckFolders;
-  const deckFolders: DeckFolder[] = sanitizeParentLinks(rawParsedFolders);
+  const remappedFolders: DeckFolder[] = rawParsedFolders.map((f) => {
+    if (!f.parentId) return f;
+    const mapped = folderIdMap.get(f.parentId) || f.parentId;
+    return mapped === f.parentId ? f : { ...f, parentId: mapped };
+  });
+  const deckFolders: DeckFolder[] = sanitizeParentLinks(remappedFolders);
 
   const validAlbumIds = new Set(albums.map((a) => a.id));
   const validWishIds = new Set(wishlists.map((w) => w.id));
@@ -2339,8 +2381,9 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     const parsedPrev = parseFiniteNonNeg(c.previousPriceEur);
     const initPrice = parsedInit !== undefined ? parsedInit : parsedPrev !== undefined ? parsedPrev : priceEur;
     const cmcParsed = parseFiniteNonNeg(c.cmc);
-    const rawAlbumId = typeof c.albumId === 'string' ? c.albumId : '';
-    const safeAlbumId = validAlbumIds.has(rawAlbumId) ? rawAlbumId : defaultAlbumId;
+    const rawAlbumId = typeof c.albumId === 'string' ? c.albumId.trim() : '';
+    const mappedAlbumId = albumIdMap.get(rawAlbumId) || rawAlbumId;
+    const safeAlbumId = validAlbumIds.has(mappedAlbumId) ? mappedAlbumId : defaultAlbumId;
     return sanitizeCardForFirestore({
       id: dedupId(seenCardIds, c.id, 'card'),
       scryfallId: clampOptionalString(c.scryfallId ?? c.scryfall_id, 64),
@@ -2360,15 +2403,19 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
         ? (c.colorIdentity || c.color_identity).filter((x: unknown) => typeof x === 'string')
         : [],
       oracleText: typeof (c.oracleText || c.oracle_text) === 'string' ? c.oracleText || c.oracle_text : '',
+      power: clampOptionalString(c.power, 20),
+      toughness: clampOptionalString(c.toughness, 20),
+      loyalty: clampOptionalString(c.loyalty, 20),
       image: clampScryfallUrl(c.image || c.imageUrl, 600),
       imageBack: clampScryfallUrl(c.imageBack || c.backImageUrl, 600),
       foil: Boolean(c.foil),
       condition: (c.condition as CardRecord['condition']) || 'NM',
-      language: clampOptionalString(c.language, 16) || 'IT',
+      language: (clampOptionalString(c.language, 16) || 'IT').toUpperCase(),
       qty: Math.max(1, Math.min(9999, Math.round(Number(c.qty ?? c.quantity) || 1))),
       priceEur,
       initialPrice: initPrice,
       previousPriceEur: parsedPrev !== undefined ? parsedPrev : initPrice,
+      ...(c.priceLocked === true ? { priceLocked: true } : {}),
       pricesSnapshot: sanitizePricesSnapshot(c.pricesSnapshot ?? c.prices),
       cardmarketUrl: clampCardmarketUrl(c.cardmarketUrl, 600),
       edhrecUrl: clampEdhrecUrl(c.edhrecUrl, 600),
@@ -2388,8 +2435,9 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
     const parsedInit = parseFiniteNonNeg(w.initialPrice);
     const initPrice = parsedInit !== undefined ? parsedInit : priceEur;
     const targetParsed = parseFiniteNonNeg(w.targetPriceEur);
-    const rawWishId = typeof w.wishlistId === 'string' ? w.wishlistId : '';
-    const safeWishId = validWishIds.has(rawWishId) ? rawWishId : defaultWishId;
+    const rawWishId = typeof w.wishlistId === 'string' ? w.wishlistId.trim() : '';
+    const mappedWishId = wishIdMap.get(rawWishId) || rawWishId;
+    const safeWishId = validWishIds.has(mappedWishId) ? mappedWishId : defaultWishId;
     return sanitizeWishlistForFirestore({
       id: dedupId(seenWishIds, w.id, 'wish'),
       scryfallId: clampOptionalString(w.scryfallId, 64),
@@ -2405,15 +2453,19 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
       colors: Array.isArray(w.colors) ? w.colors.filter((x: unknown) => typeof x === 'string') : [],
       colorIdentity: Array.isArray(w.colorIdentity) ? w.colorIdentity.filter((x: unknown) => typeof x === 'string') : [],
       oracleText: typeof w.oracleText === 'string' ? w.oracleText : undefined,
+      power: clampOptionalString(w.power, 20),
+      toughness: clampOptionalString(w.toughness, 20),
+      ...(clampOptionalString(w.layout, 40) ? { layout: clampOptionalString(w.layout, 40) } : {}),
       image: clampScryfallUrl(w.image || w.imageUrl, 600),
       imageBack: clampScryfallUrl(w.imageBack || w.backImageUrl, 600),
       foil: Boolean(w.foil),
       condition: (w.condition as WishlistRecord['condition']) || 'NM',
-      language: clampOptionalString(w.language, 16) || 'IT',
+      language: (clampOptionalString(w.language, 16) || 'IT').toUpperCase(),
       qty: Math.max(1, Math.min(9999, Math.round(Number(w.qty) || 1))),
       priceEur,
       initialPrice: initPrice,
       targetPriceEur: targetParsed && targetParsed > 0 ? targetParsed : undefined,
+      ...(w.priceLocked === true ? { priceLocked: true } : {}),
       pricesSnapshot: sanitizePricesSnapshot(w.pricesSnapshot ?? w.prices),
       cardmarketUrl: clampCardmarketUrl(w.cardmarketUrl, 600),
       edhrecUrl: clampEdhrecUrl(w.edhrecUrl, 600),
@@ -2496,14 +2548,16 @@ export function normalizeBackupOrV1Data(data: Record<string, any>, fallbackMeta:
           }))
       : [];
 
-    const rawFolderId = typeof d.folderId === 'string' ? d.folderId : '';
-    const rawLinkedAlbumId = typeof d.linkedAlbumId === 'string' ? d.linkedAlbumId : '';
+    const rawFolderId = typeof d.folderId === 'string' ? d.folderId.trim() : '';
+    const mappedFolderId = folderIdMap.get(rawFolderId) || rawFolderId;
+    const rawLinkedAlbumId = typeof d.linkedAlbumId === 'string' ? d.linkedAlbumId.trim() : '';
+    const mappedLinkedAlbumId = albumIdMap.get(rawLinkedAlbumId) || rawLinkedAlbumId;
     const sanitizedDeck = sanitizeDeckForFirestore({
       id: dedupId(seenDeckIds, d.id, 'deck'),
       name: (typeof d.name === 'string' ? d.name.trim() : '') || 'Mazzo Importato',
       format: normalizeV1Format(d.format),
-      folderId: validFolderIds.has(rawFolderId) ? rawFolderId : undefined,
-      linkedAlbumId: validAlbumIds.has(rawLinkedAlbumId) ? rawLinkedAlbumId : undefined,
+      folderId: validFolderIds.has(mappedFolderId) ? mappedFolderId : undefined,
+      linkedAlbumId: validAlbumIds.has(mappedLinkedAlbumId) ? mappedLinkedAlbumId : undefined,
       description: typeof (d.description || d.notes) === 'string' ? String(d.description || d.notes).slice(0, 4000) : '',
       coverImage: clampScryfallUrl(d.coverImage, 600) || commander?.image || mainboard[0]?.image || undefined,
       colorIdentity: Array.isArray(d.colorIdentity) ? d.colorIdentity.filter((c: unknown) => typeof c === 'string') : undefined,

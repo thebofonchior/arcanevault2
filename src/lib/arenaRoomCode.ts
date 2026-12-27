@@ -3,7 +3,7 @@
  * `shared/arenaEngine.js` (113 KB) so global nav/invite bundles stay minimal.
  */
 
-export const ARENA_ROOM_CODE_RE = /^[A-Z2-9]{6}$/;
+export const ARENA_ROOM_CODE_RE = /^AR-[A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}$/;
 
 export const ARENA_ALLOWED_FORMATS = new Set([
   'Commander',
@@ -23,10 +23,13 @@ export const ARENA_ALLOWED_FORMATS = new Set([
 ]);
 
 export function normalizeArenaRoomCode(raw: string): string {
-  return String(raw || '')
+  const cleaned = String(raw || '')
+    .trim()
     .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 6);
+    .replace(/[^A-Z0-9]/g, '');
+  const body = cleaned.startsWith('AR') ? cleaned.slice(2) : cleaned;
+  if (body.length !== 8) return String(raw || '').trim().toUpperCase();
+  return `AR-${body.slice(0, 4)}-${body.slice(4, 8)}`;
 }
 
 export function isValidArenaRoomCode(raw: string): boolean {
